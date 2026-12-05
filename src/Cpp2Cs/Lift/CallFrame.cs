@@ -1,0 +1,152 @@
+using Iced.Intel;
+
+namespace Cpp2Cs;
+
+record FrameValue(string Kind, string Text, ulong Bits = 0, string Origin = "");
+record InterfaceBinding(int Method, int Slot, FrameValue Receiver, FrameValue? Buffer);
+
+sealed class CallFrame
+{
+    readonly Dictionary<Register, FrameValue> registers = [];
+    readonly Dictionary<long, (FrameValue Value, int Width)> stack = [];
+    readonly InstructionInfoFactory info = new();
+    long? depth = 0;
+    public Instruction? Flags { get; private set; }
+    public CallFrame Copy()
+    {
+        var copy = new CallFrame { depth = depth, Flags = Flags };
+        foreach (var pair in registers) copy.registers.Add(pair.Key, pair.Value);
+        foreach (var pair in stack) copy.stack.Add(pair.Key, pair.Value);
+        return copy;
+    }
+
+    public bool Meet(CallFrame incoming, Func<string, string, string?>? commonBase = null, ulong site = 0)
+    {
+        bool changed = false;
+        if (Flags.HasValue && Flags != incoming.Flags) { Flags = null; changed = true; }
+        if (depth != incoming.depth && depth.HasValue) { depth = null; stack.Clear(); changed = true; }
+        foreach (var key in registers.Keys.ToArray())
+        {
+            var left = registers[key]; var right = incoming.registers.GetValueOrDefault(key);
+            if (left == right) continue;
+            if (left.Kind == "receiver" && right?.Kind == "receiver" && commonBase?.Invoke(left.Text, right.Text) is string shared)
+            {
+                var merged = new FrameValue("receiver", shared, Origin: $"join:{site:X}:{key}");
+                if (left != merged) { registers[key] = merged; changed = true; }
+            }
+            else { registers.Remove(key); changed = true; }
+        }
+        foreach (var key in stack.Keys.ToArray())
+            if (stack[key] != incoming.stack.GetValueOrDefault(key)) { stack.Remove(key); changed = true; }
+        return changed;
+    }
+
+    public void Replace(FrameValue oldValue, FrameValue newValue)
+    {
+        foreach (var key in registers.Keys.ToArray())
+            if (registers[key] == oldValue) registers[key] = newValue;
+        foreach (var key in stack.Keys.ToArray())
+            if (stack[key].Value == oldValue) stack[key] = (newValue, stack[key].Width);
+    }
+
+    public FrameValue? Memory(Instruction i)
+    {
+        if (i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None || i.MemorySize.GetSize() != 8) return null;
+        var source = Value(i.MemoryBase);
+        if (source?.Kind == "receiver" && i.MemoryDisplacement64 == 0) return new("class", source.Text, Origin: source.Origin);
+        return source?.Kind == "class" ? new("member", source.Text, i.MemoryDisplacement64, source.Origin) : null;
+    }
+
+    public FrameValue? Value(Register register) => registers.GetValueOrDefault(register.GetFullRegister());
+    public void Assign(Register register, FrameValue value) => registers[register.GetFullRegister()] = value;
+    public void EntryArgument(IAbiLowering abi, int position, bool scalar, FrameValue value, int width)
+    {
+        var location = abi.Argument(position, scalar);
+        if (location.Register != Register.None) Assign(location.Register, value);
+        else stack[location.StackOffset + 8L] = (value, width);
+    }
+
+    public FrameValue? Argument(IAbiLowering abi, int position, bool scalar, int width = 8)
+    {
+        var location = abi.Argument(position, scalar);
+        return location.Register != Register.None ? Value(location.Register) : depth is long offset && stack.TryGetValue(offset + location.StackOffset, out var saved) && saved.Width >= width ? saved.Value : null;
+    }
+
+    public void Step(Instruction i, Func<ulong, Usage?> usage, LiteralUse? literal, Func<ulong, string?>? methodAt = null)
+    {
+        if (i.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+        {
+            foreach (var r in new[] { Register.RAX, Register.RCX, Register.RDX, Register.R8, Register.R9, Register.R10, Register.R11, Register.XMM0, Register.XMM1, Register.XMM2, Register.XMM3, Register.XMM4, Register.XMM5 }) registers.Remove(r.GetFullRegister());
+            Flags = null;
+            stack.Clear();
+            return;
+        }
+        if (i.RflagsModified != 0) Flags = i;
+        bool push = i.Code is Code.Push_r64 or Code.Pushq_imm8 or Code.Pushq_imm32;
+        FrameValue? pushed = push && i.Op0Kind == OpKind.Register ? Value(i.Op0Register) : null;
+        bool stackOperand = depth.HasValue && i.MemoryBase == Register.RSP && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None;
+        long address = depth.GetValueOrDefault() + (long)i.MemoryDisplacement64;
+        FrameValue? value = null;
+        if (i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Movaps)
+        {
+            if (literal != null) value = new("scalar", literal.Text, literal.Bits);
+            else if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() >= 4) value = Value(i.Op1Register);
+            else if (i.Op1Kind is OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate32to64) value = new("integer", i.GetImmediate(1).ToString(System.Globalization.CultureInfo.InvariantCulture), i.GetImmediate(1));
+            else if (i.Code == Code.Mov_r64_rm64 && i.IsIPRelativeMemoryOperand && usage(i.IPRelativeMemoryAddress) is { } slot) value = new(slot.Kind == 1 ? "type" : slot.Kind == 3 ? "method" : slot.Kind == 6 ? "spec" : "usage", slot.Value, (uint)slot.Index);
+            else if (stackOperand && i.Op1Kind == OpKind.Memory && stack.TryGetValue(address, out var saved) && saved.Width == i.MemorySize.GetSize()) value = saved.Value;
+            else if (i.Op1Kind == OpKind.Memory) value = Memory(i);
+        }
+        else if (i.Mnemonic == Mnemonic.Pop && depth is long top && stack.TryGetValue(top, out var popped) && popped.Width == 8) value = popped.Value;
+        else if (i.Mnemonic == Mnemonic.Lea && i.IsIPRelativeMemoryOperand && methodAt?.Invoke(i.IPRelativeMemoryAddress) is string method) value = new("method pointer", method);
+        else if (i.Mnemonic == Mnemonic.Lea && stackOperand) value = new("buffer", $"stack[{address}]");
+        else if (i.Mnemonic == Mnemonic.Xor && i.Op0Register == i.Op1Register && i.Op0Register.GetSize() >= 4) value = new("integer", "0");
+        foreach (var r in info.GetInfo(i).GetUsedRegisters())
+        {
+            if (r.Access is OpAccess.Read or OpAccess.CondRead) continue;
+            registers.Remove(r.Register.GetFullRegister());
+            if (r.Register.GetFullRegister() == Register.RSP)
+            {
+                if (i.Op0Register == Register.RSP && i.Mnemonic is Mnemonic.Sub or Mnemonic.Add && i.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64) depth += (i.Mnemonic == Mnemonic.Sub ? -1 : 1) * (long)i.GetImmediate(1);
+                else if (push) depth -= 8;
+                else if (i.Code == Code.Pop_r64 && i.Op0Register != Register.RSP) depth += 8;
+                else { depth = null; stack.Clear(); }
+            }
+        }
+        if (info.GetInfo(i).GetUsedMemory().Any(m => m.Access is not (OpAccess.Read or OpAccess.CondRead)))
+        {
+            if (push && depth is long topSlot)
+            {
+                foreach (var k in stack.Keys.Where(k => k < topSlot + 8 && k + stack[k].Width > topSlot).ToArray()) stack.Remove(k);
+                if (pushed != null) stack[topSlot] = (pushed, 8);
+            }
+            else if (!stackOperand) stack.Clear();
+            else
+            {
+                int width = i.MemorySize.GetSize();
+                foreach (var k in stack.Keys.Where(k => k < address + width && k + stack[k].Width > address).ToArray()) stack.Remove(k);
+                if (value != null && width is 4 or 8 && (width == 8 || value.Kind is "integer" or "scalar")) stack[address] = (value, width);
+            }
+        }
+        if (value == null || i.Op0Kind != OpKind.Register || i.Mnemonic == Mnemonic.Movss && value.Kind == "scalar" && !value.Text.EndsWith('f')) return;
+        if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 4 && value.Kind != "integer") return;
+        if (i.Op0Register.GetSize() == 4 && value.Kind == "integer")
+        {
+            uint bits = (uint)value.Bits;
+            value = new("integer", bits.ToString(System.Globalization.CultureInfo.InvariantCulture), bits);
+        }
+        else if (i.Op0Register.GetSize() < 8) return;
+        Assign(i.Op0Register, value);
+    }
+
+    public InterfaceBinding? Interface(IAbiLowering abi, bool hidden, IReadOnlyDictionary<string, int[]> tables, Func<int, bool?> needsBuffer, Func<string, string, bool> compatible)
+    {
+        int shift = hidden ? 1 : 0;
+        var slot = Argument(abi, shift, false);
+        var type = Argument(abi, shift + 1, false);
+        var receiver = Argument(abi, shift + 2, false);
+        var buffer = hidden ? Argument(abi, 0, false) : null;
+        if (slot is not { Kind: "integer" } || type is not { Kind: "type" } || receiver is not { Kind: "receiver" } || !compatible(receiver.Text, type.Text) || hidden && buffer?.Kind != "buffer" || !tables.TryGetValue(type.Text, out var methods) || slot.Bits >= (ulong)methods.Length) return null;
+        int method = methods[(int)slot.Bits];
+        return needsBuffer(method) == hidden ? new(method, (int)slot.Bits, receiver, buffer) : null;
+    }
+}

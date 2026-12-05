@@ -22,17 +22,21 @@ static class Workspace
         string text,
         string image,
         byte[] assembly
-    )
+    ) => Publish(directory, new Dictionary<string, byte[]> { [relativeSource] = System.Text.Encoding.UTF8.GetBytes(text), [image] = assembly });
+
+    public static void Publish(string directory, IReadOnlyDictionary<string, byte[]> files)
     {
         string stage = Directory
             .CreateDirectory(Path.Combine(directory, $".verified-{Guid.NewGuid():N}"))
             .FullName;
         try
         {
-            string target = Path.Combine(stage, relativeSource);
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            File.WriteAllText(target, text);
-            File.WriteAllBytes(Path.Combine(stage, image), assembly);
+            foreach (var (name, bytes) in files)
+            {
+                string target = Path.Combine(stage, name);
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.WriteAllBytes(target, bytes);
+            }
             Directory.Move(stage, Path.Combine(directory, "verified"));
         }
         finally

@@ -1,0 +1,75 @@
+using Iced.Intel;
+using Microsoft.CodeAnalysis;
+using System.Globalization;
+
+namespace Cpp2Cs;
+
+static class IntegerBody
+{
+    public static string? Prove(PhysicalMethod trace, ulong entry, IMethodSymbol method)
+    {
+        if (!trace.Complete || trace.Handler || method.ReturnType.SpecialType is not (SpecialType.System_Int32 or SpecialType.System_Boolean) || method.Parameters.Any(p => p.RefKind != RefKind.None || p.Type.SpecialType != SpecialType.System_Int32)) return null;
+        var instructions = trace.Instructions;
+        int branches = instructions.Count(i => i.FlowControl == FlowControl.ConditionalBranch);
+        if (instructions.Length == 0 || branches > 2 || instructions.Length > (branches == 0 ? 24 : 18)) return null;
+        var code = instructions.ToDictionary(i => i.IP);
+        HashSet<ulong> covered = [];
+        Dictionary<Register, string> initial = [];
+        Register[] arguments = [Register.ECX, Register.EDX, Register.R8D, Register.R9D];
+        for (int n = 0; n < method.Parameters.Length; n++)
+        {
+            int pos = method.IsStatic ? n : n + 1;
+            if (pos < arguments.Length) initial.Add(arguments[pos], "@" + method.Parameters[n].Name);
+        }
+        string? Condition(Mnemonic mnemonic, (string Left, string Right) pair)
+        {
+            string? operation = mnemonic switch { Mnemonic.Je or Mnemonic.Sete => "==", Mnemonic.Jne or Mnemonic.Setne => "!=", Mnemonic.Jl or Mnemonic.Setl or Mnemonic.Jb or Mnemonic.Setb => "<", Mnemonic.Jle or Mnemonic.Setle or Mnemonic.Jbe or Mnemonic.Setbe => "<=", Mnemonic.Jg or Mnemonic.Setg or Mnemonic.Ja or Mnemonic.Seta => ">", Mnemonic.Jge or Mnemonic.Setge or Mnemonic.Jae or Mnemonic.Setae => ">=", _ => null };
+            string cast = mnemonic is Mnemonic.Jb or Mnemonic.Jbe or Mnemonic.Ja or Mnemonic.Jae or Mnemonic.Setb or Mnemonic.Setbe or Mnemonic.Seta or Mnemonic.Setae ? "(uint)" : "";
+            return operation == null ? null : $"{cast}({pair.Left}) {operation} {cast}({pair.Right})";
+        }
+        string? Path(ulong ip, Dictionary<Register, string> state, HashSet<ulong> visited, (string Left, string Right)? compare)
+        {
+            while (visited.Add(ip) && code.TryGetValue(ip, out var op))
+            {
+                covered.Add(ip);
+                if (op.Code == Code.Retnq) return state.GetValueOrDefault(Register.EAX);
+                if (op.FlowControl == FlowControl.UnconditionalBranch) { ip = op.NearBranchTarget; continue; }
+                if (op.FlowControl == FlowControl.ConditionalBranch && compare is { } pair)
+                {
+                    string? condition = Condition(op.Mnemonic, pair);
+                    if (condition == null) return null;
+                    var yes = Path(op.NearBranchTarget, new(state), new(visited), compare);
+                    var no = Path(op.NextIP, new(state), new(visited), compare);
+                    return yes == null || no == null ? null : $"({condition} ? {yes} : {no})";
+                }
+                if (op.Op0Register == Register.AL && op.OpCount == 1 && compare is { } flags && Condition(op.Mnemonic, flags) is string conditionText && method.ReturnType.SpecialType == SpecialType.System_Boolean && code.TryGetValue(op.NextIP, out var exit) && exit.Code == Code.Retnq)
+                {
+                    covered.Add(exit.IP);
+                    return $"({conditionText} ? 1 : 0)";
+                }
+                if (op.Op0Kind != OpKind.Register || op.Op0Register is not (Register.EAX or Register.ECX or Register.EDX or Register.R8D or Register.R9D or Register.R10D or Register.R11D)) return null;
+                var register = op.Op0Register;
+                string? left = state.GetValueOrDefault(register);
+                string? right = op.Op1Kind switch { OpKind.Register => state.GetValueOrDefault(op.Op1Register), OpKind.Immediate32 => unchecked((int)op.Immediate32).ToString(CultureInfo.InvariantCulture), OpKind.Immediate8to32 => op.Immediate8to32.ToString(CultureInfo.InvariantCulture), _ => null };
+                if (op.Mnemonic == Mnemonic.Xor && op.Op1Register == register) { state[register] = "0"; compare = null; }
+                else if (right == null) return null;
+                else if (op.Mnemonic == Mnemonic.Mov) state[register] = right;
+                else if (left == null || left.Length + right.Length > 4096) return null;
+                else if (op.Mnemonic == Mnemonic.Cmp) compare = (left, right);
+                else if (op.Mnemonic == Mnemonic.Test && op.Op1Register == register) compare = (left, "0");
+                else
+                {
+                    string? operation = op.Mnemonic switch { Mnemonic.Add => "+", Mnemonic.Sub => "-", Mnemonic.And => "&", Mnemonic.Or => "|", Mnemonic.Xor => "^", _ => null };
+                    if (operation == null) return null;
+                    state[register] = $"({left} {operation} {right})";
+                    compare = null;
+                }
+                ip = op.NextIP;
+            }
+            return null;
+        }
+        var expression = Path(entry, initial, [], null);
+        if (expression == null || covered.Count != instructions.Length) return null;
+        return method.ReturnType.SpecialType == SpecialType.System_Boolean ? " { return unchecked((byte)(" + expression + ")) != 0; }" : " { return unchecked(" + expression + "); }";
+    }
+}

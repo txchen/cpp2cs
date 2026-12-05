@@ -26,12 +26,13 @@ static class Managed
         )
             throw new InvalidDataException("Unsupported declaration name.");
         var prefix = g.Namespace.Length == 0 ? "" : $"namespace {g.Namespace};\n\n";
+        string result = g.Result switch { "System.Double" => "double", "System.Int32" => "int", "System.Boolean" => "bool", "System.Single" => "float", _ => throw new InvalidDataException("Unsupported scalar type.") };
         return CSharpSyntaxTree.ParseText(
-            $"{prefix}public static class {g.Type}\n{{\n    public static double {g.Name}()\n    {{\n        throw new global::System.NotImplementedException();\n    }}\n}}\n"
+            $"{prefix}public static class {g.Type}\n{{\n    public static {result} {g.Name}()\n    {{\n        throw new global::System.NotImplementedException();\n    }}\n}}\n"
         );
     }
 
-    public static SyntaxTree Replace(SyntaxTree tree, double value)
+    public static SyntaxTree Replace(SyntaxTree tree, string result, double value)
     {
         if (!double.IsFinite(value))
             throw new InvalidDataException("Unsupported nonfinite constant.");
@@ -41,7 +42,7 @@ static class Managed
             root.ReplaceNode(
                 placeholder,
                 SyntaxFactory
-                    .ParseStatement($"return {Number(value)}d;")
+                    .ParseStatement($"return {ScalarReturn.Expression(result, value)};")
                     .WithTriviaFrom(placeholder)
             ),
             tree.Options
@@ -69,6 +70,8 @@ static class Managed
         var reader = pe.GetMetadataReader();
         if (
             reader.GetString(reader.GetAssemblyDefinition().Name) != g.Image[..^4]
+            || reader.GetAssemblyDefinition() is not { Flags: 0, Culture.IsNil: true, PublicKey.IsNil: true } definition
+            || definition.Version != new Version(0, 0, 0, 0)
             || reader.TypeDefinitions.Count != 2
             || reader.MethodDefinitions.Count != 1
             || reader.FieldDefinitions.Count != 0
@@ -79,17 +82,8 @@ static class Managed
         foreach (var typeHandle in reader.TypeDefinitions)
         {
             var type = reader.GetTypeDefinition(typeHandle);
-            if (
-                (
-                    type.Attributes
-                    & (
-                        TypeAttributes.VisibilityMask
-                        | TypeAttributes.ClassSemanticsMask
-                        | TypeAttributes.Abstract
-                        | TypeAttributes.Sealed
-                    )
-                ) != (TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed)
-            )
+            if (type.GetCustomAttributes().Count != 0) return default;
+            if (type.Attributes != (TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit))
                 continue;
             if (
                 reader.GetString(type.Name) != g.Type
@@ -101,6 +95,8 @@ static class Managed
                 var method = reader.GetMethodDefinition(handle);
                 if (
                     reader.GetString(method.Name) == g.Name
+                    && method.GetCustomAttributes().Count == 0
+                    && method.GetParameters().Count == 0
                     && method.ImplAttributes == MethodImplAttributes.IL
                     && method.Attributes
                         == (
@@ -111,12 +107,22 @@ static class Managed
                     && reader
                         .GetBlobBytes(method.Signature)
                         .AsSpan()
-                        .SequenceEqual((ReadOnlySpan<byte>)[0, 0, 13])
+                        .SequenceEqual((ReadOnlySpan<byte>)[0, 0, g.Result switch { "System.Double" => 13, "System.Single" => 12, "System.Int32" => 8, "System.Boolean" => 2, _ => 0 }])
                 )
                     return handle;
             }
         }
         return default;
+    }
+
+    public static bool SameGlobals(CSharpCompilation expected, byte[] candidate)
+    {
+        using var stream = new MemoryStream();
+        if (!expected.Emit(stream).Success) return false;
+        stream.Position = 0;
+        using var original = new PEReader(stream);
+        using var actual = new PEReader(new MemoryStream(candidate));
+        return DeclarationMetadata.Matches(original, actual, globalsOnly: true);
     }
 
     public static double? Constant(byte[] assembly, Getter g, out string obligation)
@@ -145,7 +151,7 @@ static class Managed
         }
         if (handle.IsNil)
             return null;
-        obligation = "Prove a constant double return with no other effects.";
+        obligation = "Prove a constant scalar return with no other effects.";
         var method = reader.GetMethodDefinition(handle);
         if (method.RelativeVirtualAddress == 0)
             return null;
@@ -159,13 +165,6 @@ static class Managed
             return null;
         }
         il.Reset();
-        if (
-            body.ExceptionRegions.Length != 0
-            || il.Length != 10
-            || il.ReadByte() != (byte)ILOpCode.Ldc_r8
-        )
-            return null;
-        double value = il.ReadDouble();
-        return il.ReadByte() == (byte)ILOpCode.Ret ? value : null;
+        return body.ExceptionRegions.Length == 0 ? ScalarParity.Read(il, g.Result) : null;
     }
 }

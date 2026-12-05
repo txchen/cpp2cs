@@ -66,7 +66,17 @@ static class Reports
     public static void Save(string path, object value) =>
         Workspace.WriteFile(path, JsonSerializer.SerializeToUtf8Bytes(value, Options));
 
-    public static void Validate(Report prior, Input input, Getter getter)
+    public static void Invalidate(string path, Report prior, IEnumerable<string> methods)
+    {
+        if (prior.Passed == 0) return;
+        var pending = methods.Except(prior.Items.Select(i => i.Method))
+            .Select(key => new Review(key, "unknown", 0, null, [], [], ["Check the current source."]));
+        Save(path, prior with { Passed = 0, Items = prior.Items.Concat(pending).OrderBy(i => i.Method, StringComparer.Ordinal).ToArray() });
+    }
+
+    public static void Validate(Report prior, Input input, Getter getter) => Validate(prior, input, new HashSet<string> { getter.Key }, new HashSet<string>());
+
+    public static void Validate(Report prior, Input input, IReadOnlySet<string> methods, IReadOnlySet<string> types, IReadOnlySet<string>? family = null)
     {
         bool HashText(string? value) =>
             value is { Length: 64 }
@@ -77,17 +87,19 @@ static class Reports
             || prior.Input.MetadataSha256 != input.MetadataSha256
             || !HashText(prior.Input.ReferencesSha256)
             || !HashText(prior.PolicyHash)
-            || prior.Scope != "all" && prior.Scope != getter.Key
-            || prior.Checked != 1
-            || prior.Passed is not (0 or 1)
-            || prior.Items.Length != 1 - prior.Passed
+            || prior.Scope != "all" && !methods.Contains(prior.Scope)
+            || prior.Checked != (prior.Scope == "all" ? methods.Count : family?.Count ?? 1)
+            || prior.Passed < 0 || prior.Passed > prior.Checked
+            || prior.Items.DistinctBy(i => i?.Method).Count() != prior.Items.Length
+            || prior.Items.Count(i => i != null && methods.Contains(i.Method)) != prior.Checked - prior.Passed
         )
             throw new InvalidDataException("Invalid workspace report or changed input.");
         foreach (var item in prior.Items)
         {
             if (
                 item == null
-                || item.Method != getter.Key
+                || !methods.Contains(item.Method) && !types.Contains(item.Method)
+                || prior.Scope != "all" && !(family?.Contains(item.Method) ?? (item.Method == prior.Scope))
                 || item.Reason is not ("draft" or "unknown" or "unpaired" or "compile" or "parity")
                 || item.Attempts is < 0 or > 3
                 || item.Diagnostics.Any(v => v == null)
@@ -99,7 +111,7 @@ static class Reports
             foreach (var finding in item.Findings)
                 if (
                     finding == null
-                    || finding.Code != "CONST_FLOAT_RETURN_MISMATCH"
+                    || finding.Code is not ("CONST_FLOAT_RETURN_MISMATCH" or "CONST_INT_RETURN_MISMATCH" or "BOOL_RETURN_MISMATCH" or "META_METHOD_OVERRIDE_MISMATCH" or "META_FIELD_TYPE" or "META_ENUM_VALUE" or "META_SERIALIZABLE" or "META_SERIALIZE_FIELD" or "META_FORMERLY_SERIALIZED" or "BOOL_FIELD_WRITE_MISMATCH" or "INT_FIELD_WRITE_MISMATCH" or "FLOAT_FIELD_WRITE_MISMATCH" or "CALLEE_MISSING" or "DELEGATE_MISSING" or "DELEGATE_ORDER_MISMATCH")
                     || finding.Severity is not ("HIGH" or "MEDIUM" or "LOW")
                     || !HashText(finding.Fingerprint)
                     || finding.Site != null

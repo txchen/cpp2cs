@@ -1,0 +1,47 @@
+using Iced.Intel;
+
+namespace Cpp2Cs;
+
+record FlowEdge(string Kind, ulong Target, long[] Cases);
+record SwitchRange(long Low, int MaximumIndex, ulong Outside);
+record BasicBlock(ulong Start, Instruction[] Instructions, FlowEdge[] Edges)
+{
+    public SwitchRange? Range { get; init; }
+}
+
+static class ControlFlow
+{
+    public static BasicBlock[] Split(PhysicalMethod body, ulong entry, IReadOnlySet<ulong> entries)
+    {
+        HashSet<ulong> starts = [entry];
+        var tables = body.Tables.ToDictionary(t => t.Site);
+        foreach (var table in tables.Values)
+            starts.UnionWith(table.Targets);
+        foreach (var i in body.Instructions)
+            if (i.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch)
+            {
+                starts.Add(i.NearBranchTarget);
+                starts.Add(i.NextIP);
+            }
+        List<BasicBlock> blocks = [];
+        for (int start = 0; start < body.Instructions.Length;)
+        {
+            int end = start;
+            while (end + 1 < body.Instructions.Length && body.Instructions[end].FlowControl is FlowControl.Next or FlowControl.Call or FlowControl.IndirectCall
+                && body.Instructions[end].NextIP == body.Instructions[end + 1].IP && !starts.Contains(body.Instructions[end + 1].IP)) end++;
+            var last = body.Instructions[end];
+            FlowEdge Edge(string kind, ulong target) => new(kind, target, []);
+            FlowEdge[] edges = last.FlowControl switch
+            {
+                FlowControl.ConditionalBranch => [Edge("taken", last.NearBranchTarget), Edge("otherwise", last.NextIP)],
+                FlowControl.UnconditionalBranch => [Edge(last.NearBranchTarget != entry && entries.Contains(last.NearBranchTarget) ? "tail call" : "goto", last.NearBranchTarget)],
+                FlowControl.Next or FlowControl.Call or FlowControl.IndirectCall => [Edge("next", last.NextIP)],
+                FlowControl.IndirectBranch when tables.TryGetValue(last.IP, out var t) => t.Targets.Select((target, index) => (target, label: t.Low + index)).GroupBy(x => x.target).Select(g => new FlowEdge("case", g.Key, g.Select(x => x.label).ToArray())).ToArray(),
+                _ => []
+            };
+            blocks.Add(new(body.Instructions[start].IP, body.Instructions[start..(end + 1)], edges));
+            start = end + 1;
+        }
+        return blocks.ToArray();
+    }
+}

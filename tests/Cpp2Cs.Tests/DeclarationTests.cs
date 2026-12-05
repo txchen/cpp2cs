@@ -1,0 +1,171 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Xunit;
+
+namespace Cpp2Cs.Tests;
+
+public class DeclarationTests
+{
+    [Fact]
+    public void ReportLostSerializedFieldAndChangedEnumValue()
+    {
+        string attributes = "namespace UnityEngine { public class SerializeField : System.Attribute {} public class SerializeReference : System.Attribute {} } namespace UnityEngine.Serialization { public class FormerlySerializedAsAttribute(string name) : System.Attribute {} }";
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        IAssemblySymbol Build(string declarations) => CSharpCompilation.Create("Types", [CSharpSyntaxTree.ParseText(attributes + declarations)], [core], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Assembly;
+        var before = Build("[System.Serializable] public class Record { [UnityEngine.SerializeField, UnityEngine.Serialization.FormerlySerializedAs(\"old\")] private int count; [UnityEngine.SerializeReference] private object child; } public enum Kind { End = -1 }");
+        var after = Build("public class Record { private float count; private object child; } public enum Kind { End = 0 }");
+        var fields = TypeParity.Compare("Types.dll!0x02000004", before.GetTypeByMetadataName("Record")!, after.GetTypeByMetadataName("Record")!);
+        Assert.Equal(["META_SERIALIZABLE", "META_FIELD_TYPE", "META_SERIALIZE_FIELD", "META_FORMERLY_SERIALIZED", "META_SERIALIZE_FIELD"], fields.Select(f => f.Code));
+        Assert.Equal("LOW", fields.Single(f => f.Code == "META_FORMERLY_SERIALIZED").Severity);
+        var values = TypeParity.Compare("Types.dll!0x02000005", before.GetTypeByMetadataName("Kind")!, after.GetTypeByMetadataName("Kind")!);
+        Assert.Equal("META_ENUM_VALUE", Assert.Single(values).Code);
+    }
+
+    [Fact]
+    public void ScaffoldNativePropertyAndLiteralFieldWithoutADummy()
+    {
+        var s = new BinarySample();
+        s.Set(19,84,0x02000002); s.Set(19,64,0x10002); s.Set(19,68,1);
+        s.Tables[5].AddRange(s.Tables[5].ToArray());
+        s.Set(5,0,s.Name("get_Value")); s.Set(5,24,0x896);
+        s.Set(5,32,s.Name("set_Value")); s.Set(5,40,4); s.Set(5,44,0); s.Set(5,52,0x06000002); s.Set(5,56,0x896); s.Set(5,60,0x1ffff);
+        s.Tables[4].AddRange(BinarySample.Words(s.Name("Value"),0,1,0,0x17000001));
+        s.Tables[10].AddRange(BinarySample.Words(s.Name("value"),0x08000001,0));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("Limit"),3,0x04000001));
+        s.Tables[7].AddRange(BinarySample.Words(0,0,0)); s.Tables[8].AddRange(BinarySample.Words(4));
+        s.Word(48,2); s.Pointer(56,640); s.Word(640,BinarySample.Base + 4096); s.Word(648,BinarySample.Base + 4112);
+        new byte[] { 0xb8,1,0,0,0,0xc3 }.CopyTo(s.Image,512); s.Image[528] = 0xc3;
+        s.Word(176,5); s.Pointer(184,720); s.Data(272,8 << 16);
+        foreach (var (n,offset) in new[] { 264,368,384,800,816 }.Index()) s.Pointer(720 + 8*n,offset);
+        s.Data(808,0x88056); s.Data(824,1 << 16); s.Pointer(280,680); s.Data(680,0);
+        s.Files((binary,metadata) =>
+        {
+            string workspace = Path.Combine(Path.GetDirectoryName(binary)!,"work");
+            Assert.Equal(0,Program.Main(["scaffold","--binary",binary,"--metadata",metadata,"--out",workspace,"--reference",Path.Combine(AppContext.BaseDirectory,"reference")]));
+            string text = File.ReadAllText(Path.Combine(workspace,"src","Sample.dll","DoubleConstReturnSample.cs"));
+            Assert.Contains("const int @Limit = 4",text);
+            Assert.Contains("int @Value",text);
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void RequireManagedEvidenceWhenNativeAttributesArePresent()
+    {
+        var sample = new BinarySample();
+        sample.Set(20, 36, 1);
+        sample.Read((pe, catalog) =>
+        {
+            var registration = Registrations.Find(pe, catalog);
+            var error = Assert.Throws<InvalidDataException>(() => NativeDeclarations.Emit(catalog.Images[0], catalog, new(pe, catalog, registration), [], new(OutputKind.DynamicallyLinkedLibrary)));
+            Assert.Contains("custom attribute evidence", error.Message);
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void CompareMixedDeclarationTablesApartFromMethodBodies()
+    {
+        const string source = "public interface IValue { int Read(); } public class Record : IValue { public int Read() => 1; public const int Width = 8; }";
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        System.Reflection.PortableExecutable.PEReader Compile(string text)
+        {
+            var assembly = CSharpCompilation.Create("Mixed", [CSharpSyntaxTree.ParseText(text)], [core], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            using var buffer = new MemoryStream();
+            Assert.True(assembly.Emit(buffer).Success);
+            return new(new MemoryStream(buffer.ToArray()));
+        }
+        using var original = Compile(source);
+        using var bodyChange = Compile(source.Replace("=> 1", "=> 12"));
+        using var fieldChange = Compile(source.Replace("Width = 8", "Width = 4"));
+        Assert.True(DeclarationMetadata.Matches(original, bodyChange));
+        Assert.False(DeclarationMetadata.Matches(original, fieldChange));
+    }
+
+    [Theory]
+    [InlineData("Amount", "public struct Amount { public static Amount operator +(Amount x, Amount y) => x; public static implicit operator int(Amount x) => 0; public static explicit operator Amount(int x) => default; }")]
+    [InlineData("INumber`1", "public interface INumber<T> where T : INumber<T> { static abstract T operator +(T x, T y); static virtual implicit operator int(T x) => 0; }")]
+    public void ScaffoldOperators(string type, string declaration)
+    {
+        var source = CSharpSyntaxTree.ParseText(declaration);
+        var assembly = CSharpCompilation.Create("Operators", [source], [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var tree = Declarations.Source(assembly.GetTypeByMetadataName(type)!);
+        using var bytes = new MemoryStream();
+        if (type == "INumber`1")
+        {
+            Assert.Contains("static abstract", tree.ToString());
+            Assert.Contains("static virtual", tree.ToString());
+        }
+        var emit = assembly.ReplaceSyntaxTree(source, tree).Emit(bytes);
+        Assert.True(emit.Success, tree + "\n" + string.Join("\n", emit.Diagnostics));
+    }
+
+    [Theory]
+    [InlineData("CON", "%0043ON")]
+    [InlineData("a/b", "a%002Fb")]
+    [InlineData("a%002Fb", "a%0025002Fb")]
+    [InlineData("a.", "a%002E")]
+    public void EscapeReservedPathParts(string input, string expected) => Assert.Equal(expected, SourcePaths.Escape(input));
+
+    [Fact]
+    public void KeepIndependentTreeWhenAnotherBodyFailsToCompile()
+    {
+        var original = new[] { CSharpSyntaxTree.ParseText("class A { int Read() => 0; }"), CSharpSyntaxTree.ParseText("class B { int Read() => 0; }") };
+        var compilation = CSharpCompilation.Create("Batch", original, [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var candidates = new[] { CSharpSyntaxTree.ParseText("class A { int Read() => 42; }"), CSharpSyntaxTree.ParseText("class B { int Read() => missing; }") };
+        var result = AssemblyEdits.Emit(compilation, candidates);
+        Assert.Equal(1, Assert.Single(result.Rejected).Key);
+        Assert.Same(candidates[0], result.Compilation.SyntaxTrees.First());
+        Assert.Same(original[1], result.Compilation.SyntaxTrees.Last());
+        Assert.NotEmpty(result.Bytes);
+    }
+
+    [Fact]
+    public void RecompileDeclarationKindsWithoutTheDummyReference()
+    {
+        const string source = """
+            using System;
+            using System.Runtime.InteropServices;
+            namespace Examples;
+            [AttributeUsage(AttributeTargets.Field)] public class FieldNameAttribute(string name) : Attribute { }
+            public enum Status : long { Waiting = -5, Ready = 0x100000000 }
+            public delegate long Measure(in Status state, params string[] names);
+            public interface ICount { long Count { get; } event Action Changed; }
+            [Serializable] public struct Data { [FieldName("old")] public int Value; }
+            public abstract class Container<T> where T : class, new() {
+                public const uint Limit = uint.MaxValue;
+                public class Nested { }
+                public abstract int Count { get; protected set; }
+                public abstract event Action Changed;
+                public abstract T Create<U>(ref U arg, out string text, int size = 3) where U : struct;
+            }
+            [StructLayout(LayoutKind.Explicit, Size = 8)] public struct OffsetData { [FieldOffset(4)] public int Number; }
+            public class Jobs { public System.Collections.Generic.IEnumerable<int> Each() { yield return 1; } public Func<int,int> Offset(int n) => x => n + x; public int Count { get; private set; } }
+            public static class Imports {
+                [DllImport("synthetic", EntryPoint = "read_value", CharSet = CharSet.Unicode, SetLastError = true)]
+                public static extern int Read();
+            }
+            """;
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, metadataImportOptions: MetadataImportOptions.All);
+        var original = CSharpCompilation.Create("Synthetic", [CSharpSyntaxTree.ParseText(source)], [core], options);
+        IAssemblySymbol Import(CSharpCompilation compilation)
+        {
+            using var buffer = new MemoryStream();
+            var emit = compilation.Emit(buffer);
+            Assert.True(emit.Success, string.Join('\n', emit.Diagnostics));
+            var reference = MetadataReference.CreateFromImage(buffer.ToArray());
+            return (IAssemblySymbol)CSharpCompilation.Create("Reader", references: [core, reference], options: options).GetAssemblyOrModuleSymbol(reference)!;
+        }
+        var dummy = Import(original);
+        var trees = dummy.GlobalNamespace.GetNamespaceMembers().Single(n => n.Name == "Examples").GetTypeMembers().Select(t => Declarations.Source(t)).ToArray();
+        var compiled = Import(original.RemoveAllSyntaxTrees().AddSyntaxTrees(trees));
+        Assert.Equal(0x100000000L, compiled.GetTypeByMetadataName("Examples.Status")!.GetMembers("Ready").OfType<IFieldSymbol>().Single().ConstantValue);
+        var native = compiled.GetTypeByMetadataName("Examples.Imports")!.GetMembers("Read").OfType<IMethodSymbol>().Single().GetDllImportData()!;
+        Assert.True(native.SetLastError);
+        Assert.Equal("read_value", native.EntryPointName);
+        Assert.Equal(System.Runtime.InteropServices.CharSet.Unicode, native.CharacterSet);
+        var field = compiled.GetTypeByMetadataName("Examples.Data")!.GetMembers("Value").OfType<IFieldSymbol>().Single();
+        Assert.Equal("old", field.GetAttributes().Single().ConstructorArguments.Single().Value);
+    }
+}

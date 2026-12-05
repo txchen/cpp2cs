@@ -66,6 +66,8 @@ public class RecoveryTests
                 workspace,
                 "--method",
                 Small.Key,
+                "--reference",
+                Path.Combine(root, "refs"),
                 "--assemblies",
                 Path.Combine(workspace, "build")
             );
@@ -114,6 +116,43 @@ public class RecoveryTests
                 .GetFiles(Path.Combine(workspace, "src"), "*.cs", SearchOption.AllDirectories)
                 .Single();
             string original = File.ReadAllText(source);
+            string extra = Path.Combine(Path.GetDirectoryName(source)!, "Extra.cs");
+            File.WriteAllText(extra, "class Extra {}");
+            Assert.Equal(1, Program.Main(verify));
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            Assert.Equal(0, Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Passed);
+            File.Delete(extra);
+            foreach (var edited in new[]
+            {
+                "[System.Obsolete]\n" + original,
+                original.Replace("public static double", "[System.Obsolete(\"Do not call\", true)] public static double"),
+                original.Replace("public static double", "[return: System.Diagnostics.CodeAnalysis.MaybeNull] public static double"),
+                original.Replace("Read()", "Read([System.Runtime.InteropServices.In] int value)"),
+            })
+            {
+                File.WriteAllText(source, edited);
+                Assert.Equal(2, Program.Main(verify));
+                Assert.Equal("unknown", Assert.Single(Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Items).Reason);
+                Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            }
+            File.WriteAllText(source, "[assembly: System.Runtime.CompilerServices.InternalsVisibleTo(\"Peer\")]\n" + original);
+            Assert.Equal(2, Program.Main(verify));
+            Assert.Equal(2, Program.Main([.. verify[..^2], "--assemblies", Path.Combine(workspace, "build")]));
+            Assert.Equal(0, Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Passed);
+            foreach (var attribute in new[] { "[assembly: System.Reflection.AssemblyVersion(\"9.0.0.0\")]", "[System.Serializable]", "[module: System.CLSCompliant(true)]" })
+            {
+                File.WriteAllText(source, attribute + "\n" + original);
+                Assert.Equal(2, Program.Main(verify));
+                Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            }
+            File.WriteAllText(source, original);
+            Assert.Equal(0, Program.Main(verify));
+            string changed = original.Replace("return 1d", "return 0d");
+            File.WriteAllText(source, changed);
+            Invoke(1, "lift", "--out", workspace);
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            Assert.Equal(0, Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Passed);
+            Assert.Equal(changed, File.ReadAllText(source));
             File.WriteAllText(
                 source,
                 "[assembly: System.Runtime.CompilerServices.ReferenceAssembly]\n" + original

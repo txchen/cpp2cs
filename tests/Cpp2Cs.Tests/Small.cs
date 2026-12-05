@@ -156,7 +156,7 @@ static class Small
                 ),
             ],
             [MetadataReference.CreateFromFile(reference)],
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, deterministic: true)
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, deterministic: true, optimizationLevel: OptimizationLevel.Release)
         );
         using var file = File.Create(
             Path.Combine(

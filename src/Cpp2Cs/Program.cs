@@ -12,7 +12,7 @@ public static class Program
         ["inspect"] = "--assembly",
         ["scaffold"] = "--out --script-identity-map",
         ["slice"] = "--method",
-        ["lift"] = "--out --method --tier --config",
+        ["lift"] = "--out --method --tier --config --script-identity-map",
         ["verify"] = "--out --method --assemblies --config --baseline --write-baseline",
     };
 
@@ -64,7 +64,7 @@ public static class Program
                 "inspect" => "[--assembly NAME]",
                 "scaffold" => "--out DIR [--script-identity-map]",
                 "slice" => "--method KEY",
-                "lift" => "--out DIR [--method KEY] [--tier 0] [--config FILE]",
+                "lift" => "--out DIR [--method KEY] [--tier 0] [--config FILE] [--script-identity-map]",
                 _ =>
                     "--out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE]",
             };
@@ -99,11 +99,15 @@ public static class Program
         string Need(string key) => Arg(key) ?? throw new InvalidDataException($"Missing {key}.");
         using var binary = new MappedFile(Need("--binary"));
         using var metadata = new MappedFile(Need("--metadata"));
-        var g = Native.Read(binary, metadata, new Amd64(), new Win64());
+        var imageFile = new PeImage(binary);
+        var catalog = new Metadata(metadata);
+        var registration = Registrations.Find(imageFile, catalog);
+        var runtime = new RuntimeTypes(imageFile, catalog, registration);
+        bool batch = verb is not ("inspect" or "slice") && !Native.SingleScalar(catalog, registration, runtime);
+        var g = batch || verb is "inspect" or "slice" ? null : Native.Getter(imageFile, catalog, registration, runtime);
         if (
             Arg("--tier") is not (null or "0")
-            || Arg("--method") is string method && method != g.Key
-            || Arg("--assembly") is string image && image != g.Image
+            || !batch && verb != "slice" && Arg("--method") is string method && method != g?.Key
         )
             throw new InvalidDataException("Unsupported tier or scope.");
         var referenceSet = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -115,12 +119,12 @@ public static class Program
             {
                 var name = AssemblyName.GetAssemblyName(file);
                 string hash = Reports.Hash(File.ReadAllBytes(file));
-                if (identities.TryGetValue(name.FullName, out var prior) && prior != hash)
+                if (identities.TryGetValue(name.FullName, out var priorHash) && priorHash != hash)
                     throw new InvalidDataException($"Conflicting {role} {name.Name}.");
                 identities[name.FullName] = hash;
-                if (name.Name != g.Image[..^4] && role == "reference")
+                if (g != null && name.Name != g.Image[..^4] && role == "reference")
                     referenceSet[name.FullName] = file;
-                if (name.Name == g.Image[..^4] && role == "dummy")
+                if (g != null && name.Name == g.Image[..^4] && role == "dummy")
                 {
                     using var pe = new PEReader(File.OpenRead(file));
                     if (
@@ -135,27 +139,28 @@ public static class Program
             }
             dependencies.AddRange(identities.Select(p => new[] { role, p.Key, p.Value }));
         }
+        if (verb == "slice")
+        {
+            Console.Write(Slice.Render(imageFile, catalog, registration, runtime, Need("--method")));
+            return 0;
+        }
+        if (batch)
+        {
+            var batchInput = new Input(Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes), Reports.Digest(dependencies));
+            if (Arg("--baseline") != null || Arg("--write-baseline") != null)
+                throw new InvalidDataException("Baseline comparison requires complete parity evidence.");
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, Reports.Policy(Arg("--config")), batchInput, references, dummies, imageFile, catalog, registration, runtime);
+        }
+        if (g == null)
+        {
+            Console.Write(Native.Inspect(imageFile, catalog, registration, runtime, Arg("--assembly")));
+            return 0;
+        }
         var tree = Managed.Declaration(g);
         string site = $"0x{g.Rva:X8}";
         Console.WriteLine(
-            $"PE32+ AMD64 v27 {g.Key} RVA {site} registration unique; leaf extent 9; aliases 1"
+            $"PE32+ AMD64 v{catalog.Version} {g.Key} RVA {site} registration unique; aliases 1"
         );
-        string signature =
-            $"{g.Image}!{(g.Namespace.Length == 0 ? "" : g.Namespace + ".")}{g.Type}::{g.Name}()->System.Double";
-        if (verb == "inspect")
-        {
-            Console.WriteLine(signature);
-            return 0;
-        }
-        string draft =
-            $"{signature}\nblock {site}: return {Managed.Number(g.Value)}d;\nedges: return; calls: none; unknowns: none\n";
-        if (verb == "slice")
-        {
-            if (Arg("--method") == null)
-                throw new InvalidDataException("Missing --method.");
-            Console.Write(draft);
-            return 0;
-        }
         string dir = Need("--out"),
             scope = Arg("--method") ?? "all",
             policy = Reports.Policy(Arg("--config"));
@@ -166,12 +171,12 @@ public static class Program
         );
         string report = Path.Combine(dir, "needs-review.json"),
             verified = Path.Combine(dir, "verified"),
-            relative = Path.Combine("src", g.Image, g.Type + ".cs"),
+            relative = Path.Combine("src", SourcePaths.Escape(g.Image), SourcePaths.Escape(g.Type) + ".cs"),
             source = Path.Combine(dir, relative),
             build = Path.Combine(dir, "build", g.Image);
-        if (File.Exists(report))
+        Report? prior = File.Exists(report) ? Reports.Load<Report>(report) : null;
+        if (prior != null)
         {
-            var prior = Reports.Load<Report>(report);
             Reports.Validate(prior, input, g);
         }
         if (
@@ -195,7 +200,7 @@ public static class Program
             || baseline.Findings.Any(e =>
                 e == null
                 || e.Method != g.Key
-                || e.Code != "CONST_FLOAT_RETURN_MISMATCH"
+                || e.Code != ScalarParity.Code(g.Result)
                 || !System.Text.RegularExpressions.Regex.IsMatch(e.Fingerprint, @"\A[a-f0-9]{64}\z")
             )
             || baseline.Findings.Distinct().Count() != baseline.Findings.Length
@@ -248,16 +253,20 @@ public static class Program
             );
             return review == null ? 0 : 2;
         }
+        CSharpCompilation? expectedDeclaration = null;
         byte[] assembly;
         string text = "";
         if (supplied)
         {
             assembly = File.ReadAllBytes(Path.Combine(Need("--assemblies"), g.Image));
+            if (referenceSet.Count != 0) expectedDeclaration = Managed.Compile(g, tree, referenceSet.Values);
         }
         else
         {
+            ClearApproval();
+            if (prior != null) Reports.Invalidate(report, prior, [g.Key]);
             var compilation = Managed.Compile(g, tree, referenceSet.Values);
-            var lifted = Managed.Replace(tree, g.Value);
+            var lifted = g.Value is double value ? Managed.Replace(tree, g.Result, value) : tree;
             var candidate = verb == "lift" ? lifted : tree;
             if (File.Exists(source))
             {
@@ -265,7 +274,9 @@ public static class Program
                 if (verb == "verify" || verb == "scaffold")
                     candidate = CSharpSyntaxTree.ParseText(current);
                 else if (current != tree.ToString() && current != lifted.ToString())
+                {
                     throw new InvalidDataException("Source edit conflict.");
+                }
             }
             else if (verb == "verify")
                 throw new InvalidDataException("Missing candidate source.");
@@ -282,7 +293,7 @@ public static class Program
                     .TypeKind == Microsoft.CodeAnalysis.TypeKind.Error
             )
                 throw new InvalidDataException("Supply a core library reference.");
-            ClearApproval();
+            expectedDeclaration = compilation;
             compilation = compilation.ReplaceSyntaxTree(tree, candidate);
             text = candidate.ToString();
             using var stream = new MemoryStream();
@@ -296,6 +307,8 @@ public static class Program
                 );
             }
             assembly = stream.ToArray();
+            if (Arg("--script-identity-map") != null)
+                Reports.Save(Path.Combine(dir, "script-identity-map.json"), ScriptIdentityMap.Create([(g.Image, compilation)]));
             Directory.CreateDirectory(Path.GetDirectoryName(build)!);
             Workspace.WriteFile(build, assembly);
             if (verb != "verify" && (!File.Exists(source) || File.ReadAllText(source) != text))
@@ -304,14 +317,31 @@ public static class Program
                 Workspace.WriteFile(source, System.Text.Encoding.UTF8.GetBytes(text));
             }
         }
-        if (Arg("--script-identity-map") != null)
-            Reports.Save(
-                Path.Combine(dir, "script-identity-map.json"),
-                new { schemaVersion = 1, scripts = Array.Empty<object>() }
-            );
         double? actual = Managed.Constant(assembly, g, out var obligation);
         if (supplied)
             ClearApproval();
+        if (g.Value is not double expectedValue)
+        {
+            string? draft = null;
+            if (verb == "lift")
+            {
+                draft = $"drafts/{g.Image}/0x{g.Token:X8}.txt";
+                string path = Path.Combine(dir, draft);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                Workspace.WriteFile(path, System.Text.Encoding.UTF8.GetBytes(Slice.Render(imageFile, catalog, registration, runtime, g.Key)));
+            }
+            string existing = $"drafts/{g.Image}/0x{g.Token:X8}.txt";
+            if (draft == null && File.Exists(Path.Combine(dir, existing))) draft = existing;
+            int result = Finish(new(g.Key, draft == null ? "unknown" : "draft", 0, draft, [], [], ["Prove the native return and all side effects."]));
+            return verb == "scaffold" ? 0 : result;
+        }
+        if (actual != null && (expectedDeclaration == null || !Managed.SameGlobals(expectedDeclaration, assembly)))
+        {
+            actual = null;
+            obligation = expectedDeclaration == null
+                ? "Supply compiler references to check the assembly and module declarations."
+                : "Match the original assembly and module declarations.";
+        }
         if (actual == null)
         {
             int result = Finish(new(g.Key, "unknown", 0, null, [], [], [obligation]));
@@ -319,13 +349,13 @@ public static class Program
         }
         Review? open = null;
         List<Entry> entries = [];
-        if (BitConverter.DoubleToInt64Bits(actual.Value) != BitConverter.DoubleToInt64Bits(g.Value))
+        if (BitConverter.DoubleToInt64Bits(actual.Value) != BitConverter.DoubleToInt64Bits(expectedValue))
         {
-            string code = "CONST_FLOAT_RETURN_MISMATCH",
-                expected = Managed.Number(g.Value),
+            string code = ScalarParity.Code(g.Result),
+                expected = Managed.Number(expectedValue),
                 found = Managed.Number(actual.Value),
                 fingerprint = Reports.Digest(
-                    new[] { g.Key, code, "return:System.Double", expected, found }
+                    new[] { g.Key, code, "return:" + g.Result, expected, found }
                 );
             var entry = new Entry(g.Key, code, fingerprint);
             entries.Add(entry);

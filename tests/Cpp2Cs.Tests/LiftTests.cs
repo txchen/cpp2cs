@@ -1,0 +1,266 @@
+using Iced.Intel;
+using Xunit;
+
+namespace Cpp2Cs.Tests;
+
+public class LiftTests
+{
+    static Instruction[] Decode(params byte[] bytes)
+    {
+        List<Instruction> decoded = [];
+        var decoder = new Amd64();
+        for (int n = 0; n < bytes.Length;)
+        {
+            var i = decoder.Decode(bytes.AsSpan(n), (uint)n);
+            Assert.False(i.IsInvalid);
+            decoded.Add(i);
+            n += i.Length;
+        }
+        return decoded.ToArray();
+    }
+
+    [Theory]
+    [InlineData("System.Single", 0x3f000000u, "0.5f")]
+    [InlineData("System.Int32", 1000u, "1000")]
+    [InlineData("System.Int32", uint.MaxValue, "-1")]
+    public void StoreUsesDestinationType(string type, uint bits, string expected) => Assert.Equal(expected, Slice.Immediate(type, bits, 4));
+
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(false, 4)]
+    [InlineData(true, 3)]
+    public void InterfaceSlotFollowsReturnBuffer(bool hidden, int slot)
+    {
+        var abi = new Win64();
+        var frame = new CallFrame();
+        int offset = hidden ? 1 : 0;
+        if (hidden) frame.Assign(Register.RCX, new("buffer", "bounds"));
+        frame.Assign(abi.Argument(offset, false).Register, new("integer", slot.ToString(), (uint)slot));
+        frame.Assign(abi.Argument(offset + 1, false).Register, new("type", "IStage"));
+        frame.Assign(abi.Argument(offset + 2, false).Register, new("receiver", "Stage"));
+        var slots = new Dictionary<string, int[]> { ["IStage"] = Enumerable.Range(10, 10).ToArray() };
+        var binding = frame.Interface(abi, hidden, slots, _ => Win64.HiddenBuffer(hidden ? 24 : 8), (r, t) => r == "Stage" && t == "IStage");
+        Assert.Equal(10 + slot, binding!.Method);
+        Assert.Equal(hidden, binding.Buffer != null);
+        Assert.Equal("Stage", binding.Receiver.Text);
+    }
+
+    [Fact]
+    public void PartialWriteKillsSlotAndStackPositionTracksRsp()
+    {
+        var frame = new CallFrame();
+        foreach (var i in Decode(0xb9, 3, 0, 0, 0, 0x48, 0x89, 0x4c, 0x24, 0x20, 0x48, 0x83, 0xec, 8, 0x0f, 0x94, 0xc1)) frame.Step(i, _ => null, null);
+        Assert.Null(frame.Value(Register.RCX));
+        Assert.Equal(3ul, frame.Argument(new Win64(), 5, false)!.Bits);
+        foreach (var i in Decode(0xb9, 3, 0, 0, 0, 0x89, 0x4c, 0x24, 0x28)) frame.Step(i, _ => null, null);
+        Assert.NotNull(frame.Argument(new Win64(), 5, false, 4));
+        Assert.Null(frame.Argument(new Win64(), 5, false, 8));
+    }
+
+    [Fact]
+    public void RegisterWidthControlsSlotValidity()
+    {
+        var frame = new CallFrame();
+        frame.Assign(Register.RCX, new("integer", "all bits", ulong.MaxValue));
+        frame.Step(Decode(0x89, 0xc9)[0], _ => null, null);
+        Assert.Equal((ulong)uint.MaxValue, frame.Value(Register.RCX)!.Bits);
+        frame.Step(Decode(0x66, 0xb9, 1, 0)[0], _ => null, null);
+        Assert.Null(frame.Value(Register.RCX));
+    }
+
+    [Theory]
+    [InlineData(0x85, true)]
+    [InlineData(0x39, false)]
+    public void PredicateKeepsBitTestDistinctFromComparison(byte opcode, bool bitTest)
+    {
+        var s = new BinarySample(); new byte[] { opcode, 0xc9, 0x74, 1, 0xc3, 0xc3 }.CopyTo(s.Image, 512);
+        string draft = s.Read((pe, m) => { var r = Registrations.Find(pe, m); return Slice.Render(pe, m, r, new(pe, m, r), Small.Key); });
+        Assert.Equal(bitTest, draft.Contains(" & ", StringComparison.Ordinal));
+        Assert.Contains("if (", draft);
+    }
+
+    [Fact]
+    public void VectorLaneRequiresOneUnspilledAxis()
+    {
+        byte[] lane = [0xf2, 0x0f, 0x10, 0, 0x0f, 0xc6, 0xc0, 0x55];
+        Assert.Equal("y", VectorLanes.Read(Decode([.. lane, 0xc3])));
+        Assert.Null(VectorLanes.Read(Decode(lane)));
+        Assert.Null(VectorLanes.Read(Decode([.. lane, 0x0f, 0x57, 0xc0])));
+        Assert.Null(VectorLanes.Read(Decode([.. lane, 0xf3, 0x0f, 0x10, 0x48, 8])));
+        Assert.Null(VectorLanes.Read(Decode(0xf2, 0x0f, 0x10, 0, 0xf2, 0x0f, 0x11, 4, 0x24)));
+    }
+
+    [Fact]
+    public void InvertedMaskPreservesBranchPolarity()
+    {
+        var ops = Decode(0x83, 0xe8, 3, 0xa9, 0xfa, 0xff, 0xff, 0xff, 0x75, 1, 0xc3, 0xc3);
+        var blocks = ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>());
+        SparseSwitch.Annotate(blocks);
+        var cases = Assert.Single(blocks[0].Edges, e => e.Kind == "case");
+        Assert.Equal(new long[] { 3, 4, 7, 8 }, cases.Cases);
+        Assert.Equal(10ul, cases.Target);
+    }
+
+    static MethodContract Contract(BinarySample sample) => sample.Read((pe, m) =>
+    {
+        var registration = Registrations.Find(pe, m);
+        return Slice.Extract(pe, m, registration, new(pe, m, registration), Small.Key)[0];
+    });
+
+    [Fact]
+    public void ConstructorStoresStopWhenReceiverChanges()
+    {
+        var s = new BinarySample();
+        s.Set(5, 0, s.Name(".ctor")); s.Tables[5][24] = 0x86;
+        s.Set(5, 8, 5); s.Tables[19][68] = 3;
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("Count"), 3, 0x04000001, s.Name("Scale"), 4, 0x04000002, s.Name("Mask"), 3, 0x04000003));
+        s.Word(176, 6); s.Pointer(184, 800);
+        foreach (var (n, offset) in new[] { 264, 368, 384, 912, 928, 944 }.Index()) s.Pointer(800 + 8 * n, offset);
+        s.Data(912, 0, 0, 8 << 16); s.Data(928, 0, 0, 12 << 16); s.Data(944, 0, 0, 1 << 16);
+        s.Pointer(280, 960); s.Data(960, 16, 20, 24);
+        new byte[] { 0xc7, 0x41, 16, 0xe8, 3, 0, 0, 0xc7, 0x41, 20, 0, 0, 0, 0x3f, 0xc7, 0x41, 24, 255, 255, 255, 255, 0x48, 0x89, 0xc1, 0xc7, 0x41, 16, 1, 0, 0, 0, 0xc3 }.CopyTo(s.Image, 512);
+        Assert.Equal(new[] { "1000", "0.5f", "-1" }, Contract(s).Fields.Select(f => f.Value));
+    }
+
+    [Fact]
+    public void CountScalarOccurrencesAtLastReadableWord()
+    {
+        var s = new BinarySample();
+        for (int n = 0; n < 3; n++)
+        {
+            new byte[] { 0xf3, 0x0f, 0x58, 5 }.CopyTo(s.Image, 512 + 8 * n);
+            BinarySample.Put(s.Image, 516 + 8 * n, 0x2ffc - (0x1008 + 8 * n));
+        }
+        s.Data(4092, 0x3f000000); s.Image[536] = 0xc3;
+        Assert.Equal(new[] { "0.5f", "0.5f", "0.5f" }, Contract(s).Literals.Select(l => l.Text));
+    }
+
+    [Theory]
+    [InlineData("table")]
+    [InlineData("mask")]
+    [InlineData("bits")]
+    public void DispatchFormsAgreeOnCaseReturns(string form)
+    {
+        var sample = new BinarySample(); sample.Data(272, 8 << 16);
+        List<byte> code = [0x83, 0xe9, 3];
+        if (form == "table")
+        {
+            code.AddRange([0x83, 0xf9, 5, 0x77, 0x48, 0x48, 0x8d, 0x15]);
+            code.AddRange(BinarySample.Words(-(0x1000 + code.Count + 4)));
+            code.AddRange([0x8b, 0x84, 0x8a, 0, 0x26, 0, 0, 0x48, 1, 0xd0, 0xff, 0xe0]);
+            sample.Data(1536, 0x1040, 0x1040, 0x1050, 0x1050, 0x1040, 0x1040);
+        }
+        else if (form == "mask") code.AddRange([0xf7, 0xc1, 0xfa, 0xff, 0xff, 0xff, 0x75, 0x45, 0xeb, 0x33]);
+        else code.AddRange([0x83, 0xf9, 5, 0x77, 0x48, 0x48, 0xb8, 0x33, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x0f, 0xa3, 0xc8, 0x73, 0x38, 0xeb, 0x26]);
+        code.ToArray().CopyTo(sample.Image, 512);
+        new byte[] { 0xb8, 1, 0, 0, 0, 0xc3 }.CopyTo(sample.Image, 512 + 64);
+        new byte[] { 0xb8, 2, 0, 0, 0, 0xc3 }.CopyTo(sample.Image, 512 + 80);
+        var contract = Contract(sample);
+        var map = Assert.Single(contract.Switches);
+        string? Value(ulong target)
+        {
+            var b = contract.Blocks.Single(b => b.Start == target);
+            if (b.Edges is [{ Kind: "goto" } edge]) return Value(edge.Target);
+            return Assert.Single(contract.Returns, r => r.Site == b.Instructions[^1].IP).Value;
+        }
+        Assert.Equal("2", Value(map.Default));
+        Assert.Equal(new long[] { 3, 4, 7, 8 }, map.Arms.Where(a => Value(a.Target) == "1").SelectMany(a => a.Cases));
+    }
+
+    [Fact]
+    public void BitTestRestoresBaseAndClipsMask()
+    {
+        var ops = Decode(0x83, 0xe9, 4, 0x83, 0xf9, 8, 0x77, 16, 0x48, 0xb8, 0x81, 0, 0, 0, 0, 0, 0, 0x80, 0x48, 0x0f, 0xa3, 0xc8, 0x72, 1, 0xc3, 0xc3);
+        var blocks = ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>());
+        SparseSwitch.Annotate(blocks);
+        var map = Assert.Single(SwitchArms.Read(blocks, []));
+        Assert.Equal(new long[] { 4, 11 }, Assert.Single(map.Arms).Cases);
+    }
+
+    [Fact]
+    public void NullFaultProjectionPreservesUserAndHandlerPaths()
+    {
+        var ops = Decode(0x48, 0x85, 0xc9, 0x74, 4, 0x8b, 0x41, 16, 0xc3, 0xe8, 0x20, 0, 0, 0, 0x0f, 0x0b);
+        var blocks = ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>());
+        Assert.Empty(RuntimeGuards.Find(blocks, false, _ => true, _ => null, _ => true));
+        ulong target = ops[^2].NearBranchTarget;
+        var guards = RuntimeGuards.Find(blocks, false, _ => true, _ => null, _ => true, nullThrow: target);
+        Assert.Equal("cold null fault", Assert.Single(guards).Reason);
+        Assert.Equal(2, RuntimeGuards.Project(blocks, guards, 0).Length);
+        ops[2].Code = Code.Lea_r32_m;
+        var addressOnly = ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>());
+        Assert.Empty(RuntimeGuards.Find(addressOnly, false, _ => true, _ => null, _ => true, nullThrow: target));
+        Assert.Empty(RuntimeGuards.Find(blocks, true, _ => true, _ => null, _ => true));
+        Assert.Empty(RuntimeGuards.Find(blocks, false, _ => false, _ => null, _ => true));
+    }
+
+    [Fact]
+    public void SetccMaskUsesOriginalValueForExclusion()
+    {
+        var ops = Decode(0x8d, 0x51, 0xfd, 0xf7, 0xc2, 0xfa, 0xff, 0xff, 0xff, 0x0f, 0x94, 0xc0, 0x83, 0xf9, 7, 0x0f, 0x95, 0xc2, 0x20, 0xd0, 0xc3);
+        var blocks = ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>());
+        var result = Assert.Single(SparseSwitch.Values(blocks));
+        Assert.True(result.CaseValue);
+        Assert.Equal(new long[] { 3, 4, 8 }, result.Cases);
+    }
+
+    [Fact]
+    public void MetadataFlagDoesNotProveHelperEffects()
+    {
+        var ops = Decode(0x80, 0x3d, 0x39, 0, 0, 0, 0, 0x75, 19, 0x48, 0x8d, 0x0d, 0x40, 0, 0, 0, 0xe8, 64, 0, 0, 0, 0xc6, 5, 0x24, 0, 0, 0, 1, 0xc3);
+        var blocks = ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>());
+        Assert.Empty(RuntimeGuards.Find(blocks, false, _ => true, _ => new(1, 0, "Stage"), _ => true));
+        Assert.Empty(RuntimeGuards.Find(blocks, false, _ => true, _ => null, _ => true));
+    }
+
+    [Fact]
+    public void ClassInitRequiresTheSameClassAtTheHelper()
+    {
+        var ops = Decode(0x48, 0x8b, 0x0d, 64, 0, 0, 0, 0xf6, 0x81, 0x33, 1, 0, 0, 2, 0x74, 14, 0x83, 0xb9, 0xe0, 0, 0, 0, 0, 0x75, 5, 0xe8, 32, 0, 0, 0, 0xc3);
+        var blocks = ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>());
+        Assert.Empty(RuntimeGuards.Find(blocks, false, _ => true, _ => new(1, 0, "Stage"), _ => false));
+        Assert.Equal("runtime class init", Assert.Single(RuntimeGuards.Find(blocks, false, _ => true, _ => new(1, 0, "Stage"), _ => false, ops[^2].NearBranchTarget)).Reason);
+        Assert.Empty(RuntimeGuards.Find(blocks, false, _ => false, _ => new(1, 0, "Stage"), _ => false));
+    }
+
+    [Fact]
+    public void MustJoinDropsSlotWrittenOnOnlyOneArm()
+    {
+        var left = new CallFrame();
+        left.Assign(Register.RCX, new("receiver", "First", Origin: "first"));
+        left.Assign(Register.RDX, new("member", "First", 0x140));
+        var right = new CallFrame(); right.Assign(Register.RCX, new("receiver", "Second", Origin: "second"));
+        Assert.True(left.Meet(right, (_, _) => "Shared", 16));
+        Assert.Equal("Shared", left.Value(Register.RCX)!.Text);
+        Assert.Null(left.Value(Register.RDX));
+        Assert.False(left.Meet(right, (_, _) => "Shared", 16));
+    }
+
+    [Fact]
+    public void AdjacentComparisonExcludesOneOriginalValue()
+    {
+        var ops = Decode(0x8d, 0x41, 0xfd, 0xa9, 0xfa, 0xff, 0xff, 0xff, 0x75, 6, 0x83, 0xf9, 7, 0x74, 1, 0xc3, 0xc3);
+        var blocks = ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>());
+        SparseSwitch.Annotate(blocks);
+        var map = Assert.Single(SwitchArms.Read(blocks, []));
+        Assert.Equal(new long[] { 3, 4, 8 }, Assert.Single(map.Arms).Cases);
+    }
+
+    [Fact]
+    public void SliceIncludesSeparateLocalFunction()
+    {
+        var sample = new BinarySample();
+        sample.Tables[5].AddRange(sample.Tables[5].ToArray());
+        sample.Set(5, 32, sample.Name("<Read>g__Child|0_0"));
+        sample.Set(5, 52, 0x06000002);
+        sample.Tables[19][64] = 2;
+        sample.Word(48, 2); sample.Pointer(56, 1400);
+        sample.Word(1400, BinarySample.Base + 4096); sample.Word(1408, BinarySample.Base + 4112);
+        new byte[] { 0x85, 0xc9, 0x74, 1, 0xc3, 0xc3 }.CopyTo(sample.Image, 512);
+        sample.Image[528] = 0xc3;
+        string result = sample.Read((pe, m) => { var reg = Registrations.Find(pe, m); return Slice.Render(pe, m, reg, new(pe, m, reg), Small.Key); });
+        Assert.Contains("block 0x00001005", result);
+        Assert.Contains("generated child", result);
+        Assert.Contains("Sample.dll!0x06000002", result);
+    }
+}
