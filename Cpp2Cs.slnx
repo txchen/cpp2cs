@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/Cpp2Cs/Cpp2Cs.csproj" />
+  <Project Path="tests/Cpp2Cs.Tests/Cpp2Cs.Tests.csproj" />
+</Solution>

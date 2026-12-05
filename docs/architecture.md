@@ -1,0 +1,287 @@
+# cpp2cs architecture
+
+cpp2cs maps a Windows AMD64 IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.1 covers the PE32+ x86-64 format and the v27–v31 metadata family. Linux ELF64 SysV x86-64, Android ELF AArch64 and iOS Mach-O arm64 are v0.2 targets. The host can run Windows, Linux or macOS.
+
+**Verified** means the selected scope compiled against the declared references, all required bodies were accounted for, the enabled parity checks passed and every required native contract fact was discharged. This is an evidence-based claim about a particular input, configuration and output. Compilation alone establishes syntax, types and accessibility. Missing evidence, an unsupported instruction with observable effects, an unpaired required body or an opaque exception region leaves the body in review. Behavioral equivalence for arbitrary machine code is beyond this verifier.
+
+## Projects and dependencies
+
+Plan one `Cpp2Cs.slnx`, one executable `src/Cpp2Cs` and one test project `tests/Cpp2Cs.Tests` with redistributable synthetic fixtures. The executable also packs as a local tool. Directories below describe ownership inside the executable. No service, plugin host process or per-pass project is required.
+
+| Directory | Responsibility and reason |
+|---|---|
+| `Cli` | Parse the five verbs, resolve inputs, scope and result codes. One invocation owns one workspace operation. |
+| `Binary` | Read mapped image sections, registrations, metadata and physical method extents. An RVA alone cannot name a managed overload. |
+| `Lift` | Decode instructions, construct the control-flow graph (CFG), bind ABI arguments and derive typed evidence. Retain evidence for drafts and verification. |
+| `Codegen` | Build declarations and deterministic bodies, render drafts and manage Roslyn snapshots. Compilable signatures and proven bodies have different lifecycles. |
+| `Parity` | Decode emitted CIL, pair bodies, apply the checks below and report coverage. Aggregating siblings alone can conceal a swapped implementation. |
+| `Ai` | Adapt an explicitly supplied chat client, cache responses and repair one candidate at a time. Offline commands never initialize this component. |
+
+| Dependency | Use and constraint |
+|---|---|
+| .NET 11 BCL | `MemoryMappedFile` and `PEReader` for bounded image views. `System.Reflection.Metadata` for dummy/reference tables and emitted CIL. `System.Text.Json` and SHA-256 for reports and keys. |
+| `Iced` | Structured AMD64 operands, register widths, RIP-relative addressing, SSE and flags. Text disassembly loses these distinctions. |
+| `Microsoft.CodeAnalysis.CSharp` | Syntax-aware scaffolds, immutable incremental compilations and in-memory emission. |
+| `Microsoft.Extensions.AI.Abstractions` | The `Microsoft.Extensions.AI.IChatClient` contract. Providers supply their own SDK and credentials. |
+| `Microsoft.Data.Sqlite` | Transactional content-addressed cache shared by model-assisted runs. Use the bundled native SQLite dependency in distribution checks. |
+| `Microsoft.NET.Test.Sdk`, `xunit`, `xunit.runner.visualstudio` (tests only) | Run fast fixture tests through `dotnet test`. |
+
+Target `net11.0` and RyuJIT. Publish each supported host RID with `dotnet publish src/Cpp2Cs -c Release -r <rid> --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true`. The last setting bundles native SQLite for runtime extraction. Leave trimming and `PublishAot` disabled so in-memory Roslyn and Iced on arm64 run under the JIT. For the SDK-based local tool, pack with `PackAsTool=true`, command `cpp2cs` and a framework-dependent `net11.0` target. The recovery target's reference set determines the emitted assemblies' API surface independently of the CLI runtime.
+
+Accept pre-generated dummy DLLs. An operator may generate them separately with Cpp2IL. An external preparation helper can be added if setup warrants it. v0.1 has five verbs and no dependency on pre-release LibCpp2IL, an ISIL dump, a Unity installation, assets or YAML.
+
+## CLI contract
+
+`B` below expands to required `--binary FILE --metadata FILE`. `R` means optional repeatable `--reference DIR` and `--dummy DIR`. The former supplies compiler references, the latter supplies original declarations and tokens. Index DLLs immediately inside each directory by assembly identity. Conflicting contents for one identity within a role are an input error. Prefer recovered dependencies for compilation, then the corresponding reference metadata. Never satisfy a target assembly's own declarations by referencing its dummy as itself. When the native pair supplies all needed declarations, dummy inputs are optional. Diagnose any missing signature, attribute evidence or reference needed by the requested operation. Never substitute host implementation DLLs implicitly.
+
+| Invocation | Behavior |
+|---|---|
+| `inspect B R [--assembly NAME]` | Print format, metadata layout, image names, registration evidence, method keys, RVAs and extent/alias status as ordered text on stdout. An assembly name exactly selects a metadata image name including its extension. |
+| `scaffold B R --out DIR [--script-identity-map]` | Emit all recoverable declarations into `src/` under DIR and compile them against R. Record input digests and unresolved bodies in `needs-review.json`. Optionally export `script-identity-map.json`. An unresolved concrete body receives an explicit throwing placeholder. |
+| `slice B R --method KEY` | Print one annotated pseudo-C# draft with signature, ordered blocks, edges, calls, constants, source RVAs and unknowns. Generated children appear under the parent with separate body keys. |
+| `lift B R --out DIR [--method KEY] [--tier 0\|1\|2] [--config FILE] [--chat-client SPEC] [--model ID] [--cache FILE] [--attempts 2\|3]` | Scaffold on first use, run deterministic emitters, then optionally attempt harder methods. Emit compilable source, drafts, working assemblies and `needs-review.json`. A method selection includes its generated children. |
+| `verify B R --out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity]` | Compile `DIR/src` or read candidate DLLs from `--assemblies`, then compare emitted metadata and CIL to B and original declarations. Write `needs-review.json` and print coverage/finding counts. Baseline creation is explicit. |
+
+`KEY` is the exact image name followed by `!` and the native metadata MethodDef token written as `0x` plus eight uppercase hex digits, e.g. `Sample.dll!0x06000001`. A token is scoped to its image and original build. Generic instantiations and generated children retain subsidiary identities internally. Scope selection never merges overloads by simple name. Omit `--method` for all target images. References alone are outside that scope. `--help` works globally and per verb, with no input requirements. Unknown options and conflicting selectors are errors. Diagnostics go to stderr.
+
+Tier 0 is the default and requires zero API keys. Tiers 1 and 2 include the lower tiers. They require `--chat-client` and `--model`. SPEC is `ASSEMBLY_PATH#FULL_TYPE` for an explicitly selected trusted local provider type with a public static parameterless `Create()` returning `IChatClient`. Resolve provider dependencies alongside the adapter and share the CLI's abstractions assembly. Use the model ID in chat options and obtain credentials through the provider environment. Never put keys in selectors, cache keys or reports. `--attempts` counts total provider calls per body, default 2, maximum 3. `--cache` defaults to `DIR/cache.sqlite`. Reject chat-only options at tier 0. `--include-debug` keeps ordinary rule severities for diagnostic methods. Float multiplicity is opt-in. The same two switches have config equivalents for lift and verify. CLI switches enable a config setting.
+
+The workspace belongs outside the public checkout. `src/<image>/` holds one file per top-level type with nested types inside it. Use reversible escaping of filesystem-reserved characters and a TypeDef-token suffix on a name collision. `drafts/<image>/<token>.txt` holds complex pseudo-C#. `build/` holds working DLLs which may include placeholders. `verified/` holds the source snapshot and DLLs from the same full successful source verification. Reuse an output directory only with the same binary and metadata digests, reset prior verified status before changing source, and stage replacement outputs before publishing them. On repeated scaffold or lift, create missing files only, except for replacing scaffold placeholders or prior accepted method bodies whose generated text still matches. Diagnose an edit conflict before touching a user-modified body. Verify can read edited source. Publish the verified directory only for whole-scope, fully covered, baseline-independent success. Checking supplied DLLs verifies only those bytes and cannot certify nearby source. A narrowed run reports its scope and leaves no full-run approval for changed bytes.
+
+| Exit | Meaning |
+|---:|---|
+| 0 | Requested inspection, scaffold or slice produced its promised artifact, or the selected lift/verify scope passed all required checks. A draft can be a successful slice. |
+| 1 | Invocation, input or setup error, including unsupported layout, ambiguous required registration, missing reference or incompatible adapter. |
+| 2 | Recovery or verification incomplete. Includes compilation diagnostics in a candidate, open obligations, remaining findings and exhausted repairs. Reports and working outputs are retained. |
+| 3 | Tool, I/O or provider failure prevented completion. Never publish verified output from this run. |
+
+## Version 1 data contracts
+
+All four JSON roots are objects with required integer `schemaVersion` equal to 1. Tables define closed record schemas. Reject unknown fields, duplicate keys, invalid enum values and unsupported versions. `T[]` is an ordered array, `?` permits JSON null, `hash` is lowercase 64-digit SHA-256 hex. UTF-8 strings use ordinal comparison. Output order is image, token, code and site as applicable. Paths in a report are relative to its workspace. A native site uses an uppercase eight-digit RVA prefixed with `0x`. Array order in a behavioral witness (e.g. delegate order) is significant.
+
+| File and record | Required fields and constraints |
+|---|---|
+| `script-identity-map.json` root | `schemaVersion`, `scripts: Script[]`. One entry per source-declared script type with proven script base ancestry. No generated closures. |
+| Script | `assembly: string` (image name), `namespace: string` (empty for global), `typeName: string` (metadata name, nested names joined by `+`), `deterministicGuid: string` (32 lowercase hex digits), `fileId11500000: integer` (exactly 11500000). |
+| `parity-config.json` root | `schemaVersion`. Optional fields `includeDebug: bool` and `checkFloatMultiplicity: bool` default false. `stringCalls`, `criticalCalls`, `logCalls`, `debugMethods`, `vectorConsumers` and `shimAssemblies` are optional string arrays defaulting to empty. |
+| `parity-baseline.json` root | `schemaVersion`, `input: Input`, `policyHash: hash`, `findings: BaselineEntry[]`. |
+| Input | `binarySha256: hash`, `metadataSha256: hash`, `referencesSha256: hash`. The last hash covers role, assembly identity and content digest for all reference and dummy inputs in ordinal order. |
+| BaselineEntry | `method: string` (KEY or image-scoped TypeDef token for a type finding), `code: string` (catalog ID), `fingerprint: hash`. Each fingerprint occurs once. |
+| `needs-review.json` root | `schemaVersion`, `input: Input`, `policyHash: hash`, `scope: string` (`all` or KEY), `checked: integer`, `passed: integer`, `items: Review[]`. Counts are distinct selected native MethodDefs, including generated and declaration-only methods. `checked` includes abstentions. |
+| Review | `method: string` (scoped token as above), `reason: string` (`draft`, `unknown`, `unpaired`, `compile` or `parity`), `attempts: integer` (0–3), `draft: string?`, `diagnostics: string[]` (compiler IDs and messages), `findings: Finding[]`, `unresolved: string[]` (specific obligations). One entry per failing subject. |
+| Finding | `code: string`, `severity: string` (`HIGH`, `MEDIUM` or `LOW`), `site: string?` (native RVA), `expected: string`, `actual: string`, `fingerprint: hash`, `baselined: bool`. |
+
+Derive the script GUID from the first 16 bytes of SHA-256 over the UTF-8 strings `cpp2cs.script.v1`, assembly, namespace and typeName joined by NUL. Reject duplicate GUIDs for distinct tuples. This creates a stable exporter identity independent of temporary paths, native addresses and member tokens. The file ID is the external script object convention. Consumers own asset bindings.
+
+Selectors in config are exact canonical managed signatures of the form `Image.dll!Namespace.Type::Method(ParamType,...)->ReturnType`, including generic arity and by-ref markers as displayed by `inspect`. `shimAssemblies` holds exact image names. Apply default string-call checks to methods with one string formal, and config selectors to proven string slots on additional methods. Critical mutations come from a proven same-method base call or known public engine mutation signatures plus `criticalCalls`. Infer log sinks from public diagnostic signatures, debug code from public callbacks and vector lanes from typed getter results. Extend these with `logCalls`, `debugMethods` or `vectorConsumers` only when requested. Identify runtime helpers from local instruction/dataflow evidence. No built-in application name lists, name regexes or fallback helper addresses. A selector enables analysis and cannot supply missing ABI evidence.
+
+Use SHA-256 over canonical UTF-8 JSON tuples (compact, fixed field order, sorted sets) for composite hashes. `policyHash` covers tool/rule revision, resolved config and effective switches. Fingerprint the subject, code, stable semantic site (callee/slot/predicate arm or field), normalized expected and actual facts. Drop RVAs, IL offsets, temporary paths and generated ordinals from fingerprint detail. Keep meaningful counts, signs, widths and order. Compare baselines only for matching input and policy, label matching findings as known, and report new and resolved counts for the selected scope. Baselines support triage. Known findings still appear in review and block verified publication. Write baselines only after a complete whole-scope comparison, including a completed comparison with parity findings.
+
+### SQLite model-response cache
+
+One table `responses`, schema revision `PRAGMA user_version = 1`. Columns are `key BLOB PRIMARY KEY NOT NULL CHECK(length(key)=32)` and `response TEXT NOT NULL`, both required. The value is the raw candidate text for the exact request. Hash a canonical tuple of tool/IR/rules/prompt revisions, Input, effective policy, native method identity and slice digest, declaration/reference context, provider adapter digest, model and generation settings, and the **ordered full request** (including previous candidate and repair evidence). Changes to a dependency, prompt or model miss the cache. The provider must identify model revisions when available.
+
+Look up before each call, perform network work outside transactions, then insert-or-ignore the complete response in one short transaction and use the stored winner. A single SQLite writer and short reads suffice. Failed or cancelled requests leave no row. Every hit goes through compilation and parity again. The database contains recovered text and stays in the user's workspace.
+
+## Binary and metadata reader
+
+Keep three platform seams. `IBinaryImage` maps a virtual address or RVA to bounded file-backed bytes and permissions, resolves relocated pointers, and supplies owned executable fragments. `INativeDisassembler` decodes at an address into typed operations with input/output widths, flag effects and successor targets. `IAbiLowering` binds a native call/return to a managed signature, receiver, hidden arguments and result location. The CFG builder consumes normalized operations and edges. The emitter and parity engine consume managed identities and contract facts. ELF segment mapping and relocations, ARM64 instructions and SysV/AAPCS64 argument classification belong behind the corresponding seams. PE unwind ownership stays in the PE reader.
+
+### File layout
+
+Use a read-only mapping for each native file. Keep its lifetime longer than any borrowed span. `Il2CppMetadataReader` targets roughly 400 lines for table views and index access. Registration discovery, CIL, and instruction analysis have separate owners. Read little-endian integers at explicit offsets. Check multiply/add overflow, byte extents, row divisibility, index ranges and string bounds before slicing. This matters when two plausible strides divide a table or a pointer lands in a zero-filled section tail.
+
+`global-metadata.dat` begins with `0xFAB11BAF` at 0 and a 32-bit version at 4. The researched prefix starting at 8 comprises **60 little-endian uint32 words**, i.e. 30 offset/byte-size pairs. Treat this as a prefix. Use the selected layout and the first payload offset to bound the actual header. Sizes are bytes. Do not assume the entire header is 248 bytes. These offsets address the first word of each pair.
+
+| Table | Header offset | Row or lookup |
+|---|---:|---|
+| String literals / literal data | `0x08` / `0x10` | 8-byte rows (length, data index) and a byte blob |
+| Metadata strings | `0x18` | NUL-terminated UTF-8 within the heap |
+| Methods | `0x30` | 32 bytes for v27–29 layout, 36 for v31 layout |
+| Parameters / generic parameters | `0x58` / `0x68` | 12 / 16 bytes |
+| Vtable methods | `0x90` | 4-byte encoded entries. Use each type's vtable start/count. |
+| Type definitions / images | `0xA0` / `0xA8` | 88 / 40 bytes |
+
+For a method row of stride `s`, name index, declaring type and return type are the first three int32 fields. Read parameter start at `s-20`, generic container at `s-16`, token at `s-12` and four uint16 values (flags, implementation flags, slot, parameter count) at `s-8`. This preserves the v31 extra word ahead of the tail. Validate token kind/RID, owning type's method interval, parameter ranges, image/type runs and heap names together. Allow defined negative sentinels for absent indexes. Validate type starts/counts in the same way. A version family selects candidate layouts. Subversions can share a header integer. Use structurally unique candidates for minor variants, including any intermediate version in range. Return an unsupported-layout diagnostic on no match or ambiguity. The brief establishes the 27/29/31 layouts and provides no independent 28/30 stride specification. The release gate requires evidence for every layout advertised.
+
+### Registration discovery without symbols
+
+1. For each aligned type-count hit in readable `.rdata` or `.data`, view 14 uint64 words at `hit - 0x50`. Words 10 and 12 must both equal the TypeDef count (field-offset and type-size tables in the candidate prefix). Validate each of the seven count/pointer pairs against mapped section extents and its table element size. Permit a null table only for zero count. Words 2/3 give generic instantiations, 4/5 generic method functions, 6/7 types and 8/9 method specs. Validate sampled or referenced rows against the metadata indexes before accepting a unique MetadataRegistration. An address within the preferred image-base range alone proves nothing.
+2. Find an aligned 64-bit image count in those sections. At `hit+8` dereference the module pointer array. Each module begins with name pointer, method pointer count and method pointer array. Require bounded terminated DLL names matching the metadata images and valid arrays for their counts. Match by image identity. For an ordinary MethodDef use `(token & 0x00FFFFFF)-1` in its module array. A zero pointer can represent a declaration, generic sharing or missing code. Use flags and registration evidence to distinguish them.
+3. Decode generic method function rows as signed spec index and function index, then invoker index (12 bytes) with an optional adjustor-thunk index (16 bytes). Trailing `-1` thunk indexes in consecutive candidate rows or coherent monotonic thunk runs support the 16-byte layout. Validate both interpretations across the table, index domains and referenced function entries. Trailing bytes and plausible first rows alone cannot choose a stride.
+4. Relative to the **codeGenModulesCount hit**, probe the count/pointer pair at **`-88` and `-104` bytes**. Let `highest` be the maximum referenced nonnegative function index. Require `0 <= highest < count <= 2,000,000`, a readable `8*count` byte array and executable targets for used entries. A small, valid-looking interop array often fails the highest-index test. Choose a unique validated combination of registration, row stride and table. Report ambiguous candidates. With zero referenced entries no generic target is required or inferred.
+5. Store a set of managed identities per address. Generic function rows connect a spec to a shared function. A call site's decoded MethodInfo supplies the instantiation. Never select the first address alias to establish a closed generic argument.
+
+### Usage slots and runtime types
+
+For a referenced eight-byte global slot accept the pre-initialization encoding only when `raw >> 32 == 0` and `(raw & 1) == 1`. Compute `kind = (raw >> 29) & 7` and `index = (raw & 0x1FFFFFFE) >> 1`.
+
+| Kind | Resolution |
+|---|---|
+| 3, MethodDef | Index the method definition table and resolve declaring type, image, signature and token. |
+| 5, StringLiteral | At row `8*index` read uint32 length and data offset. Decode exactly that many bytes from the literal blob as UTF-8, including any embedded NUL. |
+| 6, MethodSpec | At registration table row `12*index` read three int32 values (method definition, class instantiation, method instantiation). An absent instantiation uses the negative sentinel. For each present instantiation dereference its entry in `genericInsts`, read argc at 0 and the type-pointer array at +8. Recursively resolve class/value type (0x12/0x11), generic instance (0x15), arrays (including SZARRAY 0x1D) and VAR/MVAR (0x13/0x1E). Preserve generic argument order. |
+
+Bound recursive type walks by visited descriptors. Record unrecognized kind, invalid index or unresolved type as unknown at its use site. Never reinterpret an initialized pointer as an encoded string.
+
+### Native method extents and exception evidence
+
+Read the PE exception directory (`.pdata`) as 12-byte triples of uint32 BeginRVA, EndRVA and UnwindRVA. Validate half-open executable ranges. In UNWIND_INFO the flags are the first byte shifted right three bits. If `flags & 4` (`UNW_FLAG_CHAININFO`), skip the header and aligned unwind-code array at `4 + 2*((CountOfCodes+1) & ~1)` to read the embedded parent triple. Follow parents to the root, detecting cycles and invalid ranges. Keep the root and each discontiguous child as separate half-open intervals. Decoding the min-to-max envelope would absorb other functions.
+
+Start from the registered method entry. For overloads or generated siblings with a partial disassembly, require its actual branch targets to land in the candidate's owned intervals and corroborate with the entry/identity. A target in the interior of a unique fragment can distinguish siblings. Shared addresses keep their aliases. Leaf functions may have no unwind record. Decode reachable instructions from entry only within executable bounds, stopping at proven returns/tail calls or another known entry. Unknown boundaries leave an incomplete extent.
+
+v0.1 uses unwind chains for physical ownership. Detect language-handler flags and preserve exceptional edges/regions as opaque where semantic recovery is unproved. Suppress forward-only facts across an unknown handler. Full `__CxxFrameHandler3/4` language-specific catch/finally reconstruction is deferred. A method depending on it gets a draft and a review item. This prevents a clean normal-path comparison from certifying lost cleanup.
+
+## Enriched IR and Win64 lowering
+
+Decode with Iced from owned entry points. Split at branch targets, conditional fallthrough, dispatch arms and terminators. Link known tail calls as calls with no fallthrough. Propagate register families, memory origin (field chain, stack, literal or unknown), scalar width, XMM lanes, flags and SSA-like value identities over the CFG. At a join keep a single fact only when all incoming paths prove it, or retain explicitly arm-tagged alternatives. A call invalidates volatile registers and flags per ABI. Preserve RVAs and unknown effects. Render the same blocks and facts in `slice` and the model prompt.
+
+**Switches.** For the MSVC image-relative form, find a 32-bit indexed load from readable `.rdata` at scale four and the dependent indirect jump within six instructions. Trace the image-base addition. Look back up to twelve instructions for a dominating unsigned range check and optional index subtraction/LEA giving the low case. Read `maxIndex+1` uint32 RVAs, group labels by validated target, and retain the out-of-range default. Only add edges to owned instruction boundaries. A table-like constant without a proved bound or base stays unresolved.
+
+For a normalized positive base and 32-bit `test` mask from `0xFFFF0000` through `0xFFFFFFFE`, require 1–4 set bits in the 32-bit complement. With a proved zero/nonzero branch or setcc, enumerate all submasks (including zero) of that complement and add the base. Honor an adjacent proved single-value exclusion and the actual branch polarity. For `bt`, trace an immediate 64-bit mask, the index normalization, a dominating unsigned upper bound 1–63 and the carry-flag consumer. Take only set bits up to that bound and restore the base. Kill the match on clobbers. In both forms retain case-to-target associations, including default.
+
+**Floats and lanes.** Derive width from opcode and operand. Read little-endian four bytes for `movss/addss` and eight for `movsd/addsd`. Preserve bits as well as interpreted values. A double 1.0 has a zero low dword. For a typed `Single` field, reinterpret a 32-bit immediate store as IEEE-754. For integer and enum fields apply declared sign and width. Split a proven packed pair into two 32-bit lanes only when the destination layout supports it. Track each `shufps` output from its immediate selector and operand provenance. In a returned 12-byte Vector3, a scalar load at 0 or 8 yields x or z. An eight-byte load at 0 followed by `shufps xmm0,xmm0,55h` broadcasts lane 1 (y). Ambiguous spills, clobbers or multiple components consumed invalidate the single-axis assertion.
+
+**Call frames.** Classify IL2CPP's generated native function signature, including receiver and any trailing runtime MethodInfo argument. Win64 physical positions 0–3 use RCX, RDX, R8, R9 for integer/pointer values and XMM0–3 at the **same positions** for scalar floats. At the caller just before `call`, position `k >= 4` lives at `[rsp+0x20+8*(k-4)]`. On callee entry the return address adds 8 to that displacement. Normalize stack adjustments before binding a store. A normal instance receiver occupies slot 0. For an indirect aggregate return such as Vector3 or a 24-byte struct, the hidden buffer in RCX shifts the receiver and all explicit parameters one position right. The result address returns in RAX. A plain eligible eight-byte struct returns in RAX. Classify from concrete layout and signature. Unknown external layout makes dependent slots unknown.
+
+**Interface calls.** Build a zero-based table per declaring interface in ECMA TypeDef.MethodList order, counting non-static virtual methods and retaining overload signatures. Cross-check explicit implementations, inherited interface identity and metadata slots. Match an unregistered helper target with live slot/interface/receiver writes in the calling block. Ordinary invokers bind RCX=slot, RDX=interface type, R8=receiver, then managed args. For `sret` bind RCX=buffer, RDX=slot, R8=type, R9=receiver. Reject inconsistent receiver, layout, or slot range.
+
+**Virtual calls.** A 64-bit VirtualInvokeData pair holds the function at +0 and MethodInfo at +8 with stride 16. Treat `0x138` as an observed candidate Il2CppClass vtable base. Calibrate from a known metadata slot and independently identified member load: `base = displacement - memberOffset - 16*knownSlot`. Require alignment and consistent witnesses before resolving unknown slots. Compute `slot = (displacement-base-memberOffset)/16` exactly. Run a forward must-analysis, joining receiver classes only to a proved common base and connecting switch arms by CFG edges. At direct-memory or register-indirect calls require the pointer, its same-owner/same-slot MethodInfo and compatible live receiver simultaneously. Use metadata slots and reference signatures, including overloads. Permit a reconstructed base-class table only along an interface-free chain with proven inherited slots. Otherwise abstain.
+
+**Guards and aggregation.** Preserve the raw CFG. Mark a cold null-fault edge transparent only with a tested receiver and a dedicated non-returning runtime throw path. Recognize guarded metadata init and static-cctor diamonds from flag test, started test, same-class init call and reconvergence with no other effects. Keep user null checks, explicit cctors, calls and observable exceptions. Work on the projected CFG for user branch counts, arm alignment and delegate order.
+
+**MethodContract.** For each MethodDef retain image, declaring type, generic arity, substituted signature, token, extent/fragment completeness and generated-owner relation. Extract typed reads/writes with receiver and order, calls and their argument-slot witnesses, generic arguments, indirect targets, literal bits/counts, predicates and truth arms, state transitions, delegate bindings, return facts, exception obligations and unresolved effects. Associate each fact with a block/site and proof status. A CIL contract uses the same vocabulary and IL offsets. A missing fact is actionable when the relevant side has enough evidence to establish absence. Unknown evidence is a coverage gap. Keep an owner aggregate for completeness alongside independent overload, `MoveNext`, `<>c`, display-class lambda and local-function bodies. A fact found in a sibling cannot satisfy a uniquely paired body.
+
+## Scaffold and tiered code generation
+
+Join native definitions with dummy ECMA-335 metadata by image, token and signature. Read base types, layout, constants, field order, attributes, ImplMap/PInvoke flags, property/event semantics, generic constraints, parameter modifiers and defaults. Derive virtual/override/abstract/sealed from Virtual/NewSlot/Final and the base declaration. Preserve enum values, delegate shapes, visibility and serialized field names. Carry legal attributes from the declared reference set. Resolve inaccessible native-inlined private field accesses through an evidenced accessible member or leave the body in review. Roslyn must compile the complete declaration set for scaffold success.
+
+Concrete unresolved bodies get a throwing placeholder tracked by original method key. Constructors need a legal initializer, out/ref signatures must compile, and extern/abstract members retain their declaration semantics. If required declaration data are unavailable, identify the missing evidence and fail the scaffold rather than inventing a base call or external API. Placeholders compose a working assembly and can never discharge a body obligation, including on a later standalone verify. Check the emitted CIL and native contract again on every verify.
+
+Apply the first **proved** Tier-0 shape below. Project out only proven runtime scaffolding. Eligibility depends on full coverage of observable operations and subsequent CIL parity.
+
+| Class | Deterministic result |
+|---|---|
+| T0a | Abstract, interface declaration or extern without managed body. Require metadata flags/ImplMap. A missing RVA alone is insufficient. |
+| T0b | Compiler-generated iterator/async/closure plumbing such as Dispose, Reset, SetStateMachine or closure constructor. Regenerate via the recovered parent, then pair and check the generated CIL. Until the parent compiles with the corresponding child, both remain pending. |
+| T0c | A proved single constant return of a non-default scalar, enum or literal, emitted at its exact type and width. This design assigns the unused T0c label to the constant-return capability. The census gave it no separate count. |
+| T0d | A genuinely empty void body or a proved default return after transparent guards. Require the right return register/value, reachable exit and absence of other effects. |
+| T0e | Typed field/backing-property getters and setters, including verified runtime write barriers. Preserve accessor visibility, storage identity and layout. |
+| T0f | Straight-line instance/static constructors with proven defaults, allocations and constructor chaining. A string-to-delegate registration table qualifies only if all keys, targets, captures and order are resolved. Otherwise draft the whole table. |
+| T0g | Zero user branches and at most 24 normalized operations. Compose typed expressions, calls and assignments in evaluation order. Materialize locals when reuse would duplicate an effect. |
+| T0h | At most two user branches, at most 18 normalized operations, no back edge. Reconstruct a proven diamond, early return, short circuit or conditional expression with complete joins. |
+
+Count operations in the projected typed IR before source rendering. The structural census of 60,043 methods estimated roughly **55%–73%** Tier-0 eligibility including declaration-only and regenerated methods. It did not measure this tool's verified-body rate. Report declarations, regenerated plumbing, verified concrete bodies and open drafts separately, with denominators. The offline output includes full compilable skeletons and enriched pseudo-C# for the rest.
+
+Tier 1 handles remaining acyclic graphs with labeled switch arms and shared joins. Tier 2 includes loops, state machines and closures. For `MoveNext` slice state dispatch, current/awaiter storage, suspensions and captured receiver with the parent. Supply call and field identities for `<>c` callbacks. Generate source-level `yield`, `await` or lambdas in the owner when justified. Keep unresolved or unowned blocks visible in a draft and carry their evidence gaps into review.
+
+## Compilation, comparison and repair
+
+1. Build one deterministic `CSharpCompilation` snapshot per target assembly in dependency order. Reuse immutable reference metadata, parse/compilation options and one syntax tree per top-level type. Supply reference/dummy metadata for unresolved build-time dependency cycles and recheck the final signatures against the emitted peer assemblies. A failure to link blocks publication.
+2. Decode native slices and obtain model responses concurrently at method granularity. Each assembly has one owner for accepting edits. Workers can check speculative snapshots independently. To accept an edit, apply it to the **current** type tree, recompile and verify affected methods and generated children. Recheck dependent callers/assemblies when the declaration or inlining evidence changed. Serializing acceptance avoids losing two edits to the same class. Use a fresh stream and reader per emission. For deterministic bulk lifts, propose edits in one snapshot per assembly, emit once and compare individual contracts. Retry failing groups separately so a broken candidate cannot discard successful siblings.
+3. Replace the edited tree with `CSharpCompilation.ReplaceSyntaxTree`. `Emit` writes the entire candidate assembly to a `MemoryStream`. It does not emit a per-method PE patch. Rewind, open `PEReader`, get the `MetadataReader` and `GetMethodBody(rva)`, then decode signatures, locals, branches, exception sections, stack values and tokens via `ISignatureTypeProvider`. Never load candidate DLLs for execution. Retain the prior accepted snapshot after a failed candidate.
+4. Match ordinary overloads by image, enclosing type, method name/arity, parameter types and ref modes, and return type. Resolve interfaces and explicit implementations from metadata. Pair generated bodies as below. Run the listed comparisons and verify obligations. A gate can succeed only when facts on all required paths are accounted for. Always compile and recheck the final whole published snapshot with its actual dependency DLLs.
+5. On the first model request send only the selected declaration or generated family, permitted type/member signatures, enriched CFG slice, ABI/literal/slot witnesses, unknowns and required MethodContract facts. Request one replacement body or owner declaration. For a repair append the last candidate, exact Roslyn diagnostic IDs and local spans, or failed invariant IDs with expected/actual facts, native/IL sites and predicate arms. Keep the unresolved obligations in view. Request the smallest correction within the same scope. Never send the full binary, cache or unrelated source. Reject edits outside the selected declaration/family.
+6. Stop on a passing comparison, unchanged candidate with identical failures, irreducible missing evidence, or exhaustion of 2–3 **total** calls. Cached attempts obey the same bound. Keep the last compilable accepted source or scaffold, save the unresolved draft and reasons in `needs-review.json`, and return exit 2. A final failed edit never replaces a working assembly. An unavailable provider is an operational failure.
+
+### Inlining and generated bodies
+
+Build a bounded **CIL-side evidence closure** so an inlined native helper can match the original CIL call. Include copied struct fields, constructor chains and restoration-private split helpers absent from the original metadata. Follow direct resolved callees through depth 3 with instruction limits 60, 45 and 35 at depths 1, 2 and 3. When the callee is absent from the native call evidence use 120, 90 and 75. Allow up to 160 for a same-type direct helper. Accessors have no instruction-count cap but retain the depth and visited-body limits. Resolve substitutions per call. A cycle ends expansion. Expanded evidence can explain a missing direct read or callee. To establish order or a branch-specific value, require a witness on that path. Preserve each site's original receiver and body. Middleware side-effect reachability has its own depth-4 check in the catalog.
+
+For `MoveNext`, lambdas and local functions, group by enclosing type and original owner signature. Use state-machine attributes or structural ownership plus signatures. Retain individual bodies within that family.
+
+1. Pair reciprocal unique exact non-accessor callee sets, then reciprocal unique distinguishing non-accessor callees. Remove each accepted pair from its family.
+2. Repeatedly match remaining siblings on one-to-one distinguishing witnesses: callee, property (accessor and backing-field aliases), user field, functional string, non-trivial float rounded to four decimals for pairing only, local-function name or parameter count. Require compatible kind/signature and consistent witnesses. Ignore compiler ordinals. If candidates tie, abstain.
+3. For still-unpaired siblings, compare sorted argument-literal bags per callee and slot only with equal site counts and complete literal proof at every site. A bag mismatch can report a defect. Individual certification still requires body pairing. Alias captured fields across renamed display classes only when enclosing owner, scope and captured field identify a unique match.
+
+### Parity catalog
+
+The inventory describes 56 invariants but enumerates **57 distinct reporting codes**. Keep all 57 IDs. This design groups 56 as semantic or metadata checks and keeps `ISIL_TRUNCATED_SIZE_GAP` as a separate completeness diagnostic. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
+
+| Metadata | Severity | Report when |
+|---|---|---|
+| `META_ENUM_VALUE` | H | An enum member is missing or has a different underlying integer. |
+| `META_FIELD_TYPE` | H | A declared field is absent or its CLR signature differs. |
+| `META_SERIALIZABLE` | H | A non-enum type loses Serializable. |
+| `META_SERIALIZE_FIELD` | H | A field loses SerializeField or SerializeReference. |
+| `META_FORMERLY_SERIALIZED` | L | A former serialized name is missing from the field's attributes. |
+| `META_METHOD_OVERRIDE_MISMATCH` | H/M | A reused base slot becomes a new slot (H), or an open virtual becomes sealed/nonvirtual (M). |
+
+| Fields and writes | Severity | Report when |
+|---|---|---|
+| `FIELD_MISSING` | H/M | A proven user field access vanishes. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field. |
+| `FIELD_MULTIPLICITY_MISMATCH` | H | Repeated foreign component/object dereferences collapse to one with no explained local reuse. |
+| `BOOL_FIELD_WRITE_MISMATCH` | H | A bool store flips or a required true initializer disappears. |
+| `INT_FIELD_WRITE_MISMATCH` | H | A determined integer/enum field store changes after width/sign normalization. |
+| `FLOAT_FIELD_WRITE_MISMATCH` | H | A determined float store differs by more than 0.001 or a required nonzero initializer disappears. |
+| `INLINED_FOREIGN_FIELD_READ_MISSING` | H | A field chain used as the receiver of a getter is replaced by another receiver. |
+| `FLOAT_ZERO_GUARD_MISSING` | H/M | A proven field-versus-zero float guard is absent. H when it controls an observable effect, M for other proven guards. |
+| `FIELD_ID_COMPARE_MISSING` | H | A typed enum or ID field comparison against 2 through 0x0FFFFFFF loses its field/value pair. |
+
+| Literals and math | Severity | Report when |
+|---|---|---|
+| `CONST_STRING_MISSING` | H | A functional literal is missing after classifying all proven sinks. |
+| `LOG_STRING_MISSING` | L | A diagnostic-only literal, exception message or caller-path literal is missing. |
+| `CONST_FLOAT_MISSING` | M | A non-trivial scalar literal is missing after sign-use normalization and relative tolerance 0.0001. |
+| `CONST_FLOAT_MULTIPLICITY` | M | An opted-in compact math body uses a proven non-trivial literal fewer times. |
+| `VECTOR_COMPONENT_MISMATCH` | H | A getter's single proven vector component differs. |
+| `DIV_OP_MISSING` | H | Native scalar division lacks matching float division, operator division or equivalent reciprocal multiply. |
+| `ARITH_SIGN_MISMATCH` | H | Pure add becomes pure subtract or conversely in a compact method (up to 120 native operations and 80 IL instructions, no neg/rem). |
+| `EDGE_GUARD_MISSING` | H | A pre-mutation snapshot guarding a transition/event is compared after mutation or the guard disappears. |
+
+| Calls, delegates and ABI slots | Severity | Report when |
+|---|---|---|
+| `CALLEE_MISSING` | H/M | A proven direct, spec, interface or virtual callee disappears after inlining reconciliation. H for critical effects or stubs, M for other proven omissions. |
+| `EXTRA_CRITICAL_CALL` | H | A complete native body has no counterpart to a fabricated base call or selected critical mutation. |
+| `OVERLOAD_PARITY` | H | An individually signature-matched overload lacks its own fields or calls despite aggregate coverage. |
+| `DELEGATE_MISSING` | H | A bound MethodInfo target has no matching ldftn/ldvirtftn target or proved wrapper lambda. |
+| `DELEGATE_ORDER_MISMATCH` | H | Delegate registrations swap straight-line order or change the key-to-target binding. |
+| `GENERIC_COMP_MISMATCH` | H | A closed generic component call uses a different proven type argument. |
+| `UNITY_LIFECYCLE_OVERLOAD_MISMATCH` | H | A component lookup scope, parenting overload/default, or instantiate-with-parent overload changes. |
+| `BUTTON_LISTENER_MISSING` | H | Lifecycle/event hookup omits an add-accessor, listener target or associated UI field. |
+| `BOOL_ARG_INVERSION` | H | A proven literal on a single-bool parameter call flips. |
+| `STACK_BOOL_ARG_MISMATCH` | H | A bool in Win64 physical position 4 or later differs, including omitted optional arguments. |
+| `CALL_INT_ID_MISSING` | H | A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot. |
+| `ENUM_ARG_MISMATCH` | H | A small enum (0–99) differs at a typed, aligned call site. |
+| `CALL_SMALL_INT_ARG_MISMATCH` | H | A plain int (0–99) or typed integer dictionary key differs at its aligned site. |
+| `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
+| `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal in a register, stack slot or complete CFG join differs at a matched call. |
+
+| Control flow, returns and extent | Severity | Report when |
+|---|---|---|
+| `ORDER_MISMATCH` | H | A state write moves across a clear/reset effect. |
+| `BOOL_RETURN_MISMATCH` | H | A bool return or activation/enabled value flips, or a constant bool stub replaces substantial branching/calls (at least 20 native operations). |
+| `CONST_INT_RETURN_MISMATCH` | H | A normalized integer/enum return differs, or a constant stub replaces substantial logic at the same threshold. |
+| `CONST_FLOAT_RETURN_MISMATCH` | H | A load-and-return constant float/double getter emits a different typed value. |
+| `BRANCH_INT_RETURN_MISMATCH` | H | Reachable integer/enum literal returns differ in an acyclic multi-exit method. |
+| `SWITCH_INT_RETURN_MISSING` | H | A proven jump-table return immediate of at least 2 is absent from CIL return values. |
+| `BITMASK_SWITCH_MISMATCH` | H | A decoded bitmask case of at least 2 disappears from the equivalent CIL dispatch. |
+| `SWITCH_CASE_ID_MISSING` | H | A chain of at least four compare/jump case IDs of at least 100 loses a case. |
+| `BOOL_SHORTCIRCUIT_INVERSION` | H | Two non-negated bool calls change between conjunction and disjunction. |
+| `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
+| `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
+| `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or floating unordered/NaN behavior changes. |
+| `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. |
+| `RECURSIVE_OPERATOR_CYCLE` | H | Equality/inequality operators recurse for a null, identical or distinct reference pair. Trace call cycles with symbolic reference identities. |
+| `TRUNCATED_CALLEE_MISSING` | H | A known managed call in an owned fragment of a partial body is absent. |
+| `ISIL_TRUNCATED_SIZE_GAP` | H | A partial native body occupies at least 600 owned bytes and at least 20 times the emitted IL size. Count discontiguous bytes once. |
+| `TRUNCATED_STRING_MISSING` | H | A proven functional literal from fragment scanning is missing. |
+| `TRUNCATED_FLOAT_MISSING` | M | A proven scalar RIP-relative literal from fragment scanning is missing. |
+
+| Middleware replacements | Severity | Report when |
+|---|---|---|
+| `SHIM_METHOD_MISSING` | H | A selected replacement assembly loses an original method reached by native calls or an engine lifecycle callback. |
+| `SHIM_UNITY_API_MISSING` | H | Its original observable engine side effect is absent from the replacement's resolved call closure through depth 4. |
+
+Shim checks compare selected original image identities to managed candidates supplied for those images. Reachability starts from managed/native calls and public lifecycle signatures. It needs no scenes, project files or editor API.
+
+### Eight false-positive prevention rules
+
+1. **Partial writes.** Kill stale family and stack-slot facts on byte/word writes, including setcc. A 32-bit GPR destination zero-extends on AMD64. Track exact slices or invalidate the full-value fact. Preserve the distinction between a boolean test and a comparison.
+2. **Generic field offsets.** Reject placeholder instance offset zero for open generic reference layouts. Demand a concrete instantiation and layout before naming a field. A legitimate value-type field at offset zero needs independent layout proof.
+3. **Runtime guards.** Contract only the proven cold-fault and class-init shapes described above. Compute branch counts, polarity, and delegate order on that projection. A familiar helper RVA cannot identify a guard.
+4. **Arm alignment.** Pair repeated sites by dominating predicate and truth arm or unavoidable straight-line/post-dominating order. At joins require evidence on every predecessor. One unknown float/enum arm invalidates the joined claim. Physical block order can reverse.
+5. **Float algebra.** Match subtraction of C with addition of −C using spare occurrences exactly once. Accept division by a known finite nonzero C and multiply by its matching reciprocal where width and observed precision support that optimization. Preserve surplus literals, signed zeros and unordered behavior when observable.
+6. **Constructor defaults.** Omitted zero/false/null writes agree with CLR initialization. Report missing nonzero stores only on the entry receiver (or the declared static field for a static initializer). Account for base/delegating constructors. A store to a newly allocated child cannot establish a default on the parent.
+7. **Shared addresses.** Retain all shared generic and overload aliases. Require a call-site MethodSpec to identify closed arguments. Account for the engine parent-property setter alias of the single-argument parenting method. Use arity and behavior to distinguish its other overloads.
+8. **Diagnostic array reloads.** Follow the checked params-object-array sequence through allocation, covariance guard, element store, repeated literal load and final diagnostic sink (the observed pattern spans 18 instructions). Suppress the diagnostic-only occurrence from functional/truncated-string checks only with a complete use chain. A second functional use remains required.
