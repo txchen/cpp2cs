@@ -1,0 +1,35 @@
+name: CI
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            binary: Cpp2Cs
+          - os: windows-latest
+            rid: win-x64
+            binary: Cpp2Cs.exe
+          - os: macos-latest
+            rid: osx-arm64
+            binary: Cpp2Cs
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - run: dotnet restore Cpp2Cs.slnx
+      - run: dotnet build Cpp2Cs.slnx -c Release --no-restore -warnaserror
+      - run: dotnet test Cpp2Cs.slnx -c Release --no-build
+      - run: dotnet publish src/Cpp2Cs -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+      - run: python tests/measure-m4.py publish/${{ matrix.binary }}

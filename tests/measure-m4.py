@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import platform
 import sqlite3
+import shutil
 import statistics
+import sys
 import subprocess
 import tempfile
 import time
@@ -18,7 +20,12 @@ root = Path(__file__).resolve().parents[1]
 
 
 def run(args, env=None):
-    return subprocess.run(args, cwd=root, check=True, capture_output=True, text=True, env=env).stdout
+    result = subprocess.run(args, cwd=root, capture_output=True, text=True, env=env)
+    if result.returncode:
+        print(result.stdout, file=sys.stderr)
+        print(result.stderr, file=sys.stderr)
+        result.check_returncode()
+    return result.stdout
 
 
 def timed(args, env):
@@ -27,34 +34,38 @@ def timed(args, env):
     return time.monotonic() - start, output.count("provider call")
 
 
-def measure(work):
+def measure(work, published=None):
     fixture = work / "fixture"
     fixture.mkdir()
     run(["dotnet", "test", "-c", "Release", "--filter", "FullyQualifiedName~ModelRepairTests"], dict(os.environ, CPP2CS_MODEL_FIXTURE=str(fixture)))
     small = fixture / "small"
     project = root / "src" / "Cpp2Cs"
-    feed = work / "feed"
-    run(["dotnet", "pack", project, "-c", "Release", "-o", feed])
-    with ZipFile(next(feed.glob("*.nupkg"))) as package:
-        assert not any(name.endswith("/Cpp2Cs.pdb") for name in package.namelist())
-    config = xml.Element("configuration")
-    sources = xml.SubElement(config, "packageSources")
-    xml.SubElement(sources, "clear")
-    xml.SubElement(sources, "add", key="local", value=str(feed))
-    config_file = work / "NuGet.Config"
-    xml.ElementTree(config).write(config_file)
-    tool = work / "tool"
-    run(["dotnet", "tool", "install", "Cpp2Cs", "--version", "0.1.0", "--tool-path", tool, "--configfile", config_file], dict(os.environ, NUGET_PACKAGES=str(work / "tool-cache")))
     suffix = ".exe" if os.name == "nt" else ""
-    print(run([tool / ("cpp2cs" + suffix), "--help"]).strip())
-    config_file.unlink()
-    for rid in ("osx-arm64", "linux-x64", "win-x64"):
-        run(["dotnet", "publish", project, "-c", "Release", "-r", rid, "--self-contained", "true", "-p:PublishSingleFile=true", "-p:EnableCompressionInSingleFile=true", "-p:IncludeNativeLibrariesForSelfExtract=true", "-o", work / rid])
-        assert not (work / rid / "Cpp2Cs.pdb").exists()
-        print("Published", rid)
-    host = {("Darwin", "arm64"): "osx-arm64", ("Linux", "x86_64"): "linux-x64", ("Windows", "AMD64"): "win-x64"}[(platform.system(), platform.machine())]
     binary = work / ("Cpp2Cs" + suffix)
-    (work / host / binary.name).rename(binary)
+    if published:
+        shutil.copy2(published, binary)
+    else:
+        feed = work / "feed"
+        run(["dotnet", "pack", project, "-c", "Release", "-o", feed])
+        with ZipFile(next(feed.glob("*.nupkg"))) as package:
+            assert {"LICENSE", "THIRD-PARTY-NOTICES.txt"} <= set(package.namelist())
+            assert not any(name.endswith("/Cpp2Cs.pdb") for name in package.namelist())
+        config = xml.Element("configuration")
+        sources = xml.SubElement(config, "packageSources")
+        xml.SubElement(sources, "clear")
+        xml.SubElement(sources, "add", key="local", value=str(feed))
+        config_file = work / "NuGet.Config"
+        xml.ElementTree(config).write(config_file)
+        tool = work / "tool"
+        run(["dotnet", "tool", "install", "Cpp2Cs", "--version", "0.1.0", "--tool-path", tool, "--configfile", config_file], dict(os.environ, NUGET_PACKAGES=str(work / "tool-cache")))
+        print(run([tool / ("cpp2cs" + suffix), "--help"]).strip())
+        config_file.unlink()
+        for rid in ("osx-arm64", "linux-x64", "win-x64"):
+            run(["dotnet", "publish", project, "-c", "Release", "-r", rid, "--self-contained", "true", "-p:PublishSingleFile=true", "-p:EnableCompressionInSingleFile=true", "-p:IncludeNativeLibrariesForSelfExtract=true", "-o", work / rid])
+            assert not (work / rid / "Cpp2Cs.pdb").exists()
+            print("Published", rid)
+        host = {("Darwin", "arm64"): "osx-arm64", ("Linux", "x86_64"): "linux-x64", ("Windows", "AMD64"): "win-x64"}[(platform.system(), platform.machine())]
+        (work / host / binary.name).rename(binary)
     adapter = work / "adapter"
     adapter.mkdir()
     (adapter / "Adapter.csproj").write_text('''<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup><PackageReference Include="Microsoft.Extensions.AI.Abstractions" Version="11.0.0" /></ItemGroup></Project>''')
@@ -80,6 +91,19 @@ public sealed class Adapter : IChatClient
     for verb in ("lift", "verify"):
         run([binary, verb, "--binary", small / "small.dll", "--metadata", small / "global-metadata.dat", "--reference", small / "refs", "--dummy", small / "dummy", "--out", work / "small-work"], env)
     args = [binary, "lift", "--binary", fixture / "repair.dll", "--metadata", fixture / "global-metadata.dat", "--reference", small / "refs", "--dummy", fixture / "family" / "dummy", "--tier", "2", "--attempts", "3", "--model", "script", "--chat-client", selector]
+    if published:
+        assert run([binary, "--version"], env).strip() == "0.1.0"
+        workspace = work / "repair-work"
+        assert run([*args, "--out", workspace], env).count("provider call") == 6
+        assert (workspace / "verified" / "Sample.dll").is_file()
+        db = sqlite3.connect(workspace / "cache.sqlite")
+        try:
+            assert db.execute("SELECT count(*) FROM responses").fetchone() == (6,)
+        finally:
+            db.close()
+        assert any(p.is_file() and "e_sqlite3" in p.name for p in (work / "extract").rglob("*"))
+        print("Small, Repair and native SQLite extraction passed.")
+        return
     run([tool / ("cpp2cs" + suffix), *args[1:], "--out", work / "tool-work"])
     requests = []
 
@@ -127,5 +151,7 @@ public sealed class Adapter : IChatClient
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        sys.exit("Usage: measure-m4.py [PUBLISHED_BINARY]")
     with tempfile.TemporaryDirectory() as directory:
-        measure(Path(directory))
+        measure(Path(directory), Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else None)

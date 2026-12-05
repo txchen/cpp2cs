@@ -1,0 +1,43 @@
+# cpp2cs
+
+Recover C# source and managed assemblies from a Windows AMD64 IL2CPP PE image and its matching `global-metadata.dat`. v0.1 accepts recognized layouts with metadata header values 27–31. It rejects ambiguous or unsupported layouts. See the [tested layouts](docs/m4.md). Run on Linux, macOS or Windows. The tool reads the input files without executing the native image.
+
+**Verified** means the selected scope compiled against the supplied references, every required body was accounted for, and the enabled parity checks and required native evidence passed. This is not proof of equivalence for arbitrary machine code. A DLL in `build/` can contain throwing placeholders.
+
+## Install
+
+- **Standalone:** Download the archive for your host from [GitHub Releases](https://github.com/txchen/cpp2cs/releases). Check its SHA-256 against `SHA256SUMS.txt`. Extract `Cpp2Cs` (Linux x64, macOS Arm64) or `Cpp2Cs.exe` (Windows x64). Put it on `PATH` as `cpp2cs` or `cpp2cs.exe`. No SDK is required.
+- **.NET tool:** With the .NET 11 SDK, download the release `.nupkg` into `packages/`. Check the package SHA-256 against `SHA256SUMS.txt`. Run `dotnet tool install --global Cpp2Cs --version 0.1.0 --source ./packages`.
+- **Agent skill:** Run `npx skills add txchen/cpp2cs`. Install the CLI separately.
+
+Run `cpp2cs --version`. Expect `0.1.0`.
+
+## Recover and check
+
+Run these Bash commands outside the checkout. Supply your own target references. Add `--dummy DIR` for original declarations if needed. Use the exact image and method token from `inspect` in place of the example key.
+
+```bash
+inputs=(--binary GameAssembly.dll --metadata global-metadata.dat --reference refs)
+cpp2cs inspect "${inputs[@]}"
+cpp2cs scaffold "${inputs[@]}" --out work --script-identity-map
+cpp2cs lift "${inputs[@]}" --out work --tier 0
+cpp2cs slice "${inputs[@]}" --method 'Sample.dll!0x06000001'
+cpp2cs verify "${inputs[@]}" --out work
+```
+
+Tier 0 runs offline. For an open body, inspect `work/needs-review.json` and its draft. To request model repair, authorize disclosure to the provider and set `OPENAI_API_KEY` in the environment. Replace `MODEL` with the provider's model ID:
+
+```bash
+cpp2cs lift "${inputs[@]}" --out work --method 'Sample.dll!0x06000001' --tier 1 --chat-client openai --model MODEL
+```
+
+Use `--tier 2` for loops or generated families. To use a trusted local `IChatClient` adapter, replace `openai` with `'Adapter.dll#Namespace.Factory'`. Run `verify` again after edits. Only full source verification can publish matching source and assemblies in `work/verified/`.
+
+| Exit | Meaning |
+|---:|---|
+| 0 | The command produced its requested artifact or the selected checks passed. |
+| 1 | Check the command, inputs or setup. |
+| 2 | Recovery or verification is incomplete. Keep the report and working files. |
+| 3 | A tool, I/O or provider failure stopped the run. |
+
+See the [architecture](docs/architecture.md) for input limits and verification rules. See the [agent skill](skills/cpp2cs/SKILL.md) for workspace and triage steps.

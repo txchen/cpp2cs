@@ -48,6 +48,11 @@ public static class Program
 
     static int Run(string[] args, Func<string, ChatProvider> loadProvider)
     {
+        if (args is ["--version"])
+        {
+            Console.WriteLine(typeof(Program).Assembly.GetName().Version!.ToString(3));
+            return 0;
+        }
         if (args is ["--help"])
         {
             Console.WriteLine(

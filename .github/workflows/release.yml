@@ -1,0 +1,93 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            binary: Cpp2Cs
+          - os: windows-latest
+            rid: win-x64
+            binary: Cpp2Cs.exe
+          - os: macos-latest
+            rid: osx-arm64
+            binary: Cpp2Cs
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Check release version
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "v$(dotnet msbuild src/Cpp2Cs/Cpp2Cs.csproj -getProperty:Version | tr -d '\r')"
+      - run: dotnet build Cpp2Cs.slnx -c Release -warnaserror
+      - run: dotnet test Cpp2Cs.slnx -c Release --no-build
+      - run: mkdir assets
+      - if: runner.os == 'Linux'
+        name: Pack and check the .NET tool
+        run: |
+          dotnet pack src/Cpp2Cs -c Release --no-build -o assets
+          tool="$RUNNER_TEMP/cpp2cs-tool"
+          NUGET_PACKAGES="$RUNNER_TEMP/tool-cache" dotnet tool install Cpp2Cs --tool-path "$tool" --source "$PWD/assets" --version "${GITHUB_REF_NAME#v}"
+          test "$("$tool/cpp2cs" --version)" = "${GITHUB_REF_NAME#v}"
+          "$tool/cpp2cs" verify --help
+      - run: dotnet publish src/Cpp2Cs -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+      - name: Copy notices from the resolved .NET runtime pack
+        shell: python {0}
+        run: |
+          import json
+          from pathlib import Path
+          import shutil
+          import subprocess
+
+          rid = "${{ matrix.rid }}"
+          packs = json.loads(subprocess.check_output([
+              "dotnet", "msbuild", "src/Cpp2Cs/Cpp2Cs.csproj", "-t:ResolveFrameworkReferences",
+              f"-p:RuntimeIdentifier={rid}", "-p:Configuration=Release", "-p:SelfContained=true",
+              "-getItem:ResolvedRuntimePack"
+          ]))["Items"]["ResolvedRuntimePack"]
+          pack = next((p for p in packs if p["Identity"] == f"Microsoft.NETCore.App.Runtime.{rid}"), None)
+          if not pack or not pack.get("PackageDirectory"):
+              raise SystemExit(f"Cannot locate the resolved .NET runtime pack for {rid}.")
+          source = Path(pack["PackageDirectory"]) / "THIRD-PARTY-NOTICES.TXT"
+          if not source.is_file():
+              raise SystemExit(f"Missing runtime notices: {source}")
+          shutil.copyfile(source, "publish/DOTNET-THIRD-PARTY-NOTICES.TXT")
+      - run: python tests/measure-m4.py publish/${{ matrix.binary }}
+      - if: runner.os != 'Windows'
+        run: tar -czf "assets/cpp2cs-$GITHUB_REF_NAME-${{ matrix.rid }}.tar.gz" LICENSE THIRD-PARTY-NOTICES.txt -C publish Cpp2Cs DOTNET-THIRD-PARTY-NOTICES.TXT
+      - if: runner.os == 'Windows'
+        run: Compress-Archive -Path publish/Cpp2Cs.exe,publish/DOTNET-THIRD-PARTY-NOTICES.TXT,LICENSE,THIRD-PARTY-NOTICES.txt -DestinationPath "assets/cpp2cs-$env:GITHUB_REF_NAME-win-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.rid }}
+          path: assets/*
+          if-no-files-found: error
+  release:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: assets
+      - working-directory: assets
+        run: sha256sum *.tar.gz *.zip *.nupkg > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: assets/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
