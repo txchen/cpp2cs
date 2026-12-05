@@ -4,6 +4,7 @@ using System.Reflection.PortableExecutable;
 namespace Cpp2Cs;
 
 record Usage(int Kind, int Index, string Value);
+record StorageType(byte Code, int Definition = -1, StorageType[]? Arguments = null, int Rank = 0, int[]? Sizes = null, int[]? LowerBounds = null);
 record MethodSignature(string Name, string[] Parameters, string Result, string[] Arguments)
 {
     public override string ToString() => $"{Name}({string.Join(",", Parameters)})->{Result}";
@@ -37,9 +38,11 @@ sealed class RuntimeTypes(PeImage pe, Metadata metadata, Registration registrati
         {
             switch ((Integer(descriptor + 8) >> 16) & 255)
             {
-                case 0x11:
-                case 0x12:
-                    return Integer(descriptor);
+                case >= 1 and <= 0x0e:
+                case 0x11 or 0x12 or 0x16 or 0x18 or 0x19 or 0x1c:
+                    int index = Integer(descriptor);
+                    if ((uint)index >= metadata.Types.Length) throw Invalid("declaring types");
+                    return index;
                 case 0x15:
                     descriptor = pe.Word(pe.Word(descriptor));
                     break;
@@ -53,6 +56,50 @@ sealed class RuntimeTypes(PeImage pe, Metadata metadata, Registration registrati
     int Integer(ulong p) => BinaryPrimitives.ReadInt32LittleEndian(pe.Read(p, 4, SectionCharacteristics.MemRead));
     ulong Descriptor(int i) => (uint)i < registration.TypeCount ? pe.Word(registration.Types + 8UL * (uint)i) : throw Invalid("runtime types");
     public string Type(int i) => Decode(Descriptor(i), [], []);
+
+    public StorageType? StorageSignature(int type)
+    {
+        int visited = 0;
+        StorageType? Read(ulong descriptor, int depth)
+        {
+            if (depth > 32 || ++visited > 256) return null;
+            uint flags = (uint)Integer(descriptor + 8);
+            if ((flags & 1u << registration.ByRefBit) != 0) return null;
+            byte code = (byte)(flags >> 16);
+            if (code is >= 1 and <= 14 or 28) return new(code);
+            if (code is 0x11 or 0x12) return new(code, Definition(descriptor));
+            if (code == 0x1d && Read(pe.Word(descriptor), depth + 1) is { } element) return new(code, Arguments: [element]);
+            if (code == 0x14)
+            {
+                ulong shape = pe.Word(descriptor);
+                var counts = pe.Read(shape + 8, 3, SectionCharacteristics.MemRead);
+                int rank = counts[0], sizes = counts[1], bounds = counts[2];
+                if (rank is < 1 or > 32 || sizes > rank || bounds > rank || Read(pe.Word(shape), depth + 1) is not { } item) return null;
+                int[] Values(int offset, int count)
+                {
+                    ulong data = pe.Word(shape + (uint)offset);
+                    return Enumerable.Range(0, count).Select(i => Integer(data + 4u * (uint)i)).ToArray();
+                }
+                var lengths = Values(16, sizes);
+                return lengths.Any(n => n < 0) ? null : new(code, Arguments: [item], Rank: rank, Sizes: lengths, LowerBounds: Values(24, bounds));
+            }
+            if (code != 0x15) return null;
+            ulong generic = pe.Word(descriptor), instance = pe.Word(generic + 8);
+            if (Read(pe.Word(generic), depth + 1) is not { Code: 0x11 or 0x12 } definition) return null;
+            int count = Integer(instance);
+            int container = metadata.Types[definition.Definition].Container;
+            if (count is < 1 or > 32 || container < 0 || metadata.Containers[container].Parameters.Count != count) return null;
+            var args = new StorageType[count];
+            ulong array = pe.Word(instance + 8);
+            for (int i = 0; i < count; i++)
+            {
+                if (Read(pe.Word(array + 8u * (uint)i), depth + 1) is not { } argument) return null;
+                args[i] = argument;
+            }
+            return new(code, definition.Definition, args);
+        }
+        return Read(Descriptor(type), 0);
+    }
 
     public bool IsReference(int type)
     {
@@ -103,6 +150,29 @@ sealed class RuntimeTypes(PeImage pe, Metadata metadata, Registration registrati
     }
 
     public ushort Attributes(int type) => (ushort)Integer(Descriptor(type) + 8);
+    public int FieldOffset(int owner, int member)
+    {
+        int offset = registration.FieldOffsets[owner][member];
+        var type = metadata.Types[owner];
+        return (type.Bits & 1) != 0 && !IsStaticField(metadata.Fields[type.Fields.Start + member].Type) ? checked(offset - 16) : offset;
+    }
+
+    public MemberRow? FieldAt(int owner, ulong offset, bool isStatic)
+    {
+        var type = metadata.Types[owner];
+        if (offset > int.MaxValue || offset == 0 && (type.Container >= 0 || !isStatic && (type.Bits & 1) == 0)) return null;
+        MemberRow? match = null;
+        for (int i = 0; i < type.Fields.Count; i++)
+        {
+            if (FieldOffset(owner, i) != (int)offset) continue;
+            var field = metadata.Fields[type.Fields.Start + i];
+            if (IsStaticField(field.Type) != isStatic) continue;
+            if (match != null) return null;
+            match = field;
+        }
+        return match;
+    }
+
     public bool IsStaticField(int type) => (Integer(Descriptor(type) + 8) & 16) != 0;
 
     public string StorageType(int type)

@@ -26,6 +26,30 @@ public class FieldBodyTests
     }
 
     [Fact]
+    public void RequireTheExportedMarkForATailSetter()
+    {
+        var method = Sample().GetMembers("Set").OfType<IMethodSymbol>().Single();
+        var ops = Decoder.Create(64, Convert.FromHexString("488951184883C118E901000000"), 0x1000).ToArray();
+        string? Body(ulong target) => FieldBarrier.TailSetter(new(ops, [], false, false), 0x1000, a => a == target, method, (t, n) => n == 24 ? t.GetMembers("Text").OfType<IFieldSymbol>().Single() : null);
+        Assert.Null(Body(0));
+        Assert.NotNull(Body(ops[2].NearBranchTarget));
+        ops[1].Immediate8 = 16;
+        Assert.Null(Body(ops[2].NearBranchTarget));
+    }
+
+    [Fact]
+    public void RequireTheSameTableIndexAndFlagForAnInlineSetter()
+    {
+        var method = Sample().GetMembers("Set").OfType<IMethodSymbol>().Single();
+        var ops = Decoder.Create(64, Convert.FromHexString("4C8D41184889511849C1E80B488B050000000042803C0000750542C6040001C3"), 0x1000).ToArray();
+        string? Body(ulong? table) => FieldBarrier.InlineSetter(new(ops, [], true, false), table, method, (t, n) => n == 24 ? t.GetMembers("Text").OfType<IFieldSymbol>().Single() : null);
+        Assert.Null(Body(null));
+        Assert.NotNull(Body(ops[3].IPRelativeMemoryAddress));
+        ops[6].Immediate8 = 0;
+        Assert.Null(Body(ops[3].IPRelativeMemoryAddress));
+    }
+
+    [Fact]
     public void EmitOnlyTypedGetterOnThisReceiver()
     {
         var method = Sample().GetMembers("Read").OfType<IMethodSymbol>().Single();

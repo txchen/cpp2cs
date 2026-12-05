@@ -178,6 +178,30 @@ public class LiftTests
     }
 
     [Fact]
+    public void BoundsFaultRequiresTheTestedArrayAndIndex()
+    {
+        var ops = Decode(Convert.FromHexString("483B511873058B449120C3E820000000CC"));
+        var target = ops[^2].NearBranchTarget;
+        GuardProjection[] Guards(bool bounds) => RuntimeGuards.Find(ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>()),
+            false, _ => true, _ => null, _ => false, arrayElementSize: _ => 4, boundsThrow: a => bounds && a == target);
+        Assert.Empty(Guards(false));
+        var guards = Guards(true);
+        Assert.Equal("cold array bounds fault", Assert.Single(guards).Reason);
+        Assert.Empty(RuntimeGuards.Project(ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>()), guards, 0)[0].Instructions);
+        ops[2].MemoryIndex = Register.R8;
+        Assert.Empty(Guards(true));
+    }
+
+    [Fact]
+    public void ColdTrapRequiresTheTypedThrowTarget()
+    {
+        var ops = Decode(0x48, 0x85, 0xc9, 0x74, 4, 0x8b, 0x41, 16, 0xc3, 0x33, 0xc9, 0xe8, 0x20, 0, 0, 0, 0xcc);
+        var blocks = ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>());
+        Assert.Empty(RuntimeGuards.Find(blocks, false, _ => true, _ => null, _ => true));
+        Assert.Single(RuntimeGuards.Find(blocks, false, _ => true, _ => null, _ => true, forwardsToNullThrow: a => a == ops[^2].NearBranchTarget));
+    }
+
+    [Fact]
     public void NullFaultProjectionPreservesUserAndHandlerPaths()
     {
         var ops = Decode(0x48, 0x85, 0xc9, 0x74, 4, 0x8b, 0x41, 16, 0xc3, 0xe8, 0x20, 0, 0, 0, 0x0f, 0x0b);
@@ -224,10 +248,36 @@ public class LiftTests
     }
 
     [Fact]
+    public void ProjectTwoTaggedSlotsAndKeepTheRegisterSave()
+    {
+        var ops = Decode(Convert.FromHexString("803D0000000000488BF97500488D0D00000000E800000000488D0D00000000E800000000C6050000000001C3"));
+        ops[0].MemoryDisplacement64 = ops[^2].MemoryDisplacement64 = 256;
+        ops[2].NearBranch64 = ops[^1].IP;
+        ops[3].MemoryDisplacement64 = 272;
+        ops[5].MemoryDisplacement64 = 280;
+        ops[4].NearBranch64 = ops[6].NearBranch64 = 512;
+        BasicBlock[] Blocks() => ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>());
+        MetadataGuard[] Matches() => RuntimeGuards.MetadataGuards(Blocks(), a => a == 256, a => a is 272 or 280, a => a == 512).ToArray();
+        var guard = Assert.Single(Matches());
+        Assert.True(guard.TaggedSlots);
+        Assert.True(RuntimeGuards.MetadataContinuation(Blocks()[^1], "System.Void"));
+        Assert.False(RuntimeGuards.MetadataContinuation(Blocks()[^1], "System.Int32"));
+        Assert.Equal(new[] { ops[4].IP, ops[6].IP }, guard.Calls);
+        var projected = RuntimeGuards.Project(Blocks(), [guard.Projection], 0);
+        Assert.Equal(ops[1], Assert.Single(projected[0].Instructions));
+        Assert.Equal(ops[^1].IP, Assert.Single(projected[0].Edges).Target);
+        ops[6].NearBranch64++;
+        Assert.Empty(Matches());
+    }
+
+    [Fact]
     public void MetadataFlagDoesNotProveHelperEffects()
     {
         var ops = Decode(0x80, 0x3d, 0x39, 0, 0, 0, 0, 0x75, 19, 0x48, 0x8d, 0x0d, 0x40, 0, 0, 0, 0xe8, 64, 0, 0, 0, 0xc6, 5, 0x24, 0, 0, 0, 1, 0xc3);
         var blocks = ControlFlow.Split(new(ops, [], true, false), 0, new HashSet<ulong>());
+        Assert.Equal(ops[3].IP, Assert.Single(Assert.Single(RuntimeGuards.MetadataGuards(blocks, _ => true, _ => true, _ => true)).Calls));
+        Assert.Empty(RuntimeGuards.MetadataGuards(blocks, _ => false, _ => true, _ => true));
+        Assert.Empty(RuntimeGuards.MetadataGuards(blocks, _ => true, _ => false, _ => true));
         Assert.Empty(RuntimeGuards.Find(blocks, false, _ => true, _ => new(1, 0, "Stage"), _ => true));
         Assert.Empty(RuntimeGuards.Find(blocks, false, _ => true, _ => null, _ => true));
     }

@@ -6,20 +6,19 @@ record NativeTarget(int Method, int ClassInstance = -1, int MethodInstance = -1,
 
 static class CallAnalysis
 {
-    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null)
+    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null)
     {
         if (blocks.Length == 0) return [];
         var abi = new Win64();
         var methodRow = metadata.Methods[method];
-        var typeNames = Enumerable.Range(0, metadata.Types.Length).GroupBy(types.Name).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
         int[] Members(int t) => Enumerable.Range(Math.Max(0, metadata.Types[t].Methods.Start), metadata.Types[t].Methods.Count).ToArray();
-        var tables = typeNames.Where(p => (metadata.Types[p.Value].Flags & 32) != 0).ToDictionary(p => p.Key, p => Members(p.Value).Where(m => (metadata.Methods[m].Flags & 0x50) == 0x40).ToArray());
+        Dictionary<string, int[]> tables = [];
         Dictionary<string, int> interfaceInstances = [];
         foreach (var op in blocks.SelectMany(b => b.Instructions).Where(i => i.Code == Code.Mov_r64_rm64 && i.IsIPRelativeMemoryOperand))
         {
             if (types.Slot(op.IPRelativeMemoryAddress) is not { Kind: 1 } usage || types.InterfaceType(usage.Index) is not { } identity) continue;
             if (!typeNames.TryGetValue(types.Name(identity.Owner), out var owner) || owner != identity.Owner) continue;
-            tables[usage.Value] = tables[types.Name(owner)];
+            tables[usage.Value] = interfaceMethods(owner);
             interfaceInstances[usage.Value] = identity.Instance;
         }
         bool Compatible(string receiver, string expected)
@@ -112,9 +111,7 @@ static class CallAnalysis
             FrameValue? fieldReceiver = null;
             if (op.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Mov && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None && frame.Value(op.MemoryBase) is { Kind: "receiver" } source && typeNames.TryGetValue(source.Text, out int declaring) && metadata.Types[declaring].Container < 0)
             {
-                var members = metadata.Types[declaring].Fields;
-                var fields = Enumerable.Range(0, members.Count).Where(n => (ulong)reg.FieldOffsets[declaring][n] == op.MemoryDisplacement64 && !types.IsStaticField(metadata.Fields[members.Start + n].Type)).ToArray();
-                if (fields is [int number] && metadata.Fields[members.Start + number] is var field)
+                if (types.FieldAt(declaring, op.MemoryDisplacement64, false) is { } field)
                 {
                     string origin = source.Origin + "." + field.Name;
                     if (op.Code == Code.Mov_r64_rm64 && types.IsReference(field.Type)) fieldReceiver = new("receiver", types.Type(field.Type), Origin: origin);
@@ -180,6 +177,7 @@ static class CallAnalysis
             if (frame.Argument(abi, pos, false) is not { Kind: "receiver" } receiver || receiver.Text != member.Text || receiver.Origin != member.Origin) return null;
             return frame.Argument(abi, pos + 1 + row.Parameters.Count, false);
         }
+        var tails = blocks.Where(b => b.Edges is [{ Kind: "tail call" }]).ToDictionary(b => b.Instructions[^1].IP, b => b.Edges[0].Target);
         HashSet<ulong> bases = [];
         foreach (var (op, frame) in sites.Values)
         {
@@ -195,7 +193,7 @@ static class CallAnalysis
         List<CallSite> calls = [];
         foreach (var (op, frame) in sites.Values.OrderBy(s => s.Op.IP))
         {
-            var signatures = op.FlowControl == FlowControl.IndirectCall ? [] : targets[op.NearBranchTarget].Select(t => (Id: t.Method, Sig: Signature(t), t.Spec)).ToArray();
+            var signatures = op.FlowControl == FlowControl.IndirectCall ? [] : targets[tails.GetValueOrDefault(op.IP, op.NearBranchTarget)].Select(t => (Id: t.Method, Sig: Signature(t), t.Spec)).ToArray();
             var candidates = signatures.Select(s => s.Sig.ToString()).ToArray();
             int? slot = null;
             ResultBinding? result = null;

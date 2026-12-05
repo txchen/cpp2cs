@@ -11,21 +11,25 @@ namespace Cpp2Cs;
 
 static class AssemblyRecovery
 {
-    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, PeImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, string? submission = null)
+    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, PeImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, string? submission = null, SortedSet<string>? assemblies = null)
     {
         string policy = parityOptions.Hash;
         string report = Path.Combine(dir, "needs-review.json"), verified = Path.Combine(dir, "verified");
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, deterministic: true, optimizationLevel: OptimizationLevel.Release, metadataImportOptions: MetadataImportOptions.All, allowUnsafe: true);
-        var targets = catalog.Images.ToDictionary(i => Path.GetFileNameWithoutExtension(i.Name), StringComparer.OrdinalIgnoreCase);
+        bool Target(string name) => assemblies is not { Count: > 0 } || assemblies.Contains(name);
+        string assemblyScope = Reports.Scope(assemblies ?? [], null);
+        string reportScope = Reports.Scope(assemblies ?? [], scope);
+        var targets = catalog.Images.Where(i => Target(i.Name)).ToDictionary(i => Path.GetFileNameWithoutExtension(i.Name), StringComparer.OrdinalIgnoreCase);
         static Dictionary<string, PortableExecutableReference> Files(IEnumerable<string> paths) => paths.Distinct().GroupBy(f => AssemblyName.GetAssemblyName(f).Name!, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => MetadataReference.CreateFromFile(g.Last()), StringComparer.OrdinalIgnoreCase);
         var compilerReferences = Files(references);
-        var files = compilerReferences.Where(p => !targets.ContainsKey(p.Key)).Concat(Files(dummies).Where(p => targets.ContainsKey(p.Key))).ToDictionary(StringComparer.OrdinalIgnoreCase);
+        var files = compilerReferences.Where(p => !targets.ContainsKey(p.Key)).Concat(Files(dummies).Where(p => targets.ContainsKey(p.Key) || !compilerReferences.ContainsKey(p.Key))).ToDictionary(StringComparer.OrdinalIgnoreCase);
         var dependencies = files.Where(p => !targets.ContainsKey(p.Key)).Select(p => p.Value).ToArray();
         Dictionary<string, byte[]> nativeDeclarations = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> reading = new(StringComparer.OrdinalIgnoreCase);
         void ReadDeclarations(string name)
         {
             if (files.ContainsKey(name)) return;
+            if (!targets.ContainsKey(name)) throw new InvalidDataException($"Supply a reference or dummy for {name}.");
             if (!reading.Add(name)) throw new InvalidDataException("Supply declaration metadata for the assembly cycle.");
             var image = targets[name];
             var range = catalog.Assemblies[image.Assembly].References;
@@ -67,18 +71,20 @@ static class AssemblyRecovery
         var entries = reg.Entries.Concat(reg.SpecEntries).Where(e => e != 0).Distinct().Order().ToArray();
         var methodsAt = reg.Entries.Select((e, i) => (e, i)).Where(p => p.e != 0).ToLookup(p => p.e, p => p.i);
         var genericEntries = reg.SpecEntries.ToHashSet();
-        var slices = new Slice(pe, catalog, reg, runtime, parityOptions.VectorConsumers.ToHashSet(StringComparer.Ordinal));
+        var slices = new Slice(pe, catalog, reg, runtime, parityOptions.VectorConsumers.ToHashSet(StringComparer.Ordinal), assemblies);
         var defaults = catalog.FieldDefaults.ToDictionary(d => d.Member);
         var owners = Enumerable.Range(0, catalog.Types.Length).ToLookup(runtime.Name);
         var allocation = new Lazy<ulong?>(() => RuntimeExports.Entry(pe, "il2cpp_object_new"));
         var storageOffset = new Lazy<ulong?>(() => RuntimeExports.StaticFieldsOffset(pe, entries));
         var barrier = new Lazy<ulong?>(() => RuntimeExports.Entry(pe, "il2cpp_gc_wbarrier_set_field"));
+        var mark = new Lazy<ulong?>(() => barrier.Value is ulong export ? RuntimeExports.BarrierMark(pe, export, entries) : null);
         var signatures = new Lazy<ILookup<string, int>>(() => Enumerable.Range(0, catalog.Methods.Length).ToLookup(i => runtime.Method(i)));
         IMethodSymbol? MethodAt(int index)
         {
             var row = catalog.Methods[index];
             var image = catalog.Images[catalog.TypeImages[row.Owner]];
-            return DeclarationJoin.Method(context, files[Path.GetFileNameWithoutExtension(image.Name)], runtime.Name(row.Owner), row.Token, row.Name, runtime.Signature(index));
+            if (!files.TryGetValue(Path.GetFileNameWithoutExtension(image.Name), out var declaration)) return null;
+            return DeclarationJoin.Method(context, declaration, runtime.Name(row.Owner), row.Token, row.Name, runtime.Signature(index), row.Container < 0 ? 0 : catalog.Containers[row.Container].Parameters.Count, m => m.IsStatic == ((row.Flags & 16) != 0) && DeclarationJoin.RefModes(m, row, catalog, runtime));
         }
         bool DiagnosticSlot(string signature, int position)
         {
@@ -95,7 +101,7 @@ static class AssemblyRecovery
                 .Select(a => (INamedTypeSymbol)a.ConstructorArguments[0].Value!)
                 .Where(t => SymbolEqualityComparer.Default.Equals(t.ContainingAssembly, method.ContainingAssembly))
                 .SelectMany(t => t.GetMembers().OfType<IMethodSymbol>());
-        var indices = catalog.Methods.Select((m, i) => (Key: $"{catalog.Images[catalog.TypeImages[m.Owner]].Name}!0x{m.Token:X8}", Index: i)).ToDictionary(p => p.Key, p => p.Index);
+        var indices = catalog.Methods.Select((m, i) => (Key: $"{catalog.Images[catalog.TypeImages[m.Owner]].Name}!0x{m.Token:X8}", Index: i)).Where(p => Target(catalog.Images[catalog.TypeImages[catalog.Methods[p.Index].Owner]].Name)).ToDictionary(p => p.Key, p => p.Index);
         Dictionary<string, MethodContract[]> contracts = [];
         MethodContract[] Group(string key)
         {
@@ -113,8 +119,11 @@ static class AssemblyRecovery
             if (MethodAt(index) is { } parent)
                 foreach (var child in StateMethods(parent))
                 {
-                    string member = $"{catalog.Images[catalog.TypeImages[catalog.Methods[index].Owner]].Name}!0x{child.MetadataToken:X8}";
-                    if (indices.ContainsKey(member)) family.Add(member);
+                    var image = catalog.Images[catalog.TypeImages[catalog.Methods[index].Owner]];
+                    int start = image.Types.Start;
+                    foreach (int owner in Enumerable.Range(start, image.Types.Count).Where(n => runtime.Name(n) == NativeName(child.ContainingType)))
+                        foreach (int n in Enumerable.Range(Math.Max(0, catalog.Types[owner].Methods.Start), catalog.Types[owner].Methods.Count))
+                            if (SymbolEqualityComparer.Default.Equals(MethodAt(n), child)) family.Add($"{image.Name}!0x{catalog.Methods[n].Token:X8}");
                 }
             return family;
         }
@@ -125,17 +134,20 @@ static class AssemblyRecovery
         }).ToHashSet(StringComparer.Ordinal);
         var selectedMethods = Family(scope);
         var selectedTypes = DeclaringTypes(selectedMethods);
-        bool Selected(string key) => selectedMethods == null || selectedMethods.Contains(key);
-        var typeKeys = catalog.Types.Select((t, i) => $"{catalog.Images[catalog.TypeImages[i]].Name}!0x{t.Token:X8}").ToHashSet(StringComparer.Ordinal);
-        var baseline = Reports.BaselineFor(baselinePath, input, policy, key => indices.ContainsKey(key) || typeKeys.Contains(key));
+        bool Selected(string key) => indices.ContainsKey(key) && (selectedMethods == null || selectedMethods.Contains(key));
+        var typeKeys = Enumerable.Range(0, catalog.Types.Length).Where(i => Target(catalog.Images[catalog.TypeImages[i]].Name)).Select(i => $"{catalog.Images[catalog.TypeImages[i]].Name}!0x{catalog.Types[i].Token:X8}").ToHashSet(StringComparer.Ordinal);
+        var baselineKeys = new Lazy<HashSet<string>>(() => catalog.Methods.Select(m => $"{catalog.Images[catalog.TypeImages[m.Owner]].Name}!0x{m.Token:X8}")
+            .Concat(catalog.Types.Select((t, i) => $"{catalog.Images[catalog.TypeImages[i]].Name}!0x{t.Token:X8}")).ToHashSet(StringComparer.Ordinal));
+        var baseline = Reports.BaselineFor(baselinePath, input, policy, key => baselineKeys.Value.Contains(key));
         HashSet<(string Method, string Code)> completedChecks = [];
-        var known = baseline.Findings.Where(e => Selected(e.Method) || selectedTypes?.Contains(e.Method) == true).ToHashSet();
+        var known = baseline.Findings.Where(e => (indices.ContainsKey(e.Method) || typeKeys.Contains(e.Method)) && (selectedMethods == null || selectedMethods.Contains(e.Method) || selectedTypes!.Contains(e.Method))).ToHashSet();
         if (File.Exists(report))
         {
-            var prior = Reports.Load<Report>(report);
+            var stored = Reports.Load<Report>(report);
+            var prior = Reports.MethodScope(stored, assemblyScope);
             var family = prior.Scope == "all" ? null : prior.Scope == scope ? selectedMethods : Family(prior.Scope);
             Reports.Validate(prior, input, indices.Keys.ToHashSet(), typeKeys, family, DeclaringTypes(family));
-            if (supplied == null) Reports.Invalidate(report, prior, family?.AsEnumerable() ?? indices.Keys);
+            if (supplied == null) Reports.Invalidate(report, stored, family?.AsEnumerable() ?? indices.Keys);
         }
         else if (Directory.Exists(dir))
         {
@@ -143,23 +155,21 @@ static class AssemblyRecovery
             var cacheFiles = cache != null && File.Exists(cache) ? new[] { cache, cache + "-journal", cache + "-wal", cache + "-shm" } : [];
             if (Directory.EnumerateFileSystemEntries(dir).Any(p => !cacheFiles.Contains(Path.GetFullPath(p), StringComparer.Ordinal))) throw new InvalidDataException("Select an empty recovery directory.");
         }
-        var suppliedBytes = supplied == null ? null : catalog.Images.ToDictionary(i => SourcePaths.Escape(i.Name), i => File.ReadAllBytes(Path.Combine(supplied, SourcePaths.Escape(i.Name))));
+        var suppliedBytes = supplied == null ? null : targets.Values.ToDictionary(i => SourcePaths.Escape(i.Name), i => File.ReadAllBytes(Path.Combine(supplied, SourcePaths.Escape(i.Name))));
         if (Directory.Exists(verified)) Directory.Delete(verified, true);
         TableMethod? TableMethodAt(ulong address)
         {
             if (genericEntries.Contains(address) || methodsAt[address].ToArray() is not [int index] || MethodAt(index) is not { } method) return null;
             return new(method, runtime.Method(index));
         }
+        var cardTable = new Lazy<ulong?>(() => mark.Value is ulong entry ? RuntimeExports.CardTable(pe, entry, entries) : null);
         IFieldSymbol? CaptureField(INamedTypeSymbol type, ulong offset) => FieldAt(type, offset, false);
         IFieldSymbol? FieldAt(INamedTypeSymbol type, ulong offset, bool isStatic)
         {
             string name = NativeName(type);
             if (owners[name].ToArray() is not [int index] || catalog.Types[index].Container >= 0) return null;
-            var fields = catalog.Types[index].Fields;
-            var matches = Enumerable.Range(0, fields.Count).Where(n => (ulong)reg.FieldOffsets[index][n] == offset && isStatic == runtime.IsStaticField(catalog.Fields[fields.Start + n].Type)).ToArray();
-            if (matches is not [int n]) return null;
-            var field = catalog.Fields[fields.Start + n];
-            return type.GetMembers(field.Name).OfType<IFieldSymbol>().SingleOrDefault(f => f.MetadataToken == field.Token && NativeName(f.Type) == runtime.Type(field.Type));
+            if (runtime.FieldAt(index, offset, isStatic) is not { } field) return null;
+            return type.GetMembers(field.Name).OfType<IFieldSymbol>().SingleOrDefault(f => f.IsStatic == isStatic && NativeFieldType(f) == runtime.Type(field.Type));
         }
         void Build(string name)
         {
@@ -202,8 +212,8 @@ static class AssemblyRecovery
             Dictionary<string, Review> failures = [];
             Dictionary<int, double> scalars = [];
             Dictionary<int, RegistrationTable> tables = [];
-            HashSet<int> empty = [], expressions = [];
-            List<INamedTypeSymbol> top = [];
+            HashSet<int> empty = [], expressions = [], integerBodies = [], fieldLeaves = [];
+            List<(uint Token, INamedTypeSymbol Symbol)> top = [];
             Dictionary<string, HashSet<string>> linked = [];
             HashSet<string> plumbing = [];
             void Link(string parent, string child)
@@ -219,9 +229,11 @@ static class AssemblyRecovery
                 foreach (var child in group.Skip(1)) Link(key, child.Key);
                 return group[0];
             }
+            HashSet<int> usedDeclarations = [];
+            bool hasModuleType = false;
             for (int i = image.Types.Start; i < image.Types.Start + image.Types.Count; i++)
             {
-                var (symbol, paired) = DeclarationJoin.Pair(catalog, image, i, runtime, original, originalMetadata, defaults, Native.SingleScalarDeclaration(catalog, reg, runtime));
+                var (symbol, paired) = DeclarationJoin.Pair(catalog, image, i, runtime, original, originalMetadata, defaults, usedDeclarations);
                 foreach (var (j, member) in paired)
                 {
                     var method = catalog.Methods[j];
@@ -230,7 +242,7 @@ static class AssemblyRecovery
                     if (slices.HasGeneratedChildren(j)) Contract(key);
                     tiers.TryAdd(key, member.IsAbstract || member.IsExtern ? "T0a declaration" : "unclassified");
                     if (member.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.Constructor or MethodKind.StaticConstructor) || member.IsAbstract || member.IsExtern || reg.Entries[j] == 0) continue;
-                    var trace = PhysicalMethods.Trace(pe, reg.Entries[j], entries);
+                    var trace = slices.Trace(j);
                     string result = runtime.Type(method.Result);
                     if (ScalarReturn.Prove(pe, trace, result) is double value)
                     {
@@ -244,8 +256,16 @@ static class AssemblyRecovery
                         empty.Add(j);
                         bodies.Add(member.MetadataToken, " { }");
                     }
+                    else if ((FieldBarrier.TailSetter(trace, reg.Entries[j], a => RuntimeExports.ForwardsTo(pe, a, mark.Value, entries), member, CaptureField) ?? FieldBarrier.InlineSetter(trace, cardTable.Value, member, CaptureField)) is string assignment)
+                    {
+                        tiers[key] = "T0e";
+                        fieldLeaves.Add(j);
+                        expressions.Add(j);
+                        bodies.Add(member.MetadataToken, assignment);
+                    }
                     else if (IntegerBody.Prove(trace, reg.Entries[j], member) is string expression)
                     {
+                        integerBodies.Add(j);
                         tiers[key] = trace.Instructions.Any(op => op.FlowControl == Iced.Intel.FlowControl.ConditionalBranch) ? "T0h" : "T0g";
                         expressions.Add(j);
                         bodies.Add(member.MetadataToken, expression);
@@ -256,6 +276,8 @@ static class AssemblyRecovery
                         var sequence = TypedReturn.Sequence(contract);
                         if (sequence != null && TypedReturn.Expression(sequence, member.ReturnType, runtime) is string literal)
                         {
+                            expressions.Add(j);
+                            if (member.ReturnType.SpecialType != SpecialType.System_String) integerBodies.Add(j);
                             tiers[key] = literal is "null" or "0" or "false" ? "T0d" : "T0c";
                             bodies.Add(member.MetadataToken, " { return " + literal + "; }");
                         }
@@ -277,7 +299,7 @@ static class AssemblyRecovery
                             initializers.Add(member.MetadataToken, constructor.Initializer);
                         }
                         else if (sequence != null && !member.IsStatic && member.ReturnsVoid && barrier.Value is ulong helper && FieldBarrier.Setter(sequence, helper, member, CaptureField) is string setter) { expressions.Add(j); tiers[key] = "T0e"; bodies.Add(member.MetadataToken, setter); }
-                        else if (FieldBody.Prove(contract, member) is string access) { expressions.Add(j); tiers[key] = member.MethodKind == MethodKind.Constructor ? "T0f" : contract.Fields.Length == 1 ? "T0e" : "T0g"; bodies.Add(member.MetadataToken, access); }
+                        else if (FieldBody.Prove(contract, member) is string access) { if (contract.Fields.Length == 1 && member.MethodKind != MethodKind.Constructor) fieldLeaves.Add(j); expressions.Add(j); tiers[key] = member.MethodKind == MethodKind.Constructor ? "T0f" : contract.Fields.Length == 1 ? "T0e" : "T0g"; bodies.Add(member.MetadataToken, access); }
                         else if (StraightCalls.Prove(contract, member, signature => signatures.Value[signature].ToArray() is [int index] ? MethodAt(index) : null) is string calls) { expressions.Add(j); tiers[key] = "T0g"; bodies.Add(member.MetadataToken, calls); }
                         else if ((repair != null || verb is "verify" or "apply") && (IntegerBody.Prove(trace, reg.Entries[j], member, comparison: true) ?? SwitchBody.Proof(trace, reg.Entries[j], member) ?? (ControlFlow.HasCycle(contract.Flow) ? IntegerGraph.Proof(trace, reg.Entries[j], member) : null)) is string proof)
                         {
@@ -286,20 +308,25 @@ static class AssemblyRecovery
                         }
                     }
                 }
-                if (catalog.Types[i].Declaring < 0) top.Add(symbol);
+                if (symbol.MetadataToken == 0x02000001 && symbol.MetadataName == "<Module>" && symbol.ContainingNamespace.IsGlobalNamespace && symbol.GetMembers().Length == 0) hasModuleType = true;
+                else if (catalog.Types[i].Declaring < 0) top.Add((catalog.Types[i].Token, symbol));
             }
-            var nativeMethods = methods.Select(p => p.Method.MetadataToken).ToHashSet();
+            foreach (var handle in originalMetadata.TypeDefinitions)
+                if (!usedDeclarations.Contains(MetadataTokens.GetToken(handle)) &&
+                    !(MetadataTokens.GetRowNumber(handle) == 1 && originalMetadata.StringComparer.Equals(originalMetadata.GetTypeDefinition(handle).Name, "<Module>")))
+                    throw new InvalidDataException($"Unexpected declaration type in {image.Name}.");
+            var nativeMethods = methods.ToDictionary(p => p.Method.MetadataToken, p => catalog.Methods[p.Index].Token);
+            var declarationMethods = methods.ToDictionary(p => catalog.Methods[p.Index].Token, p => p.Method.MetadataToken);
             foreach (var (_, method) in methods)
-                foreach (var child in StateMethods(method).Where(m => nativeMethods.Contains(m.MetadataToken)))
-                    Link($"{image.Name}!0x{method.MetadataToken:X8}", $"{image.Name}!0x{child.MetadataToken:X8}");
+                foreach (var child in StateMethods(method).Where(m => nativeMethods.ContainsKey(m.MetadataToken)))
+                    Link($"{image.Name}!0x{nativeMethods[method.MetadataToken]:X8}", $"{image.Name}!0x{nativeMethods[child.MetadataToken]:X8}");
             var localNames = methods.Select(m => m.Method.Name).Where(n => n.Contains(">g__", StringComparison.Ordinal)).ToArray();
             Dictionary<string, BodyScope> bodyScopes = [];
             var markers = scope == null || !editSource ? null : methods.Where(m => Selected($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).ToDictionary(m => m.Method.MetadataToken, _ => BodyEdits.ScopeMarker);
             var replacement = submission == null ? null : methods.Where(m => $"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}" == scope).ToDictionary(m => m.Method.MetadataToken, _ => BodyEdits.ScopeMarker);
-            foreach (var symbol in top)
+            foreach (var (nativeToken, symbol) in top)
             {
-                string stem = SourcePaths.Escape(symbol.MetadataName);
-                string leaf = used.Add(stem) ? stem : stem + $"~0x{symbol.MetadataToken:X8}";
+                string leaf = SourcePaths.TypeStem(used, symbol.MetadataName, nativeToken);
                 string path = Path.Combine(dir, "src", folder, leaf + ".cs");
                 SyntaxTree Source(IReadOnlyDictionary<int, string>? bodySet)
                 {
@@ -311,7 +338,7 @@ static class AssemblyRecovery
                 }
                 var scaffold = Source(null);
                 var generated = Source(bodies);
-                var selected = scope == null ? generated : Source(bodies.Where(p => Selected($"{image.Name}!0x{p.Key:X8}")).ToDictionary());
+                var selected = scope == null ? generated : Source(bodies.Where(p => Selected($"{image.Name}!0x{nativeMethods[p.Key]:X8}")).ToDictionary());
                 var tree = verb == "lift" ? selected : scaffold;
                 var initial = scaffold;
                 if (editSource && !startingSource.ContainsKey(path)) startingSource.Add(path, File.Exists(path) ? File.ReadAllText(path) : null);
@@ -337,7 +364,7 @@ static class AssemblyRecovery
                 trees.Add(tree);
                 paths.Add(path);
             }
-            var baselineCompilation = CSharpCompilation.Create(name, originals, deps, options.WithAllowUnsafe(original.Modules.Any(m => m.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Security.UnverifiableCodeAttribute"))));
+            var baselineCompilation = CSharpCompilation.Create(name, originals, deps, options.WithAllowUnsafe(original.Modules.Any(m => m.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Security.UnverifiableCodeAttribute")) || trees.Any(t => t.GetRoot().DescendantTokens().Any(n => n.IsKind(SyntaxKind.UnsafeKeyword)))));
             var edits = supplied == null ? AssemblyEdits.Emit(baselineCompilation, trees) : new AssemblyEditResult(baselineCompilation, [], []);
             if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
             if ((repair != null || submission != null) && applyModel)
@@ -367,7 +394,7 @@ static class AssemblyRecovery
                         string temporary = Directory.CreateTempSubdirectory().FullName;
                         try
                         {
-                            foreach (var peer in catalog.Images)
+                            foreach (var peer in targets.Values)
                             {
                                 string file = SourcePaths.Escape(peer.Name);
                                 if (file == folder) File.WriteAllBytes(Path.Combine(temporary, file), candidate);
@@ -375,7 +402,7 @@ static class AssemblyRecovery
                                 else return new(key, "parity", 0, null, [], [], [ModelBody.MissingPeer]);
                             }
                             string check = Path.Combine(temporary, "check");
-                            if (Run("verify", check, key, temporary, false, parityOptions, null, null, input, references, dummies, pe, catalog, reg, runtime) == 0) return null;
+                            if (Run("verify", check, key, temporary, false, parityOptions, null, null, input, references, dummies, pe, catalog, reg, runtime, assemblies: assemblies) == 0) return null;
                             var reviews = Reports.Load<Report>(Path.Combine(check, "needs-review.json")).Items;
                             return new(key, "parity", 0, null, [.. reviews.SelectMany(r => r.Diagnostics)], [.. reviews.SelectMany(r => r.Findings)], [.. reviews.SelectMany(r => r.Unresolved.Select(u => r.Method + ": " + u))]);
                         }
@@ -438,6 +465,16 @@ static class AssemblyRecovery
             var expressionRef = expressionPe == null ? null : MetadataReference.CreateFromImage(expressionBytes.ToArray());
             var expressionReader = expressionRef == null ? null : CSharpCompilation.Create("ExpressionReader", references: deps.Append(expressionRef), options: options);
             var expressionAssembly = expressionReader?.GetAssemblyOrModuleSymbol(expressionRef!) as IAssemblySymbol;
+            Dictionary<int, StorageDefinition?> storageDefinitions = [];
+            StorageDefinition? ResolveStorage(int index)
+            {
+                if (storageDefinitions.TryGetValue(index, out var known)) return known;
+                string dependency = catalog.Assemblies[catalog.Images[catalog.TypeImages[index]].Assembly].Name;
+                var assemblies = reader.SourceModule.ReferencedAssemblySymbols.Where(a => a.Name == dependency).Take(2).ToArray();
+                var type = assemblies is [var assembly] ? assembly.GetTypeByMetadataName(runtime.Name(index)) : null;
+                var module = type?.ContainingModule.GetMetadata();
+                return storageDefinitions[index] = type == null || module == null ? null : new(module.GetMetadataReader(), MetadataTokens.TypeDefinitionHandle(type.MetadataToken & 0xffffff), !compilerReferences.ContainsKey(dependency) && reader.GetMetadataReference(type.ContainingAssembly) == files.GetValueOrDefault(dependency));
+            }
             bool implementation = candidate.Identity.Equals(original.Identity) && !candidate.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.ReferenceAssemblyAttribute");
             bool globals = implementation && DeclarationMetadata.Matches(originalPe, managedPe, globalsOnly: true);
             Dictionary<string, MethodContract?> generatedMatches = [];
@@ -449,7 +486,7 @@ static class AssemblyRecovery
             if (families.Length != 0)
             {
                 int? Slot(string member) => signatures.Value[member].ToArray() is [int id] && catalog.Methods[id].Slot != ushort.MaxValue ? catalog.Methods[id].Slot : null;
-                string OwnerKey(MethodContract c) => CilFamilies.OwnerKey(originalMetadata, System.Reflection.Metadata.Ecma335.MetadataTokens.MethodDefinitionHandle((int)c.Identity.Token & 0xffffff));
+                string OwnerKey(MethodContract c) => CilFamilies.OwnerKey(originalMetadata, System.Reflection.Metadata.Ecma335.MetadataTokens.MethodDefinitionHandle(declarationMethods[c.Identity.Token] & 0xffffff));
                 var managed = CilFamilies.Read(managedPe, families.Select(g => OwnerKey(g[0])).ToHashSet(), Slot).ToDictionary(f => f.Owner);
                 foreach (var group in families)
                 {
@@ -475,8 +512,8 @@ static class AssemblyRecovery
                 }
             }
             var localTokens = generatedMatches.Where(p => p.Value != null && catalog.Methods[indices[p.Key]].Name.Contains(">g__", StringComparison.Ordinal)).ToDictionary(p => catalog.Methods[indices[p.Key]].Token, p => p.Value!.Identity.Token);
-            bool exactDeclarations = implementation && originalMetadata.TypeDefinitions.Count == image.Types.Count + 1 && DeclarationMetadata.Matches(originalPe, managedPe, localTokens: localTokens);
-            bool declarations = exactDeclarations || globals && DeclarationOnlyScope.Matches(originalPe, managedPe, catalog, image);
+            bool exactDeclarations = implementation && originalMetadata.TypeDefinitions.Count == image.Types.Count + (hasModuleType ? 0 : 1) && DeclarationMetadata.Matches(originalPe, managedPe, localTokens: localTokens.ToDictionary(p => (uint)declarationMethods[p.Key], p => p.Value));
+            bool declarations = exactDeclarations || globals && declarationMethods.All(p => p.Key == (uint)p.Value) && DeclarationOnlyScope.Matches(originalPe, managedPe, catalog, image);
             var unselectedLocals = scope == null ? null : generatedMatches.Where(p => p.Value == null && !Selected(p.Key)).Select(p => catalog.Methods[indices[p.Key]].Token).ToHashSet();
             bool simple = globals && SimpleScope.Matches(originalPe, catalog, image, runtime) && SimpleScope.Matches(managedPe, catalog, image, runtime, localTokens, unselectedLocals);
             var aliases = comparisons.Values.Distinct().SelectMany(c => c.Types).Distinct().GroupBy(p => p.Key).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().Value);
@@ -493,6 +530,7 @@ static class AssemblyRecovery
                     else if (scope == null && !simple && !declarations && catalog.Types[i].Methods.Count == 0) items.Add(new(key, "unknown", 0, null, [], [], ["Check the complete declaration and layout of this type."]));
                 }
             }
+            string? declarationObligation = null;
             foreach (var (j, method) in methods)
             {
                 string key = $"{image.Name}!0x{catalog.Methods[j].Token:X8}";
@@ -507,7 +545,7 @@ static class AssemblyRecovery
                         pairedEdges.Add((parent, key));
                 var rootType = method.ContainingType;
                 while (rootType.ContainingType != null) rootType = rootType.ContainingType;
-                int group = top.FindIndex(t => SymbolEqualityComparer.Default.Equals(t, rootType));
+                int group = top.FindIndex(t => SymbolEqualityComparer.Default.Equals(t.Symbol, rootType));
                 if (edits.Rejected.TryGetValue(group, out var errors))
                 {
                     string rejected = $"drafts/{folder}/0x{catalog.Methods[j].Token:X8}.txt";
@@ -570,23 +608,40 @@ static class AssemblyRecovery
                         if (encoded != null && target != null && Matches(target, encoded, runtime.Signature(childIndex))) (pairedCalls ??= [])[encoded.MetadataToken] = target.MetadataToken;
                     }
                 bool equalExpression = proof != null && actual != null && IntegerParity.Matches(expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken, pairedCalls);
+                if (!equalExpression && fieldLeaves.Contains(j) && proof != null && actual != null && FieldParity.MissingSetterStore(key, reg.Entries[j] - pe.Base, expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken) is { } storeFinding)
+                    findings = [.. findings, storeFinding];
                 if (!equalExpression && proof != null && actual != null) findings = [.. findings, .. ComparisonParity.Compare(key, expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken, actual.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>().Skip(1).Any())];
                 if (simpleBody && actual != null)
                 {
                     completedChecks.Add((key, "EXTRA_CRITICAL_CALL"));
                     if (scalars.ContainsKey(j)) completedChecks.Add((key, ScalarParity.Code(runtime.Type(catalog.Methods[j].Result))));
                 }
-                var review = BodyParity.Compare(key, method, actual, managedPe, runtime.Type(catalog.Methods[j].Result), scalars.TryGetValue(j, out double value) ? value : null, empty.Contains(j), equalExpression, draft, findings, exactDeclarations || simple && generatedMatches.GetValueOrDefault(key) != null);
+                bool independent = implementation && actual != null && (simpleBody || equalExpression && (integerBodies.Contains(j) || fieldLeaves.Contains(j)) || method.IsAbstract && actual.IsAbstract && reg.Entries[j] == 0)
+                    && SimpleScope.IndependentMethod(originalPe, method.MetadataToken, managedPe, actual.MetadataToken, catalog, runtime, image, j, fieldLeaves.Contains(j), ResolveStorage);
+                var review = BodyParity.Compare(key, method, actual, managedPe, runtime.Type(catalog.Methods[j].Result), scalars.TryGetValue(j, out double value) ? value : null, empty.Contains(j), equalExpression, draft, findings, independent || exactDeclarations || simple && generatedMatches.GetValueOrDefault(key) != null);
                 if (failures.TryGetValue(key, out var rejectedBody)) review = rejectedBody with { Draft = draft };
                 if (review == null && familyObligations.ContainsKey(key)) review = new(key, "unknown", 0, draft, [], [], []);
                 if (review != null)
                 {
-                    var pending = contract == null ? [] : OpenEvidence.For(contract, tables.ContainsKey(j));
+                    bool closedLeaf = equalExpression && (integerBodies.Contains(j) || fieldLeaves.Contains(j)) && review.Findings.Length == 0 && review.Unresolved is [BodyParity.DeclarationObligation];
+                    var pending = contract == null || closedLeaf ? [] : OpenEvidence.For(contract, tables.ContainsKey(j));
                     bool debug = parityOptions.Downgrade(runtime.Method(j), method.Name, !method.IsStatic && method.Parameters.Length == 0 && method.ReturnsVoid);
                     items.Add(review with { Findings = debug ? [.. review.Findings.Select(f => f with { Severity = "LOW" })] : review.Findings, Unresolved = [.. review.Unresolved, .. pending, .. familyObligations.GetValueOrDefault(key) ?? []] });
                 }
-                else if (simple || exactDeclarations) passed++;
+                else if (independent || simple || exactDeclarations)
+                {
+                    passed++;
+                    if (scope == null && !simple && !declarations)
+                        declarationObligation ??= $"{image.Name}!0x{catalog.Types[catalog.Methods[j].Owner].Token:X8}";
+                }
                 else items.Add(new(key, "unknown", 0, null, [], [], ["Check the complete assembly declaration set before publication."]));
+            }
+            if (declarationObligation != null)
+            {
+                const string obligation = "Check the complete assembly declaration set before publication.";
+                int item = items.FindIndex(r => r.Method == declarationObligation);
+                if (item < 0) items.Add(new(declarationObligation, "unknown", 0, null, [], [], [obligation]));
+                else items[item] = items[item] with { Unresolved = [.. items[item].Unresolved, obligation] };
             }
             foreach (string child in plumbing) tiers[child] = pairedEdges.Any(e => e.Child == child) ? "T0b paired" : "T0b pending";
             foreach (var (key, related) in linked)
@@ -641,7 +696,7 @@ static class AssemblyRecovery
             }
             if (items.Count == 0) throw new InvalidDataException("Unknown method key.");
             Directory.CreateDirectory(dir);
-            Reports.Save(report, new Report(1, input, policy, scope ?? "all", items.Count, 0, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()));
+            Reports.Save(report, new Report(1, input, policy, reportScope, items.Count, 0, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()));
             return 2;
         }
         if (scope != null && count == 0) throw new InvalidDataException("Unknown method key.");
@@ -666,7 +721,7 @@ static class AssemblyRecovery
         Reports.Triage(items, known, baselinePath != null, baselineOutput, input, policy, count == indices.Count, e => completedChecks.Contains((e.Method, e.Code)));
         if (scripts) Reports.Save(Path.Combine(dir, "script-identity-map.json"), ScriptIdentityMap.Create(compiled.Select(p => (targets[p.Key].Name, p.Value))));
         repair?.Cancellation.ThrowIfCancellationRequested();
-        Reports.Save(report, new Report(1, input, policy, scope ?? "all", count, passed, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()));
+        Reports.Save(report, new Report(1, input, policy, reportScope, count, passed, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()));
         if ((verb == "verify" || repair != null) && supplied == null && scope == null && count == indices.Count && passed == count && items.Count == 0) Workspace.Publish(dir, snapshot);
         Console.WriteLine(string.Join("; ", tiers.Where(p => Selected(p.Key)).GroupBy(p => p.Value).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Key} {g.Count()}/{count}")));
         Console.WriteLine($"checked {count}; passed {passed}; findings {items.Sum(r => r.Findings.Length)}");

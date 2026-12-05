@@ -15,7 +15,7 @@ record ConstructorBody(string Initializer, string Body)
         var format = SymbolDisplayFormat.FullyQualifiedFormat.WithMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.None);
         string? Name(ITypeSymbol? type) => type?.ToDisplayString(format).Replace("global::", "", StringComparison.Ordinal);
         string? chain = owner == Name(method.ContainingType) ? "this" : owner == Name(method.ContainingType.BaseType) ? "base" : null;
-        if (chain == null || chain == "this" && method.MetadataToken == catalog.Methods[target].Token) return null;
+        if (chain == null || chain == "this" && DeclarationJoin.Matches(method, runtime.Signature(target))) return null;
         List<string> arguments = [];
         foreach (var argument in call.Arguments.Skip(1))
         {

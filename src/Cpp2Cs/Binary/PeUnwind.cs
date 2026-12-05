@@ -34,12 +34,21 @@ static class PeUnwind
                 throw new InvalidDataException("Invalid runtime function range.");
             previousEnd = row.End;
             image.Read(image.Base + row.Begin, (int)(row.End - row.Begin), SectionCharacteristics.MemExecute);
-            var header = Data(row.Unwind, 4);
+            ReadOnlySpan<byte> Info(int size, int? version)
+            {
+                try { return Data(row.Unwind, size); }
+                catch (InvalidDataException error)
+                {
+                    throw new InvalidDataException($"Invalid exception directory row {offset / 12}: unwind RVA 0x{row.Unwind:X8}, version {version?.ToString() ?? "unknown"}, required bytes {size}.", error);
+                }
+            }
+            var header = Info(4, null);
             int flags = header[0] >> 3;
-            if ((row.Unwind & 3) != 0 || (header[0] & 7) != 1 || flags > 4)
-                throw new InvalidDataException("Unsupported unwind header.");
+            int version = header[0] & 7;
+            if ((row.Unwind & 3) != 0 || version is not (1 or 2) || flags > 4)
+                throw new InvalidDataException($"Invalid exception directory row {offset / 12}: unwind RVA 0x{row.Unwind:X8}, version {version}, flags {flags}.");
             int trailer = 4 + 2 * ((header[2] + 1) & ~1);
-            var info = Data(row.Unwind, trailer + (flags == 4 ? 12 : flags != 0 ? 4 : 0));
+            var info = Info(flags == 0 ? 4 + 2 * header[2] : trailer + (flags == 4 ? 12 : 4), version);
             parents.Add(row, flags == 4 ? Triple(info[trailer..]) : null);
             if ((flags & 3) != 0)
             {

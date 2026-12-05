@@ -7,6 +7,8 @@ namespace Cpp2Cs;
 
 static class BodyParity
 {
+    public const string DeclarationObligation = "Complete the declaration, layout and generated-member checks.";
+
     public static Review? Compare(string key, IMethodSymbol original, IMethodSymbol? actual, PEReader pe, string result, double? scalar, bool empty, bool provenBody, string? draft, Finding[] metadata, bool exactDeclarations = false)
     {
         List<string> open = [];
@@ -41,7 +43,7 @@ static class BodyParity
             }
         }
         if (!exactDeclarations && (original.ContainingType.GetAttributes().Length != 0 || original.GetAttributes().Length != 0 || original.MethodKind != MethodKind.Ordinary || !original.IsStatic || original.IsGenericMethod || !original.ContainingType.IsStatic || original.ContainingType.GetMembers().Any(m => m is not IMethodSymbol)))
-            open.Add("Complete the declaration, layout and generated-member checks.");
+            open.Add(DeclarationObligation);
         if (findings.Count == 0 && open.Count == 0) return null;
         return new(key, findings.Count != 0 ? "parity" : draft != null ? "draft" : "unknown", 0, draft, [], findings.ToArray(), open.ToArray());
     }

@@ -6,6 +6,7 @@ namespace Cpp2Cs;
 record TableDispatch(ulong Site, ulong[] Targets, long Low, ulong Default);
 record PhysicalMethod(Instruction[] Instructions, RuntimeFunction[] Fragments, bool Complete, bool Handler)
 {
+    public IReadOnlyDictionary<ulong, ulong> TailTargets { get; init; } = new Dictionary<ulong, ulong>();
     public TableDispatch[] Tables { get; init; } = [];
 }
 
@@ -85,6 +86,45 @@ static class PhysicalMethods
         catch (InvalidDataException) { return null; }
         return new(jump.IP,targets,low,ops[guardAt].NearBranchTarget);
     }
+    static ulong TailTarget(PeImage image, ulong entry, Instruction jump, SortedDictionary<ulong, Instruction> decoded)
+    {
+        if (jump.Code != Code.Jmp_rm64 || jump.SegmentPrefix != Register.None) return 0;
+        ulong next = entry;
+        var first = decoded[entry];
+        bool frame = first is { Code: Code.Sub_rm64_imm8, Op0Register: Register.RSP, Immediate8: >= 40 and < 128 } && first.Immediate8 % 16 == 8;
+        if (frame)
+        {
+            next = first.NextIP;
+            if (decoded.TryGetValue(next, out var call) && call.Code == Code.Call_rel32_64) next = call.NextIP;
+        }
+        ulong address;
+        bool pointer;
+        if (jump.Op0Kind == OpKind.Register)
+        {
+            if (!decoded.TryGetValue(next, out var load) || load.Code is not (Code.Lea_r64_m or Code.Mov_r64_rm64) ||
+                !load.IsIPRelativeMemoryOperand || load.SegmentPrefix != Register.None || load.Op0Register != jump.Op0Register ||
+                load.Op0Register is not (Register.RAX or Register.R10 or Register.R11)) return 0;
+            next = load.NextIP;
+            pointer = load.Code == Code.Mov_r64_rm64;
+            address = load.IPRelativeMemoryAddress;
+        }
+        else
+        {
+            if (!jump.IsIPRelativeMemoryOperand) return 0;
+            address = jump.IPRelativeMemoryAddress;
+            pointer = true;
+        }
+        if (frame)
+        {
+            if (!decoded.TryGetValue(next, out var pop) || pop is not { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP } || pop.Immediate8 != first.Immediate8) return 0;
+            next = pop.NextIP;
+        }
+        if (next != jump.IP) return 0;
+        if (!pointer) return address;
+        try { return System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(image.Read(address, 8, SectionCharacteristics.MemRead, true)); }
+        catch (InvalidDataException) { return 0; }
+    }
+
     public static PhysicalMethod Trace(PeImage image, ulong entry, ulong[] sortedEntries) => Trace(image, entry, sortedEntries, true);
 
     static PhysicalMethod Trace(PeImage image, ulong entry, ulong[] sortedEntries, bool allowSwitch)
@@ -92,6 +132,9 @@ static class PhysicalMethods
         HashSet<ulong> branchTargets = [entry];
         List<(ulong First, ulong Jump)> guards = [];
         List<TableDispatch> tables = [];
+        Dictionary<ulong, ulong> tails = [];
+        HashSet<ulong> callEnds = [];
+        HashSet<ulong> traps = [];
         var regionAtEntry = image.Region(entry);
         var owning = regionAtEntry.Owner;
         int index = Array.BinarySearch(sortedEntries, entry);
@@ -181,8 +224,15 @@ static class PhysicalMethods
                     Branch(instruction.NearBranchTarget, false);
                     work.Push(instruction.NextIP);
                     break;
-                case FlowControl.Next:
                 case FlowControl.Call:
+                    callEnds.Add(instruction.NextIP);
+                    work.Push(instruction.NextIP);
+                    break;
+                case FlowControl.Interrupt when instruction.Code == Code.Int3:
+                case FlowControl.Exception when instruction.Code == Code.Ud2:
+                    traps.Add(ip);
+                    break;
+                case FlowControl.Next:
                 case FlowControl.IndirectCall:
                     work.Push(instruction.NextIP);
                     break;
@@ -196,7 +246,12 @@ static class PhysicalMethods
                         tables.Add(table);
                     }
                     if (targets.Length == 0)
-                        complete = false;
+                    {
+                        ulong destination = TailTarget(image, entry, instruction, decoded);
+                        if (destination != 0 && destination != entry && Array.BinarySearch(sortedEntries, destination) >= 0)
+                            tails.Add(ip, destination);
+                        else complete = false;
+                    }
                     foreach (ulong target in targets)
                         Branch(target, false);
                     break;
@@ -205,6 +260,7 @@ static class PhysicalMethods
                     break;
             }
         }
+        if (traps.Any(ip => !callEnds.Contains(ip) || branchTargets.Contains(ip))) complete = false;
         if (guards.Any(g => branchTargets.Any(t => t > g.First && t <= g.Jump)))
             return Trace(image, entry, sortedEntries, false);
         List<RuntimeFunction> leaf = [];
@@ -220,6 +276,6 @@ static class PhysicalMethods
                 else
                     leaf.Add(new(begin, end, 0));
             }
-        return new(decoded.Values.ToArray(), owning?.Fragments ?? leaf.ToArray(), complete, owning?.HasHandler ?? false) { Tables = tables.Where(t => t.Targets.All(decoded.ContainsKey) && decoded.ContainsKey(t.Default)).ToArray() };
+        return new(decoded.Values.ToArray(), owning?.Fragments ?? leaf.ToArray(), complete, owning?.HasHandler ?? false) { TailTargets = tails, Tables = tables.Where(t => t.Targets.All(decoded.ContainsKey) && decoded.ContainsKey(t.Default)).ToArray() };
     }
 }

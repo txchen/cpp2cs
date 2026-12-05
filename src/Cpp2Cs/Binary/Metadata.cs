@@ -4,7 +4,7 @@ using System.Text;
 namespace Cpp2Cs;
 
 readonly record struct Rows(int Start, int Count);
-record ImageRow(string Name, int Assembly, Rows Types, int AttributeCount = 0);
+record ImageRow(string Name, int Assembly, Rows Types, int AttributeCount = 0, int AttributeStart = 0);
 record TypeRow(string Name, string Namespace, int Self, int Declaring, int Parent, int Element, int Container, uint Flags, Rows Fields, Rows Methods, Rows Events, Rows Properties, Rows Nested, Rows Interfaces, Rows Vtable, Rows InterfaceOffsets, uint Bits, uint Token);
 record MethodRow(string Name, int Owner, int Result, Rows Parameters, int Container, uint Token, ushort Flags, ushort Implementation, ushort Slot);
 record MemberRow(string Name, int Type, uint Token);
@@ -151,7 +151,7 @@ sealed class Metadata
                 BinaryPrimitives.ReadUInt64LittleEndian(file.Bytes[(p + 56)..]), Index(Int(p), Count(20, 40), 21),
                 (uint)Int(p + 4), Range(Int(p + 8), Int(p + 12), Count(23, 4), 23));
         });
-        Images = Read(20, 40, p => new ImageRow(Text(p), Index(Int(p + 4), Assemblies.Length, 20), Range(Int(p + 8), Int(p + 12), Types.Length, 20), Int(p + 36)));
+        Images = Read(20, 40, p => new ImageRow(Text(p), Index(Int(p + 4), Assemblies.Length, 20), Range(Int(p + 8), Int(p + 12), Types.Length, 20), Int(p + 36), Int(p + 32)));
         TypeImages = Owners(Images.Select(i => i.Types), Types.Length, 20);
         long methodCount = Types.Sum(t => (long)t.Methods.Count);
         int[] strides = [.. new[] { 32, 36 }.Where(stride => methodCount * stride == tables[5].Count)];
@@ -218,7 +218,7 @@ sealed class Metadata
                 Index(e.Raise, t.Methods.Count, 3, true);
             }
         }
-        if (Images.Any(i => i.Name.Length <= 4 || !i.Name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || i.Name.IndexOfAny(['/', '\\', ':']) >= 0)
+        if (Images.Any(i => string.IsNullOrWhiteSpace(i.Name) || i.Name.StartsWith('.') || Path.HasExtension(i.Name) && !i.Name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || i.Name.IndexOfAny(['/', '\\', ':']) >= 0)
             || Images.DistinctBy(i => i.Name).Count() != Images.Length)
             throw Invalid(20);
         for (int i = 0; i < Images.Length; i++)
@@ -250,6 +250,35 @@ sealed class Metadata
             throw Invalid(t);
         return owners;
     }
+    public int? MarkerConstructor(ImageRow image, uint token)
+    {
+        if (Version < 29 || image.AttributeCount == 0) return null;
+        int count = Count(25, 8);
+        var range = Range(image.AttributeStart, image.AttributeCount, count, 25);
+        for (int i = range.Start; i < range.Start + range.Count; i++)
+        {
+            int row = tables[25].Start + 8 * i;
+            if ((uint)Int(row) != token) continue;
+            int start = Int(row + 4), end = i + 1 == count ? tables[24].Count : Int(row + 12);
+            if (start < 0 || end > tables[24].Count || (long)end - start != 8) return null;
+            var bytes = file.Bytes.Slice(tables[24].Start + start, 8);
+            if (bytes[0] != 1 || bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0) return null;
+            int method = Int(tables[24].Start + start + 1);
+            return (uint)method < Methods.Length && Methods[method] is { Name: ".ctor", Parameters.Count: 0, Container: < 0 } ctor && (ctor.Flags & 16) == 0 ? method : null;
+        }
+        return null;
+    }
+
+    public bool HasCustomAttributes(ImageRow image, uint token)
+    {
+        if (image.AttributeCount == 0) return false;
+        if (Version < 29) return true;
+        var range = Range(image.AttributeStart, image.AttributeCount, Count(25, 8), 25);
+        for (int i = range.Start; i < range.Start + range.Count; i++)
+            if ((uint)Int(tables[25].Start + 8 * i) == token) return true;
+        return false;
+    }
+
     public ReadOnlySpan<byte> DefaultData(int index, int size)
     {
         if (index < 0)

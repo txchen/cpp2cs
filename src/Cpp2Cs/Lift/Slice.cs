@@ -6,9 +6,15 @@ using Iced.Intel;
 
 namespace Cpp2Cs;
 
-sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTypes types, IReadOnlySet<string>? vectorConsumers = null)
+sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTypes types, IReadOnlySet<string>? vectorConsumers = null, IReadOnlySet<string>? assemblies = null)
 {
-    readonly Dictionary<string, int> indices = Enumerable.Range(0, metadata.Methods.Length).ToDictionary(m => Key(metadata, m));
+    readonly Dictionary<string, int> indices = Enumerable.Range(0, metadata.Methods.Length)
+        .Where(m => InScope(metadata, m, assemblies)).ToDictionary(m => Key(metadata, m));
+    static bool InScope(Metadata metadata, int method, IReadOnlySet<string>? assemblies) =>
+        assemblies is not { Count: > 0 } || assemblies.Contains(metadata.Images[metadata.TypeImages[metadata.Methods[method].Owner]].Name);
+
+    readonly Lazy<ILookup<string, int>> constructors = new(() => Enumerable.Range(0, metadata.Methods.Length)
+        .Where(m => metadata.Methods[m].Name == ".ctor").ToLookup(m => types.Method(m), StringComparer.Ordinal));
     readonly ILookup<ulong, NativeTarget> targets = reg.Entries.Select((address, m) => (address, target: new NativeTarget(m)))
         .Concat(reg.Specs.Select((s, n) => (address: reg.SpecEntries[n], target: new NativeTarget(s.Method, s.ClassInst, s.MethodInst, n))))
         .Where(p => p.address != 0).ToLookup(p => p.address, p => p.target);
@@ -16,6 +22,24 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
     readonly ulong[] sorted = reg.Entries.Concat(reg.SpecEntries).Where(a => a != 0).Distinct().Order().ToArray();
     readonly Dictionary<string, int> owners = Enumerable.Range(0, metadata.Types.Length).GroupBy(types.Name).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
     readonly ILookup<(int Owner,string Name),int> generated = Generated(metadata,types);
+
+    readonly Dictionary<int, int[]> interfaceMethods = [];
+    int[] InterfaceMethods(int owner)
+    {
+        var members = metadata.Types[owner].Methods;
+        if (!interfaceMethods.TryGetValue(owner, out var slots))
+            interfaceMethods.Add(owner, slots = Enumerable.Range(Math.Max(0, members.Start), members.Count).Where(m => (metadata.Methods[m].Flags & 0x50) == 0x40).ToArray());
+        return slots;
+    }
+
+    readonly Dictionary<ulong, PhysicalMethod> traces = [];
+    public PhysicalMethod Trace(int method)
+    {
+        if (!InScope(metadata, method, assemblies)) throw new InvalidDataException("Method outside selected images.");
+        ulong entry = reg.Entries[method];
+        if (!traces.TryGetValue(entry, out var trace)) traces.Add(entry, trace = PhysicalMethods.Trace(image, entry, sorted));
+        return trace;
+    }
 
     static ILookup<(int,string),int> Generated(Metadata metadata, RuntimeTypes types)
     {
@@ -44,7 +68,16 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
     readonly Lazy<ulong?> staticFields = new(() => RuntimeExports.StaticFieldsOffset(image, reg.Entries.Concat(reg.SpecEntries).Where(e => e != 0).Distinct().Order().ToArray()));
     readonly Lazy<ulong?> arrayNew = new(() => RuntimeExports.Entry(image, "il2cpp_array_new"));
     readonly Lazy<ulong?> assignable = new(() => RuntimeExports.Entry(image, "il2cpp_class_is_assignable_from"));
-    readonly Lazy<ulong?> nullThrow = new(() => RuntimeExports.Entry(image, "il2cpp_codegen_raise_null_reference_exception"));
+    readonly Lazy<ulong?> metadataInit = new(() => RuntimeExports.Entry(image, "il2cpp_codegen_initialize_runtime_metadata"));
+    readonly Dictionary<ulong, bool> typeResolvers = [];
+    bool ResolvesTypes(ulong helper)
+    {
+        if (!typeResolvers.TryGetValue(helper, out bool result))
+            typeResolvers.Add(helper, result = RuntimeExports.ResolvesTypeSlot(image, helper, sorted, reg.Types));
+        return result;
+    }
+
+    ExceptionExports? exceptions;
     readonly Lazy<ulong?> classInit = new(() => RuntimeExports.Entry(image, "il2cpp_runtime_class_init"));
 
     public bool HasGeneratedChildren(int index) => generated.Contains((metadata.Methods[index].Owner,metadata.Methods[index].Name));
@@ -82,7 +115,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 contracts.Add(new(Key(metadata, m), types.Method(m), 0, identity) { Unknowns = [new(0, "no native entry")] });
                 return;
             }
-            var physical = PhysicalMethods.Trace(image, entry, sorted);
+            var physical = Trace(m);
             var rawBlocks = ControlFlow.Split(physical, entry, entries);
             var blocks = rawBlocks.ToArray();
             SparseSwitch.Annotate(blocks);
@@ -99,6 +132,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
             List<FieldTest> tests = [];
             Dictionary<ulong, (FrameValue Field, string? Constant, bool Reversed)> floatTests = [];
             HashSet<ulong> receiverTests = [];
+            Dictionary<ulong, int> arrayTests = [];
             var info = new InstructionInfoFactory();
             foreach (var block in blocks)
             {
@@ -121,7 +155,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
             }
             var branches = blocks.Where(b => b.Instructions[^1].FlowControl == FlowControl.ConditionalBranch).ToDictionary(b => b.Instructions[^1].IP, b => b.Edges);
             var literalBySite = literals.ToDictionary(l => l.Site);
-            var calls = CallAnalysis.Analyze(metadata, types, reg, m, blocks, literalBySite, targets, (i, frame) =>
+            var calls = CallAnalysis.Analyze(metadata, types, reg, m, blocks, literalBySite, targets, owners, InterfaceMethods, (i, frame) =>
             {
                 if (i.Mnemonic is Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd or Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd && frame.Value(i.Op0Register) is { Kind: "parameter" or "scalar field" } lhs)
                 {
@@ -157,6 +191,17 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                         if (mask != 0) tests.Add(new(i.IP, evidence.Field.Bits, evidence.Field.Origin, evidence.Field.Text, evidence.Constant, evidence.Reversed ? FieldGuardParity.Reverse(mask) : mask));
                     }
                 }
+                if (i.Code == Code.Cmp_r64_rm64 && frame.Value(i.MemoryBase) is { Kind: "receiver", Origin: var origin } && origin.StartsWith("arg", StringComparison.Ordinal) &&
+                    int.TryParse(origin.AsSpan(3), out int parameter) && (uint)parameter < method.Parameters.Count &&
+                    types.StorageSignature(metadata.Parameters[method.Parameters.Start + parameter].Type) is { Code: 0x1d, Arguments: [var element] })
+                    arrayTests[i.IP] = element.Code switch
+                    {
+                        2 or 4 or 5 => 1,
+                        3 or 6 or 7 => 2,
+                        8 or 9 => 4,
+                        10 or 11 or 14 or 28 => 8,
+                        _ => 0
+                    };
                 if (i.Mnemonic == Mnemonic.Test && frame.Value(i.Op0Register)?.Kind == "receiver") receiverTests.Add(i.IP);
                 if (i.FlowControl == FlowControl.Return)
                 {
@@ -176,11 +221,9 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 if (frame.Value(i.MemoryBase) is not { Kind: "receiver" or "static fields" } receiver || !owners.TryGetValue(receiver.Text, out int t) || i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None) return;
                 var owner = metadata.Types[t];
                 if (owner.Container >= 0 && i.MemoryDisplacement64 == 0 || receiver.Kind == "receiver" && i.MemoryDisplacement64 == 0 && ((owner.Bits & 1) == 0 || types.ValueSize(t) is not int size || size < i.MemorySize.GetSize())) return;
-                var matches = Enumerable.Range(0, owner.Fields.Count).Where(f => (ulong)reg.FieldOffsets[t][f] == i.MemoryDisplacement64 && types.IsStaticField(metadata.Fields[owner.Fields.Start + f].Type) == (receiver.Kind == "static fields")).ToArray();
-                if (matches is not [int member]) return;
+                if (types.FieldAt(t, i.MemoryDisplacement64, receiver.Kind == "static fields") is not { } field) return;
                 var memory = info.GetInfo(i).GetUsedMemory().ToArray();
                 if (memory.Length != 1) return;
-                var field = metadata.Fields[owner.Fields.Start + member];
                 string? value = null;
                 if (i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Memory && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate32to64)
                     value = Immediate(types.StorageType(field.Type), i.GetImmediate(1), i.MemorySize.GetSize());
@@ -194,7 +237,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 if (result == "UnityEngine.Vector3") return true;
                 if (call.Candidates is not [var signature] || vectorConsumers?.Contains(signature.Split(" slot ", 2)[0]) != true) return false;
                 var members = metadata.Types[vector].Fields;
-                return new[] { "x", "y", "z" }.Index().All(p => Enumerable.Range(0, members.Count).Any(n => metadata.Fields[members.Start + n] is var field && field.Name == p.Item && types.Type(field.Type) == "System.Single" && !types.IsStaticField(field.Type) && reg.FieldOffsets[vector][n] == p.Index * 4));
+                return new[] { "x", "y", "z" }.Index().All(p => Enumerable.Range(0, members.Count).Any(n => metadata.Fields[members.Start + n] is var field && field.Name == p.Item && types.Type(field.Type) == "System.Single" && !types.IsStaticField(field.Type) && types.FieldOffset(vector, n) == p.Index * 4));
             }
             var getters = calls.Where(VectorResult).Select(c => c.Site).ToHashSet();
             if (getters.Count != 0)
@@ -208,7 +251,22 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 if (info.GetInfo(i).GetUsedMemory().Any(m => m.Base != Register.RSP)) unknowns.Add(new(i.IP, "unresolved memory access"));
                 else if (i.Mnemonic is not (Mnemonic.Mov or Mnemonic.Movsx or Mnemonic.Movsxd or Mnemonic.Movzx or Mnemonic.Lea or Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Bt or Mnemonic.Add or Mnemonic.Sub or Mnemonic.Inc or Mnemonic.Dec or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor or Mnemonic.Sete or Mnemonic.Setne or Mnemonic.Push or Mnemonic.Pop)) unknowns.Add(new(i.IP, "unresolved native effect"));
             }
-            var guards = RuntimeGuards.Find(blocks, physical.Handler, a => !entries.Contains(a), types.Slot, i => receiverTests.Contains(i.IP), classInit.Value, nullThrow.Value);
+            foreach (var trap in physical.Instructions.Where(i => i.Code is Code.Int3 or Code.Ud2))
+                unknowns.Add(new(trap.IP, "identify the cold fault"));
+            var metadataGuards = RuntimeGuards.MetadataGuards(blocks, image.IsWritableFlag, a => types.Slot(a) != null, a => !entries.Contains(a));
+            List<GuardProjection> init = [];
+            foreach (var guard in metadataGuards)
+            {
+                if (!physical.Handler && guard.TaggedSlots && guard.Slots.All(a => image.IsWritableFlag(a) && image.IsWritableFlag(a + 7)) &&
+                    (RuntimeExports.ForwardsTo(image, guard.Helper, metadataInit.Value, sorted) || ResolvesTypes(guard.Helper) && guard.Slots.All(a => types.Slot(a)?.Kind == 2)) &&
+                    RuntimeGuards.MetadataContinuation(blocks.Single(b => b.Start == guard.Projection.UserPath), types.Type(method.Result)))
+                    init.Add(guard.Projection);
+                else
+                    foreach (ulong site in guard.Calls) unknowns.Add(new(site, "prove the metadata initialization helper and its effects"));
+            }
+            var faults = RuntimeGuards.Find(blocks, physical.Handler, a => !entries.Contains(a), types.Slot, i => receiverTests.Contains(i.IP), classInit.Value, forwardsToNullThrow: a => (exceptions ??= new(image, sorted)).NullThrow(a),
+                arrayElementSize: i => arrayTests.GetValueOrDefault(i.IP), boundsThrow: a => (exceptions ??= new(image, sorted)).BoundsThrow(a));
+            GuardProjection[] guards = [.. faults, .. init];
             var projected = RuntimeGuards.Project(blocks, guards, entry);
             var live = projected.SelectMany(b => b.Instructions).Select(i => i.IP).ToHashSet();
             calls = calls.Where(c => live.Contains(c.Site)).ToArray();
@@ -228,8 +286,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
             unknowns.RemoveAll(u => !live.Contains(u.Site));
             var delegates = calls.Where(c => c.Candidates.Length == 1 && c.Arguments.Any(a => a.Value?.Kind == "method pointer")).SelectMany(c =>
             {
-                var constructor = indices.Values.FirstOrDefault(id => metadata.Methods[id].Name == ".ctor" && types.Method(id) == c.Candidates[0], -1);
-                if (constructor < 0) return Array.Empty<DelegateBinding>();
+                if (constructors.Value[c.Candidates[0]].Take(2).ToArray() is not [int constructor]) return Array.Empty<DelegateBinding>();
                 var parent = metadata.Types[metadata.Methods[constructor].Owner].Parent;
                 if (parent < 0 || types.Type(parent) != "System.MulticastDelegate" || c.Arguments is not [_, var target, { Value.Kind: "method pointer" } function]) return [];
                 return [new DelegateBinding(c.Site, c.Candidates[0], target.Value, function.Value!.Text)];

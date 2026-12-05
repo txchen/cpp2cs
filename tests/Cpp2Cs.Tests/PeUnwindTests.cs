@@ -23,18 +23,29 @@ public class PeUnwindTests
         bytes[1468] = 9;
         Put(1472, 0x1040);
         bytes[1476] = 1;
-        bytes[1480] = 33;
+        bytes[1480] = 34;
+        bytes[1484] = 1;
+        bytes[1485] = 6;
         bytes[1482] = 1;
         Row(1488, cycle ? 0x1020 : 0x1000, cycle ? 0x21c8 : 0x21bc);
         return bytes;
     }
 
-    static FunctionExtent[] Read(bool cycle)
+    static FunctionExtent[] Read(bool cycle, int version = 2, bool oddAtEnd = false)
     {
         string path = Path.GetTempFileName();
         try
         {
-            File.WriteAllBytes(path, Image(cycle));
+            var bytes = Image(cycle);
+            bytes[1480] = (byte)(32 | version);
+            if (oddAtEnd)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(432 + 8), 510);
+                BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(1436 + 8), 0x21f8);
+                bytes[1528] = 1;
+                bytes[1530] = 1;
+            }
+            File.WriteAllBytes(path, bytes);
             using var mapped = new MappedFile(path);
             return new PeImage(mapped).Extents;
         }
@@ -51,6 +62,16 @@ public class PeUnwindTests
         var root = Assert.Single(extents, extent => extent.HasHandler);
         Assert.Equal(new uint[] { 0x1000, 0x1020 }, root.Fragments.Select(row => row.Begin));
         Assert.Equal(0x1010u, Assert.Single(extents, extent => !extent.HasHandler).Root.Begin);
+    }
+
+    [Fact]
+    public void HandlerlessOddSlotsEndWithoutPadding() => Assert.Equal(2, Read(false, oddAtEnd: true).Length);
+
+    [Fact]
+    public void UnsupportedVersionIdentifiesTheUnwindRecord()
+    {
+        var error = Assert.Throws<InvalidDataException>(() => Read(false, 3));
+        Assert.Contains("row 2: unwind RVA 0x000021C8, version 3", error.Message);
     }
 
     [Fact]

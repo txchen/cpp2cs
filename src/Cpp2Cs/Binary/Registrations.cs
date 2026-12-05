@@ -250,7 +250,7 @@ static class Registrations
                         foreach (var f in functions.Where(f => f.Function >= 0))
                         {
                             ulong target = pe.Word(pointer + 8UL * (uint)f.Function);
-                            pe.Read(target, 1, SectionCharacteristics.MemExecute);
+                            if (target != 0) pe.Read(target, 1, SectionCharacteristics.MemExecute);
                             entries[f.Spec] = target;
                         }
                         valid.Add(basis with

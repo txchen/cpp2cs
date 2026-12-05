@@ -106,6 +106,10 @@ sealed class PeImage : IBinaryImage
     public ulong Word(ulong address) =>
         BinaryPrimitives.ReadUInt64LittleEndian(Read(address, 8, SectionCharacteristics.MemRead));
 
+    public bool IsWritableFlag(ulong address) => headers.SectionHeaders.Any(s => s.Name is ".data" or ".bss" &&
+        (s.SectionCharacteristics & (SectionCharacteristics.MemWrite | SectionCharacteristics.MemExecute)) == SectionCharacteristics.MemWrite &&
+        address >= Base + (uint)s.VirtualAddress && address - (Base + (uint)s.VirtualAddress) < (uint)s.VirtualSize);
+
     public bool IsDataWord(ulong address) => (address & 7)==0 && data.Any(r => address>=r.Start && address<r.End && r.End-address>=8);
 
     public IEnumerable<ulong> DataWords()

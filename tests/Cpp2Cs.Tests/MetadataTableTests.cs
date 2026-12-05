@@ -8,7 +8,7 @@ public class MetadataTableTests
     public void InspectSecondImageWithSharedEntryAndDefaults()
     {
         var s = new BinarySample(29);
-        int imageName = s.Name("Second.dll"), typeName = s.Name("SecondType");
+        int imageName = s.Name("Second"), typeName = s.Name("SecondType");
         s.Tables[19].AddRange(s.Tables[19].ToArray());
         s.Set(19, 88, typeName);
         s.Set(19, 96, 3);
@@ -52,14 +52,14 @@ public class MetadataTableTests
         s.Pointer(784, 820);
         s.Word(792, 1);
         s.Pointer(800, 72);
-        "Second.dll\0"u8.CopyTo(s.Image.AsSpan(1024 + 820));
+        "Second\0"u8.CopyTo(s.Image.AsSpan(1024 + 820));
         s.Word(176, 6);
         s.Pointer(184, 960);
         s.Pointer(960, 264);
         s.Pointer(968, 368);
         s.Pointer(976, 384);
         s.Pointer(984, 1040);
-        s.Data(1040, 1, 0, 0x120000);
+        s.Data(1040, 1, 0, 0x0e0000);
         s.Pointer(992, 1056);
         s.Data(1056, 0, 0, 0x080000);
         s.Pointer(1000, 1072);
@@ -77,12 +77,15 @@ public class MetadataTableTests
         {
             var r = Registrations.Find(pe, m);
             var types = new RuntimeTypes(pe, m, r);
-            string output = Native.Inspect(pe, m, r, types, "Second.dll");
+            string output = Native.Inspect(pe, m, r, types, "Second");
             Assert.DoesNotContain("Sample.dll!", output);
-            Assert.Contains("Second.dll!SecondType::Read(System.Int32)", output);
+            Assert.Contains("Second!SecondType::Read(System.Int32)", output);
             Assert.Contains("aliases 2", output);
             Assert.Contains("SecondType+Item", output);
             Assert.Equal(24, Assert.Single(r.FieldOffsets[1]));
+            Assert.NotNull(types.FieldAt(1, 24, false));
+            var zero = new RuntimeTypes(pe, m, r with { FieldOffsets = [[], [0], []] });
+            Assert.Null(zero.FieldAt(1, 0, false));
             object? Constant(DefaultRow d) => types.Default(d);
             Assert.Equal(-42, Constant(Assert.Single(m.FieldDefaults)));
             Assert.Equal(42, Constant(Assert.Single(m.ParameterDefaults)));
@@ -90,6 +93,33 @@ public class MetadataTableTests
             Assert.Equal("Change", Assert.Single(m.Events).Name);
             Assert.Equal("Second", m.Assemblies[1].Name);
             Assert.Equal(1, m.Types[1].Interfaces.Count);
+            var adjacent = r with { Entries = [r.Entries[0] + 8, r.Entries[1]] };
+            var selected = new Slice(pe, m, adjacent, types, assemblies: new HashSet<string> { "Second" });
+            var trace = selected.Trace(1);
+            Assert.Single(trace.Instructions);
+            Assert.False(trace.Complete);
+            Assert.Same(trace, selected.Trace(1));
+            Assert.Throws<InvalidDataException>(() => selected.Trace(0));
+            Assert.Throws<InvalidDataException>(() => selected.Extract(Small.Key));
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void InspectReportsStaticInitialDataWithoutReadingAConstant()
+    {
+        var sample = new BinarySample();
+        sample.Tables[11].AddRange(BinarySample.Words(sample.Name("Data"), 1, 0x04000001));
+        sample.Tables[19][68] = 1;
+        sample.Tables[7].AddRange(BinarySample.Words(0, 1, 0));
+        sample.Tables[8].Add(42);
+        sample.Data(376, 0x120110);
+        sample.Pointer(216, 800);
+        sample.Pointer(800, 816);
+        sample.Read((pe, m) =>
+        {
+            var registration = Registrations.Find(pe, m);
+            Assert.Contains("initial data offset 0", Native.Inspect(pe, m, registration, new(pe, m, registration), null));
             return 0;
         });
     }

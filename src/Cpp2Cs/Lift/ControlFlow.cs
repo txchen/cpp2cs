@@ -52,6 +52,7 @@ static class ControlFlow
                 FlowControl.ConditionalBranch => [Edge("taken", last.NearBranchTarget), Edge("otherwise", last.NextIP)],
                 FlowControl.UnconditionalBranch => [Edge(last.NearBranchTarget != entry && entries.Contains(last.NearBranchTarget) ? "tail call" : "goto", last.NearBranchTarget)],
                 FlowControl.Next or FlowControl.Call or FlowControl.IndirectCall => [Edge("next", last.NextIP)],
+                FlowControl.IndirectBranch when body.TailTargets.TryGetValue(last.IP, out ulong tail) => [Edge("tail call", tail)],
                 FlowControl.IndirectBranch when tables.TryGetValue(last.IP, out var t) => t.Targets.Select((target, index) => (target, label: t.Low + index)).GroupBy(x => x.target).Select(g => new FlowEdge("case", g.Key, g.Select(x => x.label).ToArray())).ToArray(),
                 _ => []
             };

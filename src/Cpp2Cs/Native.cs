@@ -1,4 +1,3 @@
-using System.Text;
 using Iced.Intel;
 
 namespace Cpp2Cs;
@@ -56,6 +55,13 @@ static class Native
 
     public static string Inspect(PeImage image, Metadata metadata, Registration registration, RuntimeTypes types, string? filter)
     {
+        using var writer = new StringWriter();
+        WriteInspection(writer, image, metadata, registration, types, filter == null ? [] : [filter]);
+        return writer.ToString();
+    }
+
+    public static void WriteInspection(TextWriter output, PeImage image, Metadata metadata, Registration registration, RuntimeTypes types, SortedSet<string> filters)
+    {
         var entries = registration.Entries.Concat(registration.SpecEntries).Where(a => a != 0).CountBy(a => a).ToDictionary();
         var sorted = entries.Keys.Order().ToArray();
         var fieldDefaults = metadata.FieldDefaults.ToDictionary(d => d.Member);
@@ -68,55 +74,55 @@ static class Native
         };
         var specifications = registration.Specs.Select((s, index) => (s.Method, index)).ToLookup(p => p.Method, p => p.index);
         Dictionary<ulong, PhysicalMethod> traces = [];
-        var output = new StringBuilder();
-        if (filter != null && !metadata.Images.Any(i => i.Name == filter))
+        if (filters.Except(metadata.Images.Select(i => i.Name), StringComparer.Ordinal).Any())
             throw new InvalidDataException("Unknown metadata image.");
-        output.AppendLine($"PE32+ AMD64 v{metadata.Version}; method stride {metadata.MethodStride}; registration unique; generic stride {registration.GenericStride}; pointer offset {registration.PointerOffset}");
-        foreach (var img in metadata.Images.Where(i => filter == null || i.Name == filter).OrderBy(i => i.Name, StringComparer.Ordinal))
+        output.WriteLine($"PE32+ AMD64 v{metadata.Version}; method stride {metadata.MethodStride}; registration unique; generic stride {registration.GenericStride}; pointer offset {registration.PointerOffset}");
+        foreach (var img in metadata.Images.Where(i => filters.Count == 0 || filters.Contains(i.Name)).OrderBy(i => i.Name, StringComparer.Ordinal))
         {
-            output.AppendLine(img.Name);
+            output.WriteLine(img.Name);
             for (int t = img.Types.Start; t < img.Types.Start + img.Types.Count; t++)
             {
-                output.AppendLine(types.Name(t));
+                output.WriteLine(types.Name(t));
                 var fields = metadata.Types[t].Fields;
                 for (int f = 0; f < fields.Count; f++)
                 {
                     int index = fields.Start + f;
                     var field = metadata.Fields[index];
-                    string value = fieldDefaults.TryGetValue(index, out var d) ? " default " + Constant(d) : "";
-                    output.AppendLine($"  field {field.Name}: {types.Type(field.Type)} offset {registration.FieldOffsets[t][f]}{value}");
+                    string value = !fieldDefaults.TryGetValue(index, out var d) ? "" : (types.Attributes(field.Type) & 0x100) != 0 ? $" initial data offset {d.Data}" : " default " + Constant(d);
+                    output.WriteLine($"  field {field.Name}: {types.Type(field.Type)} offset {registration.FieldOffsets[t][f]}{value}");
                 }
                 var methods = metadata.Types[t].Methods;
                 for (int i = methods.Start; i < methods.Start + methods.Count; i++)
                 {
                     void Entry(ulong address, string suffix, string signature)
                     {
-                        output.Append($"{img.Name}!0x{metadata.Methods[i].Token:X8}{suffix}");
+                        output.Write($"{img.Name}!0x{metadata.Methods[i].Token:X8}{suffix}");
                         if (address == 0)
                         {
-                            output.AppendLine(" no native entry");
+                            output.WriteLine(" no native entry");
                         }
                         else
                         {
+                            if (traces.Count >= 256) traces.Clear();
                             if (!traces.TryGetValue(address, out var trace))
                                 traces.Add(address, trace = PhysicalMethods.Trace(image, address, sorted));
-                            output.AppendLine($" RVA 0x{address - image.Base:X8}; aliases {entries[address]}; {(trace.Complete ? "bounded" : "incomplete")}; handler {trace.Handler}; fragments {string.Join(",", trace.Fragments.Select(f => $"[0x{f.Begin:X8},0x{f.End:X8})"))}");
+                            output.WriteLine($" RVA 0x{address - image.Base:X8}; aliases {entries[address]}; {(trace.Complete ? "bounded" : "incomplete")}; handler {trace.Handler}; fragments {string.Join(",", trace.Fragments.Select(f => $"[0x{f.Begin:X8},0x{f.End:X8})"))}");
                             foreach (var operation in trace.Instructions)
                             {
                                 if (operation.Code != Code.Mov_r64_rm64 || !operation.IsIPRelativeMemoryOperand)
                                     continue;
                                 var usage = types.Slot(operation.IPRelativeMemoryAddress);
                                 if (usage != null)
-                                    output.AppendLine($"  0x{operation.IP - image.Base:X8} usage {usage.Kind}:{usage.Index} {System.Text.Json.JsonSerializer.Serialize(usage.Value)}");
+                                    output.WriteLine($"  0x{operation.IP - image.Base:X8} usage {usage.Kind}:{usage.Index} {System.Text.Json.JsonSerializer.Serialize(usage.Value)}");
                             }
                         }
-                        output.AppendLine(signature);
+                        output.WriteLine(signature);
                     }
                     Entry(registration.Entries[i], "", types.Method(i));
                     var parameters = metadata.Methods[i].Parameters;
                     for (int p = parameters.Start; p < parameters.Start + parameters.Count; p++)
                         if (parameterDefaults.TryGetValue(p, out var d))
-                            output.AppendLine($"  parameter {metadata.Parameters[p].Name} default {Constant(d)}");
+                            output.WriteLine($"  parameter {metadata.Parameters[p].Name} default {Constant(d)}");
                     foreach (int j in specifications[i])
                     {
                         var spec = registration.Specs[j];
@@ -125,6 +131,6 @@ static class Native
                 }
             }
         }
-        return output.ToString();
+
     }
 }

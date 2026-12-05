@@ -134,6 +134,14 @@ public class DeclarationTests
     public void EscapeReservedPathParts(string input, string expected) => Assert.Equal(expected, SourcePaths.Escape(input));
 
     [Fact]
+    public void NameCollidingTypesWithTheirNativeToken()
+    {
+        HashSet<string> used = new(StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("Item", SourcePaths.TypeStem(used, "Item", 0x02000003));
+        Assert.Equal("item~0x02000009", SourcePaths.TypeStem(used, "item", 0x02000009));
+    }
+
+    [Fact]
     public void KeepIndependentTreeWhenAnotherBodyFailsToCompile()
     {
         var original = new[] { CSharpSyntaxTree.ParseText("class A { int Read() => 0; }"), CSharpSyntaxTree.ParseText("class B { int Read() => 0; }") };
@@ -144,6 +152,30 @@ public class DeclarationTests
         Assert.Same(candidates[0], result.Compilation.SyntaxTrees.First());
         Assert.Same(original[1], result.Compilation.SyntaxTrees.Last());
         Assert.NotEmpty(result.Bytes);
+    }
+
+    [Fact]
+    public void CompileStaticArrayStorageAndInferredRefStruct()
+    {
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, metadataImportOptions: MetadataImportOptions.All);
+        PortableExecutableReference Image(string name, string code, params MetadataReference[] peers)
+        {
+            var dll = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(code)], [core, .. peers], options);
+            using var content = new MemoryStream();
+            Assert.True(dll.Emit(content).Success);
+            return MetadataReference.CreateFromImage(content.ToArray());
+        }
+        var storage = Image("Storage", "public static class Storage { public static System.ReadOnlySpan<byte> Bytes => [1,2,3,4,5,6,7,8,9]; }");
+        var value = Image("Value", "public struct View { }");
+        var cursor = Image("Cursor", "public struct Cursor { public View Value; }", value);
+        var reference = Image("Value", "public ref struct View { }");
+        var context = CSharpCompilation.Create("Reader", references: [core, reference, storage, cursor], options: options);
+        SyntaxTree Source(MetadataReference image, string name) => Declarations.Source(((IAssemblySymbol)context.GetAssemblyOrModuleSymbol(image)!).GetTypeByMetadataName(name)!);
+        var compiled = CSharpCompilation.Create("Recovered", [Source(storage, "<PrivateImplementationDetails>"), Source(cursor, "Cursor")], [core, reference], options);
+        var result = compiled.Emit(Stream.Null);
+        Assert.True(result.Success, string.Join('\n', result.Diagnostics));
+        Assert.True(compiled.GetTypeByMetadataName("Cursor")!.IsRefLikeType);
     }
 
     [Fact]
@@ -167,6 +199,10 @@ public class DeclarationTests
             }
             [StructLayout(LayoutKind.Explicit, Size = 8)] public struct OffsetData { [FieldOffset(4)] public int Number; }
             public class Jobs { public System.Collections.Generic.IEnumerable<int> Each() { yield return 1; } public Func<int,int> Offset(int n) => x => n + x; public int Count { get; private set; } }
+            public abstract class Parent { protected Parent(int value) { } }
+            public sealed class Child : Parent { public Child() : base(5) { } }
+            public unsafe struct Packet { public fixed byte Bytes[8]; public byte* Pointer; }
+            public sealed class Shelf { public string this[int index] => ""; }
             public static class Imports {
                 [DllImport("synthetic", EntryPoint = "read_value", CharSet = CharSet.Unicode, SetLastError = true)]
                 public static extern int Read();
@@ -174,7 +210,7 @@ public class DeclarationTests
             """;
         var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, metadataImportOptions: MetadataImportOptions.All);
-        var original = CSharpCompilation.Create("Synthetic", [CSharpSyntaxTree.ParseText(source)], [core], options);
+        var original = CSharpCompilation.Create("Synthetic", [CSharpSyntaxTree.ParseText(source)], [core], options.WithAllowUnsafe(true));
         IAssemblySymbol Import(CSharpCompilation compilation)
         {
             using var buffer = new MemoryStream();
@@ -186,6 +222,10 @@ public class DeclarationTests
         var dummy = Import(original);
         var trees = dummy.GlobalNamespace.GetNamespaceMembers().Single(n => n.Name == "Examples").GetTypeMembers().Select(t => Declarations.Source(t)).ToArray();
         var compiled = Import(original.RemoveAllSyntaxTrees().AddSyntaxTrees(trees));
+        var packet = compiled.GetTypeByMetadataName("Examples.Packet")!.GetMembers("Bytes").OfType<IFieldSymbol>().Single();
+        Assert.Equal(8, packet.FixedSize);
+        Assert.Equal("Examples.Packet+<Bytes>e__FixedBuffer", DeclarationJoin.NativeFieldType(packet));
+        Assert.Single(packet.ContainingType.GetTypeMembers());
         Assert.Equal(0x100000000L, compiled.GetTypeByMetadataName("Examples.Status")!.GetMembers("Ready").OfType<IFieldSymbol>().Single().ConstantValue);
         var native = compiled.GetTypeByMetadataName("Examples.Imports")!.GetMembers("Read").OfType<IMethodSymbol>().Single().GetDllImportData()!;
         Assert.True(native.SetLastError);

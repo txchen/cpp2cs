@@ -7,6 +7,27 @@ namespace Cpp2Cs;
 
 static class FieldParity
 {
+    public static Finding? MissingSetterStore(string key, ulong rva, PEReader expected, int expectedToken, PEReader candidate, int candidateToken)
+    {
+        string? Store(PEReader pe, int token)
+        {
+            var reader = pe.GetMetadataReader();
+            var method = reader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(token & 0xffffff));
+            if (method.RelativeVirtualAddress == 0) return null;
+            var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+            if (body.ExceptionRegions.Length != 0) return null;
+            var ops = CilBody.Read(body, reader).Instructions.Where(i => i.Op.Name != "nop").ToArray();
+            if (ops is [{ Op.Name: "ret" }]) return "absent";
+            return ops is [{ Op.Name: "ldarg.0" }, { Op.Name: "ldarg.1" }, { Op.Name: "stfld" } store, { Op.Name: "ret" }] ? new CallNames(reader).Field(store.Member) : null;
+        }
+        if (Store(expected, expectedToken) is not string before || before == "absent" || Store(candidate, candidateToken) is not string after || before == after) return null;
+        var metadata = candidate.GetMetadataReader();
+        var owner = metadata.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(candidateToken & 0xffffff)).GetDeclaringType();
+        var names = new CallNames(metadata);
+        if (!metadata.GetTypeDefinition(owner).GetFields().Any(h => names.Field(h) == before)) return null;
+        return new("FIELD_MISSING", "HIGH", $"0x{rva:X8}", before, after, Reports.Fingerprint(new[] { key, "FIELD_MISSING", before, after }), false);
+    }
+
     public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, IReadOnlyDictionary<(string Type, string Field), string>? captureTypes = null)
     {
         if (!contract.CompleteExtent || contract.OpaqueHandler) return [];

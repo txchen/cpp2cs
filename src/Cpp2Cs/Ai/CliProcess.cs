@@ -58,12 +58,12 @@ static partial class CliProcess
         using var job = OperatingSystem.IsWindows() ? CreateJob() : null;
         start.ArgumentList.Insert(0, start.FileName);
         start.ArgumentList.Insert(0, JobChild);
-        var assembly = typeof(Program).Assembly;
+        string entry = Path.Combine(AppContext.BaseDirectory, "Cpp2Cs.dll");
         start.FileName = Environment.ProcessPath!;
-        if (Assembly.GetEntryAssembly() != assembly || Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        if (File.Exists(entry) && (Assembly.GetEntryAssembly() != typeof(Program).Assembly || Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase)))
         {
             start.FileName = Path.GetFullPath(Path.Combine(RuntimeEnvironment.GetRuntimeDirectory(), "..", "..", "..", OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet"));
-            start.ArgumentList.Insert(0, assembly.Location);
+            start.ArgumentList.Insert(0, entry);
         }
         token.ThrowIfCancellationRequested();
         using var process = Process.Start(start) ?? throw new IOException();

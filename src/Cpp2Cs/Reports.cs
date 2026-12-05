@@ -72,6 +72,22 @@ static class Reports
         return Digest(facts.Select(Normalize).ToArray());
     }
 
+    public static string Scope(IEnumerable<string> images, string? method)
+    {
+        string names = string.Join(",", images.Order(StringComparer.Ordinal).Select(Uri.EscapeDataString));
+        if (names.Length == 0) return method ?? "all";
+        return "assemblies:" + names + (method == null ? "" : ";method:" + method);
+    }
+
+    public static Report MethodScope(Report report, string assemblyScope)
+    {
+        if (assemblyScope == "all" && !report.Scope.StartsWith("assemblies:", StringComparison.Ordinal)) return report;
+        if (report.Scope == assemblyScope) return report with { Scope = "all" };
+        string prefix = assemblyScope + ";method:";
+        if (report.Scope.StartsWith(prefix, StringComparison.Ordinal)) return report with { Scope = report.Scope[prefix.Length..] };
+        throw new InvalidDataException("Use the same assembly set for this workspace.");
+    }
+
     public static T Load<T>(string path) =>
         JsonSerializer.Deserialize<T>(File.ReadAllBytes(path), Options)
         ?? throw new InvalidDataException("Expected a JSON object.");

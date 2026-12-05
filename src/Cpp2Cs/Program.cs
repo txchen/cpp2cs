@@ -13,11 +13,11 @@ public static class Program
     static readonly Dictionary<string, string> Options = new()
     {
         ["inspect"] = "--assembly",
-        ["scaffold"] = "--out --script-identity-map",
+        ["scaffold"] = "--assembly --out --script-identity-map",
         ["slice"] = "--method",
-        ["lift"] = "--out --method --tier --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity",
-        ["apply"] = "--out --method --candidate --config --include-debug --check-float-multiplicity",
-        ["verify"] = "--out --method --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity",
+        ["lift"] = "--assembly --out --method --tier --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity",
+        ["apply"] = "--assembly --out --method --candidate --config --include-debug --check-float-multiplicity",
+        ["verify"] = "--assembly --out --method --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity",
     };
 
     public static int Main(string[] args)
@@ -94,7 +94,7 @@ public static class Program
         {
             string usage = verb switch
             {
-                "inspect" => "[--assembly NAME]",
+                "inspect" => "",
                 "scaffold" => "--out DIR [--script-identity-map]",
                 "slice" => "--method KEY",
                 "apply" => "--out DIR --method KEY [--candidate FILE] [--config FILE] [--include-debug] [--check-float-multiplicity]",
@@ -103,11 +103,12 @@ public static class Program
                     "--out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity]",
             };
             Console.WriteLine(
-                $"cpp2cs {verb} --binary FILE --metadata FILE [--reference DIR] [--dummy DIR] {usage}"
+                $"cpp2cs {verb} --binary FILE --metadata FILE [--reference DIR] [--dummy DIR] {(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
             );
             return 0;
         }
         Dictionary<string, string> values = [];
+        SortedSet<string> assemblies = new(StringComparer.Ordinal);
         List<string> references = [],
             dummies = [];
         for (int n = 1; n < args.Length; n++)
@@ -126,6 +127,7 @@ public static class Program
                 (key == "--dummy" ? dummies : references).AddRange(
                     Directory.GetFiles(value, "*.dll")
                 );
+            else if (key == "--assembly") assemblies.Add(value);
             else if (!values.TryAdd(key, value))
                 throw new InvalidDataException($"Duplicate option {key}.");
         }
@@ -148,6 +150,8 @@ public static class Program
         using var metadata = new MappedFile(Need("--metadata"));
         var imageFile = new PeImage(binary);
         var catalog = new Metadata(metadata);
+        if (assemblies.Except(catalog.Images.Select(i => i.Name), StringComparer.Ordinal).Any()) throw new InvalidDataException("Unknown metadata image.");
+        if (assemblies.Count != 0 && Arg("--method") is string selectedKey && !assemblies.Any(name => selectedKey.StartsWith(name + "!", StringComparison.Ordinal))) throw new InvalidDataException("Select a method in the assembly set.");
         var registration = Registrations.Find(imageFile, catalog);
         var runtime = new RuntimeTypes(imageFile, catalog, registration);
         var g = verb is "inspect" or "slice" ? null : Native.ProvenScalar(imageFile, catalog, registration, runtime);
@@ -198,11 +202,11 @@ public static class Program
         if (batch)
         {
             var batchInput = new Input(Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes), Reports.Digest(dependencies));
-            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submission);
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submission, assemblies);
         }
         if (g == null)
         {
-            Console.Write(Native.Inspect(imageFile, catalog, registration, runtime, Arg("--assembly")));
+            Native.WriteInspection(Console.Out, imageFile, catalog, registration, runtime, assemblies);
             return 0;
         }
         var tree = Managed.Declaration(g);
@@ -211,7 +215,7 @@ public static class Program
             $"PE32+ AMD64 v{catalog.Version} {g.Key} RVA {site} registration unique; aliases 1"
         );
         string dir = Need("--out"),
-            scope = Arg("--method") ?? "all",
+            scope = Reports.Scope(assemblies, Arg("--method")),
             policy = parityOptions.Hash;
         var input = new Input(
             Reports.Hash(binary.Bytes),
@@ -226,7 +230,7 @@ public static class Program
         Report? prior = File.Exists(report) ? Reports.Load<Report>(report) : null;
         if (prior != null)
         {
-            Reports.Validate(prior, input, g);
+            Reports.Validate(Reports.MethodScope(prior, Reports.Scope(assemblies, null)), input, g);
         }
         if (
             !File.Exists(report)
@@ -256,7 +260,7 @@ public static class Program
             if (submission != null && review != null) Console.Error.WriteLine(JsonSerializer.Serialize(review));
             List<Review> items = review == null ? [] : [review];
             if (review?.Reason != "compile")
-                Reports.Triage(items, baseline.Findings.ToHashSet(), Arg("--baseline") != null, Arg("--write-baseline"), input, policy, scope == "all", e => e.Method == g.Key && compared.Contains(e.Code));
+                Reports.Triage(items, baseline.Findings.ToHashSet(), Arg("--baseline") != null, Arg("--write-baseline"), input, policy, Arg("--method") == null, e => e.Method == g.Key && compared.Contains(e.Code));
             cancellation.ThrowIfCancellationRequested();
             Reports.Save(
                 report,
@@ -448,7 +452,7 @@ public static class Program
             Workspace.WriteFile(source, System.Text.Encoding.UTF8.GetBytes(text));
             Reports.Save(Path.Combine(dir, "accepted-bodies.json"), new Dictionary<string, string[]> { [relative.Replace(Path.DirectorySeparatorChar, '/')] = BodyEdits.Hashes(CSharpSyntaxTree.ParseText(text), tree, null, []) });
         }
-        int status = Finish(open, (verb == "verify" || repair != null) && scope == "all" && !supplied
+        int status = Finish(open, (verb == "verify" || repair != null) && Arg("--method") == null && !supplied
             ? () => Workspace.Publish(dir, new Dictionary<string, byte[]> { [relative] = verifiedSource ?? System.Text.Encoding.UTF8.GetBytes(text), [g.Image] = assembly }) : null);
         return verb == "scaffold" ? 0 : status;
     }

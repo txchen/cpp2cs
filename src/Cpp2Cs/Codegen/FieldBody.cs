@@ -26,6 +26,7 @@ static class FieldBody
                 SpecialType.System_Boolean => (1, Register.AL, Register.DL),
                 SpecialType.System_Single => (4, Register.XMM0, Register.XMM1),
                 SpecialType.System_Double => (8, Register.XMM0, Register.XMM1),
+                _ when field.Type.IsReferenceType && op.Code == Code.Mov_r64_rm64 => (8, Register.RAX, Register.None),
                 _ => (0, Register.None, Register.None)
             };
             if (width == 0 || op.MemorySize.GetSize() != width) return null;

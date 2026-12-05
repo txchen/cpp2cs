@@ -33,7 +33,11 @@ static class IntegerBody
             while (visited.Add(ip) && code.TryGetValue(ip, out var op))
             {
                 covered.Add(ip);
-                if (op.Code == Code.Retnq) return state.GetValueOrDefault(Register.EAX);
+                if (op.Code == Code.Retnq)
+                {
+                    var value = state.GetValueOrDefault(Register.EAX);
+                    return value == null || method.ReturnType.SpecialType != SpecialType.System_Boolean ? value : $"((byte)({value}) != 0)";
+                }
                 if (op.FlowControl == FlowControl.UnconditionalBranch) { ip = op.NearBranchTarget; continue; }
                 if (op.FlowControl == FlowControl.ConditionalBranch && compare is { } pair)
                 {
@@ -46,7 +50,7 @@ static class IntegerBody
                 if (op.Op0Register == Register.AL && op.OpCount == 1 && compare is { } flags && Condition(op.Mnemonic, flags) is string conditionText && method.ReturnType.SpecialType == SpecialType.System_Boolean && code.TryGetValue(op.NextIP, out var exit) && exit.Code == Code.Retnq)
                 {
                     covered.Add(exit.IP);
-                    return $"({conditionText} ? 1 : 0)";
+                    return conditionText;
                 }
                 if (op.Op0Kind != OpKind.Register || op.Op0Register is not (Register.EAX or Register.ECX or Register.EDX or Register.R8D or Register.R9D or Register.R10D or Register.R11D)) return null;
                 var register = op.Op0Register;
@@ -71,6 +75,6 @@ static class IntegerBody
         }
         var expression = Path(entry, initial, [], null);
         if (expression == null || covered.Count != instructions.Length) return null;
-        return method.ReturnType.SpecialType == SpecialType.System_Boolean ? " { return unchecked((byte)(" + expression + ")) != 0; }" : " { return unchecked(" + expression + "); }";
+        return " { return unchecked(" + expression + "); }";
     }
 }

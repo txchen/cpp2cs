@@ -25,6 +25,44 @@ public class ImageScaffoldTests
         Assert.Equal("Second", DeclarationJoin.Method(context, second, "Shared", 0x06000001, "Parent", new("Parent", [], "System.Int32", []))!.ContainingAssembly.Name);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CountClosedMethodsWithoutApprovingTheAssembly(bool bothProven)
+    {
+        var sample = new BinarySample();
+        sample.Tables[5].AddRange(sample.Tables[5].ToArray());
+        sample.Set(5, 32, sample.Name("Other"));
+        sample.Set(5, 52, 0x06000002);
+        sample.Tables[19][64] = 2;
+        sample.Word(48, 2);
+        sample.Pointer(56, 640);
+        sample.Word(640, BinarySample.Base + 4096);
+        sample.Word(648, BinarySample.Base + (bothProven ? 4096ul : 4128ul));
+        sample.Image[544] = 0xcc;
+        sample.Files((binary, metadata) =>
+        {
+            string root = Path.GetDirectoryName(binary)!;
+            Small.Create(root);
+            string refs = Path.Combine(root, "refs"), dummy = Path.Combine(root, "dummy"), work = Path.Combine(root, "work");
+            var tree = CSharpSyntaxTree.ParseText("[assembly: System.Reflection.AssemblyTitle(\"Original\")] public static class DoubleConstReturnSample { public static double Read() => 1; public static double Other() => 1; }");
+            var reference = MetadataReference.CreateFromFile(Path.Combine(refs, "System.Runtime.dll"));
+            using (var dll = File.Create(Path.Combine(dummy, "Sample.dll")))
+                Assert.True(CSharpCompilation.Create("Sample", [tree], [reference], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Emit(dll).Success);
+            foreach (string verb in new[] { "lift", "verify" })
+            {
+                Assert.Equal(2, Program.Main([verb, "--binary", binary, "--metadata", metadata, "--reference", refs, "--dummy", dummy, "--out", work]));
+                var report = Reports.Load<Report>(Path.Combine(work, "needs-review.json"));
+                Assert.Equal(2, report.Checked);
+                Assert.Equal(bothProven ? 2 : 1, report.Passed);
+                Assert.DoesNotContain(report.Items, r => r.Method == Small.Key);
+                Assert.Contains(report.Items, r => r.Method.StartsWith("Sample.dll!0x02", StringComparison.Ordinal));
+                Assert.False(Directory.Exists(Path.Combine(work, "verified")));
+            }
+            return 0;
+        });
+    }
+
     [Fact]
     public void CompileDependencyBeforeImageWithSameMethodToken()
     {
@@ -60,7 +98,7 @@ public class ImageScaffoldTests
             Emit("Dependent", "Provider.Read()", MetadataReference.CreateFromFile(Path.Combine(dummyDir, "Provider.dll")));
             Emit("Provider", "Dependent.Read()", MetadataReference.CreateFromFile(Path.Combine(dummyDir, "Dependent.dll")));
             string workspace = Path.Combine(root, "work");
-            int Run(string verb) => Program.Main([verb, "--binary", binary, "--metadata", metadata, "--reference", refs, "--dummy", dummyDir, "--out", workspace, .. verb == "scaffold" ? new[] { "--script-identity-map" } : Array.Empty<string>()]);
+            int Run(string verb, params string[] selectors) => Program.Main([verb, "--binary", binary, "--metadata", metadata, "--reference", refs, "--dummy", dummyDir, "--out", workspace, .. selectors, .. verb == "scaffold" ? new[] { "--script-identity-map" } : Array.Empty<string>()]);
             Assert.Equal(0, Run("scaffold"));
             var map = Reports.Load<ScriptIdentityMap>(Path.Combine(workspace, "script-identity-map.json"));
             Assert.Equal(1, map.SchemaVersion);
@@ -68,6 +106,28 @@ public class ImageScaffoldTests
             Assert.Equal(0, Run("lift"));
             Assert.Equal(0, Run("verify"));
             Assert.Equal(["Dependent.dll", "Provider.dll"], Directory.EnumerateFiles(Path.Combine(workspace, "verified"), "*.dll").Select(Path.GetFileName).Order());
+            Directory.Delete(workspace, true);
+            string[] selected = ["--assembly", "Dependent.dll"];
+            Assert.Equal(0, Run("lift", selected));
+            var report = Reports.Load<Report>(Path.Combine(workspace, "needs-review.json"));
+            string baseline = Path.Combine(root, "baseline.json");
+            Reports.Save(baseline, new Baseline(1, report.Input, report.PolicyHash, [
+                new("Provider.dll!0x06000001", "FIELD_MISSING", new string('a', 64)),
+                new("Provider.dll!0x02000002", "META_FIELD_TYPE", new string('b', 64))]));
+            Assert.Equal(0, Run("verify", [.. selected, "--baseline", baseline]));
+            Assert.Equal("assemblies:Dependent.dll", Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Scope);
+            Assert.Equal(["Dependent.dll"], Directory.EnumerateFiles(Path.Combine(workspace, "verified"), "*.dll").Select(Path.GetFileName));
+            var supplied = Path.Combine(root, "supplied");
+            Directory.CreateDirectory(supplied);
+            File.Copy(Path.Combine(workspace, "verified", "Dependent.dll"), Path.Combine(supplied, "Dependent.dll"));
+            Assert.Equal(0, Run("verify", "--assembly", "Dependent.dll", "--assemblies", supplied));
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            Assert.Equal(0, Run("verify", "--assembly", "Dependent.dll", "--method", "Dependent.dll!0x06000001"));
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            Assert.Equal("assemblies:Dependent.dll;method:Dependent.dll!0x06000001", Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Scope);
+            Directory.Delete(workspace, true);
+            Assert.Equal(0, Run("lift", "--assembly", "Provider.dll", "--assembly", "Dependent.dll"));
+            Assert.Equal("assemblies:Dependent.dll,Provider.dll", Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Scope);
             Directory.Delete(workspace, true);
             foreach (int offset in new[] { 36, 56 })
             {

@@ -221,6 +221,39 @@ public partial class ParityTests
         Assert.All(findings, f => { Assert.Equal(code, f.Code); Assert.Contains("Read(System.Int32)", f.Expected); });
     }
 
+    [Theory]
+    [InlineData("First = value;", false)]
+    [InlineData("Second = value;", true)]
+    [InlineData("", true)]
+    [InlineData("Save(value);", false)]
+    public void CompareOnlyDirectSetterStores(string body, bool missing)
+    {
+        const string prefix = "class Reading { object First, Second; void Save(object value) { First = value; } public void Set(object value) { ";
+        using var proof = Compile(prefix + "First = value; } }");
+        using var actual = Compile(prefix + body + " } }");
+        var finding = FieldParity.MissingSetterStore("Sample", 16, proof, Token(proof, "Set"), actual, Token(actual, "Set"));
+        Assert.Equal(missing ? "FIELD_MISSING" : null, finding?.Code);
+    }
+
+    [Theory]
+    [InlineData(0x9c, "left < right", "(uint)left < (uint)right")]
+    [InlineData(0x96, "(uint)left <= (uint)right", "left <= right")]
+    public void ReturnTheSetConditionAsABoolean(byte opcode, string correct, string wrong)
+    {
+        const string signature = "class Reading { public static bool Test(int left, int right) ";
+        string Source(string expression) => signature + "=> " + expression + "; }";
+        var compilation = CSharpCompilation.Create("Example", [CSharpSyntaxTree.ParseText(Source(correct))], [Core], Options);
+        var method = compilation.GetTypeByMetadataName("Reading")!.GetMembers("Test").OfType<IMethodSymbol>().Single();
+        byte[] code = [0x39, 0xd1, 0x0f, opcode, 0xc0, 0xc3];
+        var proof = IntegerBody.Prove(new([.. Decoder.Create(64, code)], [], true, false), 0, method);
+        Assert.NotNull(proof);
+        using var lifted = Compile(signature + proof + "}");
+        using var expected = Compile(Source(correct));
+        using var changed = Compile(Source(wrong));
+        Assert.True(IntegerParity.Matches(expected, 0x06000001, lifted, 0x06000001));
+        Assert.False(IntegerParity.Matches(changed, 0x06000001, lifted, 0x06000001));
+    }
+
     [Fact]
     public void ReportOnlyTheChangedClockOverload()
     {

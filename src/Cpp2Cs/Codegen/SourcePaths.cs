@@ -2,6 +2,12 @@ namespace Cpp2Cs;
 
 static class SourcePaths
 {
+    public static string TypeStem(HashSet<string> used, string name, uint nativeToken)
+    {
+        string stem = Escape(name);
+        return used.Add(stem) ? stem : stem + $"~0x{nativeToken:X8}";
+    }
+
     public static string Escape(string name)
     {
         if (name.Length == 0) throw new InvalidDataException("Empty file name.");

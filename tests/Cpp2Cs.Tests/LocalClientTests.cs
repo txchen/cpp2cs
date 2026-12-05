@@ -18,6 +18,7 @@ public class LocalClientTests
         start.ArgumentList.Add("spawn");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         Assert.Equal("complete", await CliProcess.Run(start, "", timeout.Token));
+        Assert.Equal(Path.Combine(AppContext.BaseDirectory, "Cpp2Cs.dll"), start.ArgumentList[0]);
     }
 
     static Task<string> Rotate(CodexSettings settings, string gate, CancellationToken token)
