@@ -9,16 +9,33 @@ record RegistrationEntry(string Key, string Target, string Callee, string? Captu
 
 static class RegistrationOrder
 {
+    public static Dictionary<ulong, int>? LinearOrder(MethodContract body)
+    {
+        var blocks = body.Flow.ToDictionary(b => b.Start);
+        if (blocks.Count == 0 && body.Blocks.Length == 1) return body.Calls.Select(c => c.Site).Concat(body.Delegates.Select(d => d.Site)).Distinct().Order().Select((site, index) => (site, index)).ToDictionary();
+        HashSet<ulong> seen = [];
+        Dictionary<ulong, int> sites = [];
+        ulong next = body.Entry;
+        while (blocks.TryGetValue(next, out var block) && seen.Add(next))
+        {
+            foreach (var site in block.Sites) sites.Add(site, sites.Count);
+            if (block.Edges.Length == 0) return seen.Count == blocks.Count ? sites : null;
+            if (block.Edges is not [var edge]) return null;
+            next = edge.Target;
+        }
+        return null;
+    }
+
     public static RegistrationEntry[]? Native(MethodContract contract)
     {
-        if (contract.OpaqueHandler || !contract.CompleteExtent || contract.Blocks.Length != 1 || contract.Unknowns.Length != 0) return null;
+        if (contract.OpaqueHandler || !contract.CompleteExtent || contract.Unknowns.Length != 0 || LinearOrder(contract) is not { } order || contract.Calls.Any(c => !order.ContainsKey(c.Site))) return null;
         List<RegistrationEntry> entries = [];
-        foreach (var call in contract.Calls.OrderBy(c => c.Site))
+        foreach (var call in contract.Calls.OrderBy(c => order[c.Site]))
         {
             if (call.Candidates is not [var target]) return null;
             var formals = call.Arguments.Where(a => a.Role is not ("receiver" or "result")).ToArray();
             if (formals is not [{ Type: "System.String" }, _]) continue;
-            if (formals[0].Value is not { Kind: "usage" } key || !contract.Usages.Any(s => s.Usage.Kind == 5 && (ulong)s.Usage.Index == key.Bits && s.Usage.Value == key.Text) || formals[1].Value is not { Kind: "delegate" } callback || !contract.Delegates.Any(d => d.Method == callback.Text && d.Site < call.Site && d.Target != null)) return null;
+            if (formals[0].Value is not { Kind: "usage" } key || !contract.Usages.Any(s => s.Usage.Kind == 5 && (ulong)s.Usage.Index == key.Bits && s.Usage.Value == key.Text) || formals[1].Value is not { Kind: "delegate" } callback || !contract.Delegates.Any(d => d.Method == callback.Text && order.TryGetValue(d.Site, out int bound) && bound < order[call.Site] && d.Target != null)) return null;
             entries.Add(new(key.Text, callback.Text, target));
         }
         return entries.Count == 0 ? null : entries.ToArray();

@@ -69,6 +69,14 @@ public class BinaryReaderTests
     }
 
     [Fact]
+    public void RejectTheReservedElfFormat()
+    {
+        var sample = new BinarySample();
+        "\u007fELF"u8.CopyTo(sample.Image);
+        Assert.Contains("Unsupported binary format: ELF", Assert.Throws<InvalidDataException>(() => sample.Read((pe, _) => pe.Base)).Message);
+    }
+
+    [Fact]
     public void InspectRejectsDuplicateMetadataRegistration()
     {
         var sample = new BinarySample();

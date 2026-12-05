@@ -1,0 +1,55 @@
+namespace Cpp2Cs;
+
+record FamilyComparison(Dictionary<string, MethodContract> Pairs, ILookup<string, Finding> Findings, ILookup<string, string> Obligations, IReadOnlyDictionary<(string Type, string Field), string> CaptureTypes, Dictionary<string, string> Members, Dictionary<string, string> Types)
+{
+    public MethodContract AlignCalls(MethodContract body)
+    {
+        if (Members.Count == 0 && Types.Count == 0) return body;
+        string Align(string signature)
+        {
+            string[] parts = signature.Split(" slot ", 2);
+            if (Members.TryGetValue(parts[0], out var member)) parts[0] = member;
+            else if (Types.Count != 0)
+            {
+                string pattern = @"(?<![\w.+])(?:" + string.Join('|', Types.Keys.Select(System.Text.RegularExpressions.Regex.Escape)) + @")(?![\w+])";
+                parts[0] = System.Text.RegularExpressions.Regex.Replace(parts[0], pattern, m => Types[m.Value]);
+            }
+            return string.Join(" slot ", parts);
+        }
+        return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })] };
+    }
+}
+
+static class FamilyParity
+{
+    public static FamilyComparison Compare(MethodContract owner, MethodContract[] original, GeneratedBody[] expected, CilFamily candidate)
+    {
+        Dictionary<string, MethodContract> matched = [];
+        List<(string Key, Finding Finding)> findings = [];
+        List<(string Key, string Reason)> open = [];
+        void CompareBags(string key, IEnumerable<MethodContract> left, IEnumerable<MethodContract> right)
+        {
+            foreach (var (callee, position, code, before, after) in CilFamilies.LiteralBagDifferences(left, right))
+            {
+                string subject = $"{callee} argument {position}";
+                if (code == null) { open.Add((key, $"Check {subject}. Expected {before}. Found {after}.")); continue; }
+                findings.Add((key, new(code, "HIGH", null, $"{subject}: {before}", $"{subject}: {after}", Reports.Fingerprint(new[] { key, code, subject, before, after }), false)));
+            }
+        }
+        var captureTypes = GeneratedPairing.CaptureAliases(expected, candidate.Generated).ToDictionary(p => (p.Value.Original, p.Key.Field), p => p.Value.Candidate);
+        var pairs = GeneratedPairing.Match(expected, candidate.Generated);
+        foreach (var pair in pairs)
+        {
+            var before = original.Single(b => b.Key == pair.Original.Key);
+            var after = candidate.Bodies.Single(b => b.Key == pair.Candidate.Key);
+            matched.Add(before.Key, after);
+            if (GeneratedDispatch.Match(before, after).Length < before.Calls.Count(c => c.Dispatch != null)) open.Add((before.Key, "Match the virtual slot and receiver on each incoming path."));
+        }
+        CompareBags(owner.Key, original.Where(b => !matched.ContainsKey(b.Key)), candidate.Bodies.Where(b => b.Identity.OwnerKey != null && !pairs.Any(p => p.Candidate.Key == b.Key)));
+        var joined = original.Where(b => matched.ContainsKey(b.Key)).Select(b => (Before: b, After: matched[b.Key])).ToArray();
+        var members = joined.Where(p => p.Before.Signature != p.After.Signature).GroupBy(p => p.Before.Signature).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().After.Signature);
+        var types = joined.Select(p => (Before: p.Before.Identity.DeclaringType, After: p.After.Identity.DeclaringType)).Distinct().ToArray();
+        var unique = types.Where(p => p.Before != p.After && types.Count(q => p.Before == q.Before || p.After == q.After) == 1).ToDictionary(p => p.Before, p => p.After);
+        return new(matched, findings.ToLookup(p => p.Key, p => p.Finding), open.ToLookup(p => p.Key, p => p.Reason), captureTypes, members, unique);
+    }
+}

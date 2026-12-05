@@ -8,13 +8,13 @@ using Xunit;
 
 namespace Cpp2Cs.Tests;
 
-public class ParityTests
+public partial class ParityTests
 {
     static readonly MetadataReference Core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
     static readonly CSharpCompilationOptions Options = new(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release);
-    static PEReader Compile(string source)
+    static PEReader Compile(string source, string image = "Example")
     {
-        var compilation = CSharpCompilation.Create("Example", [CSharpSyntaxTree.ParseText(source)], [Core], Options);
+        var compilation = CSharpCompilation.Create(image, [CSharpSyntaxTree.ParseText(source)], [Core], Options);
         using var buffer = new MemoryStream();
         var emit = compilation.Emit(buffer);
         Assert.True(emit.Success, string.Join('\n', emit.Diagnostics));
@@ -27,17 +27,649 @@ public class ParityTests
     }
     static MethodContract Body(int token) => new($"Example.dll!0x{token:X8}", "", 128, new("Example.dll", "Sample", (uint)token, 0, null)) { CompleteExtent = true, Blocks = [new(128, [], [])] };
 
+    [CatalogTheory]
+    [InlineData("BOOL_SHORTCIRCUIT_INVERSION", "BOOL_GUARD_POLARITY_MISMATCH", "TEST_BITAND_VS_CMP_MISMATCH")]
+    public void DistinguishBitTestsAndShortCircuitReturns(params string[] codes)
+    {
+        using var pe = Compile("class Channel { static bool A() => true; static bool B() => false; static bool Both() => A() && B(); static bool Either() => A() || B(); static bool Flipped() => !A() || B(); static bool Bits(bool a, bool b = true, float scale = 1f) => a & b; static bool Equal(bool a, bool b = true, float scale = 1f) => a == b; }");
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+        var both = Read("Both");
+        Assert.Empty(BoolTailParity.Compare(both, both));
+        Assert.Equal(codes[0], Assert.Single(BoolTailParity.Compare(both, Read("Either"))).Code);
+        Assert.Equal(codes[1], Assert.Single(BoolTailParity.Compare(both, Read("Flipped"))).Code);
+        var sample = new BinarySample();
+        sample.Data(272, 2 << 16); sample.Set(5, 12, 0); sample.Tables[5][30] = 3;
+        sample.Word(176, 4); sample.Pointer(184, 800);
+        foreach (var (n, offset) in new[] {264,368,384,900}.Index()) sample.Pointer(800 + 8*n, offset);
+        sample.Data(900, 0, 0, 12 << 16);
+        foreach (var (n, type) in new[] {0,0,3}.Index()) sample.Tables[10].AddRange(BinarySample.Words(sample.Name("p" + n), 0x08000001 + n, type));
+        Convert.FromHexString("84d10f95c0c3").CopyTo(sample.Image, 512);
+        var bits = sample.Root();
+        Assert.Empty(BoolTailParity.Compare(bits, Read("Bits")));
+        Assert.Equal(codes[2], Assert.Single(BoolTailParity.Compare(bits, Read("Equal"))).Code);
+    }
+
+    [CatalogTheory]
+    [InlineData("FLOAT_ZERO_GUARD_MISSING", "FIELD_ID_COMPARE_MISSING", "EDGE_GUARD_MISSING", "NUMERIC_CMP_OP_MISMATCH")]
+    public void CompareZeroRangeAndThePreWriteSnapshot(params string[] codes)
+    {
+        const string source = "class Query { float Range; int Kind; int Cone() { if (Range > 0f) return 7; return 9; } int Unordered() { if (!(Range <= 0f)) return 7; return 9; } void Notify() {} int Threshold(float limit) { float prior = Range; Range = 4f; if (prior > System.MathF.Round(limit / 4f)) { Notify(); return 7; } return 9; } int Late(float limit) { Range = 4f; if (Range > System.MathF.Round(limit * 4f)) { Notify(); return 7; } return 9; } int Id() { if (Kind == 325) return 7; return 9; } int Stub() => 0; }";
+        using var pe = Compile(source);
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+        var cone = RangeSample();
+        Assert.Empty(FieldGuardParity.Compare(cone, Read("Cone"), 0));
+        Assert.Equal("DIV_OP_MISSING", Assert.Single(ScalarMathParity.Compare(Read("Threshold"), Read("Late"), 0)).Code);
+        Assert.Empty(FieldGuardParity.Compare(cone, cone, 0));
+        Assert.Equal(codes[3], Assert.Single(FieldGuardParity.Compare(cone, Read("Unordered"), 0)).Code);
+        Assert.Equal(codes[0], Assert.Single(FieldGuardParity.Compare(cone, Read("Stub"), 0)).Code);
+        Assert.Equal(codes[2], Assert.Single(FieldGuardParity.Compare(Read("Threshold"), Read("Late"), 0)).Code);
+        Assert.Equal(codes[1], Assert.Single(FieldGuardParity.Compare(Read("Id"), Read("Stub"), 0)).Code);
+    }
+
+    [CatalogTheory]
+    [InlineData("DIV_OP_MISSING", "ARITH_SIGN_MISMATCH")]
+    public void MatchScalarOperationsAtTheObservedWidth(params string[] codes)
+    {
+        using var pe = Compile("class MathSample { static double Divide(double x) => x / 4d; static float Ratio(float x) => x / 4f; static float Reciprocal(float x) => x * 0.25f; static float Changed(float x) => x * 4f; static float Subtract(float x) => x - 4f; static float AddNegative(float x) => x + -4f; static float Add(float x) => x + 4f; }");
+        MethodContract BodyOf(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+        Assert.Empty(ScalarMathParity.Compare(BodyOf("Ratio"), BodyOf("Reciprocal"), 0));
+        Assert.Equal(codes[0], Assert.Single(ScalarMathParity.Compare(BodyOf("Ratio"), BodyOf("Changed"), 0)).Code);
+        Assert.Empty(ScalarMathParity.Compare(BodyOf("Subtract"), BodyOf("AddNegative"), 0));
+        var subtract = BodyOf("Subtract"); var negative = BodyOf("AddNegative");
+        Assert.Empty(LiteralParity.Floats(subtract, negative, 0, false));
+        Assert.Empty(LiteralParity.Floats(BodyOf("Ratio"), BodyOf("Reciprocal"), 0, false));
+        Assert.Empty(LiteralParity.Floats(BodyOf("Reciprocal"), BodyOf("Ratio"), 0, false));
+        var sample = new BinarySample();
+        sample.Set(5, 12, 0);
+        sample.Tables[5][30] = 1;
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("x"), 0x08000001, 0));
+        sample.Image[515] = 0x0d;
+        Convert.FromHexString("F20F59C1C3").CopyTo(sample.Image, 520);
+        sample.Word(0, BitConverter.DoubleToUInt64Bits(0.25));
+        var product = sample.Root();
+        Assert.Equal(Assert.Single(product.Literals).Site, Assert.Single(product.ScalarOperations).LiteralSite);
+        Assert.Empty(LiteralParity.Floats(product, BodyOf("Divide"), BinarySample.Base, false));
+        var surplus = subtract with { Literals = [.. subtract.Literals, negative.Literals.Single() with { Site = 100 }] };
+        Assert.Equal("CONST_FLOAT_MISSING", Assert.Single(LiteralParity.Floats(surplus, negative, 0, false)).Code);
+        Assert.Equal(codes[1], Assert.Single(ScalarMathParity.Compare(BodyOf("Subtract"), BodyOf("Add"), 0)).Code);
+    }
+
+    [CatalogTheory]
+    [InlineData("BRANCH_CALL_POLARITY_MISMATCH")]
+    public void CompareEffectsOnThePredicateTruthArm(string code)
+    {
+        const string source = "interface IStatus { bool Ready { get; } } class Hazard { IStatus Status; float Range; void Reset() {} void Update() { BODY } }";
+        using var original = Compile(source.Replace("BODY", "if (Status.Ready) { Range = 3f; Reset(); } else Range = 5f;"));
+        using var reordered = Compile(source.Replace("BODY", "if (!Status.Ready) Range = 5f; else { Range = 3f; Reset(); }"));
+        using var changed = Compile(source.Replace("BODY", "if (!Status.Ready) { Range = 3f; Reset(); } else Range = 5f;"));
+        var handle = MetadataTokens.MethodDefinitionHandle(Token(original, "Update") & 0xffffff);
+        var expected = CilContract.Read(original, handle);
+        var valid = CilContract.Read(reordered, handle);
+        Assert.Empty(BranchWrites.Compare(expected, valid, 0));
+        Assert.Empty(AlignedCallParity.Compare(expected, valid, 0));
+        var mutation = CilContract.Read(changed, handle);
+        Assert.Equal(2, BranchWrites.Compare(expected, mutation, 0).Count());
+        Assert.Equal(code, Assert.Single(AlignedCallParity.Compare(expected, mutation, 0)).Code);
+    }
+
+    [CatalogTheory]
+    [InlineData("STACK_BOOL_ARG_MISMATCH", "ENUM_ARG_MISMATCH")]
+    public void AlignCameraCallsByPredicateTruthInsteadOfBlockOrder(params string[] codes)
+    {
+        const string source = "enum Mode { Near, Far } class Camera { static bool Active() => true; static void Apply(int x, int y, Mode mode, int z, bool keep = true) {} static void Run() { BODY } }";
+        using var reordered = Compile(source.Replace("BODY", "if (!Active()) Apply(0,0,Mode.Far,0,false); else Apply(0,0,Mode.Near,0,true);"), "Sample");
+        using var changed = Compile(source.Replace("BODY", "if (!Active()) Apply(0,0,Mode.Near,0,true); else Apply(0,0,Mode.Near,0,true);"), "Sample");
+        using var optional = Compile(source.Replace("BODY", "if (!Active()) Apply(0,0,Mode.Far,0); else Apply(0,0,Mode.Near,0,true);"), "Sample");
+        var body = CameraSample.Read();
+        int token = Token(reordered, "Run");
+        Assert.Empty(IlCalls.Compare(body, BinarySample.Base, reordered, token));
+        var flipped = Assert.Single(IlCalls.Compare(body, BinarySample.Base, optional, token));
+        Assert.Equal(codes[0], flipped.Code);
+        Assert.Contains("is false", flipped.Expected);
+        Assert.Equal([codes[1], codes[0]], IlCalls.Compare(body, BinarySample.Base, changed, token).Select(f => f.Code));
+    }
+
+    [CatalogTheory]
+    [InlineData("RECURSIVE_OPERATOR_CYCLE")]
+    public void DetectAReachableReferenceOperatorCycle(string code)
+    {
+        const string source = "class Handle { public static bool operator ==(Handle a, Handle b) => BODY; public static bool operator !=(Handle a, Handle b) => !(a == b); public override bool Equals(object obj) => ReferenceEquals(this, obj); public override int GetHashCode() => 0; }";
+        using var valid = Compile(source.Replace("BODY", "ReferenceEquals(a, b)"));
+        using var changed = Compile(source.Replace("BODY", "a != null && ReferenceEquals(a, b)"));
+        Assert.Empty(OperatorParity.Compare("Handle", valid, Token(valid, "op_Equality")));
+        Assert.Equal(code, Assert.Single(OperatorParity.Compare("Handle", changed, Token(changed, "op_Equality"))).Code);
+    }
+
     [Fact]
-    public void CompareTypedFieldStoresInEmittedIl()
+    public void KeepTheReceiverThroughThreeHelperCalls()
+    {
+        using var pe = Compile("class Sample { int Count; int Read(Sample other) => One(other); static int One(Sample other) => other.Two(); int Two() => Three(); int Three() => Count + Four(); int Four() => Read(this); }");
+        var bodies = CilClosure.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, "Read") & 0xffffff), new HashSet<string>()).ToArray();
+        Assert.Equal([0, 1, 2, 3], bodies.Select(b => b.Path.Length));
+        Assert.Equal("arg0", Assert.Single(bodies[^1].Contract.Fields).Receiver);
+    }
+
+    [Fact]
+    public void KeepTheIteratorVirtualCallReceiverAndArguments()
+    {
+        using var pe = Compile("using System.Collections.Generic; class PileContainerBase { public virtual int InsertItem(int index, string item) => index; public IEnumerable<int> Items(bool full) { yield return InsertItem(full ? 1 : 2, \"item\"); } }");
+        int? Slot(string name) => name == "Example.dll!PileContainerBase::InsertItem(System.Int32,System.String)->System.Int32" ? 7 : null;
+        var family = CilFamilies.Read(pe, slot: Slot).Single(f => f.Owner.Contains("::Items("));
+        const string target = "Example.dll!PileContainerBase::InsertItem(System.Int32,System.String)->System.Int32";
+        var instance = new FrameValue("receiver", "PileContainerBase", Origin: "this.<>4__this");
+        var nativeCall = new CallSite(128, [target + " slot 7"]) { Slot = 7, Dispatch = new("PileContainerBase", 7, instance, 256, null, null), Arguments = [new(0, "receiver", "PileContainerBase", instance), new(1, "index", "System.Int32", null), new(2, "item", "System.String", null)] };
+        var expected = Body(1) with { Signature = "Example.dll!PileContainerBase+<Items>d__99::MoveNext()->System.Boolean", Calls = [nativeCall] };
+        var original = CilFamilies.Describe(expected, family.Owner, "state", "MoveNext", 0);
+        var child = Assert.Single(GeneratedPairing.Match([original], family.Generated)).Candidate;
+        var moveNext = family.Bodies.Single(b => b.Key == child.Key);
+        Assert.Equal(instance.Origin, Assert.Single(GeneratedDispatch.Match(expected, moveNext)).Receiver);
+        var call = Assert.Single(family.Bodies.Single(b => b.Key == child.Key).Calls, c => c.Candidates[0].Contains("::InsertItem("));
+        Assert.Equal("this.<>4__this", call.Arguments[0].Value?.Origin);
+        Assert.Equal(7, call.Dispatch?.Slot);
+        Assert.Equal(call.Arguments[0].Value, call.Dispatch?.Receiver);
+        Assert.Null(call.Arguments[1].Value);
+        Assert.Equal("item", call.Arguments[2].Value?.Text);
+    }
+
+    [CatalogTheory]
+    [InlineData("CALL_FLOAT_ARG_MISMATCH")]
+    public void PairRenumberedSiblingsWithoutUsingChangedDurations(string code)
+    {
+        const string prefix = "using System; using System.Threading.Tasks; class AsyncPickupSequence { void Capture(float duration, string key) {} Task Wait(float duration, string key) => Task.CompletedTask; public async Task RunExitAsync(float duration, string key) { ";
+        const string a = "Func<Task> a = () => { Capture(duration, key); return Wait(0.25f, \"exit\"); };";
+        const string b = "Func<Task> b = () => Wait(0.75f, \"pickup\");";
+        const string end = "await a(); await b(); Capture(duration, key); } }";
+        using var before = Compile(prefix + a + b + end);
+        using var after = Compile(prefix.Replace("public async", "void Extra() {} public async") + b + a.Replace("0.25", "0.35") + end);
+        CilFamily Family(PEReader pe) => CilFamilies.Read(pe).Single(f => f.Owner.Contains("::RunExitAsync("));
+        var left = Family(before); var right = Family(after);
+        var pairs = GeneratedPairing.Match(left.Generated, right.Generated);
+        Assert.Equal(3, pairs.Length);
+        var changed = pairs.Where(p => CilFamilies.LiteralBagDifferences(left.Bodies.Where(c => c.Key == p.Original.Key), right.Bodies.Where(c => c.Key == p.Candidate.Key)).Any()).ToArray();
+        var duration = Assert.Single(changed);
+        Assert.Contains("string:exit", duration.Original.Witnesses);
+        var report = FamilyParity.Compare(left.Bodies.Single(b => b.Identity.OwnerKey == null), [.. left.Bodies.Where(b => b.Identity.OwnerKey != null)], left.Generated, right);
+        var state = Assert.Single(report.Types, alias => alias.Key.Contains("<RunExitAsync>d__"));
+        INamedTypeSymbol Type(PEReader pe, string name)
+        {
+            var reference = MetadataReference.CreateFromImage(pe.GetEntireImage().GetContent());
+            var context = CSharpCompilation.Create("Reader", references: [Core, reference], options: Options.WithMetadataImportOptions(MetadataImportOptions.All));
+            return ((IAssemblySymbol)context.GetAssemblyOrModuleSymbol(reference)!).GetTypeByMetadataName(name)!;
+        }
+        var oldState = Type(before, state.Key);
+        var newState = Type(after, state.Value);
+        Assert.Contains(TypeParity.Compare(state.Key, oldState, newState), f => f.Code == "META_FIELD_TYPE" && f.Expected.Contains("DisplayClass"));
+        Assert.DoesNotContain(TypeParity.Compare(state.Key, oldState, newState, aliases: report.Types), f => f.Expected.Contains("DisplayClass"));
+        Assert.Empty(report.Findings);
+        var native = left.Bodies.Single(b => b.Key == duration.Original.Key);
+        var paired = report.Pairs[native.Key];
+        Assert.NotEqual(native.Signature, paired.Signature);
+        Assert.Equal(code, Assert.Single(AlignedCallParity.Compare(native, paired, 0)).Code);
+    }
+
+    [CatalogTheory]
+    [InlineData("OVERLOAD_PARITY")]
+    public void ExplainOnlyTheSelectedOverloadsCallsAndReads(string code)
+    {
+        const string source = "class Sample { int count; static int Step() => 1; int Split() => count + Step(); int Read(int n) => Split(); int Read(string n) => count + Step(); }";
+        using var valid = Compile(source); using var changed = Compile(source.Replace("=> Split();", "=> 0;"));
+        var body = CilFamilies.Read(valid).Single(f => f.Owner.Contains("::Read(System.Int32)")).Bodies.Single();
+        var original = body with { Fields = [new FieldAccess(0, "this", "count", "System.Int32", OpAccess.Read, null) { DeclaringType = "Sample" }], Calls = [new CallSite(0, ["Example.dll!Sample::Step()->System.Int32"]) { Result = new("System.Int32", Register.EAX, false, null) }] };
+        Assert.Empty(OverloadCoverage.Compare(valid, (int)body.Identity.Token, original));
+        var findings = OverloadCoverage.Compare(changed, (int)body.Identity.Token, original);
+        Assert.Equal(2, findings.Length);
+        Assert.All(findings, f => { Assert.Equal(code, f.Code); Assert.Contains("Read(System.Int32)", f.Expected); });
+    }
+
+    [Fact]
+    public void ReportOnlyTheChangedClockOverload()
+    {
+        const string source = "class ClockWindow { static bool IsInRange(int now, int start, int end) => start <= end ? start <= now && now <= end : start <= now || now <= end; static bool IsInRange(int now) => IsInRange(now, 22, 3); static bool IsInRange(string now) => IsInRange(int.Parse(now)); }";
+        var compilation = CSharpCompilation.Create("Example", [CSharpSyntaxTree.ParseText(source)], [Core], Options);
+        var method = compilation.GetTypeByMetadataName("ClockWindow")!.GetMembers("IsInRange").OfType<IMethodSymbol>().Single(m => m.Parameters.Length == 3);
+        byte[] code = [0x44, 0x39, 0xC2, 0x7F, 0x0B, 0x39, 0xD1, 0x7C, 0x0D, 0x44, 0x39, 0xC1, 0x0F, 0x9E, 0xC0, 0xC3, 0x39, 0xD1, 0x7D, 0x05, 0xEB, 0xF3, 0x31, 0xC0, 0xC3, 0xB8, 1, 0, 0, 0, 0xC3];
+        var decoder = Decoder.Create(64, code);
+        var proof = IntegerBody.Prove(new([.. decoder], [], true, false), 0, method);
+        Assert.NotNull(proof);
+        int begin = source.IndexOf("=>", StringComparison.Ordinal), end = source.IndexOf(';', begin);
+        using var before = Compile(source[..begin] + proof + source[(end + 1)..]);
+        using var after = Compile(source.Replace("|| now <= end", "|| now < end"));
+        var methods = CilFamilies.Read(before).Where(f => f.Owner.Contains("::IsInRange(")).ToArray();
+        Assert.Equal(3, methods.Length);
+        using var valid = Compile(source);
+        var clock = methods.Single(f => f.Owner.Contains("System.Int32,System.Int32,System.Int32")).Bodies.Single();
+        Assert.Empty(ComparisonParity.Compare(clock.Key, before, (int)clock.Identity.Token, valid, (int)clock.Identity.Token, true));
+        var findings = methods.SelectMany(f =>
+        {
+            var body = Assert.Single(f.Bodies);
+            var peer = Assert.Single(CilFamilies.Read(after), other => other.Owner == f.Owner).Bodies.Single();
+            return ComparisonParity.Compare(body.Key, before, (int)body.Identity.Token, after, (int)peer.Identity.Token, true);
+        }).ToArray();
+        Assert.Equal(["NUMERIC_CMP_OP_MISMATCH", "OVERLOAD_PARITY"], findings.Select(f => f.Code));
+        Assert.All(findings, f => Assert.Contains("IsInRange(System.Int32,System.Int32,System.Int32)->System.Boolean (0,1,0)", f.Expected));
+    }
+
+    [Fact]
+    public void MatchLocalFunctionsByNameAfterReordering()
+    {
+        const string prefix = "class Sample { static int Run(int n) { ";
+        const string a = "int First(int x) => x + 1; ", b = "int Second(int x) => x + 2; ", end = "return First(n) + Second(n); } }";
+        using var before = Compile(prefix + a + b + end); using var after = Compile(prefix + b + a + end);
+        GeneratedBody[] Local(PEReader pe) => CilFamilies.Read(pe).Single(f => f.Owner.Contains("::Run(")).Generated;
+        var pairs = GeneratedPairing.Match(Local(before), Local(after));
+        Assert.Equal(2, pairs.Length);
+        Assert.All(pairs, p => Assert.Equal(Assert.Single(p.Original.Witnesses, w => w.StartsWith("local:")), Assert.Single(p.Candidate.Witnesses, w => w.StartsWith("local:"))));
+    }
+
+    [Fact]
+    public void RequireReciprocalAndConsistentPairingWitnesses()
+    {
+        GeneratedBody Child(string key, string[] calls, string[] witnesses) => new(key, "Run", "lambda", "()->void", [.. calls], [.. witnesses]);
+        var first = Child("a", ["Read", "Store"], ["field:x"]); var second = Child("b", ["Read", "Write"], ["field:y"]);
+        var candidates = new[] { Child("c", ["Store"], ["field:y"]), Child("d", ["Write"], ["field:x"]) };
+        var pairs = GeneratedPairing.Match([first, second], candidates);
+        Assert.Equal("c", pairs.Single(p => p.Original == first).Candidate.Key);
+        Assert.Equal("d", pairs.Single(p => p.Original == second).Candidate.Key);
+        Assert.Empty(GeneratedPairing.Match([Child("a", [], ["field:x", "string:key"]), Child("b", [], ["field:y"])], [Child("c", [], ["field:x", "field:y"]), Child("d", [], ["string:key"])]));
+    }
+
+    [Fact]
+    public void KeepOnlyCompleteUnpairedLiteralBags()
+    {
+        GeneratedBody Child(string key) => new(key, "Run", "lambda", "()->void", ["Wait"], ["parameters:0"]);
+        Assert.Empty(GeneratedPairing.Match([Child("a"), Child("b")], [Child("c"), Child("d")]));
+        MethodContract Call(int id, string? value) => Body(id) with { Calls = [new CallSite(0, ["Wait"]) { Arguments = [new(0, "duration", "System.Single", value == null ? null : new("scalar", value))] }] };
+        MethodContract[] expected = [Call(1, "0.25"), Call(2, "0.5")];
+        Assert.Empty(CilFamilies.LiteralBagDifferences(expected, expected.Reverse()));
+        Assert.Single(CilFamilies.LiteralBagDifferences(expected, [Call(3, "0.5"), Call(4, "0.35")]));
+        Assert.Empty(CilFamilies.LiteralBagDifferences(expected, [Call(3, "0.35"), Call(4, null)]));
+        Assert.Empty(CilFamilies.LiteralBagDifferences(expected, [Call(3, "0.35")]));
+    }
+
+    [Fact]
+    public void AliasOnlyUniqueCapturedFieldsInOneScope()
+    {
+        GeneratedBody Child(string type, string field) => new(type + field, "Run", "lambda", "()->void", [], []) { Captures = [new("Sequence", type, field)] };
+        var first = Child("<>c__DisplayClass0_1", "duration");
+        var second = Child("<>c__DisplayClass9_1", "duration");
+        Assert.Single(GeneratedPairing.Match([first], [second]));
+        Assert.Empty(GeneratedPairing.Match([first], [second, Child("<>c__DisplayClass9_2", "duration")]));
+    }
+
+    [Fact]
+    public void ExpandConstructorsAndCopiedStructFieldsButStopCycles()
+    {
+        using var pe = Compile("struct Pair { public int A, B; public static int Count; } class Base { protected Base(Pair pair) {} } class Sample : Base { Sample(Pair pair) : base(pair) {} static Pair Blank() => default; static Pair Ignore(Pair pair) => Blank(); static Pair Copy(Pair pair) => pair; static Pair Load(ref Pair pair) => pair; static Sample Build(Pair pair) => new Sample(pair); static int Loop(int n) => n == 0 ? 0 : Loop(n - 1); }");
+        ExpandedBody[] Expand(string method) => CilClosure.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, method) & 0xffffff), new HashSet<string>()).ToArray();
+        var constructors = Expand("Build");
+        Assert.Equal([0, 1, 2], constructors.Select(b => b.Path.Length));
+        var field = new FieldAccess(0, "arg0", "A", "System.Int32", OpAccess.Read, null) { DeclaringType = "Pair" };
+        Assert.False(CilClosure.ExplainsRead(Expand("Ignore"), field));
+        Assert.True(CilClosure.ExplainsRead(Expand("Copy"), field));
+        Assert.True(CilClosure.ExplainsRead(Expand("Load"), field));
+        Assert.False(CilClosure.ExplainsRead(Expand("Load"), field with { Receiver = "arg1" }));
+        Assert.All(constructors.Skip(1), b => Assert.Equal(["A", "B"], b.CopiedFields.Select(f => f.Field)));
+        Assert.Single(Expand("Loop"));
+    }
+
+    [Fact]
+    public void CompareBoundHelperArgumentsAndDiagnosticArrayUses()
+    {
+        using var pe = Compile("""
+            class Sample
+            {
+                static void SetActive(bool value) { if (value) Send("active"); }
+                static void Helper(bool value) => SetActive(value);
+                static void Before() => SetActive(true);
+                static void After() => Helper(false);
+
+                static int Count;
+                static string Value, Tag;
+                static void Send(string key) => Count = key.Length;
+                static void Store(string key) { Value = key; Tag = "detail"; }
+                static void Stored() => Store("detail");
+                static void Removed() => Store(null);
+                static void Use(string message, string key) { Write(message); Write(key); Count = key.Length; }
+                static void Used() => Use("logged", "read");
+                static void LogFormat(string format, params object[] args) {}
+                static void Work() => Send("detail");
+                static void Original() => Work();
+                static void Forward(string key) => Send(key);
+                static void Kept() => Forward("detail");
+                static void Twice() { Forward("detail"); Forward("detail"); }
+                static void Write(string message) => LogFormat("{0}", message);
+                static void Over<T>(string x) => Value = x;
+                static void Over<T>(T x) {}
+                static void Over<T>(T a, string b) => Value = b;
+                static void Over<T>(string a, string b) => Write(b);
+                static void OverLogged() => Over<string>(null, "detail");
+                static void OverStored() => Over<string>("detail");
+                static void OverRemoved() => Over<string>(null);
+                static void WriteG<T>(string message) => Write(message);
+                static void Generic() => WriteG<int>("detail");
+                static void LiteralDisplay() => LogFormat("[\"detail\",\"other\"]");
+                static void WriteArray(params object[] values) => LogFormat("{0}", values);
+                static void FailArray(object[] values) => throw new System.NotImplementedException("stub");
+                static void ForwardArray(params object[] values) { WriteArray(values); if (Bad) FailArray(values); }
+                static void ForwardedArray() => ForwardArray("detail");
+                static void LoggedInstead() { WriteArray("detail"); ForwardArray(); }
+                static void WrittenArray() => WriteArray("detail");
+                static void RemovedArray() => WriteArray((object)null);
+                static void Wrapped() => Write("detail");
+                static void Log() => LogFormat("{0}", "detail");
+
+                static void Fail() => throw new System.InvalidOperationException();
+                static string Message() { if (++Count == 0) Fail(); return "detail"; }
+                static void SentWithKey() { Write("key"); Send(Message()); }
+                static void RemovedMessage() { Write("key"); Send(null); }
+                static string Echo(string s) => s;
+                static string ReadEcho(string s) { Count = s.Length; return s; }
+                static void NativeMessage() { Message(); Send("detail"); }
+                static void NativeEcho() { Echo(null); Send("detail"); }
+                static void NativeReadEcho() { ReadEcho(null); Send("detail"); }
+                static void EchoSend() => Send(Echo("detail"));
+                static void EchoChoice(bool flag) { var s = Echo("detail"); Send(flag ? s : null); }
+                static void EchoWrite() => Write(Echo("detail"));
+                static bool Bad;
+                static void FailChars(System.Collections.Generic.IEnumerable<char> x) => throw new System.NotImplementedException("stub");
+                static void ForwardChars(System.Collections.Generic.IEnumerable<char> x) { if (Bad) FailChars(x); }
+                static void ForwardPair(string msg, string key) { Write(msg); if (Bad) FailChars(key); }
+                static void CharsBefore() => ForwardChars("detail");
+                static void CharsAfter() => ForwardChars(null);
+                static void PairBefore() => ForwardPair("message", "key");
+                static void PairNoMessage() => ForwardPair(null, "key");
+                static void PairNoKey() => ForwardPair("message", null);
+                static void ForwardNull() => Forward(null);
+                static bool StoreKey(string key) { Value = key; return true; }
+                static void StoreKeyBefore() => StoreKey("detail");
+                static void StoreKeyAfter() => StoreKey(null);
+                static void EchoDropped() => Echo("detail");
+                static void Fail(bool b) => throw null;
+                static string Choose(bool b) { if (b) Fail(b); return "detail"; }
+                static string NormalMessage(bool b) { if (b) { Fail(); return null; } return "detail"; }
+                static void Fail(string message) => throw new System.InvalidOperationException(message);
+                static void FailAfterSend() { Send("detail"); throw null; }
+                static void Extracted() => FailAfterSend();
+                static void BeforeExtraction() { Send("detail"); throw null; }
+                static void ConditionalSetter(bool b) { if (b) Fail(); System.Environment.SetEnvironmentVariable("key", "detail"); }
+                static void UnreachableSetter() { Fail(); System.Environment.SetEnvironmentVariable("key", "detail"); }
+                static void Tick() {}
+                static void Frame() => Tick();
+                static void Guarded(bool b) { if (b) Fail("bad"); Send("detail"); }
+                static void GuardedNull(bool b) { if (b) Fail("bad"); Send(null); }
+                static void NormalSend(bool b) => Send(NormalMessage(b));
+                static System.Collections.Generic.IEnumerable<char> Characters() => "detail";
+                static void Send(string key, System.Collections.Generic.IEnumerable<char> chars) { Value = key; Count = chars.GetHashCode(); }
+                static void SendChars(System.Collections.Generic.IEnumerable<char> chars) => Count = chars.GetHashCode();
+                static void SendOnlyCharacters() => SendChars(Characters());
+                static void DropOnlyCharacters() { Characters(); SendChars(null); }
+                static void SendCharacters() => Send("key", Characters());
+                static void DropCharacters() { Characters(); Send("key", null); }
+                static void Chosen(bool b) => Send(Choose(b));
+                static void Dropped(bool b) { Choose(b); Send(null); }
+                static void EnvironmentKey() => System.Environment.SetEnvironmentVariable("key", Message());
+                static void EchoDiscard() { Echo("detail"); Send(null); }
+                static void EchoLog() { Send(null); LogFormat("{0}", Echo("detail")); }
+                static void ReadEchoLog() { Send(null); LogFormat("{0}", ReadEcho("detail")); }
+                static void MissingWrite() => Write(null);
+                static void NoCalls() {}
+                static string Select(bool flag, string a, string b) => flag ? a : b;
+                static void EqualArgs(bool flag) => Send(Select(flag, "detail", "detail"));
+                static void DifferentArgs(bool flag) => Send(Select(flag, "detail", "other"));
+                static void Pick(bool flag, string a, string b) => Send(flag ? a : b);
+                static void PickEqual(bool flag) => Pick(flag, "detail", "detail");
+                static void PickDifferent(bool flag) => Pick(flag, "detail", "other");
+                static void Direct(bool flag) => Send(flag ? "detail" : "other");
+                static void LogChoice(bool flag) => LogFormat(Select(flag, "detail", "other"));
+                static string Same() => "detail";
+                static string Different() => "other";
+                static void Logged() => LogFormat("{0}", Message());
+                static void Sent() => Send(Message());
+                static void Joined(bool flag) => Send(flag ? Message() : Same());
+                static void Mixed(bool flag) => Send(flag ? Message() : Different());
+                static void Unknown(bool flag, string key) => Send(flag ? Message() : key);
+            }
+            """);
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+        Assert.Equal("BOOL_ARG_INVERSION", Assert.Single(IlCalls.Compare(Read("Before"), 0, pe, Token(pe, "After"))).Code);
+        var log = Read("Log");
+        var options = Reports.Policy(null) with { LogCalls = [Assert.Single(Assert.Single(log.Calls).Candidates)] };
+        Assert.Contains(IlCalls.Compare(Read("Work"), 0, pe, Token(pe, "Wrapped"), options: options), f => f.Code == "CONST_STRING_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(Read("Work"), 0, pe, Token(pe, "Kept"), options: options), f => f.Code == "CONST_STRING_MISSING");
+        Assert.Contains(IlCalls.Compare(Read("Work"), 0, pe, Token(pe, "Logged"), options: options), f => f.Code == "CONST_STRING_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(Read("Work"), 0, pe, Token(pe, "Sent"), options: options), f => f.Code == "CONST_STRING_MISSING");
+        bool Missing(string name) => IlCalls.Compare(Read("Work"), 0, pe, Token(pe, name), options: options, originalMethod: _ => true).Any(f => f.Code == "CONST_STRING_MISSING");
+        Assert.False(Missing("Work"));
+        Assert.False(Missing("Original"));
+        string[] MissingArguments(string native, string candidate) => [.. IlCalls.Compare(Read(native), 0, pe, Token(pe, candidate), options: options, originalPe: pe)
+            .Where(f => f.Code == "CONST_STRING_MISSING").Select(f => f.Expected)];
+        Assert.Empty(MissingArguments("Stored", "Stored"));
+        Assert.Equal(["detail"], MissingArguments("Stored", "Removed"));
+        Assert.Empty(MissingArguments("Used", "Used"));
+        Assert.Empty(IlCalls.Compare(Read("Wrapped"), 0, pe, Token(pe, "Wrapped"), options: options, originalPe: pe));
+        foreach (string changed in new[] { "MissingWrite", "NoCalls" })
+            Assert.Contains(IlCalls.Compare(Read("Wrapped"), 0, pe, Token(pe, changed), options: options, originalPe: pe), f => f.Code == "LOG_STRING_MISSING");
+        Assert.True(Missing("EchoLog"));
+        Assert.False(Missing("ReadEchoLog"));
+        Assert.Empty(MissingArguments("NativeMessage", "Sent"));
+        Assert.Equal(["detail"], MissingArguments("NativeMessage", "Logged"));
+        Assert.Empty(MissingArguments("NativeEcho", "EchoSend"));
+        Assert.Equal(["detail"], MissingArguments("NativeEcho", "EchoLog"));
+        Assert.Empty(MissingArguments("NativeReadEcho", "ReadEchoLog"));
+        Assert.True(Missing("Wrapped"));
+        Assert.False(Missing("Joined"));
+        Assert.False(Missing("EqualArgs"));
+        Assert.True(Missing("DifferentArgs"));
+        Assert.False(Missing("PickEqual"));
+        Assert.True(Missing("PickDifferent"));
+        Assert.True(Missing("Direct"));
+        Assert.Empty(IlCalls.Compare(Read("DifferentArgs"), 0, pe, Token(pe, "DifferentArgs"), originalPe: pe));
+        Assert.Empty(IlCalls.Compare(Read("LogChoice"), 0, pe, Token(pe, "LogChoice"), options: options, originalPe: pe));
+        Assert.Contains(IlCalls.Compare(Read("LogChoice"), 0, pe, Token(pe, "NoCalls"), options: options, originalPe: pe),
+            f => f.Code == "LOG_STRING_MISSING" && f.Expected == "[\"detail\",\"other\"]");
+        foreach (string unchanged in new[] { "Wrapped", "DifferentArgs" })
+            Assert.Empty(IlCalls.Compare(Read(unchanged), 0, pe, Token(pe, unchanged), options: options));
+        foreach (string stub in new[] {
+            "[assembly:System.Runtime.CompilerServices.ReferenceAssembly] class Sample { static void Store(string key) {} }",
+            "class Sample { static void Store(string key) => throw new System.NotImplementedException(\"stub\"); }",
+            "class Sample { static void Store(string key) => throw null; }" })
+        {
+            using var reference = Compile(stub);
+            Assert.Contains(IlCalls.Compare(Read("Stored"), 0, pe, Token(pe, "Removed"), originalPe: reference),
+                f => f.Code == "CONST_STRING_MISSING" && f.Expected == "detail");
+            Assert.Empty(MissingWithReference("Stored", "Stored", reference));
+        }
+        Finding[] MissingWithReference(string from, string to, PEReader reference) =>
+            IlCalls.Compare(Read(from) with { Key = "same" }, 0, pe, Token(pe, to), options: options, originalPe: reference)
+                .Where(f => f.Code.EndsWith("STRING_MISSING", StringComparison.Ordinal)).ToArray();
+        Assert.Equal("LOG_STRING_MISSING", Assert.Single(MissingWithReference("Generic", "NoCalls", pe)).Code);
+        Assert.Contains(IlCalls.Compare(Read("EchoSend"), 0, pe, Token(pe, "EchoLog"), options: options),
+            f => f.Code == "CONST_STRING_MISSING" && f.Expected == "detail");
+        Assert.Empty(IlCalls.Compare(Read("EchoLog"), 0, pe, Token(pe, "EchoLog"), options: options));
+        Assert.Contains(IlCalls.Compare(Read("EchoSend"), 0, pe, Token(pe, "EchoDiscard"), options: options),
+            f => f.Code == "CONST_STRING_MISSING" && f.Expected == "detail");
+        Assert.Contains(IlCalls.Compare(Read("EchoSend"), 0, pe, Token(pe, "EchoChoice"), options: options),
+            f => f.Code == "CONST_STRING_MISSING" && f.Expected == "detail");
+        Assert.Empty(IlCalls.Compare(Read("EchoWrite"), 0, pe, Token(pe, "EchoWrite"), options: options));
+        Assert.DoesNotContain(IlCalls.Compare(Read("EchoSend"), 0, pe, Token(pe, "Work"), options: options), f => f.Code == "CONST_STRING_MISSING");
+        Assert.Empty(MissingWithReference("CharsBefore", "CharsBefore", pe));
+        foreach (var (from, to, code, text) in new[] {
+            ("CharsBefore", "CharsAfter", "CONST_STRING_MISSING", "detail"),
+            ("PairBefore", "PairNoMessage", "LOG_STRING_MISSING", "message"),
+            ("PairBefore", "PairNoKey", "CONST_STRING_MISSING", "key") })
+        {
+            var finding = Assert.Single(MissingWithReference(from, to, pe));
+            Assert.Equal((code, text), (finding.Code, finding.Expected));
+        }
+        using var conditionalStub = Compile("""
+            class Sample {
+                static bool bad;
+                static void Forward(string s) { if (bad) Fail(s); }
+                static void Fail(string s) => throw new System.NotImplementedException("stub");
+            }
+            """);
+        var lost = Assert.Single(MissingWithReference("Kept", "ForwardNull", conditionalStub));
+        Assert.Equal(("CONST_STRING_MISSING", "detail"), (lost.Code, lost.Expected));
+        Assert.Empty(MissingWithReference("ForwardedArray", "ForwardedArray", pe));
+        var forwarded = Assert.Single(MissingWithReference("ForwardedArray", "LoggedInstead", pe));
+        Assert.Equal(("CONST_STRING_MISSING", "detail"), (forwarded.Code, forwarded.Expected));
+        var diagnostic = Assert.Single(MissingWithReference("WrittenArray", "RemovedArray", pe));
+        Assert.Equal(("LOG_STRING_MISSING", "detail"), (diagnostic.Code, diagnostic.Expected));
+        using var throwingSend = Compile("class Sample { static void Forward(string s) => Send(s); static void Send(string s) => throw null; }");
+        Assert.Equal("detail", Assert.Single(MissingWithReference("Kept", "ForwardNull", throwingSend)).Expected);
+        Assert.Contains(IlCalls.Compare(Read("StoreKeyBefore"), 0, pe, Token(pe, "StoreKeyAfter")),
+            f => f.Code == "CONST_STRING_MISSING" && f.Expected == "detail");
+        Assert.Contains(IlCalls.Compare(Read("EchoDropped"), 0, pe, Token(pe, "NoCalls")),
+            f => f.Code == "CONST_STRING_MISSING" && f.Expected == "detail");
+        Assert.Empty(MissingArguments("BeforeExtraction", "Extracted"));
+        Assert.Contains("detail", MissingArguments("ConditionalSetter", "UnreachableSetter"));
+        Assert.False(LiteralParity.NeedsStrings(Read("Frame"), hasReference: true));
+        Assert.Equal(["detail"], MissingArguments("Guarded", "GuardedNull"));
+        Assert.Equal(["detail"], MissingArguments("SendOnlyCharacters", "DropOnlyCharacters"));
+        Assert.Empty(MissingWithReference("NormalSend", "NormalSend", pe));
+        Assert.Equal("detail", Assert.Single(MissingWithReference("SendCharacters", "DropCharacters", pe)).Expected);
+        Assert.Equal("detail", Assert.Single(MissingWithReference("Chosen", "Dropped", pe)).Expected);
+        using var nullMessage = Compile("""
+            class Sample {
+                static string Message() => null;
+                static void EnvironmentKey() => System.Environment.SetEnvironmentVariable("key", Message());
+            }
+            """);
+        Assert.Contains(IlCalls.Compare(Read("EnvironmentKey"), 0, nullMessage, Token(nullMessage, "EnvironmentKey"), originalPe: pe),
+            f => f.Code == "CONST_STRING_MISSING" && f.Expected == "detail");
+        Assert.Empty(MissingWithReference("OverLogged", "OverLogged", pe));
+        Assert.Equal("detail", Assert.Single(MissingWithReference("SentWithKey", "RemovedMessage", pe)).Expected);
+        Assert.Equal("detail", Assert.Single(MissingWithReference("OverStored", "OverRemoved", pe)).Expected);
+        var choice = Assert.Single(MissingWithReference("LogChoice", "NoCalls", pe));
+        var literal = Assert.Single(MissingWithReference("LiteralDisplay", "NoCalls", pe));
+        Assert.Equal(choice.Expected, literal.Expected);
+        Assert.NotEqual(choice.Fingerprint, literal.Fingerprint);
+        using var changedPe = Compile("class Sample { static int Count; static void Store(string key) { Count++; } static void Removed() => Store(null); }");
+        foreach (var reference in new[] { pe, null })
+            Assert.Contains(IlCalls.Compare(Read("Stored"), 0, changedPe, Token(changedPe, "Removed"), originalPe: reference),
+                f => f.Code == "CONST_STRING_MISSING" && f.Expected == "detail");
+        Assert.True(Missing("Mixed"));
+        Assert.True(Missing("Unknown"));
+        var twice = Read("Twice");
+        var partial = twice with { Calls = [twice.Calls[0], Read("Work").Calls[0] with { Site = twice.Calls[1].Site }] };
+        Assert.DoesNotContain(IlCalls.Compare(partial, 0, pe, Token(pe, "Twice")), f => f.Code == "CALLEE_MISSING");
+        var target = Assert.Single(Read("Work").Calls).Candidates.Single();
+        var wrapper = Assert.Single(Read("Kept").Calls).Candidates.Single();
+        var critical = options with { CriticalCalls = [target] };
+        var empty = Read("Work") with { Calls = [] };
+        Assert.Contains(IlCalls.Compare(empty, 0, pe, Token(pe, "Kept"), options: critical, originalMethod: _ => false), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.DoesNotContain(IlCalls.Compare(empty, 0, pe, Token(pe, "Kept"), options: critical, originalMethod: name => name == wrapper), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.Single(log.StringSinks);
+        Assert.Equal("CONST_STRING_MISSING", Assert.Single(LiteralParity.Strings(Read("Work"), log, 0, options)).Code);
+        Assert.Empty(LiteralParity.Strings(Read("Work"), Read("Work"), 0, options));
+    }
+
+    [Theory]
+    [InlineData(1, false, false, 60)]
+    [InlineData(1, false, true, 60)]
+    [InlineData(2, false, false, 45)]
+    [InlineData(3, false, false, 35)]
+    [InlineData(1, true, false, 120)]
+    [InlineData(2, true, false, 90)]
+    [InlineData(3, true, false, 75)]
+    [InlineData(1, true, true, 160)]
+    public void LimitEachExpansionByItsDepth(int depth, bool absent, bool sameType, int limit)
+    {
+        string helper = "static void Touch() {} public static void AtLimit() {" + string.Concat(Enumerable.Repeat("Touch();", limit - 1)) + "} public static void TooLarge() {" + string.Concat(Enumerable.Repeat("Touch();", limit)) + "}";
+        string body = "Target.AtLimit(); Target.TooLarge();";
+        string entry = depth switch { 1 => body, 2 => "Hop();", _ => "Step();" };
+        using var pe = Compile("class Target {" + helper + (sameType ? "public static void Root(){" + entry + "}" : "") + "} class Other { static void Hop(){" + body + "} static void Step(){Hop();}" + (!sameType ? "public static void Root(){" + entry + "}" : "") + "}");
+        HashSet<string> calls = absent ? [] : ["Example.dll!Target::AtLimit()->System.Void", "Example.dll!Target::TooLarge()->System.Void"];
+        var expanded = CilClosure.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, "Root") & 0xffffff), calls).Where(b => b.Path.Length == depth).ToArray();
+        Assert.Contains("::AtLimit(", Assert.Single(expanded).Contract.Signature);
+    }
+
+    [Fact]
+    public void DecodeSwitchArmsMathAndVirtualFunctionPointers()
+    {
+        using var pe = Compile("using System; class Sample { int Field; virtual protected int Read(int n) => n; Func<int,int> Bind() => Read; int Select(int n) { switch(n) { case 0: return Field / n; case 1: return n & 3; case 2: return n ^ 17; case 3: return n + Field; default: return 9; } } }");
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+        var body = Read("Select");
+        Assert.Equal([0L, 1L, 2L, 3L], Assert.Single(body.Switches).Arms.SelectMany(a => a.Cases));
+        Assert.Contains(body.Flow, block => block.Edges.Count(e => e.Kind == "case") == 4);
+        Assert.Equal(new[] { "add", "and", "div", "xor" }, body.Operations.Select(o => o.Operator).Order());
+        Assert.Equal(2, body.Fields.Count(f => f.Field == "Field" && f.Receiver == "this"));
+        var callback = Assert.Single(Read("Bind").Delegates);
+        Assert.Equal("this", callback.Target?.Origin);
+        Assert.Contains("Sample::Read(System.Int32)", callback.Method);
+    }
+
+    [Fact]
+    public void ExpandALargeAccessorWithoutPromotingItsPathEvidence()
+    {
+        string calls = string.Concat(Enumerable.Repeat("Touch();", 162));
+        using var pe = Compile("class Sample { static int count; static void Touch() { count++; } static int Count { get {" + calls + "return count; } } static int Root(bool read) => read ? Count : 0; }");
+        var expanded = CilClosure.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, "Root") & 0xffffff), new HashSet<string>()).Take(2).ToArray();
+        Assert.Single(expanded[0].Contract.Predicates);
+        Assert.Empty(expanded[0].Contract.Fields);
+        Assert.Single(expanded[1].Path);
+        Assert.Equal("count", Assert.Single(expanded[1].Contract.Fields).Field);
+    }
+
+    [Fact]
+    public void DecodeGenericCallsAndDoNotTransferLocalsAcrossFinally()
+    {
+        using var pe = Compile("class Box<T> { public static V Pass<V>(T item, V value) => value; } class Sample { static double Read(int n) { try { return Box<string>.Pass(\"value\", 1.75); } finally { Box<int>.Pass(n, 2); } } }");
+        var body = CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, "Read") & 0xffffff));
+        Assert.True(body.OpaqueHandler);
+        Assert.False(body.CompleteExtent);
+        Assert.Contains(body.Calls, c => c.GenericArguments is ["System.Double"] && c.Candidates[0].Contains("(System.String,System.Double)->System.Double"));
+        Assert.Contains(body.Calls, c => c.GenericArguments is ["System.Int32"]);
+        Assert.Contains(body.Literals, l => l.Width == 8 && l.Text == "1.75d");
+    }
+
+    [CatalogTheory]
+    [InlineData("BOOL_FIELD_WRITE_MISMATCH")]
+    public void RequireTheNonzeroInitializerOnTheParent(string code)
+    {
+        const string source = "class Sample { bool Ready; int Count; Sample(int count) { Ready = true; } Sample() BODY }";
+        using var valid = Compile(source.Replace("BODY", ": this(0) {}"));
+        using var child = Compile(source.Replace("BODY", "{ _ = new Sample(0); }"));
+        var reader = valid.GetMetadataReader();
+        int token = MetadataTokens.GetToken(reader.MethodDefinitions.Last());
+        var contract = Body(token) with { Fields = [new(128, "this", "Ready", "System.Boolean", OpAccess.Write, "true"), new(129, "this", "Count", "System.Int32", OpAccess.Write, "0")] };
+        Assert.Empty(FieldParity.Compare(contract, 128, valid, token));
+        Assert.Equal(code, Assert.Single(FieldParity.Compare(contract, 128, child, token)).Code);
+    }
+
+    [CatalogTheory]
+    [InlineData("INT_FIELD_WRITE_MISMATCH", "FLOAT_FIELD_WRITE_MISMATCH")]
+    public void CompareTypedFieldStoresInEmittedIl(params string[] codes)
     {
         using var pe = Compile("class Sample { bool Enabled; int Count; float Rate; void Reset() { Enabled = false; Count = 10; Rate = 0.25f; } }");
         int token = Token(pe, "Reset");
         var contract = Body(token) with { Fields = [new(128, "this", "Enabled", "System.Boolean", OpAccess.Write, "true"), new(132, "this", "Count", "System.Int32", OpAccess.Write, "1000"), new(140, "this", "Rate", "System.Single", OpAccess.Write, "0.5f")] };
-        Assert.Equal(["BOOL_FIELD_WRITE_MISMATCH", "INT_FIELD_WRITE_MISMATCH", "FLOAT_FIELD_WRITE_MISMATCH"], FieldParity.Compare(contract, 128, pe, token).Select(f => f.Code));
+        Assert.Equal(["BOOL_FIELD_WRITE_MISMATCH", codes[0], codes[1]], FieldParity.Compare(contract, 128, pe, token).Select(f => f.Code));
     }
 
-    [Fact]
-    public void ReportAbsentResolvedCallsButNotAnAmbiguousCall()
+    [CatalogTheory]
+    [InlineData("CALLEE_MISSING", "EXTRA_CRITICAL_CALL", "UNITY_LIFECYCLE_OVERLOAD_MISMATCH")]
+    public void DistinguishParentingOverloadsFromTheSetterAlias(params string[] codes)
+    {
+        const string source = "namespace UnityEngine { public class Transform { public Transform parent { set {} } public void SetParent(Transform t) {} public void SetParent(Transform t, bool world) {} public virtual void Remove() {} public void Sync(Transform other) { BODY } } }";
+        PEReader Candidate(string body) => Compile(source.Replace("BODY", body), "UnityEngine.CoreModule");
+        using var removal = Candidate("other.Remove();");
+        using var setter = Candidate("other.parent = this;");
+        using var one = Candidate("other.SetParent(this);");
+        using var two = Candidate("other.SetParent(this, false);");
+        var token = Token(removal, "Sync");
+        var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
+        var expected = CilContract.Read(removal, handle);
+        Assert.Empty(IlCalls.Compare(expected, 0, removal, token));
+        Assert.Equal([codes[0], codes[1]], IlCalls.Compare(expected, 0, setter, token).Select(f => f.Code));
+        var parent = CilContract.Read(one, handle);
+        Assert.Empty(IlCalls.Compare(parent, 0, setter, token));
+        Assert.Contains(IlCalls.Compare(parent, 0, two, token), f => f.Code == codes[2]);
+    }
+
+    [CatalogTheory]
+    [InlineData("TRUNCATED_CALLEE_MISSING")]
+    public void ReportAbsentResolvedCallsButNotAnAmbiguousCall(string code)
     {
         using var pe = Compile("class Sample { int Read() => 17; }");
         int token = Token(pe, "Read");
@@ -46,10 +678,16 @@ public class ParityTests
         var findings = IlCalls.Compare(body, 128, pe, token);
         Assert.Equal(signatures.Select(s => s.Split(" slot ")[0]), findings.Select(f => f.Expected));
         Assert.All(findings, f => Assert.Equal("CALLEE_MISSING", f.Code));
+        var partial = body with { CompleteExtent = false, Fragments = [new(1, 2, 0)] };
+        var fragment = Assert.Single(IlCalls.Compare(partial, 128, pe, token));
+        Assert.Equal(code, fragment.Code);
+        Assert.Equal(signatures[1], fragment.Expected);
+        Assert.Empty(IlCalls.Compare(partial with { Fragments = [] }, 128, pe, token));
     }
 
-    [Fact]
-    public void CompareEightRegistrationsAndAbstainOnUnknownTarget()
+    [CatalogTheory]
+    [InlineData("DELEGATE_MISSING", "DELEGATE_ORDER_MISMATCH")]
+    public void CompareEightRegistrationsAndAbstainOnUnknownTarget(params string[] codes)
     {
         string[] keys = Enumerable.Range(0, 8).Select(i => "k" + i).ToArray();
         string[] callbacks = keys.Select((_, i) => $"Example.dll!RecordSerializer::Read{i}(System.Object)->System.Int32").ToArray();
@@ -68,7 +706,9 @@ public class ParityTests
         Assert.Empty(IlCalls.Compare(contract, 128, pe, token));
         (order[2], order[4]) = (order[4], order[2]);
         using var swapped = Compile(Table(order));
-        Assert.Equal("DELEGATE_ORDER_MISMATCH", Assert.Single(IlCalls.Compare(contract, 128, swapped, token)).Code);
+        Assert.Equal(codes[1], Assert.Single(IlCalls.Compare(contract, 128, swapped, token)).Code);
+        using var removed = Compile(Table(order[..^1]));
+        Assert.Contains(IlCalls.Compare(contract, 128, removed, token), f => f.Code == codes[0]);
         var partial = contract with { Calls = [.. contract.Calls.SkipLast(1), contract.Calls[^1] with { Candidates = [] }] };
         Assert.Null(RegistrationOrder.Native(partial));
         Assert.Empty(IlCalls.Compare(partial, 128, swapped, token));

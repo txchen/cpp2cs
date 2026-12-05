@@ -1,0 +1,105 @@
+using System.Reflection.Emit;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
+
+namespace Cpp2Cs;
+
+record ExpansionSite(MethodContract Caller, int Offset, MethodDefinitionHandle Callee, string Target)
+{
+    public bool InEntry => Caller.Flow.FirstOrDefault()?.Sites.Contains((ulong)Offset) == true;
+}
+record CopiedField(string Parameter, string StructType, string Field);
+record ExpandedBody(ExpansionSite[] Path, MethodContract Contract, CopiedField[] CopiedFields, CilBody Decoded, string[] MethodArguments, string[] TypeArguments);
+
+static class CilClosure
+{
+    public static bool ExplainsRead(IEnumerable<ExpandedBody> bodies, FieldAccess field) => bodies.Any(b => b.Contract.Fields.Any(f => f.Access == Iced.Intel.OpAccess.Read && f.Receiver == field.Receiver && f.Field == field.Field && (field.DeclaringType == null || f.DeclaringType == field.DeclaringType)) || b.CopiedFields.Any(f => f.Field == field.Field && f.StructType == field.DeclaringType && f.Parameter == field.Receiver && f.Parameter != "?"));
+
+    public static IEnumerable<ExpandedBody> Read(PEReader pe, MethodDefinitionHandle root, IReadOnlySet<string> nativeCalls, int initialDepth = 0, string[]? methodArguments = null)
+    {
+        var metadata = pe.GetMetadataReader();
+        if (metadata.GetMethodDefinition(root).RelativeVirtualAddress == 0) return [];
+        var names = new CallNames(metadata);
+        var cache = new Dictionary<MethodDefinitionHandle, CilBody>();
+        CilBody Decode(MethodDefinitionHandle method)
+        {
+            if (!cache.TryGetValue(method, out var body)) cache[method] = body = CilBody.Read(pe.GetMethodBody(metadata.GetMethodDefinition(method).RelativeVirtualAddress), metadata);
+            return body;
+        }
+        bool Fits(MethodDefinitionHandle target, int depth, bool absent, bool sameType)
+        {
+            string name = metadata.GetString(metadata.GetMethodDefinition(target).Name);
+            int limit = depth switch { 1 when absent && sameType => 160, 1 => absent ? 120 : 60, 2 => absent ? 90 : 45, _ => absent ? 75 : 35 };
+            return name.StartsWith("get_", StringComparison.Ordinal) || name.StartsWith("set_", StringComparison.Ordinal) || Decode(target).Instructions.Length <= limit;
+        }
+        if (initialDepth != 0 && !Fits(root, initialDepth, false, false)) return [];
+        var structs = metadata.TypeDefinitions.Select(h => (Handle: h, Type: metadata.GetTypeDefinition(h))).Where(p => p.Type.BaseType.Kind == HandleKind.TypeReference && names.GetTypeFromReference(metadata, (TypeReferenceHandle)p.Type.BaseType, 0) == "System.ValueType").ToDictionary(p => names.GetTypeFromDefinition(metadata, p.Handle, 0), p => p.Type);
+        IEnumerable<CopiedField> Copies(string type, string parameter)
+        {
+            string definition = type.Contains('<') && type.EndsWith('>') ? type[..type.IndexOf('<')] : type;
+            if (!structs.TryGetValue(definition, out var declaration)) yield break;
+            foreach (var handle in declaration.GetFields())
+            {
+                var field = metadata.GetFieldDefinition(handle);
+                if (!field.Attributes.HasFlag(System.Reflection.FieldAttributes.Static)) yield return new(parameter, type, metadata.GetString(field.Name));
+            }
+        }
+        return Visit(root, [], null, methodArguments ?? [], []);
+
+        IEnumerable<ExpandedBody> Visit(MethodDefinitionHandle method, ExpansionSite[] path, BoundArgument[]? arguments, string[] genericArguments, string[] classArguments)
+        {
+            var body = Decode(method);
+            var boundNames = new CallNames(metadata, [.. genericArguments], [.. classArguments]);
+            var contract = CilContract.Read(pe, method, arguments: arguments, methodArguments: genericArguments, typeArguments: classArguments, decoded: body);
+            var signature = metadata.GetMethodDefinition(method).DecodeSignature(boundNames, default);
+            string Origin(int n)
+            {
+                var value = arguments?.FirstOrDefault(a => a.Position == n + (signature.Header.IsInstance ? 1 : 0))?.Value;
+                return arguments == null ? $"arg{n}" : value is { Origin.Length: > 0 } ? value.Origin : value?.Text ?? "?";
+            }
+            var copied = signature.ParameterTypes.SelectMany((p, n) =>
+            {
+                string source = Origin(n);
+                if (p.EndsWith('&') && contract.Returns.Any(r => r.Type == p[..^1] && r.Value == source)) return Copies(p[..^1], source);
+                return arguments != null || contract.Returns.Any(r => r.Type == p && r.Value == source) ? Copies(p, source) : [];
+            });
+            yield return new(path, contract, [.. copied], body, genericArguments, classArguments);
+            if (initialDepth + path.Length >= 3 || body.Regions.Length != 0) yield break;
+            foreach (var instruction in body.Instructions)
+            {
+                if (instruction.Op != OpCodes.Call && instruction.Op != OpCodes.Newobj && instruction.Op != OpCodes.Callvirt) continue;
+                var handle = instruction.Member;
+                if (handle.Kind == HandleKind.MethodSpecification) handle = metadata.GetMethodSpecification((MethodSpecificationHandle)handle).Method;
+                string[] ownerArguments = [];
+                if (handle.Kind == HandleKind.MemberReference)
+                {
+                    var reference = metadata.GetMemberReference((MemberReferenceHandle)handle);
+                    var instance = boundNames.TypeInstance(reference.Parent);
+                    if (instance.Type.Kind != HandleKind.TypeDefinition || boundNames.Signature(instruction.Member) is not { } wanted) continue;
+                    var methodArgs = instruction.Member.Kind == HandleKind.MethodSpecification ? metadata.GetMethodSpecification((MethodSpecificationHandle)instruction.Member).DecodeSignature(boundNames, default) : [];
+                    var matches = metadata.GetTypeDefinition((TypeDefinitionHandle)instance.Type).GetMethods().Where(h =>
+                    {
+                        var def = metadata.GetMethodDefinition(h);
+                        if (!metadata.StringComparer.Equals(def.Name, metadata.GetString(reference.Name))) return false;
+                        var sig = def.DecodeSignature(boundNames, (instance.Arguments, methodArgs));
+                        return sig.Header == wanted.Header && sig.GenericParameterCount == wanted.GenericParameterCount && sig.ReturnType == wanted.ReturnType && sig.ParameterTypes.SequenceEqual(wanted.ParameterTypes);
+                    }).ToArray();
+                    if (matches is not [var resolved]) continue;
+                    handle = resolved; ownerArguments = [.. instance.Arguments];
+                }
+                if (handle.Kind != HandleKind.MethodDefinition) continue;
+                var target = (MethodDefinitionHandle)handle;
+                if (target == root || path.Any(p => p.Callee == target)) continue;
+                var definition = metadata.GetMethodDefinition(target);
+                if (definition.RelativeVirtualAddress == 0) continue;
+                if (instruction.Op == OpCodes.Callvirt && definition.Attributes.HasFlag(System.Reflection.MethodAttributes.Virtual) && !definition.Attributes.HasFlag(System.Reflection.MethodAttributes.Final) && !metadata.GetTypeDefinition(definition.GetDeclaringType()).Attributes.HasFlag(System.Reflection.TypeAttributes.Sealed)) continue;
+                bool absent = !nativeCalls.Contains(ParentingCall.Normalize(boundNames.Method(instruction.Member)!));
+                if (!Fits(target, initialDepth + path.Length + 1, absent, definition.GetDeclaringType() == metadata.GetMethodDefinition(method).GetDeclaringType())) continue;
+                var call = contract.Calls.FirstOrDefault(c => c.Site == (ulong)instruction.Offset);
+                if (call == null) continue;
+                BoundArgument[] bound = instruction.Op == OpCodes.Newobj ? [ new(0, "receiver", "", new("receiver", names.GetTypeFromDefinition(metadata, definition.GetDeclaringType(), 0), Origin: $"new:{method}:{instruction.Offset}")), .. call.Arguments.Select(a => a with { Position = a.Position + 1 }) ] : call.Arguments;
+                foreach (var child in Visit(target, [.. path, new(contract, instruction.Offset, target, call.Candidates.Single())], bound, call.GenericArguments, ownerArguments)) yield return child;
+            }
+        }
+    }
+}

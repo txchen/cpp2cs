@@ -1,0 +1,33 @@
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
+using Microsoft.CodeAnalysis;
+
+namespace Cpp2Cs;
+
+static class MethodParity
+{
+    public static Finding[] Compare(MethodContract original, ulong imageBase, PEReader pe, IMethodSymbol method, RegistrationTable? table, ParityOptions options, FamilyComparison? family, Func<string, int, bool> diagnosticSlot, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null)
+    {
+        int token = method.MetadataToken;
+        var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
+        var reader = pe.GetMetadataReader();
+        var definition = reader.GetMethodDefinition(handle);
+        if (definition.RelativeVirtualAddress == 0) return [];
+        var body = pe.GetMethodBody(definition.RelativeVirtualAddress);
+        var decoded = CilBody.Read(body, reader);
+        var candidate = CilContract.Read(pe, handle, decoded: decoded);
+        bool reuse = decoded.Locals.Length != 0 || decoded.Instructions.Any(i => i.Op.Name is "dup" or "starg" or "starg.s");
+        List<Finding> findings = [.. ExtentParity.Compare(original, body.GetILReader().Length), .. EffectParity.Compare(original, candidate, imageBase, reuse), .. FieldGuardParity.Compare(original, candidate, imageBase), .. ScalarMathParity.Compare(original, candidate, imageBase), .. ReturnParity.Compare(original, candidate), .. BoolTailParity.Compare(original, candidate), .. LiteralParity.Floats(original, candidate, imageBase, options.CheckFloatMultiplicity)];
+        if (method.Parameters is [{ Type.SpecialType: SpecialType.System_Int32 }]) findings.AddRange(DispatchParity.Compare(original, decoded, !method.IsStatic));
+        if (original.Calls.Length != 0 || candidate.Calls.Length != 0) findings.AddRange(IlCalls.Compare(original, imageBase, pe, token, table, options, decoded, candidate, diagnosticSlot, compared, originalMethod, originalPe));
+        if (method.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>().Skip(1).Any()) findings.AddRange(OverloadCoverage.Compare(pe, token, original));
+        if (original.Fields.Length != 0) findings.AddRange(FieldParity.Compare(original, imageBase, pe, token, family?.CaptureTypes));
+        if (original.CompleteExtent && !original.OpaqueHandler && original.Flow.Sum(b => b.Sites.Length) >= 20 && (original.Predicates.Length != 0 || original.Calls.Length != 0) && original.Returns.Any(r => r.Value == null) && method.ReturnType.SpecialType is SpecialType.System_Boolean or SpecialType.System_Int32 && ScalarParity.Read(body.GetILReader(), method.ReturnType.SpecialType == SpecialType.System_Boolean ? "System.Boolean" : "System.Int32") is double value)
+        {
+            string code = method.ReturnType.SpecialType == SpecialType.System_Boolean ? "BOOL_RETURN_MISMATCH" : "CONST_INT_RETURN_MISMATCH";
+            findings.Add(new(code, "HIGH", null, "computed return", Managed.Number(value), Reports.Fingerprint(new[] { original.Key, code, Managed.Number(value) }), false));
+        }
+        return [.. findings];
+    }
+}

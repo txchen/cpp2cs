@@ -7,7 +7,7 @@ namespace Cpp2Cs;
 
 static class BodyParity
 {
-    public static Review? Compare(string key, IMethodSymbol original, IMethodSymbol? actual, PEReader pe, string result, double? scalar, bool empty, bool integerExpression, string? draft, Finding[] metadata, bool exactDeclarations = false)
+    public static Review? Compare(string key, IMethodSymbol original, IMethodSymbol? actual, PEReader pe, string result, double? scalar, bool empty, bool provenBody, string? draft, Finding[] metadata, bool exactDeclarations = false)
     {
         List<string> open = [];
         List<Finding> findings = [.. metadata];
@@ -30,14 +30,14 @@ static class BodyParity
                     else if (BitConverter.DoubleToInt64Bits(found.Value) != BitConverter.DoubleToInt64Bits(scalar.Value))
                     {
                         string code = ScalarParity.Code(result), before = Managed.Number(scalar.Value), after = Managed.Number(found.Value);
-                        findings.Add(new(code, "HIGH", null, before, after, Reports.Digest(new[] { key, code, result, before, after }), false));
+                        findings.Add(new(code, "HIGH", null, before, after, Reports.Fingerprint(new[] { key, code, result, before, after }), false));
                     }
                 }
                 else if (empty)
                 {
                     if (body.GetILBytes() is not [(byte)ILOpCode.Ret]) open.Add("Prove an empty void return.");
                 }
-                else if (!integerExpression) open.Add("Prove the return paths, calls, field accesses and side effects. Compilation does not discharge these obligations.");
+                else if (!provenBody) open.Add("Prove the return paths, calls, field accesses and side effects. Compilation does not discharge these obligations.");
             }
         }
         if (!exactDeclarations && (original.ContainingType.GetAttributes().Length != 0 || original.GetAttributes().Length != 0 || original.MethodKind != MethodKind.Ordinary || !original.IsStatic || original.IsGenericMethod || !original.ContainingType.IsStatic || original.ContainingType.GetMembers().Any(m => m is not IMethodSymbol)))

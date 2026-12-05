@@ -68,7 +68,7 @@ public class CodegenTests
             string root = Path.GetDirectoryName(binary)!;
             Small.Create(root, "public static double Read() => default; public static double Second() => default;");
             string workspace = Path.Combine(root, "work");
-            int Run(string verb) => Program.Main([verb, "--binary", binary, "--metadata", metadata, "--reference", Path.Combine(root, "refs"), "--dummy", Path.Combine(root, "dummy"), "--out", workspace]);
+            int Run(string verb, params string[] options) => Program.Main([verb, "--binary", binary, "--metadata", metadata, "--reference", Path.Combine(root, "refs"), "--dummy", Path.Combine(root, "dummy"), "--out", workspace, .. options]);
             Assert.Equal(0, Run("scaffold"));
             Assert.Equal(2, Run("verify"));
             Assert.Equal(0, Run("lift"));
@@ -82,6 +82,18 @@ public class CodegenTests
             Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
             Assert.Equal(0, Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Passed);
             Assert.Equal(edited, File.ReadAllText(file));
+            string baseline = Path.Combine(root, "baseline.json");
+            Assert.Equal(2, Run("verify", "--write-baseline", baseline));
+            Assert.Equal(2, Reports.Load<Baseline>(baseline).Findings.Length);
+            Assert.Equal(1, Run("verify", "--baseline", baseline, "--include-debug"));
+            Assert.Equal(1, Run("verify", "--method", Small.Key, "--write-baseline", baseline));
+            Assert.Equal(2, Run("verify", "--method", Small.Key, "--baseline", baseline, "--assemblies", Path.Combine(workspace, "build")));
+            var partial = Reports.Load<Report>(Path.Combine(workspace, "needs-review.json"));
+            Assert.True(Assert.Single(Assert.Single(partial.Items).Findings).Baselined);
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            File.WriteAllText(file, edited.Replace("return 0d;", "return 2d;"));
+            Assert.Equal(2, Run("verify", "--baseline", baseline));
+            Assert.All(Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Items, item => Assert.False(Assert.Single(item.Findings).Baselined));
             File.WriteAllText(file, "[assembly: System.Runtime.CompilerServices.InternalsVisibleTo(\"Peer\")]\n" + current);
             Assert.Equal(2, Run("verify"));
             Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
@@ -108,14 +120,21 @@ public class CodegenTests
             string root = Path.GetDirectoryName(binary)!;
             Small.Create(root, "public static int Read() => default; public static int Second() => default;");
             string workspace = Path.Combine(root, "work");
-            int Run(string verb) => Program.Main([verb, "--binary", binary, "--metadata", metadata, "--reference", Path.Combine(root, "refs"), "--dummy", Path.Combine(root, "dummy"), "--out", workspace]);
-            Assert.Equal(2, Run("lift"));
+            int Run(string verb, params string[] options) => Program.Main([verb, "--binary", binary, "--metadata", metadata, "--reference", Path.Combine(root, "refs"), "--dummy", Path.Combine(root, "dummy"), "--out", workspace, .. options]);
+            Assert.Equal(0, Run("lift"));
+            Assert.Equal(0, Run("verify"));
+            Assert.Equal(0, Run("verify", "--assemblies", Path.Combine(workspace, "verified")));
             string file = Directory.GetFiles(Path.Combine(workspace, "src"), "*.cs", SearchOption.AllDirectories).Single();
             string original = File.ReadAllText(file);
             Assert.Contains(".@Second()", original);
             File.WriteAllText(file, original.Replace("global::DoubleConstReturnSample.@Second()", "4"));
             Assert.Equal(2, Run("verify"));
-            Assert.Contains("CALLEE_MISSING", Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Items.SelectMany(i => i.Findings).Select(f => f.Code));
+            string report = Path.Combine(workspace, "needs-review.json");
+            var missing = Assert.Single(Reports.Load<Report>(report).Items.SelectMany(i => i.Findings), f => f.Code == "CALLEE_MISSING");
+            File.WriteAllText(file, original);
+            Assert.Equal(2, Run("verify", "--method", Small.Key, "--assemblies", Path.Combine(workspace, "build")));
+            Assert.Contains(missing, Assert.Single(Reports.Load<Report>(report).Items).Findings);
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
             return 0;
         });
     }
@@ -173,7 +192,7 @@ public class CodegenTests
         finally { Directory.Delete(root, true); }
     }
 
-    [Theory]
+    [CatalogTheory]
     [InlineData(8, "int", 1000, "CONST_INT_RETURN_MISMATCH")]
     [InlineData(2, "bool", 1, "BOOL_RETURN_MISMATCH")]
     public void CompareScalarAndKeepEdits(byte kind, string type, int expected, string code)

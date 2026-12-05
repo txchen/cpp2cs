@@ -123,7 +123,7 @@ public class RegistrationIntegrationTests
             {
                 var method = reader.GetMethodDefinition(m); string member = reader.GetString(method.Name);
                 var signature = method.DecodeSignature(names,default);
-                int entry = (name,member) switch { ("RecordSerializer",".cctor") => 0x5100, ("Capture",".ctor") => 0x5800, ("Capture","Read") => 0x5810, ("ReadValue",".ctor") => 0x5820, ("RecordSerializer","Register") => 0x5830, _ => 0 };
+                int entry = (name,member) switch { ("RecordSerializer",".cctor") => 0x5100, ("Object",".ctor") => 0x5840, ("Capture",".ctor") => 0x5800, ("Capture","Read") => 0x5810, ("ReadValue",".ctor") => 0x5820, ("RecordSerializer","Register") => 0x5830, _ => 0 };
                 if (entry != 0) { sample.Word(3200 + methodIndex*8, BinarySample.Base + (uint)entry); sample.Image[text + entry - 0x5000] = 0xc3; }
                 if (entry == 0x5810) target = 3200 + methodIndex*8;
                 if (entry == 0x5100) key = $"Readers.dll!0x{MetadataTokens.GetToken(m):X8}";
@@ -155,6 +155,14 @@ public class RegistrationIntegrationTests
             Assert.Equal(2,Run("lift"));
             string file = Path.Combine(workspace,"src","Readers.dll","RecordSerializer.cs");
             Assert.True(File.Exists(file));
+            // Both constructors must return for the registration calls to be reachable.
+            foreach (string type in new[] { "Object", "Capture" })
+            {
+                string path = Path.Combine(Path.GetDirectoryName(file)!, type + ".cs");
+                var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(path)).GetRoot();
+                var ctor = tree.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ConstructorDeclarationSyntax>().Single();
+                File.WriteAllText(path, tree.ReplaceNode(ctor, ctor.WithBody(SyntaxFactory.Block())).ToFullString());
+            }
             string body = File.ReadAllText(file);
             var calls = body.Split('\n').Where(l => l.Contains("@Register(\"key")).ToArray();
             Assert.Equal(8,calls.Length);

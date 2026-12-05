@@ -1,0 +1,90 @@
+using System.Reflection.Emit;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+
+namespace Cpp2Cs;
+
+record CilInstruction(int Offset, OpCode Op, EntityHandle Member, string? Text, long Bits, int[] Targets);
+record CilBody(CilInstruction[] Instructions, string[] Locals, ExceptionRegion[] Regions)
+{
+    static readonly Dictionary<short, OpCode> Codes = typeof(OpCodes).GetFields().Select(f => (OpCode)f.GetValue(null)!).ToDictionary(op => op.Value);
+
+    public ContractBlock[] Blocks()
+    {
+        var starts = Instructions.SelectMany(i => i.Targets).ToHashSet();
+        foreach (var region in Regions)
+        {
+            starts.Add(region.TryOffset); starts.Add(region.TryOffset + region.TryLength);
+            starts.Add(region.HandlerOffset); starts.Add(region.HandlerOffset + region.HandlerLength);
+            if (region.Kind == ExceptionRegionKind.Filter) starts.Add(region.FilterOffset);
+        }
+        List<ContractBlock> blocks = [];
+        for (int start = 0; start < Instructions.Length;)
+        {
+            int end = start;
+            while (end + 1 < Instructions.Length && !starts.Contains(Instructions[end + 1].Offset) && Instructions[end].Op.FlowControl is FlowControl.Next or FlowControl.Call or FlowControl.Meta or FlowControl.Break && Instructions[end].Op != OpCodes.Jmp) end++;
+            var last = Instructions[end];
+            FlowEdge Edge(string kind, int target) => new(kind, (ulong)target, []);
+            FlowEdge[] edges = last.Op.FlowControl switch
+            {
+                _ when last.Op == OpCodes.Jmp || Regions.Length != 0 && (last.Op == OpCodes.Leave || last.Op == OpCodes.Leave_S) => [],
+                FlowControl.Branch when last.Targets is [int target] => [Edge("goto", target)],
+                FlowControl.Cond_Branch when last.Op == OpCodes.Switch => [.. last.Targets.Select((t, i) => (t, i)).GroupBy(p => p.t).Select(g => new FlowEdge("case", (ulong)g.Key, [.. g.Select(p => (long)p.i)])), Edge("otherwise", Instructions[end + 1].Offset)],
+                FlowControl.Cond_Branch => [Edge("taken", last.Targets[0]), Edge("otherwise", Instructions[end + 1].Offset)],
+                FlowControl.Return or FlowControl.Throw => [],
+                _ when end + 1 < Instructions.Length => [Edge("next", Instructions[end + 1].Offset)],
+                _ => []
+            };
+            blocks.Add(new((ulong)Instructions[start].Offset, [.. Instructions[start..(end + 1)].Select(i => (ulong)i.Offset)], edges));
+            start = end + 1;
+        }
+        return [.. blocks];
+    }
+
+    public static CilBody Read(MethodBodyBlock body, MetadataReader metadata)
+    {
+        var locals = body.LocalSignature.IsNil ? [] : metadata.GetStandaloneSignature(body.LocalSignature).DecodeLocalSignature(new CallNames(metadata), default).ToArray();
+        var il = body.GetILReader();
+        List<CilInstruction> instructions = [];
+        while (il.RemainingBytes > 0)
+        {
+            int offset = il.Offset;
+            int code = il.ReadByte();
+            if (code == 0xfe) code = code << 8 | il.ReadByte();
+            if (!Codes.TryGetValue(unchecked((short)code), out var op)) throw new BadImageFormatException("Unknown CIL opcode.");
+            EntityHandle member = default;
+            string? text = null;
+            long bits = 0;
+            int[] targets = [];
+            switch (op.OperandType)
+            {
+                case OperandType.InlineNone: break;
+                case OperandType.InlineSig: case OperandType.InlineField: case OperandType.InlineMethod: case OperandType.InlineType: case OperandType.InlineTok:
+                    member = MetadataTokens.EntityHandle(il.ReadInt32()); break;
+                case OperandType.InlineString:
+                    bits = il.ReadInt32() & 0xffffff;
+                    text = metadata.GetUserString(MetadataTokens.UserStringHandle((int)bits)); break;
+                case OperandType.ShortInlineVar: bits = il.ReadByte(); break;
+                case OperandType.ShortInlineI: bits = il.ReadSByte(); break;
+                case OperandType.InlineVar: bits = il.ReadUInt16(); break;
+                case OperandType.InlineI: case OperandType.ShortInlineR: bits = il.ReadInt32(); break;
+                case OperandType.InlineI8: case OperandType.InlineR: bits = il.ReadInt64(); break;
+                case OperandType.ShortInlineBrTarget: targets = [il.ReadSByte() + il.Offset]; break;
+                case OperandType.InlineBrTarget: targets = [il.ReadInt32() + il.Offset]; break;
+                case OperandType.InlineSwitch:
+                    int count = il.ReadInt32();
+                    if (count < 0 || count > il.RemainingBytes / 4) throw new BadImageFormatException("Invalid CIL switch size.");
+                    int end = il.Offset + count * 4;
+                    targets = new int[count];
+                    for (int i = 0; i < count; i++) targets[i] = end + il.ReadInt32();
+                    break;
+                default: throw new BadImageFormatException("Unknown CIL operand.");
+            }
+            instructions.Add(new(offset, op, member, text, bits, targets));
+        }
+        if (instructions.Count != 0 && instructions[^1].Op.FlowControl == FlowControl.Cond_Branch) throw new BadImageFormatException("Missing CIL fallthrough target.");
+        var offsets = instructions.Select(i => i.Offset).ToHashSet();
+        if (instructions.SelectMany(i => i.Targets).Any(t => !offsets.Contains(t))) throw new BadImageFormatException("Invalid CIL branch target.");
+        return new([.. instructions], locals, [.. body.ExceptionRegions]);
+    }
+}

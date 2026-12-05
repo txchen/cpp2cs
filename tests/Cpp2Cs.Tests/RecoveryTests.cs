@@ -24,8 +24,9 @@ public class RecoveryTests
         return (process.ExitCode, output.Result + error.Result);
     }
 
-    [Fact]
-    public void RecoverAndCheckDoubleReturn()
+    [CatalogTheory]
+    [InlineData("CONST_FLOAT_RETURN_MISMATCH")]
+    public void RecoverAndCheckDoubleReturn(string code)
     {
         string root = Directory.CreateTempSubdirectory().FullName;
         try
@@ -116,6 +117,32 @@ public class RecoveryTests
                 .GetFiles(Path.Combine(workspace, "src"), "*.cs", SearchOption.AllDirectories)
                 .Single();
             string original = File.ReadAllText(source);
+            string calls = Path.Combine(root, "calls.json");
+            File.WriteAllText(calls, """{"schemaVersion":1,"criticalCalls":["System.Runtime.dll!System.GC::Collect()->System.Void"]}""");
+            string criticalBaseline = Path.Combine(root, "calls-baseline.json");
+            File.WriteAllText(source, original.Replace("return 1d", "System.GC.Collect(); return 1d"));
+            Assert.Equal(2, Program.Main([.. verify, "--config", calls]));
+            var directCall = Reports.Load<Report>(Path.Combine(workspace, "needs-review.json"));
+            var critical = Assert.Single(Assert.Single(directCall.Items).Findings, f => f.Code == "EXTRA_CRITICAL_CALL");
+            Reports.Save(criticalBaseline, new Baseline(1, directCall.Input, directCall.PolicyHash, [new(Small.Key, critical.Code, critical.Fingerprint)]));
+            File.WriteAllText(source, original.Replace("public static double", "internal static void Forward() => System.GC.Collect(); public static double").Replace("return 1d", "Forward(); return 1d"));
+            foreach (string[] mode in new[] { Array.Empty<string>(), new[] { "--assemblies", Path.Combine(workspace, "build") } })
+            {
+                var checkedCall = Run([.. verify, "--config", calls, "--baseline", criticalBaseline, .. mode]);
+                Assert.Equal(2, checkedCall.Code);
+                Assert.Contains("known 1; new 0; resolved 0", checkedCall.Output);
+                Assert.Contains("EXTRA_CRITICAL_CALL", File.ReadAllText(Path.Combine(workspace, "needs-review.json")));
+            }
+            string opaque = original.Replace("public static double", "internal static void Other() { try { System.GC.Collect(); } catch {} } public static double");
+            File.WriteAllText(source, opaque.Replace("return 1d", "System.GC.Collect(); Other(); return 1d"));
+            Assert.Contains("known 1; new 0; resolved 0", Run([.. verify, "--config", calls, "--baseline", criticalBaseline]).Output);
+            File.WriteAllText(source, opaque.Replace("return 1d", "Other(); return 1d"));
+            Assert.Contains("known 0; new 0; resolved 0", Run([.. verify, "--config", calls, "--baseline", criticalBaseline]).Output);
+            File.WriteAllText(source, original.Replace("public static double", "private static double Helper() => 2d; public static double"));
+            var clean = Run([.. verify, "--config", calls, "--baseline", criticalBaseline]);
+            Assert.Equal(0, clean.Code);
+            Assert.Contains("known 0; new 0; resolved 1", clean.Output);
+            File.WriteAllText(source, original);
             string extra = Path.Combine(Path.GetDirectoryName(source)!, "Extra.cs");
             File.WriteAllText(extra, "class Extra {}");
             Assert.Equal(1, Program.Main(verify));
@@ -164,10 +191,35 @@ public class RecoveryTests
             );
             File.WriteAllText(source, original.Replace("return 1d", "return 0d"));
             Assert.Contains(
-                "CONST_FLOAT_RETURN_MISMATCH: expected 1; actual 0",
+                $"{code}: expected 1; actual 0",
                 Invoke(2, "verify", "--out", workspace)
             );
             Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            string baseline = Path.Combine(root, "parity-baseline.json");
+            Invoke(2, "verify", "--out", workspace, "--write-baseline", baseline);
+            Assert.Contains("known 1; new 0; resolved 0", Invoke(2, "verify", "--out", workspace, "--baseline", baseline));
+            File.WriteAllText(source, original.Replace("public static double", "[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)] private static void Helper() {} public static double").Replace("return 1d", "return 0d"));
+            foreach (string[] mode in new[] { Array.Empty<string>(), new[] { "--assemblies", Path.Combine(workspace, "build") } })
+            {
+                Assert.Equal(2, Program.Main([.. (mode.Length == 0 ? verify : verify[..^2]), .. mode]));
+                Assert.Equal(code, Assert.Single(Assert.Single(Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Items).Findings).Code);
+            }
+            var saved = Reports.Load<Baseline>(baseline);
+            var entry = Assert.Single(saved.Findings);
+            Reports.Save(baseline, saved with { Findings = [entry, entry with { Code = "EXTRA_CRITICAL_CALL" }] });
+            Invoke(1, "verify", "--out", workspace, "--baseline", baseline);
+            Reports.Save(baseline, saved);
+            File.WriteAllText(source, original.Replace("return 1d;", "throw null;"));
+            Assert.Contains("known 0; new 0; resolved 0", Invoke(2, "verify", "--out", workspace, "--baseline", baseline));
+            File.WriteAllText(source, original.Replace("return 1d", "return 2d"));
+            Assert.Contains("known 0; new 1; resolved 1", Invoke(2, "verify", "--out", workspace, "--baseline", baseline));
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            Assert.Equal(1, Program.Main([.. verify, "--baseline", baseline]));
+            File.WriteAllText(source, original);
+            Assert.Contains("known 0; new 0; resolved 1", Invoke(0, "verify", "--out", workspace, "--baseline", baseline));
+            string config = Path.Combine(root, "parity-config.json");
+            File.WriteAllText(config, """{"schemaVersion":1,"stringCalls":["Sample.dll!Demo.Type::Read(System.String,)->System.Int32"]}""");
+            Assert.Equal(1, Program.Main([.. verify, "--config", config]));
             Small.Create(
                 root,
                 "[System.Runtime.CompilerServices.SpecialName] public static double Read() => throw null;"

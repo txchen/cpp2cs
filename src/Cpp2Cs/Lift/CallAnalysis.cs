@@ -6,7 +6,7 @@ record NativeTarget(int Method, int ClassInstance = -1, int MethodInstance = -1,
 
 static class CallAnalysis
 {
-    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, Action<Instruction, CallFrame> observe)
+    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null)
     {
         if (blocks.Length == 0) return [];
         var abi = new Win64();
@@ -109,7 +109,22 @@ static class CallAnalysis
                     }
                 }
             }
+            FrameValue? fieldReceiver = null;
+            if (op.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Mov && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None && frame.Value(op.MemoryBase) is { Kind: "receiver" } source && typeNames.TryGetValue(source.Text, out int declaring) && metadata.Types[declaring].Container < 0)
+            {
+                var members = metadata.Types[declaring].Fields;
+                var fields = Enumerable.Range(0, members.Count).Where(n => (ulong)reg.FieldOffsets[declaring][n] == op.MemoryDisplacement64 && !types.IsStaticField(metadata.Fields[members.Start + n].Type)).ToArray();
+                if (fields is [int number] && metadata.Fields[members.Start + number] is var field)
+                {
+                    string origin = source.Origin + "." + field.Name;
+                    if (op.Code == Code.Mov_r64_rm64 && types.IsReference(field.Type)) fieldReceiver = new("receiver", types.Type(field.Type), Origin: origin);
+                    else if (op.Mnemonic == Mnemonic.Movss && types.Type(field.Type) == "System.Single" || op.Mnemonic == Mnemonic.Movsd && types.Type(field.Type) == "System.Double") fieldReceiver = new("scalar field", types.Type(field.Type), op.IP, origin);
+                }
+            }
+            if (op.Code == Code.Mov_r64_rm64 && op.Op1Kind == OpKind.Memory && op.SegmentPrefix == Register.None && op.MemoryIndex == Register.None && op.MemoryDisplacement64 == staticFieldsOffset && frame.Value(op.MemoryBase) is { Kind: "type" } klass) fieldReceiver = new("static fields", klass.Text, Origin: "static");
             frame.Step(op, types.Slot, literals.GetValueOrDefault(op.IP), MethodAt);
+            if (op.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && op.Op0Register == op.Op1Register) frame.Assign(op.Op0Register, new("zero vector", "0"));
+            if (fieldReceiver != null) frame.Assign(op.Op0Register, fieldReceiver);
             if (instance is { Kind: "receiver" or "native result" } && callback != null) frame.Replace(instance, callback);
             if (returned != null) frame.Assign(Register.RAX, returned);
         }
@@ -281,7 +296,7 @@ static class CallAnalysis
                     candidates = [$"{types.Method(id)} slot {slot}"];
                 }
             }
-            calls.Add(new(op.IP, candidates) { Arguments = arguments.ToArray(), Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments });
+            calls.Add(new(op.IP, candidates) { Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments });
         }
         return calls.ToArray();
     }

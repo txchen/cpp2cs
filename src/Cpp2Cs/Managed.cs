@@ -65,7 +65,7 @@ static class Managed
             )
         );
 
-    public static MethodDefinitionHandle Method(PEReader pe, Getter g)
+    public static MethodDefinitionHandle Method(PEReader pe, Getter g, bool allowPrivateHelpers = false)
     {
         var reader = pe.GetMetadataReader();
         if (
@@ -73,12 +73,15 @@ static class Managed
             || reader.GetAssemblyDefinition() is not { Flags: 0, Culture.IsNil: true, PublicKey.IsNil: true } definition
             || definition.Version != new Version(0, 0, 0, 0)
             || reader.TypeDefinitions.Count != 2
-            || reader.MethodDefinitions.Count != 1
+            || reader.MethodDefinitions.Count != 1 && (!allowPrivateHelpers || reader.MethodDefinitions.Count(h => !PrivateHelper(reader.GetMethodDefinition(h))) != 1)
             || reader.FieldDefinitions.Count != 0
             || reader.PropertyDefinitions.Count != 0
             || reader.EventDefinitions.Count != 0
         )
             return default;
+        static bool PrivateHelper(MethodDefinition method) =>
+            method.Attributes == (MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig) &&
+            method.ImplAttributes == MethodImplAttributes.IL && method.RelativeVirtualAddress != 0 && method.GetCustomAttributes().Count == 0;
         foreach (var typeHandle in reader.TypeDefinitions)
         {
             var type = reader.GetTypeDefinition(typeHandle);
@@ -125,11 +128,12 @@ static class Managed
         return DeclarationMetadata.Matches(original, actual, globalsOnly: true);
     }
 
-    public static double? Constant(byte[] assembly, Getter g, out string obligation)
+    public static double? Constant(byte[] assembly, Getter g, out string obligation, out string? declarationObligation)
     {
+        declarationObligation = null;
         obligation = "Pair the original declaration with a managed method.";
         using var pe = new PEReader(new MemoryStream(assembly));
-        var handle = Method(pe, g);
+        var handle = Method(pe, g, allowPrivateHelpers: true);
         var reader = pe.GetMetadataReader();
         foreach (var attribute in reader.GetAssemblyDefinition().GetCustomAttributes())
         {
@@ -150,7 +154,20 @@ static class Managed
             }
         }
         if (handle.IsNil)
-            return null;
+        {
+            var names = new CallNames(reader);
+            string owner = g.Namespace.Length == 0 ? g.Type : g.Namespace + "." + g.Type;
+            string signature = $"{g.Image}!{owner}::{g.Name}()->{g.Result}";
+            var matches = reader.MethodDefinitions.Where(h =>
+            {
+                var method = reader.GetMethodDefinition(h);
+                return reader.StringComparer.Equals(method.Name, g.Name) && method.Attributes.HasFlag(MethodAttributes.Static) &&
+                    method.GetGenericParameters().Count == 0 && names.Method(h) == signature;
+            }).Take(2).ToArray();
+            if (matches is not [var paired]) return null;
+            handle = paired;
+            declarationObligation = "Check the complete assembly declaration set before publication.";
+        }
         obligation = "Prove a constant scalar return with no other effects.";
         var method = reader.GetMethodDefinition(handle);
         if (method.RelativeVirtualAddress == 0)

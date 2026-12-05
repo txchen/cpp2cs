@@ -2,7 +2,7 @@ using Iced.Intel;
 
 namespace Cpp2Cs;
 
-record FrameValue(string Kind, string Text, ulong Bits = 0, string Origin = "");
+record FrameValue(string Kind, string Text, ulong Bits = 0, string Origin = "", ulong? LiteralSite = null);
 record InterfaceBinding(int Method, int Slot, FrameValue Receiver, FrameValue? Buffer);
 
 sealed class CallFrame
@@ -25,10 +25,16 @@ sealed class CallFrame
         bool changed = false;
         if (Flags.HasValue && Flags != incoming.Flags) { Flags = null; changed = true; }
         if (depth != incoming.depth && depth.HasValue) { depth = null; stack.Clear(); changed = true; }
+        static FrameValue? Join(FrameValue left, FrameValue? right) =>
+            left == right ? left : right != null && left with { LiteralSite = right.LiteralSite } == right ? left with { LiteralSite = null } : null;
         foreach (var key in registers.Keys.ToArray())
         {
             var left = registers[key]; var right = incoming.registers.GetValueOrDefault(key);
-            if (left == right) continue;
+            if (Join(left, right) is { } joined)
+            {
+                if (left != joined) { registers[key] = joined; changed = true; }
+                continue;
+            }
             if (left.Kind == "receiver" && right?.Kind == "receiver" && commonBase?.Invoke(left.Text, right.Text) is string shared)
             {
                 var merged = new FrameValue("receiver", shared, Origin: $"join:{site:X}:{key}");
@@ -37,7 +43,14 @@ sealed class CallFrame
             else { registers.Remove(key); changed = true; }
         }
         foreach (var key in stack.Keys.ToArray())
-            if (stack[key] != incoming.stack.GetValueOrDefault(key)) { stack.Remove(key); changed = true; }
+        {
+            var left = stack[key];
+            if (incoming.stack.TryGetValue(key, out var right) && left.Width == right.Width && Join(left.Value, right.Value) is { } joined)
+            {
+                if (left.Value != joined) { stack[key] = (joined, left.Width); changed = true; }
+            }
+            else { stack.Remove(key); changed = true; }
+        }
         return changed;
     }
 
@@ -89,9 +102,9 @@ sealed class CallFrame
         FrameValue? value = null;
         if (i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Movaps)
         {
-            if (literal != null) value = new("scalar", literal.Text, literal.Bits);
+            if (literal != null) value = new("scalar", literal.Text, literal.Bits, LiteralSite: literal.Site);
             else if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() >= 4) value = Value(i.Op1Register);
-            else if (i.Op1Kind is OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate32to64) value = new("integer", i.GetImmediate(1).ToString(System.Globalization.CultureInfo.InvariantCulture), i.GetImmediate(1));
+            else if (i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate32to64) value = new("integer", i.GetImmediate(1).ToString(System.Globalization.CultureInfo.InvariantCulture), i.GetImmediate(1));
             else if (i.Code == Code.Mov_r64_rm64 && i.IsIPRelativeMemoryOperand && usage(i.IPRelativeMemoryAddress) is { } slot) value = new(slot.Kind == 1 ? "type" : slot.Kind == 3 ? "method" : slot.Kind == 6 ? "spec" : "usage", slot.Value, (uint)slot.Index);
             else if (stackOperand && i.Op1Kind == OpKind.Memory && stack.TryGetValue(address, out var saved) && saved.Width == i.MemorySize.GetSize()) value = saved.Value;
             else if (i.Op1Kind == OpKind.Memory) value = Memory(i);
@@ -124,7 +137,7 @@ sealed class CallFrame
             {
                 int width = i.MemorySize.GetSize();
                 foreach (var k in stack.Keys.Where(k => k < address + width && k + stack[k].Width > address).ToArray()) stack.Remove(k);
-                if (value != null && width is 4 or 8 && (width == 8 || value.Kind is "integer" or "scalar")) stack[address] = (value, width);
+                if (value != null && (value.Kind == "integer" && width is 1 or 2 or 4 or 8 || value.Kind == "scalar" && width is 4 or 8 || width == 8)) stack[address] = (value, width);
             }
         }
         if (value == null || i.Op0Kind != OpKind.Register || i.Mnemonic == Mnemonic.Movss && value.Kind == "scalar" && !value.Text.EndsWith('f')) return;

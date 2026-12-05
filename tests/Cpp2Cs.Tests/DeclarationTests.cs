@@ -6,8 +6,9 @@ namespace Cpp2Cs.Tests;
 
 public class DeclarationTests
 {
-    [Fact]
-    public void ReportLostSerializedFieldAndChangedEnumValue()
+    [CatalogTheory]
+    [InlineData("META_ENUM_VALUE", "META_FIELD_TYPE", "META_SERIALIZABLE", "META_SERIALIZE_FIELD", "META_FORMERLY_SERIALIZED")]
+    public void ReportLostSerializedFieldAndChangedEnumValue(params string[] codes)
     {
         string attributes = "namespace UnityEngine { public class SerializeField : System.Attribute {} public class SerializeReference : System.Attribute {} } namespace UnityEngine.Serialization { public class FormerlySerializedAsAttribute(string name) : System.Attribute {} }";
         var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
@@ -15,10 +16,10 @@ public class DeclarationTests
         var before = Build("[System.Serializable] public class Record { [UnityEngine.SerializeField, UnityEngine.Serialization.FormerlySerializedAs(\"old\")] private int count; [UnityEngine.SerializeReference] private object child; } public enum Kind { End = -1 }");
         var after = Build("public class Record { private float count; private object child; } public enum Kind { End = 0 }");
         var fields = TypeParity.Compare("Types.dll!0x02000004", before.GetTypeByMetadataName("Record")!, after.GetTypeByMetadataName("Record")!);
-        Assert.Equal(["META_SERIALIZABLE", "META_FIELD_TYPE", "META_SERIALIZE_FIELD", "META_FORMERLY_SERIALIZED", "META_SERIALIZE_FIELD"], fields.Select(f => f.Code));
-        Assert.Equal("LOW", fields.Single(f => f.Code == "META_FORMERLY_SERIALIZED").Severity);
+        Assert.Equal([codes[2], codes[1], codes[3], codes[4], codes[3]], fields.Select(f => f.Code));
+        Assert.Equal("LOW", fields.Single(f => f.Code == codes[4]).Severity);
         var values = TypeParity.Compare("Types.dll!0x02000005", before.GetTypeByMetadataName("Kind")!, after.GetTypeByMetadataName("Kind")!);
-        Assert.Equal("META_ENUM_VALUE", Assert.Single(values).Code);
+        Assert.Equal(codes[0], Assert.Single(values).Code);
     }
 
     [Fact]

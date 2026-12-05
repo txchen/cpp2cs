@@ -7,48 +7,84 @@ namespace Cpp2Cs;
 
 static class FieldParity
 {
-    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token)
+    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, IReadOnlyDictionary<(string Type, string Field), string>? captureTypes = null)
     {
-        if (!contract.CompleteExtent || contract.OpaqueHandler || contract.Blocks.Length != 1) return [];
+        if (!contract.CompleteExtent || contract.OpaqueHandler) return [];
+        var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
+        var reader = pe.GetMetadataReader();
+        var method = reader.GetMethodDefinition(handle);
+        var names = new CallNames(reader);
+        string owner = names.Owner(method.GetDeclaringType());
+        var sig = method.DecodeSignature(names, default);
+        bool lifecycle = sig.Header.IsInstance && sig.ReturnType == "System.Void" && sig.ParameterTypes.Length == 0 && reader.GetString(method.Name) is "Awake" or "Start" or "OnEnable" or "OnDisable" or "OnDestroy";
+        IEnumerable<FieldAccess> CandidateFields()
+        {
+            foreach (var f in contract.Fields)
+            {
+                if (f.DeclaringType?.Contains("+<>c__DisplayClass", StringComparison.Ordinal) == true)
+                {
+                    if (captureTypes != null && captureTypes.TryGetValue((f.DeclaringType, f.Field), out var type)) yield return f with { DeclaringType = type };
+                }
+                else yield return f.DeclaringType == contract.Identity.DeclaringType ? f with { DeclaringType = owner } : f;
+            }
+        }
+        var reads = CandidateFields().Where(f => f.Access == Iced.Intel.OpAccess.Read && f.DeclaringType != null && (f.Receiver is "this" or "static" || f.Receiver.StartsWith("arg", StringComparison.Ordinal))).DistinctBy(f => (f.Field, f.DeclaringType, f.Receiver)).ToArray();
+        List<Finding> findings = [];
+        if (reads.Length != 0 && pe.GetMetadataReader().GetMethodDefinition(handle).RelativeVirtualAddress != 0)
+        {
+            var expanded = CilClosure.Read(pe, handle, contract.Calls.SelectMany(c => c.Candidates).Select(s => s.Split(" slot ")[0]).ToHashSet()).ToArray();
+            if (expanded.All(b => b.Contract.CompleteExtent))
+                foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r)))
+                {
+                    string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
+                    findings.Add(new("FIELD_MISSING", reads.Length > 1 || lifecycle || pe.GetMethodBody(reader.GetMethodDefinition(handle).RelativeVirtualAddress).GetILReader().Length <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM", $"0x{read.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }), false));
+                }
+        }
+        if (contract.Predicates.Any(p => p.BoolCall != null) && contract.Fields.Any(f => f.Access == Iced.Intel.OpAccess.Write) && reader.GetMethodDefinition(handle).RelativeVirtualAddress != 0)
+            findings.AddRange(BranchWrites.Compare(contract, CilContract.Read(pe, handle), imageBase));
+        if (contract.Blocks.Length == 1) findings.AddRange(CompareStores(contract, imageBase, pe, token));
+        return [.. findings];
+    }
+
+    static Finding[] CompareStores(MethodContract contract, ulong imageBase, PEReader pe, int token)
+    {
         var reader = pe.GetMetadataReader();
         var method = reader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(token & 0xffffff));
         if (method.RelativeVirtualAddress == 0) return [];
         var body = pe.GetMethodBody(method.RelativeVirtualAddress);
         if (body.ExceptionRegions.Length != 0) return [];
-        var il = body.GetILReader();
-        Dictionary<string, List<double>> stores = [];
-        while (il.RemainingBytes > 1)
+        Dictionary<string, List<string>> stores = [];
+        bool staticConstructor = reader.StringComparer.Equals(method.Name, ".cctor");
+        bool constructor = staticConstructor || reader.StringComparer.Equals(method.Name, ".ctor");
+        string receiver = staticConstructor ? "static" : "this";
+        if (constructor)
         {
-            if (il.ReadByte() != (byte)ILOpCode.Ldarg_0 || il.RemainingBytes < 5) return [];
-            var op = (ILOpCode)il.ReadByte();
-            if (op == ILOpCode.Call && reader.StringComparer.Equals(method.Name, ".ctor"))
+            var expanded = CilClosure.Read(pe, MetadataTokens.MethodDefinitionHandle(token & 0xffffff), new HashSet<string>()).ToArray();
+            foreach (var part in expanded)
             {
-                var target = new CallNames(reader).Method(MetadataTokens.EntityHandle(il.ReadInt32()));
-                if (target == null || !target.EndsWith("!System.Object::.ctor()->System.Void", StringComparison.Ordinal)) return [];
-                continue;
+                if (!part.Contract.CompleteExtent || part.Contract.Flow.Length != 1) return [];
+                foreach (var call in part.Contract.Calls)
+                    if ((staticConstructor || call.Arguments.Any(a => a.Value?.Origin == "this")) && !(call.Candidates is [var target] && target.EndsWith("!System.Object::.ctor()->System.Void", StringComparison.Ordinal)) && !expanded.Any(child => child.Path.Length == part.Path.Length + 1 && child.Path.Take(part.Path.Length).SequenceEqual(part.Path) && child.Path[^1].Offset == (int)call.Site)) return [];
+                foreach (var write in part.Contract.Fields.Where(f => f.Access == Iced.Intel.OpAccess.Write && f.Receiver == receiver && f.DeclaringType == contract.Identity.DeclaringType))
+                {
+                    if (write.Value == null || !stores.TryAdd(write.Field, [write.Value])) return [];
+                }
             }
-            if (il.RemainingBytes < 5) return [];
-            double? value = op switch
-            {
-                >= ILOpCode.Ldc_i4_m1 and <= ILOpCode.Ldc_i4_8 => (int)op - (int)ILOpCode.Ldc_i4_0,
-                ILOpCode.Ldc_i4_s when il.RemainingBytes >= 6 => il.ReadSByte(),
-                ILOpCode.Ldc_i4 when il.RemainingBytes >= 9 => il.ReadInt32(),
-                ILOpCode.Ldc_r4 when il.RemainingBytes >= 9 => il.ReadSingle(),
-                ILOpCode.Ldc_r8 when il.RemainingBytes >= 13 => il.ReadDouble(),
-                _ => null
-            };
-            if (value == null || il.ReadByte() != (byte)ILOpCode.Stfld) return [];
-            var handle = MetadataTokens.EntityHandle(il.ReadInt32());
-            if (handle.Kind != HandleKind.FieldDefinition) return [];
-            var field = reader.GetFieldDefinition((FieldDefinitionHandle)handle);
-            if (field.GetDeclaringType() != method.GetDeclaringType()) return [];
-            string name = reader.GetString(field.Name);
-            if (!stores.TryGetValue(name, out var list)) stores.Add(name, list = []);
-            list.Add(value.Value);
         }
-        if (il.RemainingBytes != 1 || il.ReadByte() != (byte)ILOpCode.Ret) return [];
+        else
+        {
+            var decoded = CilBody.Read(body, reader);
+            if (decoded.Instructions.Any(i => i.Op.Name is not ("ldarg.0" or "stfld" or "ret" or "nop") && !i.Op.Name!.StartsWith("ldc.", StringComparison.Ordinal))) return [];
+            var candidate = CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(token & 0xffffff), decoded: decoded);
+            foreach (var field in candidate.Fields)
+            {
+                if (field.Receiver != "this" || field.DeclaringType != candidate.Identity.DeclaringType || field.Value == null) return [];
+                if (!stores.TryGetValue(field.Field, out var values)) stores.Add(field.Field, values = []);
+                values.Add(field.Value);
+            }
+        }
         List<Finding> findings = [];
-        foreach (var group in contract.Fields.Where(f => f.Receiver == "this" && f.Access == Iced.Intel.OpAccess.Write).GroupBy(f => f.Field))
+        foreach (var group in contract.Fields.Where(f => f.Receiver == receiver && (!staticConstructor || f.DeclaringType == contract.Identity.DeclaringType) && f.Access == Iced.Intel.OpAccess.Write).GroupBy(f => f.Field))
         {
             var actual = stores.GetValueOrDefault(group.Key) ?? [];
             var expected = group.OrderBy(f => f.Site).ToArray();
@@ -57,16 +93,26 @@ static class FieldParity
             {
                 var field = expected[n];
                 if (field.Value == null) continue;
-                double before;
+                string? value = actual.Count == 0 ? null : actual[n];
                 string code;
-                if (field.Type == "System.Boolean" && bool.TryParse(field.Value, out bool flag)) { before = flag ? 1 : 0; code = "BOOL_FIELD_WRITE_MISMATCH"; }
-                else if (field.Type is "System.Single" or "System.Double" && double.TryParse(field.Value.TrimEnd('f', 'd'), NumberStyles.Float, CultureInfo.InvariantCulture, out before)) code = "FLOAT_FIELD_WRITE_MISMATCH";
-                else if (int.TryParse(field.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int integer)) { before = integer; code = "INT_FIELD_WRITE_MISMATCH"; }
+                if (field.Type == "System.Boolean" && bool.TryParse(field.Value, out bool flag))
+                {
+                    if (value == null ? constructor && !flag : !bool.TryParse(value, out bool peer) || peer == flag) continue;
+                    code = "BOOL_FIELD_WRITE_MISMATCH";
+                }
+                else if (field.Type is "System.Single" or "System.Double" && double.TryParse(field.Value.TrimEnd('f', 'd'), NumberStyles.Float, CultureInfo.InvariantCulture, out double scalar))
+                {
+                    if (value == null ? constructor && scalar == 0 : !double.TryParse(value.TrimEnd('f', 'd'), NumberStyles.Float, CultureInfo.InvariantCulture, out double peer) || scalar.Equals(peer) || Math.Abs(scalar - peer) <= 0.001) continue;
+                    code = "FLOAT_FIELD_WRITE_MISMATCH";
+                }
+                else if (IntegralValue.Read(field.StorageType ?? field.Type, field.Value) is decimal integer)
+                {
+                    if (value == null ? constructor && integer == 0 : IntegralValue.Read(field.StorageType ?? field.Type, value) is not decimal peer || peer == integer) continue;
+                    code = "INT_FIELD_WRITE_MISMATCH";
+                }
                 else continue;
-                if (actual.Count == 0 && before == 0) continue;
-                if (actual.Count != 0 && (before.Equals(actual[n]) || code == "FLOAT_FIELD_WRITE_MISMATCH" && Math.Abs(before - actual[n]) <= 0.001)) continue;
-                string after = actual.Count == 0 ? "absent" : Managed.Number(actual[n]);
-                findings.Add(new(code, "HIGH", $"0x{field.Site - imageBase:X8}", field.Value, after, Reports.Digest(new[] { contract.Key, code, field.Field, n.ToString(CultureInfo.InvariantCulture), field.Value, after }), false));
+                string after = value ?? "absent";
+                findings.Add(new(code, "HIGH", $"0x{field.Site - imageBase:X8}", field.Value, after, Reports.Fingerprint(new[] { contract.Key, code, field.Field, n.ToString(CultureInfo.InvariantCulture), field.Value, after }), false));
             }
         }
         return findings.ToArray();

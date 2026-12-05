@@ -194,6 +194,25 @@ public class LiftTests
         Assert.Empty(RuntimeGuards.Find(blocks, false, _ => false, _ => null, _ => true));
     }
 
+    [CatalogTheory]
+    [InlineData("CONST_STRING_MISSING", "LOG_STRING_MISSING", "TRUNCATED_STRING_MISSING")]
+    public void ClassifyTheCheckedDiagnosticArrayWithoutHidingAnotherUse(params string[] codes)
+    {
+        var ops = Decode(Convert.FromHexString("488b0d00000000ba01000000e800000000488bd8488b35000000004885f67400488b0b488b4940488b16e80000000084c07400488b350000000048897320488bd3488b0d00000000e800000000c30f0b"));
+        ops[6].NearBranch64 = ops[13].IP;
+        ops[12].NearBranch64 = ops[^1].IP;
+        SlotUse[] slots = [new(ops[0].IP, new(1, 0, "System.Object")), new(ops[4].IP, new(5, 1, "detail")), new(ops[13].IP, new(5, 1, "detail")), new(ops[16].IP, new(5, 2, "{0}"))];
+        CallSite log = new(ops[17].IP, ["UnityEngine.CoreModule.dll!UnityEngine.Debug::LogFormat(System.String,System.Object[])->System.Void"]);
+        var reload = Assert.Single(DiagnosticArray.Read(ops, slots, [log], ops[2].NearBranchTarget, ops[10].NearBranchTarget));
+        Assert.Empty(DiagnosticArray.Read(ops, slots[..^2], [log], ops[2].NearBranchTarget, ops[10].NearBranchTarget));
+        MethodContract empty = new("Sample", "", 0, new("Sample.dll", "Logger", 1, 0, null)) { CompleteExtent = true };
+        var partial = empty with { CompleteExtent = false, DiagnosticReloads = [reload], Fragments = [new(0, 256, 0)], Calls = [log] };
+        Assert.Equal(codes[1], Assert.Single(LiteralParity.Strings(partial, empty, 0, null)).Code);
+        CallSite work = new(128, ["Send"]) { Arguments = [new(0, "key", "System.String", new("usage", "detail"))], Result = new("System.Void", default, false, null) };
+        Assert.Equal(codes[2], Assert.Single(LiteralParity.Strings(partial with { Calls = [log, work] }, empty, 0, null)).Code);
+        Assert.Equal(codes[0], Assert.Single(LiteralParity.Strings(partial with { CompleteExtent = true, Calls = [log, work] }, empty, 0, null)).Code);
+    }
+
     [Fact]
     public void SetccMaskUsesOriginalValueForExclusion()
     {

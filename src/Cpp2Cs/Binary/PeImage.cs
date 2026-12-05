@@ -27,6 +27,7 @@ sealed class PeImage : IBinaryImage
     public unsafe PeImage(MappedFile bytes)
     {
         this.bytes = bytes;
+        if (bytes.Bytes.StartsWith("\u007fELF"u8)) throw new InvalidDataException("Unsupported binary format: ELF. Expected an AMD64 PE32+ image.");
         fixed (byte* pointer = bytes.Bytes)
         {
             using var pe = new PEReader(pointer, bytes.Length);

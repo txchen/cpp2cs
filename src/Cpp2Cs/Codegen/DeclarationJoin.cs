@@ -64,6 +64,10 @@ static class DeclarationJoin
             .SingleOrDefault(m => m.MetadataToken == token && Matches(m, signature));
     }
 
+    public static bool Matches(IMethodSymbol method, IMethodSymbol original, MethodSignature signature) =>
+        method.Arity == original.Arity && method.RefKind == original.RefKind && method.IsStatic == original.IsStatic &&
+        method.Parameters.Select(p => p.RefKind).SequenceEqual(original.Parameters.Select(p => p.RefKind)) && Matches(method, signature);
+
     public static bool Matches(IMethodSymbol method, MethodSignature signature)
     {
         return NativeName(method.ReturnType) + (method.RefKind == RefKind.None ? "" : "&") == signature.Result && method.Parameters.Select(p => NativeName(p.Type) + (p.RefKind == RefKind.None ? "" : "&")).SequenceEqual(signature.Parameters);

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using System.Text.Json.Serialization;
 
 namespace Cpp2Cs;
@@ -59,6 +60,18 @@ static class Reports
     public static string Digest(object value) =>
         Hash(JsonSerializer.SerializeToUtf8Bytes(value, Options));
 
+    public static string Fingerprint(string[] facts)
+    {
+        string Normalize(string value)
+        {
+            value = Regex.Replace(value, @"(?<=>b__)\d+(?:_\d+)?|(?<=DisplayClass)\d+_\d+|(?<=>d__)\d+|(?<=\|)\d+_\d+(?=\()", "#");
+            value = Regex.Replace(value, @"\b(IL_)[0-9a-fA-F]{4,8}\b|\b(RVA\s+0x|result:)[a-fA-F0-9]+\b|\b(call:)\d+\b", "$1$2$3#");
+            string temp = Regex.Escape(Path.GetTempPath());
+            return Regex.Replace(value, "(?:" + temp + """|(?:/private)?/tmp/|/var/tmp/|[A-Za-z]:\\[^\s"<>]*?\\Temp\\)[^\s"<>]+""", "<temp>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        }
+        return Digest(facts.Select(Normalize).ToArray());
+    }
+
     public static T Load<T>(string path) =>
         JsonSerializer.Deserialize<T>(File.ReadAllBytes(path), Options)
         ?? throw new InvalidDataException("Expected a JSON object.");
@@ -76,7 +89,7 @@ static class Reports
 
     public static void Validate(Report prior, Input input, Getter getter) => Validate(prior, input, new HashSet<string> { getter.Key }, new HashSet<string>());
 
-    public static void Validate(Report prior, Input input, IReadOnlySet<string> methods, IReadOnlySet<string> types, IReadOnlySet<string>? family = null)
+    public static void Validate(Report prior, Input input, IReadOnlySet<string> methods, IReadOnlySet<string> types, IReadOnlySet<string>? family = null, IReadOnlySet<string>? declaringTypes = null)
     {
         bool HashText(string? value) =>
             value is { Length: 64 }
@@ -99,7 +112,7 @@ static class Reports
             if (
                 item == null
                 || !methods.Contains(item.Method) && !types.Contains(item.Method)
-                || prior.Scope != "all" && !(family?.Contains(item.Method) ?? (item.Method == prior.Scope))
+                || prior.Scope != "all" && !(family?.Contains(item.Method) ?? (item.Method == prior.Scope)) && declaringTypes?.Contains(item.Method) != true
                 || item.Reason is not ("draft" or "unknown" or "unpaired" or "compile" or "parity")
                 || item.Attempts is < 0 or > 3
                 || item.Diagnostics.Any(v => v == null)
@@ -111,8 +124,7 @@ static class Reports
             foreach (var finding in item.Findings)
                 if (
                     finding == null
-                    || finding.Code is not ("CONST_FLOAT_RETURN_MISMATCH" or "CONST_INT_RETURN_MISMATCH" or "BOOL_RETURN_MISMATCH" or "META_METHOD_OVERRIDE_MISMATCH" or "META_FIELD_TYPE" or "META_ENUM_VALUE" or "META_SERIALIZABLE" or "META_SERIALIZE_FIELD" or "META_FORMERLY_SERIALIZED" or "BOOL_FIELD_WRITE_MISMATCH" or "INT_FIELD_WRITE_MISMATCH" or "FLOAT_FIELD_WRITE_MISMATCH" or "CALLEE_MISSING" or "DELEGATE_MISSING" or "DELEGATE_ORDER_MISMATCH")
-                    || finding.Severity is not ("HIGH" or "MEDIUM" or "LOW")
+                    || finding.Code == null || !ParityCatalog.Rules.TryGetValue(finding.Code, out var rule) || !rule.Allows(finding.Severity)
                     || !HashText(finding.Fingerprint)
                     || finding.Site != null
                         && !System.Text.RegularExpressions.Regex.IsMatch(
@@ -124,33 +136,68 @@ static class Reports
         }
     }
 
-    public static string Policy(string? path)
+    public static void Triage(List<Review> items, HashSet<Entry> known, bool showCounts, string? baselineOutput, Input input, string policy, bool complete, Func<Entry, bool> compared)
     {
-        if (path != null)
+        HashSet<Entry> current = [];
+        for (int i = 0; i < items.Count; i++)
         {
-            var config = Load<JsonObject>(path);
-            if (config["schemaVersion"]?.GetValue<int>() != 1)
-                throw new InvalidDataException("Unsupported parity config version.");
-            foreach (var (key, value) in config)
+            var review = items[i];
+            items[i] = review with { Findings = [.. review.Findings.Select(f =>
             {
-                bool supported = key switch
-                {
-                    "schemaVersion" => true,
-                    "includeDebug" or "checkFloatMultiplicity" => value is JsonValue flag
-                        && flag.TryGetValue<bool>(out var enabled)
-                        && !enabled,
-                    "criticalCalls"
-                    or "debugMethods"
-                    or "logCalls"
-                    or "shimAssemblies"
-                    or "stringCalls"
-                    or "vectorConsumers" => value is JsonArray { Count: 0 },
-                    _ => false,
-                };
-                if (!supported)
-                    throw new InvalidDataException($"Unsupported M1 parity option: {key}.");
-            }
+                var entry = new Entry(review.Method, f.Code, f.Fingerprint);
+                current.Add(entry);
+                return f with { Baselined = known.Contains(entry) };
+            })] };
         }
-        return Digest(new[] { "cpp2cs.m1.2" });
+        if (showCounts)
+            Console.WriteLine($"known {current.Intersect(known).Count()}; new {current.Except(known).Count()}; resolved {known.Except(current).Count(compared)}");
+        if (baselineOutput != null && complete && items.All(r => r.Reason == "parity" && r.Unresolved.Length == 0))
+            Reports.Save(baselineOutput, new Baseline(1, input, policy, [.. current.OrderBy(e => e.Method, StringComparer.Ordinal).ThenBy(e => e.Code, StringComparer.Ordinal).ThenBy(e => e.Fingerprint, StringComparer.Ordinal)]));
+    }
+
+    public static Baseline BaselineFor(string? path, Input input, string policy, Func<string, bool> subject)
+    {
+        if (path == null) return new(1, input, policy, []);
+        var baseline = Load<Baseline>(path);
+        if (baseline.SchemaVersion != 1 || baseline.Input != input || baseline.PolicyHash != policy ||
+            baseline.Findings.Any(e => e == null || !subject(e.Method) || !ParityCatalog.Rules.ContainsKey(e.Code) ||
+                !System.Text.RegularExpressions.Regex.IsMatch(e.Fingerprint, @"\A[a-f0-9]{64}\z")) ||
+            baseline.Findings.DistinctBy(e => e.Fingerprint).Count() != baseline.Findings.Length)
+            throw new InvalidDataException("Invalid baseline or input mismatch.");
+        return baseline;
+    }
+
+    public static void CheckBaselineDestination(string destination, string dir, string? method)
+    {
+        if (method != null) throw new InvalidDataException("Baseline creation requires all methods.");
+        string path = Path.GetFullPath(destination);
+        if (
+            !Directory.Exists(Path.GetDirectoryName(path))
+            || Directory.Exists(path)
+            || Path.EndsInDirectorySeparator(path)
+        )
+            throw new InvalidDataException("Select a baseline file in an existing directory.");
+        string first = Path.GetRelativePath(dir, path).Split(Path.DirectorySeparatorChar)[0];
+        if (new[] { "verified", "build", "src", "drafts", "needs-review.json", "script-identity-map.json" }.Contains(first, StringComparer.OrdinalIgnoreCase))
+            throw new InvalidDataException("Select a baseline file outside workspace outputs.");
+    }
+
+    public static ParityOptions Policy(string? path, bool includeDebug = false, bool checkFloatMultiplicity = false)
+    {
+        var config = path == null ? new JsonObject { ["schemaVersion"] = 1 } : Load<JsonObject>(path);
+        if (config["schemaVersion"]?.GetValue<int>() != 1) throw new InvalidDataException("Unsupported parity config version.");
+        foreach (var (key, value) in config)
+        {
+            bool supported = key switch
+            {
+                "schemaVersion" => true,
+                "includeDebug" or "checkFloatMultiplicity" => value is JsonValue flag && flag.TryGetValue<bool>(out _),
+                "criticalCalls" or "debugMethods" or "logCalls" or "shimAssemblies" or "stringCalls" or "vectorConsumers" => value is JsonArray items && items.All(item => item is JsonValue text && text.TryGetValue<string>(out var name) && (key == "shimAssemblies" ? ManagedSelector.Image(name) : ManagedSelector.Method(name))),
+                _ => false
+            };
+            if (!supported) throw new InvalidDataException($"Unsupported parity option: {key}.");
+        }
+        string[] Names(string key) => config[key] is JsonArray items ? [.. items.Select(item => item!.GetValue<string>()).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)] : [];
+        return new(includeDebug || config["includeDebug"]?.GetValue<bool>() == true, checkFloatMultiplicity || config["checkFloatMultiplicity"]?.GetValue<bool>() == true, Names("debugMethods"), Names("criticalCalls"), Names("logCalls"), Names("stringCalls"), Names("shimAssemblies"), Names("vectorConsumers"));
     }
 }

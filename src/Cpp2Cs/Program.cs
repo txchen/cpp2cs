@@ -12,8 +12,8 @@ public static class Program
         ["inspect"] = "--assembly",
         ["scaffold"] = "--out --script-identity-map",
         ["slice"] = "--method",
-        ["lift"] = "--out --method --tier --config --script-identity-map",
-        ["verify"] = "--out --method --assemblies --config --baseline --write-baseline",
+        ["lift"] = "--out --method --tier --config --script-identity-map --include-debug --check-float-multiplicity",
+        ["verify"] = "--out --method --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity",
     };
 
     public static int Main(string[] args)
@@ -64,9 +64,9 @@ public static class Program
                 "inspect" => "[--assembly NAME]",
                 "scaffold" => "--out DIR [--script-identity-map]",
                 "slice" => "--method KEY",
-                "lift" => "--out DIR [--method KEY] [--tier 0] [--config FILE] [--script-identity-map]",
+                "lift" => "--out DIR [--method KEY] [--tier 0] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity]",
                 _ =>
-                    "--out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE]",
+                    "--out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity]",
             };
             Console.WriteLine(
                 $"cpp2cs {verb} --binary FILE --metadata FILE [--reference DIR] [--dummy DIR] {usage}"
@@ -80,9 +80,9 @@ public static class Program
         {
             string key = args[n];
             if (!grammar.Split(' ').Contains(key))
-                throw new InvalidDataException($"Unsupported M1 option: {key}.");
+                throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key != "--script-identity-map")
+            if (key is not ("--script-identity-map" or "--include-debug" or "--check-float-multiplicity"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -144,12 +144,15 @@ public static class Program
             Console.Write(Slice.Render(imageFile, catalog, registration, runtime, Need("--method")));
             return 0;
         }
+        var parityOptions = Reports.Policy(Arg("--config"), Arg("--include-debug") != null, Arg("--check-float-multiplicity") != null);
+        if (parityOptions.ShimAssemblies.Except(catalog.Images.Select(i => i.Name), StringComparer.Ordinal).Any())
+            throw new InvalidDataException("Select an exact target image name in shimAssemblies.");
+        if (Arg("--write-baseline") is string destination)
+            Reports.CheckBaselineDestination(destination, Need("--out"), Arg("--method"));
         if (batch)
         {
             var batchInput = new Input(Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes), Reports.Digest(dependencies));
-            if (Arg("--baseline") != null || Arg("--write-baseline") != null)
-                throw new InvalidDataException("Baseline comparison requires complete parity evidence.");
-            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, Reports.Policy(Arg("--config")), batchInput, references, dummies, imageFile, catalog, registration, runtime);
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime);
         }
         if (g == null)
         {
@@ -163,7 +166,7 @@ public static class Program
         );
         string dir = Need("--out"),
             scope = Arg("--method") ?? "all",
-            policy = Reports.Policy(Arg("--config"));
+            policy = parityOptions.Hash;
         var input = new Input(
             Reports.Hash(binary.Bytes),
             Reports.Hash(metadata.Bytes),
@@ -190,52 +193,23 @@ public static class Program
             if (Directory.Exists(verified))
                 Directory.Delete(verified, true);
         }
-        var baseline = Arg("--baseline") is string baselinePath
-            ? Reports.Load<Baseline>(baselinePath)
-            : new Baseline(1, input, policy, []);
-        if (
-            baseline.SchemaVersion != 1
-            || baseline.Input != input
-            || baseline.PolicyHash != policy
-            || baseline.Findings.Any(e =>
-                e == null
-                || e.Method != g.Key
-                || e.Code != ScalarParity.Code(g.Result)
-                || !System.Text.RegularExpressions.Regex.IsMatch(e.Fingerprint, @"\A[a-f0-9]{64}\z")
-            )
-            || baseline.Findings.Distinct().Count() != baseline.Findings.Length
-        )
-            throw new InvalidDataException("Invalid baseline or input mismatch.");
-        if (Arg("--write-baseline") != null && scope != "all")
-            throw new InvalidDataException("Baseline creation requires all methods.");
+        var baseline = Reports.BaselineFor(Arg("--baseline"), input, policy, key => key == g.Key);
         bool supplied = Arg("--assemblies") != null;
         if (!supplied && referenceSet.Count == 0)
             throw new InvalidDataException("Supply compiler references with --reference.");
         Directory.CreateDirectory(dir);
-        if (Arg("--write-baseline") is string destination)
-        {
-            string path = Path.GetFullPath(destination);
-            if (
-                !Directory.Exists(Path.GetDirectoryName(path))
-                || Directory.Exists(path)
-                || Path.EndsInDirectorySeparator(path)
-            )
-                throw new InvalidDataException("Select a baseline file in an existing directory.");
-            string relativePath = Path.GetRelativePath(verified, path);
-            if (
-                !Path.IsPathRooted(relativePath)
-                && relativePath != ".."
-                && !relativePath.StartsWith(
-                    ".." + Path.DirectorySeparatorChar,
-                    StringComparison.Ordinal
-                )
-            )
-                throw new InvalidDataException(
-                    "Select a baseline file outside the verified directory."
-                );
-        }
+        Finding[] bodyFindings = [];
+        HashSet<string> compared = [];
         int Finish(Review? review)
         {
+            if (bodyFindings.Length != 0)
+            {
+                review ??= new(g.Key, "parity", 0, null, [], [], []);
+                review = review with { Reason = "parity", Findings = [.. review.Findings.Concat(bodyFindings).DistinctBy(f => f.Fingerprint)] };
+            }
+            List<Review> items = review == null ? [] : [review];
+            if (review?.Reason != "compile")
+                Reports.Triage(items, baseline.Findings.ToHashSet(), Arg("--baseline") != null, Arg("--write-baseline"), input, policy, scope == "all", e => e.Method == g.Key && compared.Contains(e.Code));
             Reports.Save(
                 report,
                 new Report(
@@ -245,7 +219,7 @@ public static class Program
                     scope,
                     1,
                     review == null ? 1 : 0,
-                    review == null ? [] : [review]
+                    [.. items]
                 )
             );
             Console.WriteLine(
@@ -255,6 +229,7 @@ public static class Program
         }
         CSharpCompilation? expectedDeclaration = null;
         byte[] assembly;
+        byte[]? verifiedSource = null;
         string text = "";
         if (supplied)
         {
@@ -270,12 +245,17 @@ public static class Program
             var candidate = verb == "lift" ? lifted : tree;
             if (File.Exists(source))
             {
-                string current = File.ReadAllText(source);
-                if (verb == "verify" || verb == "scaffold")
-                    candidate = CSharpSyntaxTree.ParseText(current);
-                else if (current != tree.ToString() && current != lifted.ToString())
+                if (verb == "verify")
                 {
-                    throw new InvalidDataException("Source edit conflict.");
+                    verifiedSource = File.ReadAllBytes(source);
+                    using var sourceStream = new MemoryStream(verifiedSource);
+                    candidate = CSharpSyntaxTree.ParseText(Microsoft.CodeAnalysis.Text.SourceText.From(sourceStream, System.Text.Encoding.UTF8));
+                }
+                else
+                {
+                    string current = File.ReadAllText(source);
+                    if (verb == "scaffold") candidate = CSharpSyntaxTree.ParseText(current);
+                    else if (current != tree.ToString() && current != lifted.ToString()) throw new InvalidDataException("Source edit conflict.");
                 }
             }
             else if (verb == "verify")
@@ -317,9 +297,24 @@ public static class Program
                 Workspace.WriteFile(source, System.Text.Encoding.UTF8.GetBytes(text));
             }
         }
-        double? actual = Managed.Constant(assembly, g, out var obligation);
+        double? actual = Managed.Constant(assembly, g, out var obligation, out var declarationObligation);
         if (supplied)
             ClearApproval();
+        if (verb is "lift" or "verify" && registration.Entries[0] != 0 && (g.Value == null || actual == null))
+        {
+            using var candidatePe = new PEReader(new MemoryStream(assembly));
+            var candidateRef = Microsoft.CodeAnalysis.MetadataReference.CreateFromImage(assembly);
+            var reader = CSharpCompilation.Create("CandidateReader", references: (expectedDeclaration?.References ?? []).Append(candidateRef));
+            var symbol = (Microsoft.CodeAnalysis.IAssemblySymbol)reader.GetAssemblyOrModuleSymbol(candidateRef)!;
+            var member = symbol.GetTypeByMetadataName(runtime.Name(0))?.GetMembers(g.Name).OfType<Microsoft.CodeAnalysis.IMethodSymbol>().SingleOrDefault(m => m.IsStatic && m.Arity == 0 && DeclarationJoin.Matches(m, runtime.Signature(0)));
+            if (member != null)
+            {
+                var contract = new Slice(imageFile, catalog, registration, runtime, parityOptions.VectorConsumers.ToHashSet(StringComparer.Ordinal)).Extract(g.Key)[0];
+                bodyFindings = MethodParity.Compare(contract, imageFile.Base, candidatePe, member, null, parityOptions, null, (_, _) => false, code => compared.Add(code), signature => signature == runtime.Method(0));
+                if (parityOptions.Downgrade(runtime.Method(0), g.Name, false))
+                    bodyFindings = [.. bodyFindings.Select(f => f with { Severity = "LOW" })];
+            }
+        }
         if (g.Value is not double expectedValue)
         {
             string? draft = null;
@@ -335,30 +330,28 @@ public static class Program
             int result = Finish(new(g.Key, draft == null ? "unknown" : "draft", 0, draft, [], [], ["Prove the native return and all side effects."]));
             return verb == "scaffold" ? 0 : result;
         }
-        if (actual != null && (expectedDeclaration == null || !Managed.SameGlobals(expectedDeclaration, assembly)))
+        if (declarationObligation == null && actual != null && (expectedDeclaration == null || !Managed.SameGlobals(expectedDeclaration, assembly)))
         {
-            actual = null;
-            obligation = expectedDeclaration == null
+            declarationObligation = expectedDeclaration == null
                 ? "Supply compiler references to check the assembly and module declarations."
                 : "Match the original assembly and module declarations.";
         }
         if (actual == null)
         {
-            int result = Finish(new(g.Key, "unknown", 0, null, [], [], [obligation]));
+            int result = Finish(new(g.Key, "unknown", 0, null, [], [], declarationObligation == null ? [obligation] : [obligation, declarationObligation]));
             return verb == "scaffold" ? 0 : result;
         }
+        compared.Add("EXTRA_CRITICAL_CALL");
+        compared.Add(ScalarParity.Code(g.Result));
         Review? open = null;
-        List<Entry> entries = [];
         if (BitConverter.DoubleToInt64Bits(actual.Value) != BitConverter.DoubleToInt64Bits(expectedValue))
         {
             string code = ScalarParity.Code(g.Result),
                 expected = Managed.Number(expectedValue),
                 found = Managed.Number(actual.Value),
-                fingerprint = Reports.Digest(
-                    new[] { g.Key, code, "return:" + g.Result, expected, found }
+                fingerprint = Reports.Fingerprint(
+                    new[] { g.Key, code, g.Result, expected, found }
                 );
-            var entry = new Entry(g.Key, code, fingerprint);
-            entries.Add(entry);
             Console.Error.WriteLine($"{code}: expected {expected}; actual {found}");
             open = new(
                 g.Key,
@@ -369,26 +362,22 @@ public static class Program
                 [
                     new(
                         code,
-                        "HIGH",
+                        parityOptions.Downgrade(runtime.Method(0), g.Name, false) ? "LOW" : "HIGH",
                         site,
                         expected,
                         found,
                         fingerprint,
-                        baseline.Findings.Contains(entry)
+                        false
                     ),
                 ],
                 []
             );
         }
-        if (Arg("--write-baseline") is string output)
-            Reports.Save(output, new Baseline(1, input, policy, entries.ToArray()));
-        if (Arg("--baseline") != null)
-            Console.WriteLine(
-                $"known {entries.Intersect(baseline.Findings).Count()}; new {entries.Except(baseline.Findings).Count()}; resolved {baseline.Findings.Except(entries).Count()}"
-            );
+        if (declarationObligation != null)
+            open = open == null ? new(g.Key, "unknown", 0, null, [], [], [declarationObligation]) : open with { Unresolved = [declarationObligation] };
         int status = Finish(open);
         if (status == 0 && verb == "verify" && scope == "all" && !supplied)
-            Workspace.Publish(dir, relative, text, g.Image, assembly);
+            Workspace.Publish(dir, new Dictionary<string, byte[]> { [relative] = verifiedSource!, [g.Image] = assembly });
         return verb == "scaffold" ? 0 : status;
     }
 }

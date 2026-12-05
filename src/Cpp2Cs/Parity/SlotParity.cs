@@ -12,6 +12,6 @@ static class SlotParity
         if (expected == actual) return [];
         const string code = "META_METHOD_OVERRIDE_MISMATCH";
         string severity = original.OverriddenMethod != null && candidate.OverriddenMethod == null && (candidate.IsVirtual || candidate.IsAbstract) ? "HIGH" : "MEDIUM";
-        return [new(code, severity, null, expected, actual, Reports.Digest(new[] { key, code, expected, actual }), false)];
+        return [new(code, severity, null, expected, actual, Reports.Fingerprint(new[] { key, code, expected, actual }), false)];
     }
 }

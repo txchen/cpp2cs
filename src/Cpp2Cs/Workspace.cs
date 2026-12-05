@@ -16,14 +16,6 @@ static class Workspace
         }
     }
 
-    public static void Publish(
-        string directory,
-        string relativeSource,
-        string text,
-        string image,
-        byte[] assembly
-    ) => Publish(directory, new Dictionary<string, byte[]> { [relativeSource] = System.Text.Encoding.UTF8.GetBytes(text), [image] = assembly });
-
     public static void Publish(string directory, IReadOnlyDictionary<string, byte[]> files)
     {
         string stage = Directory

@@ -6,7 +6,7 @@ using Iced.Intel;
 
 namespace Cpp2Cs;
 
-sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTypes types)
+sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTypes types, IReadOnlySet<string>? vectorConsumers = null)
 {
     readonly Dictionary<string, int> indices = Enumerable.Range(0, metadata.Methods.Length).ToDictionary(m => Key(metadata, m));
     readonly ILookup<ulong, NativeTarget> targets = reg.Entries.Select((address, m) => (address, target: new NativeTarget(m)))
@@ -30,7 +30,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 if (!name.StartsWith('<')) continue;
                 int end = name.LastIndexOf('>');
                 if (end < 1) continue;
-                string suffix = name[(end + 1)..], parent = name[1..end];
+                string suffix = name[(end + 1)..], parent = name[1..name.IndexOf('>')].TrimStart('<');
                 int declaring = types.Declaring(child.Owner);
                 if (state && suffix.StartsWith("d__",StringComparison.Ordinal) && declaring >= 0) yield return ((declaring,parent),m);
                 if (state || !(suffix.StartsWith("g__",StringComparison.Ordinal) || suffix.StartsWith("b__",StringComparison.Ordinal))) continue;
@@ -41,6 +41,9 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
         return Pairs().ToLookup(p => p.Parent,p => p.Child);
     }
 
+    readonly Lazy<ulong?> staticFields = new(() => RuntimeExports.StaticFieldsOffset(image, reg.Entries.Concat(reg.SpecEntries).Where(e => e != 0).Distinct().Order().ToArray()));
+    readonly Lazy<ulong?> arrayNew = new(() => RuntimeExports.Entry(image, "il2cpp_array_new"));
+    readonly Lazy<ulong?> assignable = new(() => RuntimeExports.Entry(image, "il2cpp_class_is_assignable_from"));
     readonly Lazy<ulong?> nullThrow = new(() => RuntimeExports.Entry(image, "il2cpp_codegen_raise_null_reference_exception"));
     readonly Lazy<ulong?> classInit = new(() => RuntimeExports.Entry(image, "il2cpp_runtime_class_init"));
 
@@ -88,8 +91,13 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
             List<ReturnSite> returns = [];
             List<SlotUse> usages = [];
             List<VectorUse> vectors = [];
+            List<ScalarOperation> scalarOperations = [];
+            BoolOperands? bitTestReturn = null;
+            bool BoolParameter(FrameValue value) => value.Kind == "parameter" && value.Text.StartsWith("arg", StringComparison.Ordinal) && int.TryParse(value.Text.AsSpan(3), out int index) && (uint)index < method.Parameters.Count && types.Type(metadata.Parameters[method.Parameters.Start + index].Type) == "System.Boolean";
             List<Obligation> unknowns = [];
             List<Predicate> predicates = [];
+            List<FieldTest> tests = [];
+            Dictionary<ulong, (FrameValue Field, string? Constant, bool Reversed)> floatTests = [];
             HashSet<ulong> receiverTests = [];
             var info = new InstructionInfoFactory();
             foreach (var block in blocks)
@@ -98,7 +106,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 {
                     if (i.Code == Code.Mov_r64_rm64 && i.IsIPRelativeMemoryOperand && types.Slot(i.IPRelativeMemoryAddress) is { } usage) usages.Add(new(i.IP, usage));
                     int width = i.MemorySize.GetSize();
-                    if (i.Mnemonic is Mnemonic.Movsd or Mnemonic.Addsd or Mnemonic.Movss or Mnemonic.Addss && i.Op1Kind == OpKind.Memory && i.IsIPRelativeMemoryOperand && i.SegmentPrefix == Register.None && width is 4 or 8)
+                    if (i.Mnemonic is Mnemonic.Movsd or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd or Mnemonic.Movss or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss && i.Op1Kind == OpKind.Memory && i.IsIPRelativeMemoryOperand && i.SegmentPrefix == Register.None && width is 4 or 8)
                     {
                         try
                         {
@@ -112,33 +120,63 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 }
             }
             var branches = blocks.Where(b => b.Instructions[^1].FlowControl == FlowControl.ConditionalBranch).ToDictionary(b => b.Instructions[^1].IP, b => b.Edges);
-            var calls = CallAnalysis.Analyze(metadata, types, reg, m, blocks, literals.ToDictionary(l => l.Site), targets, (i, frame) =>
+            var literalBySite = literals.ToDictionary(l => l.Site);
+            var calls = CallAnalysis.Analyze(metadata, types, reg, m, blocks, literalBySite, targets, (i, frame) =>
             {
+                if (i.Mnemonic is Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd or Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd && frame.Value(i.Op0Register) is { Kind: "parameter" or "scalar field" } lhs)
+                {
+                    string operand = lhs.Kind == "parameter" ? lhs.Text : lhs.Origin;
+                    string operation = i.Mnemonic.ToString()[..3].ToLowerInvariant();
+                    int width = i.Mnemonic is Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss ? 4 : 8;
+                    if (literalBySite.TryGetValue(i.IP, out var constant)) scalarOperations.Add(new(i.IP, operation, operand, width, constant.Bits));
+                    else if (i.Op1Kind == OpKind.Register && frame.Value(i.Op1Register) is { } rhs)
+                    {
+                        if (rhs.Kind == "scalar") scalarOperations.Add(new(i.IP, operation, operand, width, rhs.Bits) { LiteralSite = rhs.LiteralSite });
+                        else if (rhs.Kind is "parameter" or "scalar field") scalarOperations.Add(new(i.IP, operation, operand, width, 0) { RightOperand = rhs.Kind == "parameter" ? rhs.Text : rhs.Origin });
+                    }
+                }
+                if (blocks is [{ Instructions: [var test, var set, var ret] }] && i.IP == test.IP && test.Code == Code.Test_rm8_r8 && test.Op0Kind == OpKind.Register && set.Code == Code.Setne_rm8 && set.Op0Register == Register.AL && ret.FlowControl == FlowControl.Return && types.Type(method.Result) == "System.Boolean" && test.Op0Register is not (Register.AH or Register.BH or Register.CH or Register.DH) && test.Op1Register is not (Register.AH or Register.BH or Register.CH or Register.DH) && frame.Value(test.Op0Register) is { } left && frame.Value(test.Op1Register) is { } right && BoolParameter(left) && BoolParameter(right) && left.Text != right.Text)
+                    bitTestReturn = new(left.Text, right.Text);
+                if (i.Mnemonic is Mnemonic.Ucomiss or Mnemonic.Ucomisd or Mnemonic.Comiss or Mnemonic.Comisd && i.Op1Kind == OpKind.Register)
+                {
+                    var a = frame.Value(i.Op0Register); var b = frame.Value(i.Op1Register);
+                    bool Zero(FrameValue? v) => v is { Kind: "zero vector" } or { Kind: "scalar", Bits: 0 };
+                    if (a is { Kind: "scalar field" }) floatTests[i.IP] = (a, Zero(b) ? "0" : null, false);
+                    else if (b is { Kind: "scalar field" }) floatTests[i.IP] = (b, Zero(a) ? "0" : null, true);
+                }
                 if (branches.TryGetValue(i.IP, out var edges))
                 {
                     var flags = frame.Flags;
                     if (flags is { } f && ((f.RflagsWritten | f.RflagsSet | f.RflagsCleared) & i.RflagsRead) != i.RflagsRead) flags = null;
                     predicates.Add(new(i.IP, flags, i.Mnemonic, i.NearBranchTarget, i.NextIP, edges));
+                    if (flags is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory } idTest && i.Mnemonic is Mnemonic.Je or Mnemonic.Jne && idTest.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 && fields.FirstOrDefault(f => f.Site == idTest.IP && f.Access == OpAccess.Read) is { } idField && owners.TryGetValue(idField.Type, out int enumType) && (metadata.Types[enumType].Bits & 2) != 0 && idTest.GetImmediate(1) is >= 2 and <= 0x0fffffff)
+                        tests.Add(new(i.IP, idTest.IP, idField.Receiver + "." + idField.Field, idField.Type, idTest.GetImmediate(1).ToString(System.Globalization.CultureInfo.InvariantCulture), i.Mnemonic == Mnemonic.Je ? 2 : 5));
+                    if (flags is { } compare && floatTests.TryGetValue(compare.IP, out var evidence))
+                    {
+                        int mask = i.Mnemonic switch { Mnemonic.Ja => 4, Mnemonic.Jae => 6, Mnemonic.Jb => 9, Mnemonic.Jbe => 11, Mnemonic.Je => 10, Mnemonic.Jne => 5, Mnemonic.Jp => 8, Mnemonic.Jnp => 7, _ => 0 };
+                        if (mask != 0) tests.Add(new(i.IP, evidence.Field.Bits, evidence.Field.Origin, evidence.Field.Text, evidence.Constant, evidence.Reversed ? FieldGuardParity.Reverse(mask) : mask));
+                    }
                 }
                 if (i.Mnemonic == Mnemonic.Test && frame.Value(i.Op0Register)?.Kind == "receiver") receiverTests.Add(i.IP);
                 if (i.FlowControl == FlowControl.Return)
                 {
                     string result = types.Type(method.Result);
+                    string storage = types.StorageType(method.Result);
                     var returned = frame.Value(result is "System.Double" or "System.Single" ? Register.XMM0 : Register.RAX);
                     string? expression = result == "System.Void" ? "" : returned?.Kind switch
                     {
                         "scalar" when result == "System.Double" && returned.Text.EndsWith('d') || result == "System.Single" && returned.Text.EndsWith('f') => returned.Text,
-                        "integer" when result == "System.Int32" => Immediate(result, returned.Bits, 4),
-                        "integer" when result == "System.Int64" => Immediate(result, returned.Bits, 8),
+                        "integer" when result == "System.Boolean" && returned.Bits <= 1 => returned.Bits == 0 ? "0" : "1",
+                        "integer" => Immediate(storage, returned.Bits, storage switch { "System.Int64" or "System.UInt64" => 8, "System.Int16" or "System.UInt16" => 2, "System.SByte" or "System.Byte" => 1, _ => 4 }),
                         _ => null
                     };
-                    returns.Add(new(i.IP, result, expression));
+                    returns.Add(new(i.IP, result, expression) { StorageType = storage, SourceCall = returned is { Kind: "native result" } && returned.Origin.StartsWith("result:", StringComparison.Ordinal) && ulong.TryParse(returned.Origin.AsSpan(7), System.Globalization.NumberStyles.HexNumber, null, out ulong source) ? source : null });
                     if (expression == null) unknowns.Add(new(i.IP, "return value"));
                 }
-                if (frame.Value(i.MemoryBase) is not { Kind: "receiver" } receiver || !owners.TryGetValue(receiver.Text, out int t) || i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None) return;
+                if (frame.Value(i.MemoryBase) is not { Kind: "receiver" or "static fields" } receiver || !owners.TryGetValue(receiver.Text, out int t) || i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None) return;
                 var owner = metadata.Types[t];
-                if (owner.Container >= 0 && i.MemoryDisplacement64 == 0) return;
-                var matches = Enumerable.Range(0, owner.Fields.Count).Where(f => (ulong)reg.FieldOffsets[t][f] == i.MemoryDisplacement64 && !types.IsStaticField(metadata.Fields[owner.Fields.Start + f].Type)).ToArray();
+                if (owner.Container >= 0 && i.MemoryDisplacement64 == 0 || receiver.Kind == "receiver" && i.MemoryDisplacement64 == 0 && ((owner.Bits & 1) == 0 || types.ValueSize(t) is not int size || size < i.MemorySize.GetSize())) return;
+                var matches = Enumerable.Range(0, owner.Fields.Count).Where(f => (ulong)reg.FieldOffsets[t][f] == i.MemoryDisplacement64 && types.IsStaticField(metadata.Fields[owner.Fields.Start + f].Type) == (receiver.Kind == "static fields")).ToArray();
                 if (matches is not [int member]) return;
                 var memory = info.GetInfo(i).GetUsedMemory().ToArray();
                 if (memory.Length != 1) return;
@@ -146,15 +184,23 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 string? value = null;
                 if (i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Memory && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate32to64)
                     value = Immediate(types.StorageType(field.Type), i.GetImmediate(1), i.MemorySize.GetSize());
-                fields.Add(new(i.IP, receiver.Origin, field.Name, types.Type(field.Type), memory[0].Access, value));
-            });
-            if (owners.TryGetValue("UnityEngine.Vector3", out int vector) && types.ValueSize(vector) == 12)
+                else if (i.Op0Kind == OpKind.Memory && i.Op1Kind == OpKind.Register && frame.Value(i.Op1Register) is { Kind: "integer" or "scalar" } stored && i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd)
+                    value = Immediate(types.StorageType(field.Type), stored.Bits, i.MemorySize.GetSize());
+                fields.Add(new(i.IP, receiver.Origin, field.Name, types.Type(field.Type), memory[0].Access, value) { DeclaringType = types.Name(t), StorageType = types.StorageType(field.Type) });
+            }, method.Name == ".cctor" ? staticFields.Value : null);
+            bool VectorResult(CallSite call)
             {
-                var getters = calls.Where(c => c.Result is { Type: "UnityEngine.Vector3", Indirect: true, Buffer.Kind: "buffer" }).Select(c => c.Site).ToHashSet();
+                if (call.Result is not { Type: var result, Indirect: true, Buffer.Kind: "buffer" } || !owners.TryGetValue(result, out int vector) || types.ValueSize(vector) != 12) return false;
+                if (result == "UnityEngine.Vector3") return true;
+                if (call.Candidates is not [var signature] || vectorConsumers?.Contains(signature.Split(" slot ", 2)[0]) != true) return false;
+                var members = metadata.Types[vector].Fields;
+                return new[] { "x", "y", "z" }.Index().All(p => Enumerable.Range(0, members.Count).Any(n => metadata.Fields[members.Start + n] is var field && field.Name == p.Item && types.Type(field.Type) == "System.Single" && !types.IsStaticField(field.Type) && reg.FieldOffsets[vector][n] == p.Index * 4));
+            }
+            var getters = calls.Where(VectorResult).Select(c => c.Site).ToHashSet();
+            if (getters.Count != 0)
                 foreach (var block in blocks)
                     for (int n = 0; n < block.Instructions.Length; n++)
                         if (getters.Contains(block.Instructions[n].IP) && VectorLanes.Read(block.Instructions.AsSpan(n + 1)) is string axis) vectors.Add(new(block.Instructions[n].IP, axis));
-            }
             var memoryFacts = fields.Select(f => f.Site).Concat(literals.Select(l => l.Site)).Concat(usages.Select(s => s.Site)).ToHashSet();
             foreach (var i in physical.Instructions.Where(i => i.FlowControl == FlowControl.Next))
             {
@@ -168,6 +214,13 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
             calls = calls.Where(c => live.Contains(c.Site)).ToArray();
             fields.RemoveAll(f => !live.Contains(f.Site));
             predicates.RemoveAll(p => !live.Contains(p.Site));
+            foreach (var block in projected)
+            {
+                if (block.Instructions is not [.., var call, var test, var branch] || test.Code != Code.Test_rm8_r8 || test.Op0Kind != OpKind.Register || test.Op0Register != Register.AL || test.Op1Register != Register.AL || branch.Mnemonic is not (Mnemonic.Je or Mnemonic.Jne)) continue;
+                if (calls.FirstOrDefault(c => c.Site == call.IP) is not { Candidates: [var target], Result.Type: "System.Boolean" }) continue;
+                int index = predicates.FindIndex(p => p.Site == branch.IP);
+                if (index >= 0) predicates[index] = predicates[index] with { BoolCall = target.Split(" slot ", 2)[0] };
+            }
             usages.RemoveAll(u => !live.Contains(u.Site));
             returns.RemoveAll(r => !live.Contains(r.Site));
             literals.RemoveAll(l => !live.Contains(l.Site));
@@ -187,17 +240,23 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
             if (!physical.Complete) unknowns.Add(new(entry, "incomplete native extent"));
             contracts.Add(new(Key(metadata, m), types.Method(m), entry, identity)
             {
+                Flow = [.. projected.Select(b => new ContractBlock(b.Start, [.. b.Instructions.Select(i => i.IP)], b.Edges))],
+                Operations = [.. projected.SelectMany(b => b.Instructions).Where(i => i.Mnemonic is Mnemonic.Add or Mnemonic.Sub or Mnemonic.Mul or Mnemonic.Imul or Mnemonic.Div or Mnemonic.Idiv or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor or Mnemonic.Shl or Mnemonic.Shr or Mnemonic.Sar).Select(i => new NumericOperation(i.IP, i.Mnemonic switch { Mnemonic.Imul => "mul", Mnemonic.Idiv => "div", Mnemonic.Div => "div.un", Mnemonic.Shr => "shr.un", Mnemonic.Sar => "shr", _ => i.Mnemonic.ToString().ToLowerInvariant() }))],
+                BitTestReturn = bitTestReturn,
+                ScalarOperations = [.. scalarOperations.Where(op => live.Contains(op.Site))],
                 RawBlocks = rawBlocks,
                 Blocks = projected,
                 Switches = SwitchArms.Read(blocks, physical.Tables),
                 Guards = guards,
                 ValueSwitches = SparseSwitch.Values(projected),
+                DiagnosticReloads = usages.Count >= 3 ? DiagnosticArray.Read(physical.Instructions, [.. usages], calls, arrayNew.Value, assignable.Value) : [],
                 Literals = literals.ToArray(),
                 Usages = usages.ToArray(),
                 Fields = fields.ToArray(),
                 Calls = calls,
                 Delegates = delegates,
                 Predicates = predicates.ToArray(),
+                FieldTests = [.. tests.Where(t => live.Contains(t.Site) && live.Contains(t.Read))],
                 Vectors = vectors.ToArray(),
                 Returns = returns.ToArray(),
                 Unknowns = unknowns.ToArray(),

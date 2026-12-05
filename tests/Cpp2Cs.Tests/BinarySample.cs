@@ -119,6 +119,12 @@ sealed class BinarySample
         Word(1296, 0xc0000001);
         Word(1304, 0x100000001);
     }
+    public MethodContract Root() => Read((pe, metadata) =>
+    {
+        var registration = Registrations.Find(pe, metadata);
+        return Slice.Extract(pe, metadata, registration, new(pe, metadata, registration), Small.Key)[0];
+    });
+
     public T Read<T>(Func<PeImage, Metadata, T> read) => Files((pe, meta) =>
     {
         using var mapped = new MappedFile(pe);

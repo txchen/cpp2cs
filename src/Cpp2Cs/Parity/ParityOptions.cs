@@ -1,0 +1,8 @@
+namespace Cpp2Cs;
+
+record ParityOptions(bool IncludeDebug, bool CheckFloatMultiplicity, string[] DebugMethods, string[] CriticalCalls, string[] LogCalls, string[] StringCalls, string[] ShimAssemblies, string[] VectorConsumers)
+{
+    public string Hash => Reports.Digest(new { Version = "cpp2cs.m3.21", Options = new object[] { IncludeDebug, CheckFloatMultiplicity, DebugMethods, CriticalCalls, LogCalls, StringCalls, ShimAssemblies, VectorConsumers } });
+
+    public bool Downgrade(string signature, string name, bool callback) => !IncludeDebug && (DebugMethods.Contains(signature, StringComparer.Ordinal) || callback && name is ("OnDrawGizmos" or "OnDrawGizmosSelected" or "OnValidate"));
+}

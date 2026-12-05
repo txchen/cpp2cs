@@ -9,10 +9,10 @@ namespace Cpp2Cs.Tests;
 
 public class SlotIntegrationTests
 {
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void VerifyEditedDerivedSlotAgainstBothInputs(bool useDummy)
+    [CatalogTheory]
+    [InlineData(true, "META_METHOD_OVERRIDE_MISMATCH")]
+    [InlineData(false, "META_METHOD_OVERRIDE_MISMATCH")]
+    public void VerifyEditedDerivedSlotAgainstBothInputs(bool useDummy, string code)
     {
         string root = Directory.CreateTempSubdirectory().FullName;
         try
@@ -79,7 +79,7 @@ public class SlotIntegrationTests
                 Assert.Equal(2, Run("verify"));
                 var report = Reports.Load<Report>(Path.Combine(workspace, "needs-review.json"));
                 var finding = Assert.Single(report.Items.SelectMany(i => i.Findings));
-                Assert.Equal("META_METHOD_OVERRIDE_MISMATCH", finding.Code);
+                Assert.Equal(code, finding.Code);
                 Assert.Equal("HIGH", finding.Severity);
                 return 0;
             });

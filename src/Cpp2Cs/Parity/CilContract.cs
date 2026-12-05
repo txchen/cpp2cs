@@ -1,0 +1,319 @@
+using System.Globalization;
+using System.Reflection.Emit;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
+using OpAccess = Iced.Intel.OpAccess;
+
+namespace Cpp2Cs;
+
+static class CilContract
+{
+    record State(FrameValue?[] Stack, FrameValue?[] Locals);
+
+    public static MethodContract Read(PEReader pe, MethodDefinitionHandle handle, string? owner = null, BoundArgument[]? arguments = null, Func<string, int?>? slot = null, string[]? methodArguments = null, string[]? typeArguments = null, CilBody? decoded = null, Func<CallSite, FrameValue?>? stringResult = null, Func<FrameValue?, FrameValue?, FrameValue?>? stringJoin = null, Func<CallSite, bool>? stops = null)
+    {
+        var metadata = pe.GetMetadataReader();
+        var names = new CallNames(metadata, [.. methodArguments ?? []], [.. typeArguments ?? []]);
+        var definition = metadata.GetMethodDefinition(handle);
+        var signature = definition.DecodeSignature(names, default);
+        string type = names.GetTypeFromDefinition(metadata, definition.GetDeclaringType(), 0);
+        string image = metadata.GetString(metadata.GetModuleDefinition().Name);
+        uint token = (uint)MetadataTokens.GetToken(handle);
+        var contract = new MethodContract($"{image}!0x{token:X8}", names.Method(handle)!, 0, new(image, type, token, signature.GenericParameterCount, owner));
+        if (definition.RelativeVirtualAddress == 0) return contract;
+        var body = decoded ?? CilBody.Read(pe.GetMethodBody(definition.RelativeVirtualAddress), metadata);
+        if (body.Instructions.Length == 0) return contract;
+        Dictionary<int, int> indices = body.Instructions.Select((i, n) => (i.Offset, n)).ToDictionary();
+        Dictionary<int, State> inputs = [];
+        Queue<int> queue = [];
+        Dictionary<int, SlotUse> usages = [];
+        Dictionary<int, CallSite> calls = [];
+        Dictionary<int, FieldAccess> fields = [];
+        Dictionary<int, ReturnSite> returns = [];
+        Dictionary<int, LiteralUse> literals = [];
+        Dictionary<int, Obligation> unknowns = [];
+        Dictionary<int, NumericOperation> operations = [];
+        Dictionary<int, ScalarOperation> scalarOperations = [];
+        Dictionary<int, Predicate> predicates = [];
+        Dictionary<int, FieldTest> fieldTests = [];
+        Dictionary<int, SwitchMap> switches = [];
+        Dictionary<int, DelegateBinding> delegates = [];
+        Dictionary<int, StringSink> stringSinks = [];
+        HashSet<FrameValue> ambiguousArrays = [];
+        void Merge(int n, State state)
+        {
+            if (inputs.TryGetValue(n, out var old))
+            {
+                if (old.Stack.Length != state.Stack.Length) throw new BadImageFormatException("Inconsistent CIL stack height.");
+                FrameValue? JoinValue(FrameValue? x, FrameValue? y)
+                {
+                    if (x == y) return x;
+                    if (x?.Kind == "object array") ambiguousArrays.Add(x);
+                    if (y?.Kind == "object array") ambiguousArrays.Add(y);
+                    return stringJoin?.Invoke(x, y);
+                }
+                FrameValue?[] Join(FrameValue?[] a, FrameValue?[] b) => a.Zip(b, JoinValue).ToArray();
+                state = new(Join(old.Stack, state.Stack), Join(old.Locals, state.Locals));
+                if (state.Stack.SequenceEqual(old.Stack) && state.Locals.SequenceEqual(old.Locals)) return;
+            }
+            inputs[n] = state;
+            queue.Enqueue(n);
+        }
+        Dictionary<int, List<FrameValue>> arrayUses = [];
+        var addressed = body.Instructions.Where(i => i.Op == OpCodes.Ldloca || i.Op == OpCodes.Ldloca_S).Select(i => (int)i.Bits).ToHashSet();
+        var changedArgs = body.Instructions.Where(i => i.Op.Name is "ldarga" or "ldarga.s" or "starg" or "starg.s").Select(i => (int)i.Bits).ToHashSet();
+        Merge(0, new([], new FrameValue?[body.Locals.Length]));
+        foreach (var region in body.Regions)
+        {
+            unknowns[region.HandlerOffset] = new((ulong)region.HandlerOffset, "Check the exception handler paths.");
+            if (region.Kind == ExceptionRegionKind.Filter) Merge(indices[region.FilterOffset], new([null], new FrameValue?[body.Locals.Length]));
+            Merge(indices[region.HandlerOffset], new(region.Kind is ExceptionRegionKind.Catch or ExceptionRegionKind.Filter ? [null] : [], new FrameValue?[body.Locals.Length]));
+        }
+        while (queue.TryDequeue(out int n))
+        {
+            var i = body.Instructions[n];
+            int at = i.Offset;
+            ulong site = (ulong)at;
+            var op = i.Op;
+            string name = op.Name!;
+            List<FrameValue?> stack = [.. inputs[n].Stack];
+            FrameValue?[] locals = [.. inputs[n].Locals];
+            arrayUses.Remove(n);
+            FrameValue? Pop()
+            {
+                if (stack.Count == 0) throw new BadImageFormatException("Empty CIL evaluation stack.");
+                var value = stack[^1];
+                stack.RemoveAt(stack.Count - 1);
+                if (value?.Kind == "object array")
+                {
+                    if (!arrayUses.TryGetValue(n, out var uses)) arrayUses[n] = uses = [];
+                    uses.Add(value);
+                }
+                return value;
+            }
+            int Index() => char.IsAsciiDigit(name[^1]) ? name[^1] - '0' : (int)i.Bits;
+            if (name.Contains("loc", StringComparison.Ordinal) && (name.StartsWith("ldloc", StringComparison.Ordinal) || name.StartsWith("stloc", StringComparison.Ordinal)) && (uint)Index() >= (uint)locals.Length) throw new BadImageFormatException("Invalid CIL local index.");
+            void Literal(string kind, string text, long bits, int width)
+            {
+                literals[at] = new(site, width, unchecked((ulong)bits), text);
+                stack.Add(new(kind, text, unchecked((ulong)bits)));
+            }
+            if (name is "add" or "sub" or "mul" or "div" or "div.un" or "rem" or "rem.un" or "and" or "or" or "xor" or "shl" or "shr" or "shr.un" or "not" or "neg" or "ceq" or "clt" or "clt.un" or "cgt" or "cgt.un" || name.StartsWith("add.ovf") || name.StartsWith("sub.ovf") || name.StartsWith("mul.ovf"))
+                operations[at] = new(site, name);
+            if (op.FlowControl == FlowControl.Cond_Branch)
+            {
+                ulong next = (ulong)body.Instructions[n + 1].Offset;
+                if (op == OpCodes.Switch)
+                {
+                    var arms = i.Targets.Select((target, index) => (target, index)).GroupBy(p => p.target).Select(g => new FlowEdge("case", (ulong)g.Key, [.. g.Select(p => (long)p.index)])).ToArray();
+                    switches[at] = new(site, arms, next);
+                }
+                else
+                {
+                    fieldTests.Remove(at);
+                    int outcome = name.Replace(".s", "", StringComparison.Ordinal) switch { "blt" => 1, "ble" => 3, "beq" => 2, "bge" => 6, "bgt" => 4, "blt.un" => 9, "ble.un" => 11, "bne.un" => 13, "bge.un" => 14, "bgt.un" => 12, _ => 0 };
+                    if (outcome != 0 && stack.Count >= 2)
+                    {
+                        var lhs = stack[^2]; var rhs = stack[^1];
+                        FrameValue? Field(FrameValue? v)
+                        {
+                            if (v?.Kind == "scalar field") return v;
+                            if (v is { Kind: "receiver" } && fields.Values.Where(f => f.Access == OpAccess.Read && f.Receiver + "." + f.Field == v.Origin && f.Type == v.Text).Take(2).ToArray() is [var load]) return new("scalar field", v.Text, load.Site, v.Origin);
+                            return null;
+                        }
+                        var first = Field(lhs);
+                        bool reversed = first == null;
+                        if ((first ?? Field(rhs)) is { } field)
+                        {
+                            var other = reversed ? lhs : rhs;
+                            string? constant = other is { Kind: "scalar", Bits: 0 } ? "0" : other is { Kind: "integer" } ? other.Text : null;
+                            fieldTests[at] = new(site, field.Bits, field.Origin, field.Text, constant, reversed ? FieldGuardParity.Reverse(outcome) : outcome);
+                        }
+                    }
+                    var condition = name.Replace(".s", "", StringComparison.Ordinal) switch
+                    {
+                        "beq" or "brfalse" => Iced.Intel.Mnemonic.Je, "bne.un" or "brtrue" => Iced.Intel.Mnemonic.Jne,
+                        "bgt" => Iced.Intel.Mnemonic.Jg, "bge" => Iced.Intel.Mnemonic.Jge, "blt" => Iced.Intel.Mnemonic.Jl, "ble" => Iced.Intel.Mnemonic.Jle,
+                        "bgt.un" => Iced.Intel.Mnemonic.Ja, "bge.un" => Iced.Intel.Mnemonic.Jae, "blt.un" => Iced.Intel.Mnemonic.Jb, "ble.un" => Iced.Intel.Mnemonic.Jbe, _ => Iced.Intel.Mnemonic.INVALID
+                    };
+                    predicates[at] = new(site, null, condition, (ulong)i.Targets[0], next, [new("taken", (ulong)i.Targets[0], []), new("otherwise", next, [])]) { BoolCall = (name is "brfalse" or "brfalse.s" or "brtrue" or "brtrue.s") && stack.LastOrDefault() is { Kind: "result" } source && source.Text.EndsWith("->System.Boolean", StringComparison.Ordinal) ? source.Text : null };
+                }
+            }
+            if (name.StartsWith("ldc.i4", StringComparison.Ordinal) || op == OpCodes.Ldc_I8)
+            {
+                long value = op.Value >= OpCodes.Ldc_I4_M1.Value && op.Value <= OpCodes.Ldc_I4_8.Value ? op.Value - OpCodes.Ldc_I4_0.Value : i.Bits;
+                Literal("integer", value.ToString(CultureInfo.InvariantCulture), value, op == OpCodes.Ldc_I8 ? 8 : 4);
+            }
+            else if (op == OpCodes.Ldc_R4 || op == OpCodes.Ldc_R8)
+                Literal("scalar", Slice.Immediate(op == OpCodes.Ldc_R4 ? "System.Single" : "System.Double", unchecked((ulong)i.Bits), op == OpCodes.Ldc_R4 ? 4 : 8)!, op == OpCodes.Ldc_R4 ? (uint)i.Bits : i.Bits, op == OpCodes.Ldc_R4 ? 4 : 8);
+            else if (op == OpCodes.Ldstr)
+            {
+                Literal("usage", i.Text!, i.Bits, 0);
+                usages[at] = new(site, new(5, (int)i.Bits, i.Text!));
+            }
+            else if (name.StartsWith("ldarg", StringComparison.Ordinal))
+            {
+                int arg = Index();
+                int position = arg - (signature.Header.IsInstance ? 1 : 0);
+                if (position >= signature.ParameterTypes.Length) throw new BadImageFormatException("Invalid CIL argument index.");
+                string argumentType = position < 0 ? type : signature.ParameterTypes[position];
+                string origin = position < 0 ? "this" : $"arg{position}";
+                var bound = arguments?.FirstOrDefault(a => a.Position == arg)?.Value;
+                if (name.StartsWith("ldarga", StringComparison.Ordinal)) stack.Add(new("buffer", argumentType, Origin: arguments == null ? origin : bound?.Origin ?? "?"));
+                else if (changedArgs.Contains(arg)) stack.Add(null);
+                else if (arguments != null) stack.Add(bound);
+                else if (position < 0 || argumentType is "System.Object" or "System.String" || argumentType.EndsWith(']') || !argumentType.StartsWith("System.", StringComparison.Ordinal)) stack.Add(new("receiver", argumentType, Origin: origin));
+                else stack.Add(new("parameter", origin));
+            }
+            else if (op == OpCodes.Ldobj)
+            {
+                var address = Pop();
+                string loaded = names.Owner(i.Member);
+                stack.Add(address is { Kind: "receiver" or "buffer", Origin.Length: > 0 } && (address.Text == loaded + "&" || address.Kind == "buffer" && address.Text == loaded)
+                    ? new("receiver", loaded, Origin: address.Origin) : null);
+            }
+            else if (op == OpCodes.Newarr && names.Owner(i.Member) == "System.Object") { Pop(); stack.Add(new("object array", "System.Object[]", site)); }
+            else if (op == OpCodes.Ldnull) stack.Add(new("null", "null"));
+            else if (name.StartsWith("ldloca", StringComparison.Ordinal)) stack.Add(new("buffer", body.Locals[Index()], Origin: $"local{Index()}"));
+            else if (name.StartsWith("ldloc", StringComparison.Ordinal)) stack.Add(addressed.Contains(Index()) ? null : locals[Index()]);
+            else if (name.StartsWith("stloc", StringComparison.Ordinal)) locals[Index()] = Pop();
+            else if (op == OpCodes.Dup) stack.Add(stack[^1]);
+            else if (op == OpCodes.Calli)
+            {
+                var indirect = metadata.GetStandaloneSignature((StandaloneSignatureHandle)i.Member).DecodeMethodSignature(names, default);
+                var pointer = Pop();
+                List<BoundArgument> bound = [];
+                for (int p = indirect.ParameterTypes.Length - 1; p >= 0; p--) bound.Add(new(p + (indirect.Header.IsInstance ? 1 : 0), $"arg{p}", indirect.ParameterTypes[p], Pop()));
+                if (indirect.Header.IsInstance) bound.Add(new(0, "receiver", "?", Pop()));
+                bound.Reverse();
+                calls[at] = new(site, pointer is { Kind: "method pointer" } ? [pointer.Text] : []) { Arguments = [.. bound], Result = new(indirect.ReturnType, Iced.Intel.Register.None, false, null) };
+                if (pointer?.Kind != "method pointer") unknowns[at] = new(site, "Unknown indirect CIL target.");
+                if (indirect.ReturnType != "System.Void") stack.Add(null);
+            }
+            else if (op == OpCodes.Call || op == OpCodes.Callvirt || op == OpCodes.Newobj)
+            {
+                var target = names.Signature(i.Member) ?? throw new BadImageFormatException("Invalid CIL call signature.");
+                List<BoundArgument> args = [];
+                bool receiver = target.Header.IsInstance && op != OpCodes.Newobj;
+                for (int p = target.ParameterTypes.Length - 1; p >= 0; p--) args.Add(new(p + (receiver ? 1 : 0), $"arg{p}", target.ParameterTypes[p], Pop()));
+                if (receiver)
+                {
+                    var received = Pop();
+                    args.Add(new(0, "receiver", received is { Kind: "receiver" } ? received.Text : "?", received));
+                }
+                args.Reverse();
+                string callee = names.Method(i.Member)!;
+                int? virtualSlot = op == OpCodes.Callvirt ? slot?.Invoke(callee) : null;
+                calls[at] = new(site, [callee]) { Arguments = [.. args], Result = new(target.ReturnType, Iced.Intel.Register.None, false, null), Slot = virtualSlot, Callvirt = op == OpCodes.Callvirt, Dispatch = virtualSlot is int number && args.FirstOrDefault(a => a.Role == "receiver")?.Value is { } instance ? new(callee[(callee.IndexOf('!') + 1)..callee.IndexOf("::", StringComparison.Ordinal)], number, instance, null, null, null) : null, GenericArguments = i.Member.Kind == HandleKind.MethodSpecification ? [.. metadata.GetMethodSpecification((MethodSpecificationHandle)i.Member).DecodeSignature(names, default)] : [] };
+                if (op == OpCodes.Newobj && args is [var instanceArg, { Value.Kind: "method pointer" } pointer]) delegates[at] = new(site, callee, instanceArg.Value, pointer.Value!.Text);
+                else delegates.Remove(at);
+                if (target.ReturnType != "System.Void" || op == OpCodes.Newobj)
+                    stack.Add(stringResult?.Invoke(calls[at]) ?? new("result", callee, Origin: $"call:{at}"));
+            }
+            else if (name is "ldfld" or "ldflda" or "ldsfld" or "ldsflda" or "stfld" or "stsfld")
+            {
+                bool write = name.StartsWith("st", StringComparison.Ordinal);
+                var value = write ? Pop() : null;
+                var receiver = name.Contains("sfld", StringComparison.Ordinal) ? new FrameValue("receiver", "static") : Pop();
+                string field, fieldType, declaringType;
+                if (i.Member.Kind == HandleKind.FieldDefinition)
+                {
+                    var f = metadata.GetFieldDefinition((FieldDefinitionHandle)i.Member);
+                    declaringType = names.GetTypeFromDefinition(metadata, f.GetDeclaringType(), 0);
+                    field = metadata.GetString(f.Name); fieldType = f.DecodeSignature(names, default);
+                }
+                else
+                {
+                    var f = metadata.GetMemberReference((MemberReferenceHandle)i.Member);
+                    declaringType = names.Owner(f.Parent);
+                    field = metadata.GetString(f.Name); fieldType = f.DecodeFieldSignature(names, default);
+                }
+                string origin = receiver is { Origin.Length: > 0 } ? receiver.Origin : receiver?.Text ?? "?";
+                string? stored = fieldType == "System.Boolean" && value is { Kind: "integer", Bits: <= 1 } ? (value.Bits == 0 ? "false" : "true") : value?.Text;
+                fields[at] = new(site, origin, field, fieldType, write ? OpAccess.Write : OpAccess.Read, stored) { DeclaringType = declaringType };
+                if (!write) stack.Add(receiver == null ? null : !name.EndsWith('a') && fieldType is "System.Single" or "System.Double" or "System.Int32" ? new("scalar field", fieldType, site, origin + "." + field) : new("receiver", fieldType, Origin: origin + "." + field));
+            }
+            else if (operations.ContainsKey(at))
+            {
+                static string? Text(FrameValue? v) => v is { Origin.Length: > 0 } ? v.Origin : v?.Text;
+                var rhs = Pop();
+                bool unary = op == OpCodes.Neg || op == OpCodes.Not;
+                var lhs = unary ? null : Pop();
+                scalarOperations.Remove(at);
+                if (name is "add" or "sub" or "mul" or "div" && lhs is { Kind: "parameter" or "scalar field" } && rhs != null)
+                {
+                    string operand = Text(lhs)!;
+                    if (rhs.Kind == "scalar") scalarOperations[at] = new(site, name, operand, rhs.Text.EndsWith('f') ? 4 : 8, rhs.Bits) { LiteralSite = n > 0 && body.Instructions[n - 1].Op.Name is "ldc.r4" or "ldc.r8" ? (ulong)body.Instructions[n - 1].Offset : null };
+                    else if (rhs.Kind is "parameter" or "scalar field")
+                    {
+                        string? typeName = rhs.Kind == "scalar field" ? rhs.Text : rhs.Text.StartsWith("arg", StringComparison.Ordinal) && int.TryParse(rhs.Text.AsSpan(3), out int index) && (uint)index < signature.ParameterTypes.Length ? signature.ParameterTypes[index] : null;
+                        if (typeName is "System.Single" or "System.Double") scalarOperations[at] = new(site, name, operand, typeName == "System.Single" ? 4 : 8, 0) { RightOperand = Text(rhs) };
+                    }
+                }
+                string? right = Text(rhs);
+                string? left = unary ? "" : Text(lhs);
+                stack.Add(left == null || right == null || left.Length + right.Length > 256 ? null : new("expression", unary ? $"{name}({right})" : $"{name}({left},{right})"));
+            }
+            else if (op == OpCodes.Ldftn || op == OpCodes.Ldvirtftn)
+            {
+                var instance = op == OpCodes.Ldvirtftn ? Pop() : null;
+                string function = names.Method(i.Member)!;
+                usages[at] = new(site, new(i.Member.Kind == HandleKind.MethodSpecification ? 6 : 3, MetadataTokens.GetRowNumber(i.Member), function));
+                stack.Add(new("method pointer", function, Origin: instance?.Origin ?? ""));
+            }
+            else if (op == OpCodes.Ret)
+            {
+                var value = signature.ReturnType == "System.Void" ? null : Pop();
+                returns[at] = new(site, signature.ReturnType, signature.ReturnType == "System.Void" ? "" : value is { Origin.Length: > 0 } ? value.Origin : value?.Text) { StringValue = value, SourceCall = value is { Kind: "result" } && value.Origin.StartsWith("call:", StringComparison.Ordinal) && ulong.TryParse(value.Origin.AsSpan(5), out ulong source) ? source : null };
+            }
+            else if (op == OpCodes.Leave || op == OpCodes.Leave_S) stack.Clear();
+            else
+            {
+                if (op.StackBehaviourPop == StackBehaviour.Varpop || op.StackBehaviourPush == StackBehaviour.Varpush)
+                {
+                    unknowns[at] = new(site, "Unknown CIL stack effect."); continue;
+                }
+                int count = op.StackBehaviourPop == StackBehaviour.Pop0 ? 0 : op.StackBehaviourPop.ToString().Split('_').Length;
+                for (int p = 0; p < count; p++) Pop();
+                if (op.StackBehaviourPush != StackBehaviour.Push0) stack.Add(null);
+            }
+            if (stops != null && calls.TryGetValue(at, out var call) && stops(call)) continue;
+            State output = new([.. stack], locals);
+            if (body.Regions.Length != 0 && (op == OpCodes.Leave || op == OpCodes.Leave_S)) output = new([], new FrameValue?[locals.Length]);
+            foreach (int target in i.Targets) Merge(indices[target], output);
+            if (op.FlowControl is not (FlowControl.Branch or FlowControl.Return or FlowControl.Throw) && n + 1 < body.Instructions.Length) Merge(n + 1, output);
+        }
+        var consumers = arrayUses.SelectMany(p => p.Value.Distinct().Select(array => (array, n: p.Key))).ToLookup(p => p.array, p => p.n);
+        foreach (var call in calls.Values)
+        {
+            if (call.Arguments.LastOrDefault() is not { Type: "System.Object[]", Value.Kind: "object array" } last || call.Candidates is not [var target]) continue;
+            var array = last.Value!;
+            if (ambiguousArrays.Contains(array)) continue;
+            int end = indices[(int)call.Site];
+            if (inputs[end].Stack.Count(v => v == array) != 1) continue;
+            var stores = new List<StringSink>();
+            foreach (int n in consumers[array])
+            {
+                if (n == end) continue;
+                var stack = inputs[n].Stack;
+                var instruction = body.Instructions[n];
+                if (instruction.Op != OpCodes.Stelem_Ref || arrayUses[n].Count(v => v == array) != 1 || stack[^3] != array) { stores.Clear(); break; }
+                stores.Add(new((ulong)instruction.Offset, call.Site, target, last.Position - (call.Arguments[0].Role == "receiver" ? 1 : 0), stack[^1]));
+            }
+            foreach (var store in stores) stringSinks[(int)store.Store] = store;
+        }
+        var arrayStores = stringSinks.Values.Select(s => s.Store).ToHashSet();
+        HashSet<FrameValue> stringReads = [];
+        foreach (var (n, state) in inputs)
+        {
+            var op = body.Instructions[n].Op;
+            if (!(op.FlowControl == FlowControl.Cond_Branch || op.Name is "ceq" or "cgt" or "cgt.un" or "clt" or "clt.un" or "stsfld" or "stfld" or "ldfld" or "ldflda" or "ldlen" or "stobj" or "stind.ref" ||
+                op.Name!.StartsWith("stelem", StringComparison.Ordinal) && !arrayStores.Contains((ulong)body.Instructions[n].Offset))) continue;
+            int count = op.StackBehaviourPop.ToString().Split('_').Length;
+            foreach (var value in state.Stack.TakeLast(count))
+                if (value?.Kind is "usage" or "formal" or "string choice" or "call term" or "result") stringReads.Add(value);
+        }
+        return contract with { Flow = body.Blocks(), StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], FieldTests = [.. fieldTests.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = [.. calls.OrderBy(p => p.Key).Select(p => p.Value)], Fields = [.. fields.OrderBy(p => p.Key).Select(p => p.Value)], Returns = [.. returns.Values], Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+    }
+}
