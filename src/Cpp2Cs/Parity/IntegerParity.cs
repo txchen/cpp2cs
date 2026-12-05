@@ -6,7 +6,7 @@ namespace Cpp2Cs;
 
 static class IntegerParity
 {
-    public static bool Matches(PEReader expected, int expectedToken, PEReader actual, int actualToken)
+    public static bool Matches(PEReader expected, int expectedToken, PEReader actual, int actualToken, IReadOnlyDictionary<int, int>? pairedMethods = null)
     {
         MethodBodyBlock? Body(PEReader pe, int token)
         {
@@ -29,6 +29,7 @@ static class IntegerParity
             var p = a[i]; var q = b[i];
             if (p.Op != q.Op || p.Text != q.Text || p.Text == null && p.Bits != q.Bits || !p.Targets.SequenceEqual(q.Targets)) return false;
             if (p.Member.IsNil) continue;
+            if (p.Op == System.Reflection.Emit.OpCodes.Call && p.Member.Kind == HandleKind.MethodDefinition && q.Member.Kind == HandleKind.MethodDefinition && pairedMethods?.TryGetValue(MetadataTokens.GetToken(p.Member), out int paired) == true && MetadataTokens.GetToken(q.Member) == paired) continue;
             string? Member(CallNames names, EntityHandle handle) => p.Op.OperandType switch
             {
                 System.Reflection.Emit.OperandType.InlineMethod => names.Method(handle),

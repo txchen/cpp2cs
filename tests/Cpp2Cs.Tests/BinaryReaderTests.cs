@@ -42,7 +42,7 @@ public class BinaryReaderTests
         sample.Read((pe, m) =>
         {
             var r = Registrations.Find(pe, m);
-            Assert.False(Native.SingleScalar(m, r, new(pe, m, r)));
+            Assert.False(Native.SingleScalarDeclaration(m, r, new(pe, m, r)));
             return 0;
         });
     }

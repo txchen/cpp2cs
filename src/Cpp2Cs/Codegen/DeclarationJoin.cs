@@ -6,16 +6,18 @@ namespace Cpp2Cs;
 
 static class DeclarationJoin
 {
-    public static (INamedTypeSymbol Type, List<(int Index, IMethodSymbol Member)> Methods) Pair(Metadata catalog, ImageRow image, int i, RuntimeTypes runtime, IAssemblySymbol original, MetadataReader originalMetadata, Dictionary<int, DefaultRow> defaults)
+    public static (INamedTypeSymbol Type, List<(int Index, IMethodSymbol Member)> Methods) Pair(Metadata catalog, ImageRow image, int i, RuntimeTypes runtime, IAssemblySymbol original, MetadataReader originalMetadata, Dictionary<int, DefaultRow> defaults, bool singleScalarDeclaration = false)
     {
         List<(int, IMethodSymbol)> methods = [];
         var row = catalog.Types[i];
         var symbol = original.GetTypeByMetadataName(runtime.Name(i));
-        if (symbol == null || (uint)symbol.MetadataToken != row.Token) throw new InvalidDataException($"Unpaired type: {runtime.Name(i)}.");
+        // The compact scalar layout omits the managed <Module> TypeDef.
+        uint token = singleScalarDeclaration && row.Token == 0x02000001 && originalMetadata.TypeDefinitions.Count == 2 ? 0x02000002 : row.Token;
+        if (symbol == null || (uint)symbol.MetadataToken != token) throw new InvalidDataException($"Unpaired type: {runtime.Name(i)}.");
         if ((row.Parent < 0 ? null : runtime.Type(row.Parent)) != (symbol.BaseType == null ? null : NativeName(symbol.BaseType))) throw new InvalidDataException($"Base type differs for {runtime.Name(i)}.");
         var members = symbol.GetMembers().OfType<IMethodSymbol>().Where(m => (m.MetadataToken & 0xffffff) != 0).ToDictionary(m => m.MetadataToken);
         if (members.Count != row.Methods.Count) throw new InvalidDataException($"Method count differs for {runtime.Name(i)}.");
-        var typeDefinition = originalMetadata.GetTypeDefinition(MetadataTokens.TypeDefinitionHandle((int)(row.Token & 0xffffff)));
+        var typeDefinition = originalMetadata.GetTypeDefinition(MetadataTokens.TypeDefinitionHandle((int)(token & 0xffffff)));
         if (((uint)typeDefinition.Attributes & ~0x100000u) != (row.Flags & ~0x100000u)) throw new InvalidDataException($"Type flags differ for {runtime.Name(i)}.");
         var fields = symbol.GetMembers().OfType<IFieldSymbol>().ToDictionary(f => f.MetadataToken);
         if (typeDefinition.GetFields().Count != row.Fields.Count) throw new InvalidDataException($"Field count differs for {runtime.Name(i)}.");

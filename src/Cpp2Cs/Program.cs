@@ -12,15 +12,17 @@ public static class Program
         ["inspect"] = "--assembly",
         ["scaffold"] = "--out --script-identity-map",
         ["slice"] = "--method",
-        ["lift"] = "--out --method --tier --config --script-identity-map --include-debug --check-float-multiplicity",
+        ["lift"] = "--out --method --tier --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity",
         ["verify"] = "--out --method --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity",
     };
 
-    public static int Main(string[] args)
+    public static int Main(string[] args) => Execute(args, ChatProvider.Load);
+
+    internal static int Execute(string[] args, Func<string, ChatProvider> loadProvider)
     {
         try
         {
-            return Run(args);
+            return Run(args, loadProvider);
         }
         catch (Exception ex)
             when (ex
@@ -44,7 +46,7 @@ public static class Program
         }
     }
 
-    static int Run(string[] args)
+    static int Run(string[] args, Func<string, ChatProvider> loadProvider)
     {
         if (args is ["--help"])
         {
@@ -64,7 +66,7 @@ public static class Program
                 "inspect" => "[--assembly NAME]",
                 "scaffold" => "--out DIR [--script-identity-map]",
                 "slice" => "--method KEY",
-                "lift" => "--out DIR [--method KEY] [--tier 0] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity]",
+                "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--chat-client openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity]",
                 _ =>
                     "--out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity]",
             };
@@ -97,17 +99,22 @@ public static class Program
         }
         string? Arg(string key) => values.GetValueOrDefault(key);
         string Need(string key) => Arg(key) ?? throw new InvalidDataException($"Missing {key}.");
+        string tier = Arg("--tier") ?? "0";
+        if (tier is not ("0" or "1" or "2") || Arg("--attempts") is not (null or "2" or "3")) throw new InvalidDataException("Select tier 0, 1 or 2 and two or three attempts.");
+        if (tier == "0" && new[] { "--attempts", "--chat-client", "--model", "--cache" }.Any(values.ContainsKey)) throw new InvalidDataException("Chat options require tier 1 or 2.");
+        if (tier != "0" && string.IsNullOrWhiteSpace(Need("--model"))) throw new InvalidDataException("Select a model.");
+        using var provider = tier == "0" ? null : loadProvider(Need("--chat-client"));
+        var repair = provider == null ? null : new RepairSession(provider, Need("--model"), Arg("--cache") ?? Path.Combine(Need("--out"), "cache.sqlite"), int.Parse(Arg("--attempts") ?? "2"), int.Parse(tier));
         using var binary = new MappedFile(Need("--binary"));
         using var metadata = new MappedFile(Need("--metadata"));
         var imageFile = new PeImage(binary);
         var catalog = new Metadata(metadata);
         var registration = Registrations.Find(imageFile, catalog);
         var runtime = new RuntimeTypes(imageFile, catalog, registration);
-        bool batch = verb is not ("inspect" or "slice") && !Native.SingleScalar(catalog, registration, runtime);
-        var g = batch || verb is "inspect" or "slice" ? null : Native.Getter(imageFile, catalog, registration, runtime);
+        var g = verb is "inspect" or "slice" ? null : Native.ProvenScalar(imageFile, catalog, registration, runtime);
+        bool batch = verb is not ("inspect" or "slice") && g == null;
         if (
-            Arg("--tier") is not (null or "0")
-            || !batch && verb != "slice" && Arg("--method") is string method && method != g?.Key
+            !batch && verb != "slice" && Arg("--method") is string method && method != g?.Key
         )
             throw new InvalidDataException("Unsupported tier or scope.");
         var referenceSet = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -152,7 +159,7 @@ public static class Program
         if (batch)
         {
             var batchInput = new Input(Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes), Reports.Digest(dependencies));
-            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime);
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair);
         }
         if (g == null)
         {
@@ -241,7 +248,7 @@ public static class Program
             ClearApproval();
             if (prior != null) Reports.Invalidate(report, prior, [g.Key]);
             var compilation = Managed.Compile(g, tree, referenceSet.Values);
-            var lifted = g.Value is double value ? Managed.Replace(tree, g.Result, value) : tree;
+            var lifted = Managed.Replace(tree, g.Result, g.Value);
             var candidate = verb == "lift" ? lifted : tree;
             if (File.Exists(source))
             {
@@ -300,7 +307,7 @@ public static class Program
         double? actual = Managed.Constant(assembly, g, out var obligation, out var declarationObligation);
         if (supplied)
             ClearApproval();
-        if (verb is "lift" or "verify" && registration.Entries[0] != 0 && (g.Value == null || actual == null))
+        if (verb is "lift" or "verify" && actual == null)
         {
             using var candidatePe = new PEReader(new MemoryStream(assembly));
             var candidateRef = Microsoft.CodeAnalysis.MetadataReference.CreateFromImage(assembly);
@@ -315,21 +322,7 @@ public static class Program
                     bodyFindings = [.. bodyFindings.Select(f => f with { Severity = "LOW" })];
             }
         }
-        if (g.Value is not double expectedValue)
-        {
-            string? draft = null;
-            if (verb == "lift")
-            {
-                draft = $"drafts/{g.Image}/0x{g.Token:X8}.txt";
-                string path = Path.Combine(dir, draft);
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                Workspace.WriteFile(path, System.Text.Encoding.UTF8.GetBytes(Slice.Render(imageFile, catalog, registration, runtime, g.Key)));
-            }
-            string existing = $"drafts/{g.Image}/0x{g.Token:X8}.txt";
-            if (draft == null && File.Exists(Path.Combine(dir, existing))) draft = existing;
-            int result = Finish(new(g.Key, draft == null ? "unknown" : "draft", 0, draft, [], [], ["Prove the native return and all side effects."]));
-            return verb == "scaffold" ? 0 : result;
-        }
+        double expectedValue = g.Value;
         if (declarationObligation == null && actual != null && (expectedDeclaration == null || !Managed.SameGlobals(expectedDeclaration, assembly)))
         {
             declarationObligation = expectedDeclaration == null
@@ -375,9 +368,10 @@ public static class Program
         }
         if (declarationObligation != null)
             open = open == null ? new(g.Key, "unknown", 0, null, [], [], [declarationObligation]) : open with { Unresolved = [declarationObligation] };
+        provider?.Dispose();
         int status = Finish(open);
-        if (status == 0 && verb == "verify" && scope == "all" && !supplied)
-            Workspace.Publish(dir, new Dictionary<string, byte[]> { [relative] = verifiedSource!, [g.Image] = assembly });
+        if (status == 0 && (verb == "verify" || repair != null) && scope == "all" && !supplied)
+            Workspace.Publish(dir, new Dictionary<string, byte[]> { [relative] = verifiedSource ?? System.Text.Encoding.UTF8.GetBytes(text), [g.Image] = assembly });
         return verb == "scaffold" ? 0 : status;
     }
 }

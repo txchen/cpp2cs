@@ -177,9 +177,30 @@ static class Reports
             || Path.EndsInDirectorySeparator(path)
         )
             throw new InvalidDataException("Select a baseline file in an existing directory.");
-        string first = Path.GetRelativePath(dir, path).Split(Path.DirectorySeparatorChar)[0];
-        if (new[] { "verified", "build", "src", "drafts", "needs-review.json", "script-identity-map.json" }.Contains(first, StringComparer.OrdinalIgnoreCase))
+        static bool Reserved(string workspace, string file)
+        {
+            string first = Path.GetRelativePath(workspace, file).Split(Path.DirectorySeparatorChar)[0];
+            return new[] { "verified", "build", "src", "drafts", "needs-review.json", "script-identity-map.json", "accepted-bodies.json", "cache.sqlite" }.Contains(first, StringComparer.OrdinalIgnoreCase);
+        }
+        string workspace = CanonicalDirectory(dir);
+        string CanonicalFile(string file) => Path.Combine(CanonicalDirectory(Path.GetDirectoryName(file)!), Path.GetFileName(file));
+        if (Reserved(dir, path) || Reserved(workspace, CanonicalFile(path)) || File.Exists(path) && File.ResolveLinkTarget(path, true) is { } target && Reserved(workspace, CanonicalFile(target.FullName)))
             throw new InvalidDataException("Select a baseline file outside workspace outputs.");
+    }
+
+    static string CanonicalDirectory(string directory, int links = 0)
+    {
+        string full = Path.GetFullPath(directory), resolved = Path.GetPathRoot(full)!;
+        foreach (string part in full[resolved.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            resolved = Path.Combine(resolved, part);
+            if (Directory.Exists(resolved) && Directory.ResolveLinkTarget(resolved, true) is { } target)
+            {
+                if (links >= 40) throw new InvalidDataException("Too many directory links in the baseline path.");
+                resolved = CanonicalDirectory(target.FullName, links + 1);
+            }
+        }
+        return resolved;
     }
 
     public static ParityOptions Policy(string? path, bool includeDebug = false, bool checkFloatMultiplicity = false)

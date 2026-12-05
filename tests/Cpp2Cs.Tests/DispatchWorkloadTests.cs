@@ -12,7 +12,7 @@ public class DispatchWorkloadTests
 {
     const string engine = "UnityEngine.CoreModule";
 
-    static void Create(string root)
+    static void Create(string root, int version = 27)
     {
         Directory.CreateDirectory(Path.Combine(root, "refs"));
         Directory.CreateDirectory(Path.Combine(root, "dummy"));
@@ -89,8 +89,42 @@ public class DispatchWorkloadTests
         s.Word(208, 3); s.Pointer(216, 3240); s.Word(224, 3); s.Pointer(232, 3272);
         for (int t = 0; t < 3; t++) s.Pointer(3272 + 8*t, 304);
         s.Word(1824, 0x2000000b); s.Word(1832, 0x6000000b);
+        s.Version = version;
+        if (version is 28 or 29 or 31)
+        {
+            s.Word(872, 0); s.Word(880, 0);
+            s.Word(856, 2); s.Pointer(864, 2016);
+        }
+        if (version is 29 or 30) s.Data(768, 0, 0, 0, -1, 1, 1, 4, -1);
+        if (version is 30 or 31)
+            for (int n = methodIndex - 1; n >= 0; n--) s.Tables[5].InsertRange(n * 32 + 12, BinarySample.Words(0));
         File.WriteAllBytes(Path.Combine(root, "dispatch.dll"), s.Image);
         File.WriteAllBytes(Path.Combine(root, "global-metadata.dat"), s.Metadata());
+    }
+
+    [Theory]
+    [InlineData(27)]
+    [InlineData(28)]
+    [InlineData(29)]
+    [InlineData(30)]
+    [InlineData(31)]
+    public void CheckGenericLayoutThroughEmit(int version)
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            Create(root, version);
+            string workspace = Path.Combine(root, "work");
+            string[] inputs = ["--binary", Path.Combine(root, "dispatch.dll"), "--metadata", Path.Combine(root, "global-metadata.dat"), "--reference", Path.Combine(root, "refs"), "--dummy", Path.Combine(root, "dummy")];
+            Assert.Equal(0, Program.Main(["slice", .. inputs, "--method", "Dispatch.dll!0x06000005"]));
+            Assert.Equal(2, Program.Main(["lift", .. inputs, "--out", workspace]));
+            Assert.Equal(2, Program.Main(["verify", .. inputs, "--out", workspace]));
+            var report = Reports.Load<Report>(Path.Combine(workspace, "needs-review.json"));
+            Assert.Equal(11, report.Checked);
+            Assert.Contains(report.Items, i => i.Method == "Dispatch.dll!0x06000003" && i.Unresolved.Length != 0);
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [Fact]

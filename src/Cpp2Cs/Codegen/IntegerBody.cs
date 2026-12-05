@@ -6,13 +6,13 @@ namespace Cpp2Cs;
 
 static class IntegerBody
 {
-    public static string? Prove(PhysicalMethod trace, ulong entry, IMethodSymbol method)
+    public static string? Prove(PhysicalMethod trace, ulong entry, IMethodSymbol method, bool comparison = false)
     {
         if (!trace.Complete || trace.Handler || method.ReturnType.SpecialType is not (SpecialType.System_Int32 or SpecialType.System_Boolean) || method.Parameters.Any(p => p.RefKind != RefKind.None || p.Type.SpecialType != SpecialType.System_Int32)) return null;
         var instructions = trace.Instructions;
         int branches = instructions.Count(i => i.FlowControl == FlowControl.ConditionalBranch);
         int branchLimit = method.ReturnType.SpecialType == SpecialType.System_Boolean ? 4 : 2;
-        if (instructions.Length == 0 || branches > branchLimit || instructions.Length > (branches <= 2 && branches != 0 ? 18 : 24)) return null;
+        if (instructions.Length == 0 || branches > (comparison ? 5 : branchLimit) || instructions.Length > (comparison ? 48 : branches <= 2 && branches != 0 ? 18 : 24)) return null;
         var code = instructions.ToDictionary(i => i.IP);
         HashSet<ulong> covered = [];
         Dictionary<Register, string> initial = [];

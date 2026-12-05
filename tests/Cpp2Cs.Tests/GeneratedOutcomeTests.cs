@@ -41,6 +41,10 @@ public class GeneratedOutcomeTests
                 Assert.Equal(2, report.Items.Length);
                 foreach (var item in report.Items)
                     Assert.Contains("Pair the regenerated body with " + report.Items.Single(r => r.Method != item.Method).Method + ".",item.Unresolved);
+                var script = new ModelRepairTests.Script(messages => messages[1].Text.Contains("generated child", StringComparison.Ordinal) ? "{ return 1; }" : throw new InvalidOperationException());
+                Assert.Equal(2, Program.Execute(["lift", "--tier", "2", "--chat-client", "script", "--model", "test", "--method", Small.Key, "--binary", binary, "--metadata", metadata, "--reference", Path.Combine(root, "refs"), "--dummy", Path.Combine(root, "dummy"), "--out", workspace], _ => new(script, "family")));
+                Assert.Equal(2, script.Calls);
+                Assert.Equal(2, Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Items.Single(i => i.Method == Small.Key).Attempts);
                 return 0;
             });
         }

@@ -11,6 +11,22 @@ record BasicBlock(ulong Start, Instruction[] Instructions, FlowEdge[] Edges)
 
 static class ControlFlow
 {
+    public static bool HasCycle(ContractBlock[] blocks)
+    {
+        var incoming = blocks.ToDictionary(b => b.Start, _ => 0);
+        var edges = blocks.ToDictionary(b => b.Start, b => b.Edges.Select(e => e.Target).Where(incoming.ContainsKey).ToArray());
+        foreach (var targets in edges.Values)
+            foreach (ulong target in targets) incoming[target]++;
+        var ready = new Queue<ulong>(incoming.Keys.Where(k => incoming[k] == 0));
+        int visited = 0;
+        while (ready.TryDequeue(out ulong block))
+        {
+            visited++;
+            foreach (ulong target in edges[block]) if (--incoming[target] == 0) ready.Enqueue(target);
+        }
+        return visited != blocks.Length;
+    }
+
     public static BasicBlock[] Split(PhysicalMethod body, ulong entry, IReadOnlySet<ulong> entries)
     {
         HashSet<ulong> starts = [entry];

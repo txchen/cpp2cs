@@ -64,18 +64,43 @@ public class DeclarationTests
         });
     }
 
+    static System.Reflection.PortableExecutable.PEReader Compile(string text)
+    {
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var assembly = CSharpCompilation.Create("Mixed", [CSharpSyntaxTree.ParseText(text)], [core], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+        using var buffer = new MemoryStream();
+        var emit = assembly.Emit(buffer);
+        Assert.True(emit.Success, string.Join('\n', emit.Diagnostics));
+        return new(new MemoryStream(buffer.ToArray()));
+    }
+
+    [Fact]
+    public void CompareSwappedLocalRowsWithTheirParametersAndAttributes()
+    {
+        const string start = "public static class Record { public static int Value; public static int Read() { return Left(Value) + Right(Value); ";
+        const string left = "[System.Obsolete(\"left\")] static int Left(int x) => x; ";
+        const string right = "[System.Obsolete(\"right\")] static int Right(int y, int step = 2) => y + step; ";
+        using var before = Compile(start + left + right + "} }");
+        string swapped = start + right + left + "} }";
+        using var after = Compile(swapped);
+        var original = Assert.Single(CilFamilies.Read(before));
+        var candidate = Assert.Single(CilFamilies.Read(after));
+        var pairs = GeneratedPairing.Match(original.Generated, candidate.Generated).ToDictionary(p => original.Bodies.Single(b => b.Key == p.Original.Key).Identity.Token, p => candidate.Bodies.Single(b => b.Key == p.Candidate.Key).Identity.Token);
+        Assert.Equal(2, pairs.Count);
+        Assert.All(pairs, p => Assert.NotEqual(p.Key, p.Value));
+        Assert.False(DeclarationMetadata.Matches(before, after));
+        Assert.True(DeclarationMetadata.Matches(before, after, localTokens: pairs));
+        foreach (string changed in new[] { swapped.Replace("\"right\"", "\"left\""), swapped.Replace("step = 2", "step = 3"), swapped.Replace("int step", "byte step") })
+        {
+            using var mutation = Compile(changed);
+            Assert.False(DeclarationMetadata.Matches(before, mutation, localTokens: pairs));
+        }
+    }
+
     [Fact]
     public void CompareMixedDeclarationTablesApartFromMethodBodies()
     {
         const string source = "public interface IValue { int Read(); } public class Record : IValue { public int Read() => 1; public const int Width = 8; }";
-        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
-        System.Reflection.PortableExecutable.PEReader Compile(string text)
-        {
-            var assembly = CSharpCompilation.Create("Mixed", [CSharpSyntaxTree.ParseText(text)], [core], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-            using var buffer = new MemoryStream();
-            Assert.True(assembly.Emit(buffer).Success);
-            return new(new MemoryStream(buffer.ToArray()));
-        }
         using var original = Compile(source);
         using var bodyChange = Compile(source.Replace("=> 1", "=> 12"));
         using var fieldChange = Compile(source.Replace("Width = 8", "Width = 4"));

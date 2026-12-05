@@ -11,7 +11,7 @@ namespace Cpp2Cs;
 
 static class AssemblyRecovery
 {
-    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, PeImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime)
+    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, PeImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null)
     {
         string policy = parityOptions.Hash;
         string report = Path.Combine(dir, "needs-review.json"), verified = Path.Combine(dir, "verified");
@@ -43,6 +43,10 @@ static class AssemblyRecovery
         }
         foreach (string name in targets.Keys) ReadDeclarations(name);
         var context = CSharpCompilation.Create("DeclarationReader", references: files.Values, options: options);
+        string ownershipPath = Path.Combine(dir, "accepted-bodies.json");
+        var recorded = verb == "lift" && File.Exists(ownershipPath) ? Reports.Load<Dictionary<string, string[]>>(ownershipPath) : [];
+        Dictionary<string, string[]> acceptedBodies = [];
+        Dictionary<string, string?> startingSource = [];
         Dictionary<string, byte[]> outputs = new(StringComparer.OrdinalIgnoreCase);
         void Stage(string path, byte[] bytes)
         {
@@ -50,7 +54,8 @@ static class AssemblyRecovery
         }
         Dictionary<string, CSharpCompilation> compiled = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, MetadataReference> builtReferences = new(StringComparer.OrdinalIgnoreCase), previous = new(StringComparer.OrdinalIgnoreCase);
-        bool cycle = false;
+        bool cycle = false, applyModel = targets.Count == 1;
+        Dictionary<string, byte[]> peerImages = [];
         HashSet<string> visiting = new(StringComparer.OrdinalIgnoreCase);
         List<Review> items = [];
         Dictionary<string, string> tiers = new(StringComparer.Ordinal);
@@ -131,7 +136,12 @@ static class AssemblyRecovery
             Reports.Validate(prior, input, indices.Keys.ToHashSet(), typeKeys, family, DeclaringTypes(family));
             if (supplied == null) Reports.Invalidate(report, prior, family?.AsEnumerable() ?? indices.Keys);
         }
-        else if (Directory.Exists(dir) && Directory.EnumerateFileSystemEntries(dir).Any()) throw new InvalidDataException("Select an empty recovery directory.");
+        else if (Directory.Exists(dir))
+        {
+            string? cache = repair == null ? null : Path.GetFullPath(repair.Cache);
+            var cacheFiles = cache != null && File.Exists(cache) ? new[] { cache, cache + "-journal", cache + "-wal", cache + "-shm" } : [];
+            if (Directory.EnumerateFileSystemEntries(dir).Any(p => !cacheFiles.Contains(Path.GetFullPath(p), StringComparer.Ordinal))) throw new InvalidDataException("Select an empty recovery directory.");
+        }
         var suppliedBytes = supplied == null ? null : catalog.Images.ToDictionary(i => SourcePaths.Escape(i.Name), i => File.ReadAllBytes(Path.Combine(supplied, SourcePaths.Escape(i.Name))));
         if (Directory.Exists(verified)) Directory.Delete(verified, true);
         TableMethod? TableMethodAt(ulong address)
@@ -187,6 +197,8 @@ static class AssemblyRecovery
             List<string> paths = [];
             List<(int Index, IMethodSymbol Method)> methods = [];
             Dictionary<int, string> bodies = [], initializers = [];
+            Dictionary<int, string> proofs = [];
+            Dictionary<string, Review> failures = [];
             Dictionary<int, double> scalars = [];
             Dictionary<int, RegistrationTable> tables = [];
             HashSet<int> empty = [], expressions = [];
@@ -208,7 +220,7 @@ static class AssemblyRecovery
             }
             for (int i = image.Types.Start; i < image.Types.Start + image.Types.Count; i++)
             {
-                var (symbol, paired) = DeclarationJoin.Pair(catalog, image, i, runtime, original, originalMetadata, defaults);
+                var (symbol, paired) = DeclarationJoin.Pair(catalog, image, i, runtime, original, originalMetadata, defaults, Native.SingleScalarDeclaration(catalog, reg, runtime));
                 foreach (var (j, member) in paired)
                 {
                     var method = catalog.Methods[j];
@@ -266,6 +278,11 @@ static class AssemblyRecovery
                         else if (sequence != null && !member.IsStatic && member.ReturnsVoid && barrier.Value is ulong helper && FieldBarrier.Setter(sequence, helper, member, CaptureField) is string setter) { expressions.Add(j); tiers[key] = "T0e"; bodies.Add(member.MetadataToken, setter); }
                         else if (FieldBody.Prove(contract, member) is string access) { expressions.Add(j); tiers[key] = member.MethodKind == MethodKind.Constructor ? "T0f" : contract.Fields.Length == 1 ? "T0e" : "T0g"; bodies.Add(member.MetadataToken, access); }
                         else if (StraightCalls.Prove(contract, member, signature => signatures.Value[signature].ToArray() is [int index] ? MethodAt(index) : null) is string calls) { expressions.Add(j); tiers[key] = "T0g"; bodies.Add(member.MetadataToken, calls); }
+                        else if ((repair != null || verb == "verify") && (IntegerBody.Prove(trace, reg.Entries[j], member, comparison: true) ?? SwitchBody.Proof(trace, reg.Entries[j], member) ?? (ControlFlow.HasCycle(contract.Flow) ? IntegerGraph.Proof(trace, reg.Entries[j], member) : null)) is string proof)
+                        {
+                            proofs[member.MetadataToken] = proof;
+                            expressions.Add(j);
+                        }
                     }
                 }
                 if (catalog.Types[i].Declaring < 0) top.Add(symbol);
@@ -274,6 +291,9 @@ static class AssemblyRecovery
             foreach (var (_, method) in methods)
                 foreach (var child in StateMethods(method).Where(m => nativeMethods.Contains(m.MetadataToken)))
                     Link($"{image.Name}!0x{method.MetadataToken:X8}", $"{image.Name}!0x{child.MetadataToken:X8}");
+            var localNames = methods.Select(m => m.Method.Name).Where(n => n.Contains(">g__", StringComparison.Ordinal)).ToArray();
+            Dictionary<string, BodyScope> bodyScopes = [];
+            var markers = scope == null || verb != "lift" ? null : methods.Where(m => Selected($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).ToDictionary(m => m.Method.MetadataToken, _ => BodyEdits.ScopeMarker);
             foreach (var symbol in top)
             {
                 string stem = SourcePaths.Escape(symbol.MetadataName);
@@ -292,7 +312,8 @@ static class AssemblyRecovery
                 var selected = scope == null ? generated : Source(bodies.Where(p => Selected($"{image.Name}!0x{p.Key:X8}")).ToDictionary());
                 var tree = verb == "lift" ? selected : scaffold;
                 var initial = scaffold;
-                if (supplied == null && File.Exists(path))
+                if (verb == "lift" && !startingSource.ContainsKey(path)) startingSource.Add(path, File.Exists(path) ? File.ReadAllText(path) : null);
+                if (supplied == null && (verb == "lift" ? startingSource[path] != null : File.Exists(path)))
                 {
                     if (verb == "verify")
                     {
@@ -301,14 +322,15 @@ static class AssemblyRecovery
                         using var stream = new MemoryStream(content);
                         initial = tree = CSharpSyntaxTree.ParseText(Microsoft.CodeAnalysis.Text.SourceText.From(stream, Encoding.UTF8));
                     }
-                    else initial = tree = CSharpSyntaxTree.ParseText(File.ReadAllText(path));
+                    else initial = tree = CSharpSyntaxTree.ParseText(verb == "lift" ? startingSource[path]! : File.ReadAllText(path));
                     if (verb == "lift")
                     {
-                        tree = BodyEdits.Merge(tree, scaffold, generated, selected);
+                        if (markers != null) bodyScopes.Add(path, BodyEdits.Scope(Source(markers)));
+                        tree = BodyEdits.Merge(tree, scaffold, generated, selected, localNames, recorded.GetValueOrDefault(Path.GetRelativePath(dir, path).Replace(Path.DirectorySeparatorChar, '/')), bodyScopes.GetValueOrDefault(path));
                     }
                 }
                 else if (verb == "verify" && supplied == null) throw new InvalidDataException("Missing candidate source.");
-                generatedTrees.Add(generated);
+                generatedTrees.Add(proofs.Count == 0 ? generated : Source(bodies.Concat(proofs).ToDictionary()));
                 originals.Add(verb == "lift" ? initial : tree);
                 trees.Add(tree);
                 paths.Add(path);
@@ -316,6 +338,61 @@ static class AssemblyRecovery
             var baselineCompilation = CSharpCompilation.Create(name, originals, deps, options.WithAllowUnsafe(original.Modules.Any(m => m.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Security.UnverifiableCodeAttribute"))));
             var edits = supplied == null ? AssemblyEdits.Emit(baselineCompilation, trees) : new AssemblyEditResult(baselineCompilation, [], []);
             if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
+            if (repair != null && applyModel)
+            {
+                Directory.CreateDirectory(dir);
+                string referenceContext = Reports.Digest(targets.Values.Select(t => SourcePaths.Escape(t.Name)).Where(f => f != folder).Order(StringComparer.Ordinal).Select(f => new[] { f, Reports.Hash(snapshot.GetValueOrDefault(f) ?? peerImages[f]) }));
+                List<(Action Fetch, Func<bool> Check)> requests = [];
+                foreach (var (index, method) in methods)
+                {
+                    string key = $"{image.Name}!0x{catalog.Methods[index].Token:X8}";
+                    bool family = repair.Tier == 2 && slices.HasGeneratedChildren(index);
+                    if (!Selected(key) || !family && bodies.ContainsKey(method.MetadataToken) || method.IsAbstract || method.IsExtern || reg.Entries[index] == 0) continue;
+                    var contract = Contract(key);
+                    if (!contract.CompleteExtent || contract.OpaqueHandler || contract.Unknowns.Length != 0 && !proofs.ContainsKey(method.MetadataToken) && !(family && bodies.ContainsKey(method.MetadataToken))) continue;
+                    if (repair.Tier == 1 && (Group(key).Length > 1 || method.Name == "MoveNext" || method.ContainingType.Name.Contains("<>c") || ControlFlow.HasCycle(contract.Flow))) continue;
+                    Review? CompareScope(byte[] candidate)
+                    {
+                        string temporary = Directory.CreateTempSubdirectory().FullName;
+                        try
+                        {
+                            foreach (var peer in catalog.Images)
+                            {
+                                string file = SourcePaths.Escape(peer.Name);
+                                if (file == folder) File.WriteAllBytes(Path.Combine(temporary, file), candidate);
+                                else if (snapshot.TryGetValue(file, out var peerBytes) || peerImages.TryGetValue(file, out peerBytes)) File.WriteAllBytes(Path.Combine(temporary, file), peerBytes);
+                                else return new(key, "parity", 0, null, [], [], [ModelBody.MissingPeer]);
+                            }
+                            string check = Path.Combine(temporary, "check");
+                            if (Run("verify", check, key, temporary, false, parityOptions, null, null, input, references, dummies, pe, catalog, reg, runtime) == 0) return null;
+                            var reviews = Reports.Load<Report>(Path.Combine(check, "needs-review.json")).Items;
+                            return new(key, "parity", 0, null, [.. reviews.SelectMany(r => r.Diagnostics)], [.. reviews.SelectMany(r => r.Findings)], [.. reviews.SelectMany(r => r.Unresolved.Select(u => r.Method + ": " + u))]);
+                        }
+                        finally { Directory.Delete(temporary, true); }
+                    }
+                    if ((family || File.Exists(report)) && CompareScope(edits.Bytes) == null) continue;
+                    string owner = runtime.Name(catalog.Methods[index].Owner), evidence = ModelBody.Evidence(pe.Base, key, Group(key));
+                    var signature = runtime.Signature(index);
+                    var selection = ModelBody.Select(edits.Compilation, owner, method, signature);
+                    if (selection.Body == null) continue;
+                    var children = family ? Group(key).Skip(1).Where(c => c.Identity.DeclaringType == owner).Select(c => indices[c.Key]).ToHashSet() : [];
+                    var locals = methods.Where(m => children.Contains(m.Index) && m.Method.Name.Contains(">g__", StringComparison.Ordinal)).Select(m => (m.Method, runtime.Signature(m.Index))).ToArray();
+                    requests.Add(repair.Request(input, policy, key, evidence, selection.Header, referenceContext, response =>
+                    {
+                        var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe), CompareScope, family, locals);
+                        edits = proposed.Result;
+                        return (proposed.Review, proposed.Sites);
+                    }, review => failures.Add(key, review)));
+                }
+                while (requests.Count != 0)
+                {
+                    Parallel.ForEach(requests, new ParallelOptions { MaxDegreeOfParallelism = 4 }, request => request.Fetch());
+                    List<(Action Fetch, Func<bool> Check)> pending = [];
+                    foreach (var request in requests)
+                        if (!request.Check()) pending.Add(request);
+                    requests = pending;
+                }
+            }
             var compilation = edits.Compilation;
             compiled.Add(name, compilation);
             int fileIndex = 0;
@@ -323,6 +400,7 @@ static class AssemblyRecovery
             {
                 string path = paths[fileIndex++];
                 if (verb == "verify") continue;
+                if (verb == "lift") acceptedBodies[Path.GetRelativePath(dir, path).Replace(Path.DirectorySeparatorChar, '/')] = BodyEdits.Hashes(tree, generatedTrees[fileIndex - 1], bodyScopes.GetValueOrDefault(path), localNames);
                 byte[] content = Encoding.UTF8.GetBytes(tree.ToString());
                 snapshot.Add(Path.GetRelativePath(dir, path), content);
                 if (!File.Exists(path) || File.ReadAllText(path) != tree.ToString()) Stage(path, content);
@@ -347,15 +425,12 @@ static class AssemblyRecovery
             var expressionAssembly = expressionReader?.GetAssemblyOrModuleSymbol(expressionRef!) as IAssemblySymbol;
             bool implementation = candidate.Identity.Equals(original.Identity) && !candidate.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.ReferenceAssemblyAttribute");
             bool globals = implementation && DeclarationMetadata.Matches(originalPe, managedPe, globalsOnly: true);
-            bool simple = globals && SimpleScope.Matches(managedPe, catalog, image, runtime) && SimpleScope.Matches(originalPe, catalog, image, runtime);
-            bool exactDeclarations = implementation && originalMetadata.TypeDefinitions.Count == image.Types.Count + 1 && DeclarationMetadata.Matches(originalPe, managedPe);
-            bool declarations = exactDeclarations || globals && DeclarationOnlyScope.Matches(originalPe, managedPe, catalog, image);
             Dictionary<string, MethodContract?> generatedMatches = [];
             Dictionary<string, List<Finding>> familyFindings = [];
             HashSet<(string Parent, string Child)> pairedEdges = [];
             Dictionary<string, string[]> familyObligations = [];
             Dictionary<string, FamilyComparison> comparisons = [];
-            var families = methods.Where(m => slices.HasGeneratedChildren(m.Index)).Select(m => Group($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).Where(g => g.Length > 1 && g.Any(b => Selected(b.Key))).ToArray();
+            var families = methods.Where(m => slices.HasGeneratedChildren(m.Index)).Select(m => Group($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).Where(g => g.Length > 1).ToArray();
             if (families.Length != 0)
             {
                 int? Slot(string member) => signatures.Value[member].ToArray() is [int id] && catalog.Methods[id].Slot != ushort.MaxValue ? catalog.Methods[id].Slot : null;
@@ -384,6 +459,11 @@ static class AssemblyRecovery
                     foreach (var obligations in comparison.Obligations) familyObligations[obligations.Key] = [.. obligations];
                 }
             }
+            var localTokens = generatedMatches.Where(p => p.Value != null && catalog.Methods[indices[p.Key]].Name.Contains(">g__", StringComparison.Ordinal)).ToDictionary(p => catalog.Methods[indices[p.Key]].Token, p => p.Value!.Identity.Token);
+            bool exactDeclarations = implementation && originalMetadata.TypeDefinitions.Count == image.Types.Count + 1 && DeclarationMetadata.Matches(originalPe, managedPe, localTokens: localTokens);
+            bool declarations = exactDeclarations || globals && DeclarationOnlyScope.Matches(originalPe, managedPe, catalog, image);
+            var unselectedLocals = scope == null ? null : generatedMatches.Where(p => p.Value == null && !Selected(p.Key)).Select(p => catalog.Methods[indices[p.Key]].Token).ToHashSet();
+            bool simple = globals && SimpleScope.Matches(originalPe, catalog, image, runtime) && SimpleScope.Matches(managedPe, catalog, image, runtime, localTokens, unselectedLocals);
             var aliases = comparisons.Values.Distinct().SelectMany(c => c.Types).Distinct().GroupBy(p => p.Key).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().Value);
             for (int i = image.Types.Start; i < image.Types.Start + image.Types.Count; i++)
             {
@@ -463,14 +543,26 @@ static class AssemblyRecovery
                 string existingDraft = $"drafts/{folder}/0x{catalog.Methods[j].Token:X8}.txt";
                 if (draft == null && !bodies.ContainsKey(method.MetadataToken) && File.Exists(Path.Combine(dir, existingDraft))) draft = existingDraft;
                 var proof = expressions.Contains(j) ? expressionAssembly?.GetTypeByMetadataName(runtime.Name(catalog.Methods[j].Owner))?.GetMembers(method.Name).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, method, runtime.Signature(j))) : null;
-                bool equalExpression = proof != null && actual != null && IntegerParity.Matches(expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken);
+                Dictionary<int, int>? pairedCalls = null;
+                if (proof != null && comparisons.TryGetValue(key, out var pairedFamily))
+                    foreach (var (child, paired) in pairedFamily.Pairs)
+                    {
+                        int childIndex = indices[child];
+                        var row = catalog.Methods[childIndex];
+                        if (row.Owner != catalog.Methods[j].Owner || !row.Name.Contains(">g__", StringComparison.Ordinal)) continue;
+                        var encoded = proof.ContainingType.GetMembers(Declarations.Id(row.Name)[1..]).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, runtime.Signature(childIndex)));
+                        var target = candidate.GetTypeByMetadataName(paired.Identity.DeclaringType)?.GetMembers().OfType<IMethodSymbol>().SingleOrDefault(m => m.MetadataToken == paired.Identity.Token);
+                        if (encoded != null && target != null && Matches(target, encoded, runtime.Signature(childIndex))) (pairedCalls ??= [])[encoded.MetadataToken] = target.MetadataToken;
+                    }
+                bool equalExpression = proof != null && actual != null && IntegerParity.Matches(expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken, pairedCalls);
                 if (!equalExpression && proof != null && actual != null) findings = [.. findings, .. ComparisonParity.Compare(key, expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken, actual.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>().Skip(1).Any())];
                 if (simpleBody && actual != null)
                 {
                     completedChecks.Add((key, "EXTRA_CRITICAL_CALL"));
                     if (scalars.ContainsKey(j)) completedChecks.Add((key, ScalarParity.Code(runtime.Type(catalog.Methods[j].Result))));
                 }
-                var review = BodyParity.Compare(key, method, actual, managedPe, runtime.Type(catalog.Methods[j].Result), scalars.TryGetValue(j, out double value) ? value : null, empty.Contains(j), equalExpression, draft, findings, exactDeclarations);
+                var review = BodyParity.Compare(key, method, actual, managedPe, runtime.Type(catalog.Methods[j].Result), scalars.TryGetValue(j, out double value) ? value : null, empty.Contains(j), equalExpression, draft, findings, exactDeclarations || simple && generatedMatches.GetValueOrDefault(key) != null);
+                if (failures.TryGetValue(key, out var rejectedBody)) review = rejectedBody with { Draft = draft };
                 if (review == null && familyObligations.ContainsKey(key)) review = new(key, "unknown", 0, draft, [], [], []);
                 if (review != null)
                 {
@@ -494,8 +586,11 @@ static class AssemblyRecovery
             visiting.Remove(name);
         }
         foreach (var name in targets.Keys.Order(StringComparer.Ordinal)) Build(name);
-        if (cycle && compileErrors == null)
+        if ((cycle || repair != null && !applyModel) && compileErrors == null)
         {
+            if (repair != null)
+                peerImages = targets.Values.ToDictionary(i => SourcePaths.Escape(i.Name), i => snapshot[SourcePaths.Escape(i.Name)]);
+            applyModel = true;
             previous = new(builtReferences, StringComparer.OrdinalIgnoreCase);
             builtReferences.Clear(); compiled.Clear(); items.Clear(); outputs.Clear(); snapshot.Clear(); tiers.Clear();
             count = 0; passed = 0; completedChecks.Clear();
@@ -537,17 +632,21 @@ static class AssemblyRecovery
         string sourceRoot = Path.Combine(dir, "src");
         if (supplied == null && Directory.Exists(sourceRoot) && Directory.EnumerateFiles(sourceRoot, "*.cs", SearchOption.AllDirectories).Any(p => !snapshot.ContainsKey(Path.GetRelativePath(dir, p)))) throw new InvalidDataException("Unexpected source file.");
         Directory.CreateDirectory(dir);
+        repair?.Provider.Dispose();
+        foreach (var (path, before) in startingSource)
+            if (before != (File.Exists(path) ? File.ReadAllText(path) : null)) throw new InvalidDataException("Source edit conflict.");
         foreach (var (path, bytes) in outputs)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             Workspace.WriteFile(path, bytes);
         }
+        if (verb == "lift") Reports.Save(ownershipPath, acceptedBodies);
         Reports.Triage(items, known, baselinePath != null, baselineOutput, input, policy, count == indices.Count, e => completedChecks.Contains((e.Method, e.Code)));
         if (scripts) Reports.Save(Path.Combine(dir, "script-identity-map.json"), ScriptIdentityMap.Create(compiled.Select(p => (targets[p.Key].Name, p.Value))));
         Reports.Save(report, new Report(1, input, policy, scope ?? "all", count, passed, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()));
         Console.WriteLine(string.Join("; ", tiers.Where(p => Selected(p.Key)).GroupBy(p => p.Value).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Key} {g.Count()}/{count}")));
         Console.WriteLine($"checked {count}; passed {passed}; findings {items.Sum(r => r.Findings.Length)}");
-        if (verb == "verify" && supplied == null && scope == null && count == indices.Count && passed == count && items.Count == 0) Workspace.Publish(dir, snapshot);
+        if ((verb == "verify" || repair != null) && supplied == null && scope == null && count == indices.Count && passed == count && items.Count == 0) Workspace.Publish(dir, snapshot);
         return verb == "scaffold" || items.Count == 0 ? 0 : 2;
     }
 

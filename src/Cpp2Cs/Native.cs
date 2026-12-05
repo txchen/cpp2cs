@@ -12,7 +12,7 @@ record Getter(
     ulong Address,
     int Rva,
     string Result,
-    double? Value
+    double Value
 )
 {
     public string Key => $"{Image}!0x{Token:X8}";
@@ -20,7 +20,7 @@ record Getter(
 
 static class Native
 {
-    public static bool SingleScalar(Metadata metadata, Registration registration, RuntimeTypes types)
+    public static bool SingleScalarDeclaration(Metadata metadata, Registration registration, RuntimeTypes types)
     {
         if (metadata.Images.Length != 1 || metadata.Images[0].AttributeCount != 0 || metadata.Types.Length != 1 || metadata.Methods.Length != 1)
             return false;
@@ -42,15 +42,16 @@ static class Native
         return true;
     }
 
-    public static Getter Getter(PeImage image, Metadata metadata, Registration registration, RuntimeTypes types)
+    public static Getter? ProvenScalar(PeImage image, Metadata metadata, Registration registration, RuntimeTypes types)
     {
+        if (!SingleScalarDeclaration(metadata, registration, types)) return null;
         var type = metadata.Types[0];
         var method = metadata.Methods[0];
         ulong address = registration.Entries[0];
         string result = types.Type(method.Result);
-        var value = address == 0 ? null : ScalarReturn.Prove(image, PhysicalMethods.Trace(image, address, [address]), result);
+        if (address == 0 || ScalarReturn.Prove(image, PhysicalMethods.Trace(image, address, [address]), result) is not double value) return null;
         return new(metadata.Images[0].Name, type.Namespace, type.Name, method.Name, method.Token, address,
-            address == 0 ? 0 : checked((int)(address - image.Base)), result, value);
+            checked((int)(address - image.Base)), result, value);
     }
 
     public static string Inspect(PeImage image, Metadata metadata, Registration registration, RuntimeTypes types, string? filter)
