@@ -76,6 +76,27 @@ public class CodegenTests
             Assert.True(File.Exists(Path.Combine(workspace, "verified", "Sample.dll")));
             string file = Directory.GetFiles(Path.Combine(workspace, "src"), "*.cs", SearchOption.AllDirectories).Single();
             string current = File.ReadAllText(file);
+            string candidate = Path.Combine(root, "body.cs");
+            int Apply(string body)
+            {
+                File.WriteAllText(candidate, body);
+                return Run("apply", "--method", Small.Key, "--candidate", candidate);
+            }
+            string build = Path.Combine(workspace, "build", "Sample.dll");
+            byte[] before = File.ReadAllBytes(build);
+            foreach (string bad in new[] { "{ return missing; }", "{ return 2d; }", "public static double Second() { return 1d; }" })
+            {
+                Assert.Equal(2, Apply(bad));
+                Assert.Equal(current, File.ReadAllText(file));
+                Assert.Equal(before, File.ReadAllBytes(build));
+                Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            }
+            Assert.Equal(0, Apply("```cs\n{ return 1.0; }\n```"));
+            Assert.Contains("return 1.0;", File.ReadAllText(file));
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            Assert.Equal(0, Run("verify"));
+            Assert.Equal(0, Apply("{ return 1d; }"));
+            current = File.ReadAllText(file);
             string edited = current.Replace("return 1d;", "return 0d;");
             File.WriteAllText(file, edited);
             Assert.Equal(1, Run("lift"));

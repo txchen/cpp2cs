@@ -2,7 +2,11 @@
 
 ## Model repair
 
-Use `--tier 1` or `--tier 2` with `--chat-client openai --model ID`. Set `OPENAI_API_KEY` in the process environment. `OPENAI_BASE_URL` defaults to `https://api.openai.com/v1`. Use HTTPS for remote services. Confirm permission to send declarations and native slices before calling a provider.
+A host agent can run `apply --method KEY --out DIR --candidate FILE` with the same inputs and policy as `verify`. Submit one block, a matching method declaration, or its matching enclosing type with only the selected method. A single C# fence is allowed. Exit 2 leaves source and assemblies unchanged. Read `needs-review.json` before another attempt. Run full `verify` after success.
+
+For tiers 1 and 2, use `--chat-client auto` to select codex, claude or pi on PATH, in that order. Select the name directly to require one CLI. Omit `--model` for its configured default. For a loopback Ollama server, use `--chat-client ollama --model ID`. Set `OLLAMA_HOST` to change the default port 11434.
+
+Use `--tier 1` or `--tier 2` with `--chat-client openai --model ID`. Set `OPENAI_API_KEY` for remote calls. It is optional on loopback. `OPENAI_BASE_URL` defaults to `https://api.openai.com/v1`. Use HTTPS for remote services. Confirm permission to send declarations and native slices before calling a provider.
 
 For a trusted local provider, pass `--chat-client 'ASSEMBLY_PATH#FULL_TYPE'`. Supply sibling DLLs beside the adapter. Share the host's Microsoft.Extensions.AI.Abstractions contract. Expose `public static IChatClient Create()`. Honor the model in chat options. Return a complete candidate with `ChatFinishReason.Stop`. To distinguish generation settings in the cache, expose `public static string SettingsFingerprint()`. Return a stable nonempty string without secrets. The default is `provider-default`.
 

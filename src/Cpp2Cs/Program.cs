@@ -1,4 +1,7 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Reflection.PortableExecutable;
 using System.Text.Json;
 using Microsoft.CodeAnalysis.CSharp;
@@ -13,16 +16,32 @@ public static class Program
         ["scaffold"] = "--out --script-identity-map",
         ["slice"] = "--method",
         ["lift"] = "--out --method --tier --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity",
+        ["apply"] = "--out --method --candidate --config --include-debug --check-float-multiplicity",
         ["verify"] = "--out --method --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity",
     };
 
-    public static int Main(string[] args) => Execute(args, ChatProvider.Load);
+    public static int Main(string[] args)
+    {
+        if (args is [CliProcess.JobChild, _, ..]) return CliProcess.RunJobChild(args);
+        if (args is not ["lift", ..] || !args.Contains("--chat-client")) return Execute(args, ChatProvider.Load);
+        using var stop = new CancellationTokenSource();
+        void CancelSignal(PosixSignalContext signal) { signal.Cancel = true; stop.Cancel(); }
+        void CancelConsole(object? sender, ConsoleCancelEventArgs signal) { signal.Cancel = true; stop.Cancel(); }
+        using var interrupt = OperatingSystem.IsWindows() ? null : PosixSignalRegistration.Create(PosixSignal.SIGINT, CancelSignal);
+        using var terminate = OperatingSystem.IsWindows() ? null : PosixSignalRegistration.Create(PosixSignal.SIGTERM, CancelSignal);
+        if (OperatingSystem.IsWindows()) Console.CancelKeyPress += CancelConsole;
+        try
+        {
+            return Execute(args, ChatProvider.Load, stop.Token);
+        }
+        finally { if (OperatingSystem.IsWindows()) Console.CancelKeyPress -= CancelConsole; }
+    }
 
-    internal static int Execute(string[] args, Func<string, ChatProvider> loadProvider)
+    internal static int Execute(string[] args, Func<string, ChatProvider> loadProvider, CancellationToken cancellation = default)
     {
         try
         {
-            return Run(args, loadProvider);
+            return Run(args, loadProvider, cancellation);
         }
         catch (Exception ex)
             when (ex
@@ -46,7 +65,14 @@ public static class Program
         }
     }
 
-    static int Run(string[] args, Func<string, ChatProvider> loadProvider)
+    static bool ScalarDeclaration(SyntaxTree candidate, SyntaxTree declaration)
+    {
+        var root = candidate.GetRoot();
+        return root.DescendantNodes().OfType<MethodDeclarationSyntax>().ToArray() is [{ Body: { } body }] &&
+            SyntaxFactory.AreEquivalent(root.ReplaceNode(body, declaration.GetRoot().DescendantNodes().OfType<BlockSyntax>().Single()), declaration.GetRoot());
+    }
+
+    static int Run(string[] args, Func<string, ChatProvider> loadProvider, CancellationToken cancellation)
     {
         if (args is ["--version"])
         {
@@ -56,7 +82,7 @@ public static class Program
         if (args is ["--help"])
         {
             Console.WriteLine(
-                "cpp2cs inspect | scaffold | slice | lift | verify\nUse VERB --help for options."
+                "cpp2cs inspect | scaffold | slice | lift | apply | verify\nUse VERB --help for options."
             );
             return 0;
         }
@@ -71,7 +97,8 @@ public static class Program
                 "inspect" => "[--assembly NAME]",
                 "scaffold" => "--out DIR [--script-identity-map]",
                 "slice" => "--method KEY",
-                "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--chat-client openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity]",
+                "apply" => "--out DIR --method KEY [--candidate FILE] [--config FILE] [--include-debug] [--check-float-multiplicity]",
+                "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity]",
                 _ =>
                     "--out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity]",
             };
@@ -107,9 +134,16 @@ public static class Program
         string tier = Arg("--tier") ?? "0";
         if (tier is not ("0" or "1" or "2") || Arg("--attempts") is not (null or "2" or "3")) throw new InvalidDataException("Select tier 0, 1 or 2 and two or three attempts.");
         if (tier == "0" && new[] { "--attempts", "--chat-client", "--model", "--cache" }.Any(values.ContainsKey)) throw new InvalidDataException("Chat options require tier 1 or 2.");
-        if (tier != "0" && string.IsNullOrWhiteSpace(Need("--model"))) throw new InvalidDataException("Select a model.");
+        if (tier != "0" && (Arg("--model") != null || Need("--chat-client") is not ("auto" or "codex" or "pi" or "claude")) && string.IsNullOrWhiteSpace(Need("--model"))) throw new InvalidDataException("Select a model.");
         using var provider = tier == "0" ? null : loadProvider(Need("--chat-client"));
-        var repair = provider == null ? null : new RepairSession(provider, Need("--model"), Arg("--cache") ?? Path.Combine(Need("--out"), "cache.sqlite"), int.Parse(Arg("--attempts") ?? "2"), int.Parse(tier));
+        var repair = provider == null ? null : new RepairSession(provider, Arg("--model"), Arg("--cache") ?? Path.Combine(Need("--out"), "cache.sqlite"), int.Parse(Arg("--attempts") ?? "2"), int.Parse(tier), cancellation);
+        string? submission = null;
+        if (verb == "apply")
+        {
+            Need("--method");
+            submission = Arg("--candidate") is string file ? File.ReadAllText(file) : Console.In.ReadToEnd();
+            if (string.IsNullOrWhiteSpace(submission)) throw new InvalidDataException("Supply a candidate body.");
+        }
         using var binary = new MappedFile(Need("--binary"));
         using var metadata = new MappedFile(Need("--metadata"));
         var imageFile = new PeImage(binary);
@@ -164,7 +198,7 @@ public static class Program
         if (batch)
         {
             var batchInput = new Input(Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes), Reports.Digest(dependencies));
-            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair);
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submission);
         }
         if (g == null)
         {
@@ -212,16 +246,18 @@ public static class Program
         Directory.CreateDirectory(dir);
         Finding[] bodyFindings = [];
         HashSet<string> compared = [];
-        int Finish(Review? review)
+        int Finish(Review? review, Action? publish = null)
         {
             if (bodyFindings.Length != 0)
             {
                 review ??= new(g.Key, "parity", 0, null, [], [], []);
                 review = review with { Reason = "parity", Findings = [.. review.Findings.Concat(bodyFindings).DistinctBy(f => f.Fingerprint)] };
             }
+            if (submission != null && review != null) Console.Error.WriteLine(JsonSerializer.Serialize(review));
             List<Review> items = review == null ? [] : [review];
             if (review?.Reason != "compile")
                 Reports.Triage(items, baseline.Findings.ToHashSet(), Arg("--baseline") != null, Arg("--write-baseline"), input, policy, scope == "all", e => e.Method == g.Key && compared.Contains(e.Code));
+            cancellation.ThrowIfCancellationRequested();
             Reports.Save(
                 report,
                 new Report(
@@ -234,6 +270,7 @@ public static class Program
                     [.. items]
                 )
             );
+            if (review == null) publish?.Invoke();
             Console.WriteLine(
                 $"checked 1; passed {(review == null ? 1 : 0)}; findings {review?.Findings.Length ?? 0}"
             );
@@ -257,7 +294,7 @@ public static class Program
             var candidate = verb == "lift" ? lifted : tree;
             if (File.Exists(source))
             {
-                if (verb == "verify")
+                if (verb is "verify" or "apply")
                 {
                     verifiedSource = File.ReadAllBytes(source);
                     using var sourceStream = new MemoryStream(verifiedSource);
@@ -267,11 +304,37 @@ public static class Program
                 {
                     string current = File.ReadAllText(source);
                     if (verb == "scaffold") candidate = CSharpSyntaxTree.ParseText(current);
-                    else if (current != tree.ToString() && current != lifted.ToString()) throw new InvalidDataException("Source edit conflict.");
+                    else if (current != tree.ToString() && current != lifted.ToString())
+                    {
+                        var saved = CSharpSyntaxTree.ParseText(current);
+                        string ownership = Path.Combine(dir, "accepted-bodies.json");
+                        string path = relative.Replace(Path.DirectorySeparatorChar, '/');
+                        if (!File.Exists(ownership) || !ScalarDeclaration(saved, tree) ||
+                            Reports.Load<Dictionary<string, string[]>>(ownership).GetValueOrDefault(path) is not [string hash] ||
+                            BodyEdits.Hashes(saved, tree, null, []) is not [string body] || hash != body)
+                            throw new InvalidDataException("Source edit conflict.");
+                        candidate = saved;
+                    }
                 }
             }
             else if (verb == "verify")
                 throw new InvalidDataException("Missing candidate source.");
+            if (submission != null)
+            {
+                var root = candidate.GetRoot();
+                if (!ScalarDeclaration(candidate, tree))
+                    throw new InvalidDataException("Restore the selected declaration.");
+                var methodNode = root.DescendantNodes().OfType<MethodDeclarationSyntax>().Single();
+                var (block, asyncBody, errors) = ModelBody.Parse(submission, methodNode);
+                if (block == null)
+                {
+                    Console.Error.WriteLine(string.Join('\n', errors));
+                    return Finish(new(g.Key, "compile", 0, null, errors, [], []));
+                }
+                var changed = methodNode.WithBody(block.WithTriviaFrom(methodNode.Body!));
+                if (asyncBody) changed = changed.AddModifiers(SyntaxFactory.Token(SyntaxKind.AsyncKeyword).WithTrailingTrivia(SyntaxFactory.Space));
+                candidate = candidate.WithRootAndOptions(root.ReplaceNode(methodNode, changed), candidate.Options);
+            }
             if (
                 Directory.Exists(Path.Combine(dir, "src"))
                 && Directory
@@ -301,9 +364,12 @@ public static class Program
             assembly = stream.ToArray();
             if (Arg("--script-identity-map") != null)
                 Reports.Save(Path.Combine(dir, "script-identity-map.json"), ScriptIdentityMap.Create([(g.Image, compilation)]));
-            Directory.CreateDirectory(Path.GetDirectoryName(build)!);
-            Workspace.WriteFile(build, assembly);
-            if (verb != "verify" && (!File.Exists(source) || File.ReadAllText(source) != text))
+            if (submission == null)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(build)!);
+                Workspace.WriteFile(build, assembly);
+            }
+            if (submission == null && verb != "verify" && (!File.Exists(source) || File.ReadAllText(source) != text))
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(source)!);
                 Workspace.WriteFile(source, System.Text.Encoding.UTF8.GetBytes(text));
@@ -312,7 +378,7 @@ public static class Program
         double? actual = Managed.Constant(assembly, g, out var obligation, out var declarationObligation);
         if (supplied)
             ClearApproval();
-        if (verb is "lift" or "verify" && actual == null)
+        if (verb is "lift" or "verify" or "apply" && actual == null)
         {
             using var candidatePe = new PEReader(new MemoryStream(assembly));
             var candidateRef = Microsoft.CodeAnalysis.MetadataReference.CreateFromImage(assembly);
@@ -374,9 +440,16 @@ public static class Program
         if (declarationObligation != null)
             open = open == null ? new(g.Key, "unknown", 0, null, [], [], [declarationObligation]) : open with { Unresolved = [declarationObligation] };
         provider?.Dispose();
-        int status = Finish(open);
-        if (status == 0 && (verb == "verify" || repair != null) && scope == "all" && !supplied)
-            Workspace.Publish(dir, new Dictionary<string, byte[]> { [relative] = verifiedSource ?? System.Text.Encoding.UTF8.GetBytes(text), [g.Image] = assembly });
+        if (submission != null && open == null && bodyFindings.Length == 0)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(build)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+            Workspace.WriteFile(build, assembly);
+            Workspace.WriteFile(source, System.Text.Encoding.UTF8.GetBytes(text));
+            Reports.Save(Path.Combine(dir, "accepted-bodies.json"), new Dictionary<string, string[]> { [relative.Replace(Path.DirectorySeparatorChar, '/')] = BodyEdits.Hashes(CSharpSyntaxTree.ParseText(text), tree, null, []) });
+        }
+        int status = Finish(open, (verb == "verify" || repair != null) && scope == "all" && !supplied
+            ? () => Workspace.Publish(dir, new Dictionary<string, byte[]> { [relative] = verifiedSource ?? System.Text.Encoding.UTF8.GetBytes(text), [g.Image] = assembly }) : null);
         return verb == "scaffold" ? 0 : status;
     }
 }

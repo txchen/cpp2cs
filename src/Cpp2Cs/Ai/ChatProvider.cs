@@ -31,6 +31,8 @@ sealed record ChatProvider(IChatClient Client, string Digest, Func<string>? Sett
         catch (Exception) { throw new IOException("Cannot read the chat provider configuration."); }
     }
 
+    internal static bool Loopback(Uri uri) => uri.Host is "localhost" or "127.0.0.1" or "[::1]";
+
     internal static Uri Endpoint(string url)
     {
         if (!Uri.TryCreate(url.TrimEnd('/') + "/chat/completions", UriKind.Absolute, out var endpoint) || endpoint.UserInfo.Length + endpoint.Query.Length + endpoint.Fragment.Length != 0 || !(endpoint.Scheme == "https" || endpoint.Scheme == "http" && endpoint.Host is "localhost" or "127.0.0.1" or "[::1]")) throw new InvalidDataException("Invalid OpenAI base URL.");
@@ -55,6 +57,15 @@ sealed record ChatProvider(IChatClient Client, string Digest, Func<string>? Sett
 
     public static ChatProvider Load(string selector)
     {
+        if (selector is "auto" or "codex" or "pi" or "claude") return CliClient.Load(selector);
+        if (selector == "ollama")
+        {
+            string host = (Environment.GetEnvironmentVariable("OLLAMA_HOST") ?? "http://127.0.0.1:11434").TrimEnd('/');
+            if (!host.Contains("://")) host = "http://" + host;
+            var local = Endpoint(host.EndsWith("/v1", StringComparison.Ordinal) ? host : host + "/v1");
+            if (!Loopback(local)) throw new InvalidDataException("Select a loopback Ollama host.");
+            return new(new OpenAiClient(local, false), Reports.Digest(new[] { selector, local.AbsoluteUri }));
+        }
         if (selector == "openai")
         {
             var url = Environment.GetEnvironmentVariable("OPENAI_BASE_URL") ?? "https://api.openai.com/v1";
@@ -82,15 +93,15 @@ sealed record ChatProvider(IChatClient Client, string Digest, Func<string>? Sett
     }
 }
 
-sealed class OpenAiClient(Uri endpoint) : IChatClient
+sealed class OpenAiClient(Uri endpoint, bool useKey = true) : IChatClient
 {
-    readonly HttpClient http = new(new HttpClientHandler { AllowAutoRedirect = false });
+    readonly HttpClient http = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = !ChatProvider.Loopback(endpoint) });
     public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var key = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-        if (string.IsNullOrWhiteSpace(key)) throw new IOException("Set OPENAI_API_KEY before calling the provider.");
+        var key = useKey ? Environment.GetEnvironmentVariable("OPENAI_API_KEY") : null;
+        if (!ChatProvider.Loopback(endpoint) && string.IsNullOrWhiteSpace(key)) throw new IOException("Set OPENAI_API_KEY before calling the provider.");
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        if (!string.IsNullOrWhiteSpace(key)) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         request.Content = new StringContent(JsonSerializer.Serialize(new { model = options?.ModelId, messages = messages.Select(m => new { role = m.Role.Value, content = m.Text }) }), Encoding.UTF8, "application/json");
         using var response = await http.SendAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();

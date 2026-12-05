@@ -12,6 +12,41 @@ static class ModelBody
     public const string MissingProof = "Prove every path and side effect before accepting this body.";
     public const string MissingPeer = "Compile all peer images before checking the generated family.";
 
+    public static (BlockSyntax? Block, bool Async, string[] Errors) Parse(string response, MethodDeclarationSyntax? declaration)
+    {
+        string trimmed = response.Trim();
+        int line = trimmed.IndexOf('\n');
+        if (line >= 0 && trimmed[..line].TrimEnd() is "```" or "```cs" or "```csharp" && trimmed.EndsWith("\n```", StringComparison.Ordinal) && trimmed.Length > line + 4)
+            response = trimmed[(line + 1)..^4];
+        static (BlockSyntax?, bool, string[]) Error(params string[] messages) => (null, false, messages);
+        MemberDeclarationSyntax? parsed = null;
+        var statement = SyntaxFactory.ParseStatement(response, consumeFullText: true);
+        if (statement is not BlockSyntax)
+        {
+            parsed = SyntaxFactory.ParseMemberDeclaration(response, consumeFullText: true);
+            if (parsed is TypeDeclarationSyntax owner)
+            {
+                if (owner.ContainsDiagnostics || owner.ContainsDirectives || owner.ContainsSkippedText ||
+                    owner.Members is not [MethodDeclarationSyntax method] || declaration?.Parent is not TypeDeclarationSyntax original ||
+                    !SyntaxFactory.AreEquivalent(owner.WithMembers(default), original.WithMembers(default)))
+                    return Error("Keep the selected type. Supply only the selected method.");
+                parsed = method;
+            }
+        }
+        bool addAsync = false;
+        if (declaration != null && parsed is MethodDeclarationSyntax { Body: { } proposed } member)
+        {
+            static MethodDeclarationSyntax Header(MethodDeclarationSyntax m) => m.WithBody(null).WithModifiers(SyntaxFactory.TokenList(m.Modifiers.Where(t => !t.IsKind(SyntaxKind.AsyncKeyword))));
+            if (member.ContainsDiagnostics || member.ContainsDirectives || member.ContainsSkippedText || !SyntaxFactory.AreEquivalent(Header(member), Header(declaration))) return Error("Keep the selected declaration. Do not add other members.");
+            addAsync = member.Modifiers.Any(SyntaxKind.AsyncKeyword);
+            statement = proposed;
+        }
+        if (statement is not BlockSyntax block || statement.ContainsDirectives) return Error("Return exactly one method body without directives.");
+        if (block.ContainsDiagnostics) return Error(block.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).Select(d => $"{d.Id} [{d.Location.SourceSpan.Start},{d.Location.SourceSpan.Length}]: {d.GetMessage(System.Globalization.CultureInfo.InvariantCulture)}").ToArray());
+        if (block.ContainsSkippedText) return Error("Remove text outside the selected body.");
+        return (block, addAsync, []);
+    }
+
     public static string Evidence(ulong imageBase, string key, MethodContract[] family)
     {
         var facts = family.Select(c => new { c.Key, c.Identity, c.Signature, c.CompleteExtent, c.OpaqueHandler, c.Literals, c.Calls, c.Delegates, c.Fields, c.Usages, c.Switches, c.ValueSwitches, c.Guards, c.FieldTests, c.ScalarOperations, c.Operations, c.Returns, c.Transitions, c.Unknowns });
@@ -58,18 +93,8 @@ static class ModelBody
         {
             sites = null;
             Review Error(params string[] diagnostics) => new(contract.Key, "compile", 0, null, diagnostics, [], []);
-            var statement = SyntaxFactory.ParseStatement(response, consumeFullText: true);
-            bool addAsync = false;
-            if (declaration != null && statement is not BlockSyntax && SyntaxFactory.ParseMemberDeclaration(response, consumeFullText: true) is MethodDeclarationSyntax { Body: { } proposed } member)
-            {
-                static MethodDeclarationSyntax Header(MethodDeclarationSyntax m) => m.WithBody(null).WithModifiers(SyntaxFactory.TokenList(m.Modifiers.Where(t => !t.IsKind(SyntaxKind.AsyncKeyword))));
-                if (member.ContainsDiagnostics || member.ContainsDirectives || member.ContainsSkippedText || !SyntaxFactory.AreEquivalent(Header(member), Header(declaration))) return Error("Keep the selected declaration. Do not add other members.");
-                addAsync = member.Modifiers.Any(SyntaxKind.AsyncKeyword);
-                statement = proposed;
-            }
-            if (statement is not BlockSyntax block || statement.ContainsDirectives) return Error("Return exactly one method body without directives.");
-            if (block.ContainsDiagnostics) return Error(block.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).Select(d => $"{d.Id} [{d.Location.SourceSpan.Start},{d.Location.SourceSpan.Length}]: {d.GetMessage(System.Globalization.CultureInfo.InvariantCulture)}").ToArray());
-            if (block.ContainsSkippedText) return Error("Remove text outside the selected body.");
+            var (block, addAsync, errors) = Parse(response, declaration);
+            if (block == null) return Error(errors);
             var attempt = Replace(block, addAsync);
             using var buffer = new MemoryStream();
             var emit = attempt.Emit(buffer);

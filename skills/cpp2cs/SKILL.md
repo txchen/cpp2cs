@@ -3,7 +3,7 @@ name: cpp2cs
 description: Recover C# source and assemblies from IL2CPP GameAssembly.dll and global-metadata.dat. Generate scaffolds and script-identity-map.json, slice native methods, lift offline with --tier 0, repair with --tier 1 or 2, or verify and triage CIL-vs-native parity.
 ---
 
-Read [REFERENCE.md](REFERENCE.md) to classify a parity code, read or write a v1 JSON record, configure OpenAI, or load a trusted IChatClient adapter.
+Read [REFERENCE.md](REFERENCE.md) to classify a parity code, read or write a v1 JSON record, select a CLI or local server, or load a trusted IChatClient adapter.
 
 After the version check, route by request:
 
@@ -14,11 +14,11 @@ After the version check, route by request:
 
 For each verb, pass `--binary GameAssembly.dll --metadata global-metadata.dat`. Add `--reference DIR` for target compiler references and `--dummy DIR` for declarations.
 
-1. Run `cpp2cs --version`. Use the v0.1.0 release binary or .NET tool. Check for `0.1.0` and exit 0.
+1. Run `cpp2cs --version`. Use the v0.2.0 release binary or .NET tool. Check for `0.2.0` and exit 0.
 2. Run `cpp2cs inspect` with the input options. Check for a supported Windows AMD64 PE, matching metadata (27–31) and the requested image. Copy exact method keys from stdout.
 3. Run `scaffold` with those inputs and `--out DIR` outside the checkout. Add `--script-identity-map` for script identities. Check for source in `DIR/src` and the requested map. Reuse DIR only for the same binary and metadata. Keep edits: if lift reports a conflict, verify the edited source or lift into a fresh directory.
 4. Run `lift --tier 0 --out DIR` with the same inputs. Inspect `needs-review.json` for open bodies. A throwing placeholder can compile. It is not a recovered body.
-5. For each requested open body, run `slice --method KEY` with the inputs. Check the annotated draft for unknowns and generated children. For authorized model repair, run `lift --method KEY --out DIR --tier 1 --chat-client CLIENT --model MODEL` with the inputs. Use `--tier 2` for loops or generated families. Check the report for remaining obligations.
+5. For each requested open body, run `slice --method KEY` with the inputs. Check the annotated draft for unknowns and generated children. To submit your own block or matching method declaration, run `apply --method KEY --out DIR --candidate FILE` with the inputs. Omit `--candidate` to read standard input. For authorized model repair, run `lift --method KEY --out DIR --tier 1 --chat-client auto`. Select `codex`, `claude` or `pi` for a specific CLI. Use `ollama --model ID` for local inference. Use `--tier 2` for loops or generated families. Check the report for remaining obligations.
 6. Run `verify --out DIR` with the input options and policy. Use `DIR/src` for source or add `--assemblies DLL_DIR` to check supplied DLLs. Report the checked scope, passed count and all open items. Only whole-scope source success can publish matching source and DLLs in `DIR/verified`. A scoped check, supplied DLLs or known baseline findings cannot certify the source tree.
 
 Handle each exit before the next step: **0** means the command met its contract; **1** means correct the invocation, inputs or setup; **2** means keep the working files and triage the report; **3** means stop and report the tool, I/O or provider failure.

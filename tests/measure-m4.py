@@ -57,7 +57,7 @@ def measure(work, published=None):
         config_file = work / "NuGet.Config"
         xml.ElementTree(config).write(config_file)
         tool = work / "tool"
-        run(["dotnet", "tool", "install", "Cpp2Cs", "--version", "0.1.0", "--tool-path", tool, "--configfile", config_file], dict(os.environ, NUGET_PACKAGES=str(work / "tool-cache")))
+        run(["dotnet", "tool", "install", "Cpp2Cs", "--version", "0.2.0", "--tool-path", tool, "--configfile", config_file], dict(os.environ, NUGET_PACKAGES=str(work / "tool-cache")))
         print(run([tool / ("cpp2cs" + suffix), "--help"]).strip())
         config_file.unlink()
         for rid in ("osx-arm64", "linux-x64", "win-x64"):
@@ -92,7 +92,7 @@ public sealed class Adapter : IChatClient
         run([binary, verb, "--binary", small / "small.dll", "--metadata", small / "global-metadata.dat", "--reference", small / "refs", "--dummy", small / "dummy", "--out", work / "small-work"], env)
     args = [binary, "lift", "--binary", fixture / "repair.dll", "--metadata", fixture / "global-metadata.dat", "--reference", small / "refs", "--dummy", fixture / "family" / "dummy", "--tier", "2", "--attempts", "3", "--model", "script", "--chat-client", selector]
     if published:
-        assert run([binary, "--version"], env).strip() == "0.1.0"
+        assert run([binary, "--version"], env).strip() == "0.2.0"
         workspace = work / "repair-work"
         assert run([*args, "--out", workspace], env).count("provider call") == 6
         assert (workspace / "verified" / "Sample.dll").is_file()
@@ -113,7 +113,7 @@ public sealed class Adapter : IChatClient
 
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert self.path == "/v1/chat/completions" and self.headers["Authorization"] == "Bearer fixture"
+            assert self.path == "/v1/chat/completions" and self.headers["Authorization"] is None
             assert request["model"] == "script"
             requests.append(len(request["messages"]))
             owner = "generated child" in request["messages"][1]["content"]
@@ -127,11 +127,13 @@ public sealed class Adapter : IChatClient
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            run([*args[:-1], "openai", "--out", work / "http-work"], dict(env, OPENAI_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1", OPENAI_API_KEY="fixture"))
+            host_url = f"http://127.0.0.1:{server.server_port}"
+            for client in ("openai", "ollama"):
+                run([*args[:-1], client, "--out", work / client], dict(env, OPENAI_BASE_URL=host_url + "/v1", OLLAMA_HOST=host_url, OPENAI_API_KEY="", http_proxy="http://127.0.0.1:1", no_proxy="", NO_PROXY=""))
         finally:
             server.shutdown()
             thread.join()
-    assert requests == [2, 2, 4, 4, 6, 6]
+    assert requests == [2, 2, 4, 4, 6, 6] * 2
     cold, warm = [], []
     for n in range(6):
         cache = work / f"cache{n}.sqlite"

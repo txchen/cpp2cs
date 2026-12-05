@@ -1,4 +1,3 @@
-using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.AI;
 using Xunit;
 
@@ -149,17 +148,16 @@ public class RepairGuardTests
                 Assert.Equal(3, Run(new(_ => response.Text, response.FinishReason)));
                 Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
             }
-            using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(workspace, "cache.sqlite"), Pooling = false }.ToString()))
-            {
-                db.Open();
-                using var command = db.CreateCommand();
-                command.CommandText = "SELECT count(*) FROM responses";
-                Assert.Equal(0L, command.ExecuteScalar());
-            }
+            Assert.False(File.Exists(Path.Combine(workspace, "cache.sqlite")));
             var correct = new ModelRepairTests.Script(_ => passing);
             Assert.Equal(0, Run(correct));
             Assert.Equal(1, correct.Calls);
             Assert.True(Directory.Exists(Path.Combine(workspace, "verified")));
+            using var cancel = new CancellationTokenSource();
+            var interrupted = new ModelRepairTests.Script(_ => passing, close: cancel.Cancel);
+            Assert.Equal(3, Program.Execute(args, _ => new(interrupted, "test"), cancel.Token));
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            Assert.Equal(0, Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Passed);
             var cleanup = new ModelRepairTests.Script(_ => passing, failDispose: true);
             Assert.Equal(3, Run(cleanup));
             Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));

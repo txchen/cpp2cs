@@ -35,6 +35,19 @@ static class BodyEdits
     }
     public static BodyScope Scope(SyntaxTree tree) => new(Members(tree.GetRoot()).Where(m => Body(m) is BlockSyntax { Statements: [EmptyStatementSyntax] }).Select(Key).ToHashSet(StringComparer.Ordinal));
 
+    static bool Removed(string value) => value == RemovedLocal || value.StartsWith(RemovedLocal + ":", StringComparison.Ordinal);
+
+    static string LocalRecord(MethodDeclarationSyntax slot, SyntaxNode[] members, string[] localNames, out MethodDeclarationSyntax[] owners)
+    {
+        string name = localNames.First(n => Declarations.Id(n)[1..] == slot.Identifier.ValueText);
+        int delimiter = name.IndexOf(">g__", StringComparison.Ordinal), end = name.LastIndexOf('|');
+        if (delimiter < 2 || end <= delimiter + 4 || name[0] != '<') throw new InvalidDataException("Invalid local-function name.");
+        string parent = name[1..delimiter], local = name[(delimiter + 4)..end];
+        owners = members.OfType<MethodDeclarationSyntax>().Where(m => m.Identifier.ValueText == parent && TypePath(m) == TypePath(slot)).ToArray();
+        return RemovedLocal + ":" + Reports.Digest(owners.SelectMany(m => m.DescendantNodes().OfType<LocalFunctionStatementSyntax>()
+            .Where(f => f.Identifier.ValueText == local).Select(f => new[] { Key(m), f.ToString() })));
+    }
+
     public static string[] Hashes(SyntaxTree tree, SyntaxTree declarations, BodyScope? scope, string[] localNames)
     {
         var current = Members(tree.GetRoot());
@@ -46,32 +59,39 @@ static class BodyEdits
         var history = new string[slots.Length];
         int next = 0;
         for (int i = 0; i < slots.Length; i++)
-            if (slots[i] is MethodDeclarationSyntax m && encoded.Contains(m.Identifier.ValueText) && !present.Contains(Key(m))) history[i] = RemovedLocal;
+            if (slots[i] is MethodDeclarationSyntax m && encoded.Contains(m.Identifier.ValueText) && !present.Contains(Key(m))) history[i] = scope?.Retained.GetValueOrDefault(Key(m)) ?? LocalRecord(m, current, localNames, out _);
             else if (next < current.Length) history[i] = Hash(current[next++]);
             else throw new InvalidDataException("Declaration edit conflict.");
         if (next != current.Length) throw new InvalidDataException("Declaration edit conflict.");
         return history;
     }
 
-    public static SyntaxTree Merge(SyntaxTree current, SyntaxTree scaffold, SyntaxTree generated, SyntaxTree selected, string[] localNames, string[]? recorded, BodyScope? scope)
+    public static SyntaxTree Merge(SyntaxTree current, SyntaxTree scaffold, SyntaxTree generated, SyntaxTree selected, string[] localNames, string[]? recorded, BodyScope? scope, BodyScope? replacement = null)
     {
         var root = current.GetRoot();
         var members = root.DescendantNodes().OfType<MethodDeclarationSyntax>().ToArray();
         HashSet<SyntaxNode> regenerated = [];
         HashSet<string> omitted = [];
+        HashSet<SyntaxNode> legacyOwners = [];
         var slots = Members(scaffold.GetRoot());
         var old = Members(root);
         bool indexed = recorded?.Length == slots.Length;
-        if (indexed && recorded != null && recorded.Contains(RemovedLocal))
+        if (indexed && recorded != null && recorded.Any(Removed))
         {
             var names = localNames.Select(n => Declarations.Id(n)[1..]).ToHashSet(StringComparer.Ordinal);
             for (int i = 0; i < slots.Length; i++)
-                if (recorded[i] == RemovedLocal)
+                if (Removed(recorded[i]))
                 {
                     if (slots[i] is not MethodDeclarationSyntax m || !names.Contains(m.Identifier.ValueText)) throw new InvalidDataException("Invalid removed local-function slot.");
-                    omitted.Add(Key(m));
+                    string key = Key(m);
+                    omitted.Add(key);
+                    string local = LocalRecord(m, old, localNames, out var owners);
+                    if (recorded[i] == RemovedLocal) legacyOwners.UnionWith(owners);
+                    if (scope != null && !scope.Selected.Contains(key)) scope.Retained[key] = recorded[i];
+                    if (replacement != null && owners.Any(o => replacement.Selected.Contains(Key(o))) && recorded[i] != RemovedLocal && recorded[i] != local)
+                        throw new InvalidDataException("Source edit conflict.");
                 }
-            recorded = recorded.Where(h => h != RemovedLocal).ToArray();
+            recorded = recorded.Where(h => !Removed(h)).ToArray();
         }
         var declarations = slots.OfType<MethodDeclarationSyntax>().ToArray();
         foreach (string name in localNames)
@@ -116,11 +136,18 @@ static class BodyEdits
                 scope.Retained[Key(old[i])] = prior ?? "";
                 continue;
             }
+            if (replacement?.Selected.Contains(Key(placeholders[i])) == true)
+            {
+                if ((legacyOwners.Contains(old[i]) || !indexed && regenerated.Contains(old[i])) && prior != Reports.Digest(Body(old[i])!.ToString()))
+                    throw new InvalidDataException("Source edit conflict.");
+                continue;
+            }
             string source = Body(old[i])!.ToString(), placeholder = Body(placeholders[i])!.ToString();
             if (source != placeholder && prior != Reports.Digest(source)) throw new InvalidDataException("Source edit conflict.");
-            var replacement = (BlockSyntax)Body(proposed[i])!;
-            if (regenerated.Contains(old[i]) || source == Body(accepted[i])!.ToString() || replacement.ToString() == placeholder) continue;
-            changes.Add(old[i], WithBody(old[i], replacement.WithTriviaFrom(Body(old[i])!)));
+            if (replacement != null) continue;
+            var proposedBody = (BlockSyntax)Body(proposed[i])!;
+            if (regenerated.Contains(old[i]) || source == Body(accepted[i])!.ToString() || proposedBody.ToString() == placeholder) continue;
+            changes.Add(old[i], WithBody(old[i], proposedBody.WithTriviaFrom(Body(old[i])!)));
         }
         return changes.Count == 0 ? current : current.WithRootAndOptions(root.ReplaceNodes(changes.Keys, (node, _) => changes[node]), current.Options);
     }

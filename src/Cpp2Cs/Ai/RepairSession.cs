@@ -5,21 +5,23 @@ using Microsoft.Extensions.AI;
 
 namespace Cpp2Cs;
 
-sealed record RepairSession(ChatProvider Provider, string Model, string Cache, int Limit, int Tier)
+sealed record RepairSession(ChatProvider Provider, string? Model, string Cache, int Limit, int Tier, CancellationToken Cancellation = default)
 {
     readonly string configuration = Provider.Configuration();
-    internal byte[] Key(Input input, string policy, string method, string slice, string declaration, List<ChatMessage> messages, string references = "") => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { tool = typeof(RepairSession).Module.ModuleVersionId, revisions = "ir1/rules1/prompt1", input, policy, method, slice, declaration, references, configuration, Model, messages = messages.Select(m => new[] { m.Role.Value, m.Text }) }));
+    internal byte[] Key(Input input, string policy, string method, string slice, string declaration, List<ChatMessage> messages, string references = "") => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { tool = typeof(RepairSession).Module.ModuleVersionId, revisions = "ir1/rules1/prompt1", input, policy, method, slice, declaration, references, configuration, Model = Model ?? "cli-default", defaultModel = Model == null, messages = messages.Select(m => new[] { m.Role.Value, m.Text }) }));
 
     readonly object cacheGate = new();
 
     string? Stored(byte[] key, string? response)
     {
-        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Cache, Pooling = false }.ToString());
+        if (response == null && !File.Exists(Cache)) return null;
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Cache, Mode = response == null ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate, Pooling = false }.ToString());
         db.Open();
         using var command = db.CreateCommand();
         command.CommandText = "PRAGMA user_version";
         long version = (long)command.ExecuteScalar()!;
         if (version is not (0 or 1)) throw new IOException("Unsupported cache schema.");
+        if (version == 0 && response == null) return null;
         if (version == 0)
         {
             using var setup = db.BeginTransaction();
@@ -47,15 +49,18 @@ sealed record RepairSession(ChatProvider Provider, string Model, string Cache, i
 
     string Response(byte[] key, List<ChatMessage> messages)
     {
+        Cancellation.ThrowIfCancellationRequested();
         lock (cacheGate) if (Stored(key, null) is string cached) return cached;
         string response;
         try
         {
-            var result = Provider.Client.GetResponseAsync(messages, new() { ModelId = Model }).GetAwaiter().GetResult();
+            var result = Provider.Client.GetResponseAsync(messages, new() { ModelId = Model }, Cancellation).GetAwaiter().GetResult();
             if (result.FinishReason != ChatFinishReason.Stop || string.IsNullOrWhiteSpace(result.Text)) throw new IOException();
             response = result.Text;
         }
+        catch (CodexLoginConflict) { throw; }
         catch (Exception) { throw new IOException("The chat request failed."); }
+        Cancellation.ThrowIfCancellationRequested();
         lock (cacheGate) return Stored(key, response)!;
     }
 

@@ -8,7 +8,7 @@ namespace Cpp2Cs.Tests;
 
 public class ModelRepairTests
 {
-    internal sealed class Script(Func<ChatMessage[], string> answer, ChatFinishReason? reason = null, bool failDispose = false, ChatClientMetadata? metadata = null) : IChatClient
+    internal sealed class Script(Func<ChatMessage[], string> answer, ChatFinishReason? reason = null, bool failDispose = false, ChatClientMetadata? metadata = null, Action? close = null) : IChatClient
     {
         public int Calls;
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
@@ -18,7 +18,7 @@ public class ModelRepairTests
         }
         public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public object? GetService(Type type, object? key = null) => type == typeof(ChatClientMetadata) ? metadata : null;
-        public void Dispose() { if (failDispose) throw new InvalidOperationException("fixture-private-value"); }
+        public void Dispose() { close?.Invoke(); if (failDispose) throw new InvalidOperationException("fixture-private-value"); }
     }
 
     [Fact]
@@ -130,6 +130,37 @@ public class ModelRepairTests
             int Run(Script client, params string[] extra) => Program.Execute([.. args, .. extra], _ => new(client, "script-v1"));
             string passing = loop ? "{ unchecked { int EAX = @value; if (EAX <= 0) goto Done; Again: EAX -= 1; if (EAX > 0) goto Again; Done: return EAX; } }" : "{ return @value == 0 ? 7 : @value == 1 ? 8 : @value == 2 ? 9 : @value + 1; }";
             if (table) passing = "{ switch (@value) { case 0: return 8; case 1: return 9; case 2: return 8; default: return 7; } }";
+            if (family && !renumber)
+            {
+                string candidate = Path.Combine(root, "owner.cs"), target = Path.Combine(root, "direct");
+                string[] apply = ["apply", "--binary", pe, "--metadata", metadata, "--reference", Path.Combine(AppContext.BaseDirectory, "reference"), "--dummy", Path.Combine(root, "family", "dummy"), "--out", target, "--method", Small.Key, "--candidate", candidate];
+                File.WriteAllText(candidate, "{ return Local(); static int Local() => 0; }");
+                Assert.Equal(2, Program.Main(apply));
+                Assert.False(Directory.Exists(Path.Combine(target, "src")));
+                File.WriteAllText(candidate, familyBody);
+                Assert.Equal(0, Program.Main(["scaffold", .. apply[1..^4]]));
+                string familySource = Directory.GetFiles(Path.Combine(target, "src"), "*.cs", SearchOption.AllDirectories).Single();
+                string scaffold = File.ReadAllText(familySource);
+                var syntax = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(scaffold).GetRoot();
+                var childBody = syntax.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>()
+                    .Single(m => m.Identifier.Text == Declarations.Id("<Read0>g__Local|0_0")).Body!.Span;
+                string edited = scaffold[..childBody.Start] + "{ return 42; }" + scaffold[childBody.End..];
+                File.WriteAllText(familySource, edited);
+                Assert.Equal(1, Program.Main(apply));
+                Assert.Equal(edited, File.ReadAllText(familySource));
+                File.WriteAllText(familySource, scaffold);
+                Assert.Equal(0, Program.Main(apply));
+                Assert.Equal(2, Reports.Load<Report>(Path.Combine(target, "needs-review.json")).Passed);
+                string accepted = File.ReadAllText(familySource);
+                string modified = accepted.Replace("Local() => 31", "Local() => 42");
+                Assert.NotEqual(accepted, modified);
+                File.WriteAllText(familySource, modified);
+                Assert.Equal(1, Program.Main(apply));
+                Assert.Equal(modified, File.ReadAllText(familySource));
+                File.WriteAllText(familySource, accepted);
+                Assert.Equal(0, Program.Main(apply));
+                Assert.False(Directory.Exists(Path.Combine(target, "verified")));
+            }
             using var peers = new Barrier(2);
             var script = new Script(messages =>
             {
@@ -147,13 +178,7 @@ public class ModelRepairTests
             var interrupted = new Script(_ => throw new OperationCanceledException());
             Assert.Equal(3, Run(interrupted));
             Assert.InRange(interrupted.Calls, 1, 2);
-            using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = cache, Pooling = false }.ToString()))
-            {
-                db.Open();
-                using var count = db.CreateCommand();
-                count.CommandText = "SELECT count(*) FROM responses";
-                Assert.Equal(0L, count.ExecuteScalar());
-            }
+            Assert.False(File.Exists(cache));
             var exit = Run(script, "--attempts", "3");
             Assert.True(exit == 0, File.ReadAllText(Path.Combine(workspace, "needs-review.json")));
             Assert.Equal(6, script.Calls);
