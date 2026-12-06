@@ -7,23 +7,15 @@ namespace Cpp2Cs;
 
 sealed class CliClient(string name, string executable, CodexSettings? codex) : IChatClient
 {
-    internal static IEnumerable<string> WindowsCandidates(string name, string? extensions) =>
-        (extensions ?? ".EXE;.CMD").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-        .Select(ext => ext.ToLowerInvariant()).Where(ext => ext is ".exe" or ".cmd").Select(ext => name + ext);
-
     public static ChatProvider Load(string selector)
     {
         foreach (string name in selector == "auto" ? new[] { "codex", "claude", "pi" } : [selector])
         foreach (string dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
-            string folder = Path.GetFullPath(OperatingSystem.IsWindows() ? dir.Trim('"') : dir);
-            foreach (string candidate in OperatingSystem.IsWindows() ? WindowsCandidates(name, Environment.GetEnvironmentVariable("PATHEXT")) : [name])
-            {
-                string file = Path.Combine(folder, candidate);
-                if (!File.Exists(file) || !OperatingSystem.IsWindows() && CliProcess.access(file, 1) != 0) continue;
-                var settings = name == "codex" ? CodexSettings.Read() : null;
-                return new(new CliClient(name, file, settings), Reports.Digest(new[] { name, file, settings?.Config }), settings?.SettingsFingerprint);
-            }
+            string file = Path.GetFullPath(Path.Combine(dir, name));
+            if (!File.Exists(file) || CliProcess.access(file, 1) != 0) continue;
+            var settings = name == "codex" ? CodexSettings.Read() : null;
+            return new(new CliClient(name, file, settings), Reports.Digest(new[] { name, file, settings?.Config }), settings?.SettingsFingerprint);
         }
         throw new InvalidDataException("Install the selected CLI on PATH. Auto checks codex, claude, then pi.");
     }
@@ -38,16 +30,7 @@ sealed class CliClient(string name, string executable, CodexSettings? codex) : I
         {
             string work = Directory.CreateDirectory(Path.Combine(dir, "work")).FullName;
             if (name == "codex") await File.WriteAllTextAsync(Path.Combine(dir, "schema.json"), """{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}""", token);
-            bool batch = OperatingSystem.IsWindows() && executable.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase);
-            var start = new ProcessStartInfo(batch ? Path.Combine(Environment.SystemDirectory, "cmd.exe") : executable) { WorkingDirectory = work, UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8 };
-            if (batch)
-            {
-                // cmd.exe parses batch arguments again. Keep all variable arguments free of shell syntax.
-                if (options?.ModelId?.Any(c => !(char.IsAsciiLetterOrDigit(c) || " ._:/@+-".Contains(c))) == true)
-                    throw new IOException("Unsupported batch model ID.");
-                start.Environment["PATH"] = Path.GetDirectoryName(executable) + Path.PathSeparator + start.Environment["PATH"];
-                foreach (string arg in new[] { "/d", "/v:off", "/c", name + ".cmd" }) start.ArgumentList.Add(arg);
-            }
+            var start = new ProcessStartInfo(executable) { WorkingDirectory = work, UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8 };
             string[] args = name switch
             {
                 "codex" => ["exec", "--json", "--output-schema", "../schema.json", "--ephemeral", "--skip-git-repo-check", "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "view_image", "--disable", "multi_agent", "-c", "web_search=\"disabled\"", "--disable", "apps", "--disable", "plugins", "--disable", "memories", "-s", "read-only", "--color", "never"],

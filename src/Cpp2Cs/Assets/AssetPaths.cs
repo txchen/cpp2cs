@@ -11,15 +11,10 @@ static class AssetPaths
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         if (links > 40) throw new InvalidDataException("Too many links in an asset path.");
-        if (!Path.IsPathFullyQualified(path))
-        {
-            string prefix = Path.GetPathRoot(path)!;
-            string directory = prefix.Length == 0 ? Environment.CurrentDirectory : Path.GetFullPath(prefix);
-            path = Path.Combine(directory, path[prefix.Length..]);
-        }
+        if (!Path.IsPathRooted(path)) path = Path.Combine(Environment.CurrentDirectory, path);
         string root = Path.GetPathRoot(path)!;
         string current = root;
-        foreach (var part in path[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        foreach (var part in path[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
         {
             if (part == ".") continue;
             if (part == "..") { current = Path.GetDirectoryName(current) ?? root; continue; }

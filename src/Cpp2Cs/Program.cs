@@ -28,19 +28,13 @@ public static class Program
 
     public static int Main(string[] args)
     {
-        if (args is [CliProcess.JobChild, _, ..]) return CliProcess.RunJobChild(args);
+        if (args is [CliProcess.SessionChild, _, ..]) return CliProcess.RunSessionChild(args);
         if (args is not ["lift", ..] || !args.Contains("--chat-client")) return Execute(args, ChatProvider.Load);
         using var stop = new CancellationTokenSource();
         void CancelSignal(PosixSignalContext signal) { signal.Cancel = true; stop.Cancel(); }
-        void CancelConsole(object? sender, ConsoleCancelEventArgs signal) { signal.Cancel = true; stop.Cancel(); }
-        using var interrupt = OperatingSystem.IsWindows() ? null : PosixSignalRegistration.Create(PosixSignal.SIGINT, CancelSignal);
-        using var terminate = OperatingSystem.IsWindows() ? null : PosixSignalRegistration.Create(PosixSignal.SIGTERM, CancelSignal);
-        if (OperatingSystem.IsWindows()) Console.CancelKeyPress += CancelConsole;
-        try
-        {
-            return Execute(args, ChatProvider.Load, stop.Token);
-        }
-        finally { if (OperatingSystem.IsWindows()) Console.CancelKeyPress -= CancelConsole; }
+        using var interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, CancelSignal);
+        using var terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, CancelSignal);
+        return Execute(args, ChatProvider.Load, stop.Token);
     }
 
     internal static int Execute(string[] args, Func<string, ChatProvider> loadProvider, CancellationToken cancellation = default)

@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using System.Security.AccessControl;
-using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Tomlyn;
@@ -71,11 +69,7 @@ sealed record CodexSettings(string Home, string Config, Func<string>? SettingsFi
             token.ThrowIfCancellationRequested();
             try
             {
-                // Codex uses flock on Unix and a byte-range lock on Windows.
-                if (!OperatingSystem.IsWindows()) return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-                var file = File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
-                try { file.Lock(0, 1); return file; }
-                catch { file.Dispose(); throw; }
+                return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
             catch (IOException ex) when ((ex.HResult & 0xffff) is 11 or 35 or 32 or 33) { await Task.Delay(50, token); }
         }
@@ -87,8 +81,7 @@ sealed record CodexSettings(string Home, string Config, Func<string>? SettingsFi
         using var lease = File.Exists(auth) ? await LockAuth(token) : null;
         // Stage the login on its own volume so a rotated token can replace it atomically.
         string local = lease == null ? Path.Combine(dir, "codex-home") : Path.Combine(Home, ".cpp2cs-" + Guid.NewGuid().ToString("N"));
-        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(local);
-        else Directory.CreateDirectory(local, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Directory.CreateDirectory(local, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         string staged = Path.Combine(local, "auth.json");
         try
         {
@@ -102,7 +95,6 @@ sealed record CodexSettings(string Home, string Config, Func<string>? SettingsFi
             start.Environment["CODEX_HOME"] = local;
             string profile = Directory.CreateDirectory(Path.Combine(dir, "profile")).FullName;
             start.Environment["HOME"] = profile;
-            start.Environment["USERPROFILE"] = profile;
             try { return await CliProcess.Run(start, prompt, token); }
             finally
             {
@@ -113,20 +105,11 @@ sealed record CodexSettings(string Home, string Config, Func<string>? SettingsFi
                     {
                         using var updated = JsonDocument.Parse(bytes);
                         if (updated.RootElement.ValueKind != JsonValueKind.Object) throw new IOException("Invalid refreshed Codex login.");
-                        if (OperatingSystem.IsWindows())
-                        {
-                            using var identity = WindowsIdentity.GetCurrent();
-                            var access = new FileSecurity();
-                            access.SetAccessRuleProtection(true, false);
-                            access.AddAccessRule(new FileSystemAccessRule(identity.User!, FileSystemRights.FullControl, AccessControlType.Allow));
-                            new FileInfo(staged).SetAccessControl(access);
-                        }
-                        else File.SetUnixFileMode(staged, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                        File.SetUnixFileMode(staged, UnixFileMode.UserRead | UnixFileMode.UserWrite);
                         string recovery = Path.Combine(Home, $"auth-recovery-{Guid.NewGuid():N}.json");
                         File.Move(staged, recovery);
                         if (!File.Exists(auth) || Reports.Hash(File.ReadAllBytes(auth)) != initial) throw new CodexLoginConflict();
-                        if (OperatingSystem.IsWindows()) File.Replace(recovery, auth, null);
-                        else File.Move(recovery, auth, overwrite: true);
+                        File.Move(recovery, auth, overwrite: true);
                     }
                 }
             }

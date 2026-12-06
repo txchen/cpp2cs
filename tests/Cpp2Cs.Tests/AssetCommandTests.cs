@@ -58,7 +58,6 @@ public sealed class AssetCommandTests : IDisposable
         Assert.Equal(1, Program.Main(["repair-assets", "--raw", Raw, "--out", root]));
         Assert.Equal(1, Program.Main(["repair-assets", "--raw", Raw, "--out", Path.Combine(Raw, "stage")]));
         Assert.Equal(1, Program.Main(["audit-assets", "--project", Raw, "--report", Path.Combine(Raw, "result")]));
-        if (OperatingSystem.IsWindows()) return;
         Directory.CreateSymbolicLink(Out, Raw);
         Assert.Equal(1, Program.Main(["repair-assets", "--raw", Raw, "--out", Path.Combine(Out, "stage")]));
         Assert.False(Directory.Exists(Path.Combine(Raw, "stage")));
@@ -67,7 +66,6 @@ public sealed class AssetCommandTests : IDisposable
     [Fact]
     public void RejectLinksInStagedProject()
     {
-        if (OperatingSystem.IsWindows()) return;
         File.WriteAllText(Report, "keep");
         File.CreateSymbolicLink(Path.Combine(Raw, "Assets", "linked"), Report);
         Assert.Equal(1, Program.Main(["repair-assets", "--raw", Raw, "--out", Out]));
@@ -86,7 +84,6 @@ public sealed class AssetCommandTests : IDisposable
         }
         Assert.Equal([Path.Combine(cache, "Runtime", "Sample.dll.meta")], AssetPaths.PackageScriptMetas(Raw));
         Assert.Empty(AssetPaths.ProjectFiles(Raw));
-        if (OperatingSystem.IsWindows()) return;
         Directory.CreateSymbolicLink(Path.Combine(cache, "linked"), root);
         Assert.Throws<InvalidDataException>(() => AssetPaths.PackageScriptMetas(Raw).ToArray());
     }
@@ -105,15 +102,6 @@ public sealed class AssetCommandTests : IDisposable
             Assert.False(File.GetAttributes(Path.Combine(Out, "Assets", "readonly.bytes")).HasFlag(FileAttributes.ReadOnly));
         }
         finally { File.SetAttributes(source, attributes); }
-    }
-
-    [Fact]
-    public void ResolveWindowsRootedAndDriveRelativePaths()
-    {
-        if (!OperatingSystem.IsWindows()) return;
-        string drive = Path.GetPathRoot(Environment.CurrentDirectory)![..2];
-        foreach (string path in new[] { drive + "sample", @"\sample" })
-            Assert.Equal(AssetPaths.Resolve(Path.GetFullPath(path)), AssetPaths.Resolve(path));
     }
 
     [Fact]

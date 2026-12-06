@@ -4,7 +4,7 @@
     <OutputType>Exe</OutputType>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <TargetFramework>net11.0</TargetFramework>
-    <Version>0.5.0</Version>
+    <Version>0.5.1</Version>
     <Authors>Tianxiang Chen</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/txchen/cpp2cs</RepositoryUrl>
@@ -15,6 +15,9 @@
     <ToolCommandName>cpp2cs</ToolCommandName>
   </PropertyGroup>
   <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.Versioning.UnsupportedOSPlatformAttribute">
+      <_Parameter1>windows</_Parameter1>
+    </AssemblyAttribute>
     <PackageReference Include="Microsoft.Extensions.AI.Abstractions" Version="11.0.0" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
     <None Include="../../LICENSE;../../THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="/" />

@@ -55,7 +55,7 @@ Finish the catalog and eight false-positive rules, depth-3 CIL closure, overload
 
 ## M4 — Bounded model repair and v0.1 packaging
 
-Connect an explicit `IChatClient` to the same compilations and parity gate. Add the SQLite response cache, repair prompt and release packaging. Run the v0.1 commands on Windows, Linux and macOS hosts over the same PE target.
+Connect an explicit `IChatClient` to the same compilations and parity gate. Add the SQLite response cache, repair prompt and release packaging. For current releases, run the commands on Linux x64 and macOS Arm64 over the same Windows PE target.
 
 ### Acceptance criteria
 

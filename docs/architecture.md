@@ -1,12 +1,12 @@
 # cpp2cs architecture
 
-cpp2cs maps a Windows AMD64 IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.1 covers the PE32+ x86-64 format and the v27–v31 metadata family. Linux ELF64 SysV x86-64, Android ELF AArch64 and iOS Mach-O arm64 are v0.2 targets. The host can run Windows, Linux or macOS.
+cpp2cs maps a Windows AMD64 IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.1 covers the PE32+ x86-64 format and the v27–v31 metadata family. Linux ELF64 SysV x86-64, Android ELF AArch64 and iOS Mach-O arm64 are v0.2 targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Both hosts analyze Windows AMD64 PE images. Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
 
 **Verified** means the selected scope compiled against the declared references, all required bodies were accounted for, the enabled parity checks passed and every required native contract fact was discharged. This is an evidence-based claim about a particular input, configuration and output. Compilation alone establishes syntax, types and accessibility. Missing evidence, an unsupported instruction with observable effects, an unpaired required body or an opaque exception region leaves the body in review. Behavioral equivalence for arbitrary machine code is beyond this verifier.
 
 ## Projects and dependencies
 
-Plan one `Cpp2Cs.slnx`, one executable `src/Cpp2Cs` and one test project `tests/Cpp2Cs.Tests` with redistributable synthetic fixtures. The executable also packs as a local tool. Directories below describe ownership inside the executable. No service, plugin host process or per-pass project is required.
+`Cpp2Cs.slnx` builds the executable `src/Cpp2Cs`, the xUnit suite `tests/Cpp2Cs.Tests` and a test-only `tests/PublishedAdapter` DLL. The packaging test loads this adapter from a standalone executable and uses only synthetic fixtures. The executable also packs as a local tool. Directories below describe ownership inside the executable. No service, plugin host process or per-pass project is required.
 
 | Directory | Responsibility and reason |
 |---|---|

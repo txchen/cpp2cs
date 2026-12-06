@@ -49,15 +49,7 @@ public class LocalClientTests
             Assert.Empty(root.GetDirectories(".cpp2cs-*"));
             var saved = Assert.Single(root.GetFiles("auth-recovery-*.json"));
             Assert.Equal("""{"generation":1}""", File.ReadAllText(saved.FullName));
-            if (OperatingSystem.IsWindows())
-            {
-                using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
-                var access = saved.GetAccessControl();
-                Assert.True(access.AreAccessRulesProtected);
-                var rule = Assert.Single(access.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>());
-                Assert.Equal(identity.User, rule.IdentityReference);
-            }
-            else Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, saved.UnixFileMode);
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, saved.UnixFileMode);
         }
         finally { root.Delete(true); }
     }
@@ -85,13 +77,6 @@ public class LocalClientTests
             Assert.Empty(root.GetDirectories(".cpp2cs-*"));
         }
         finally { root.Delete(true); }
-    }
-
-    [Fact]
-    public void FollowWindowsExecutableExtensionOrder()
-    {
-        Assert.Equal(["tool.cmd", "tool.exe"], CliClient.WindowsCandidates("tool", ".BaT;.CMD;.EXE;.ps1"));
-        Assert.Equal(["tool.exe", "tool.cmd"], CliClient.WindowsCandidates("tool", null));
     }
 
     [Fact]
@@ -205,19 +190,14 @@ public class LocalClientTests
                 [mcp_servers.private]
                 command = "private"
                 """);
-            string ScriptPath(string name) => Path.Combine(bin, name + (OperatingSystem.IsWindows() ? ".cmd" : ""));
+            string ScriptPath(string name) => Path.Combine(bin, name);
             void Script(string name, string[] arguments, string? response)
             {
-                string path = Path.Combine(bin, name), file = ScriptPath(name);
+                string path = ScriptPath(name);
                 string assembly = typeof(ProviderShim).Assembly.Location;
-                if (OperatingSystem.IsWindows())
-                    File.WriteAllText(file, $"@\"{ProviderShim.Host}\" \"{assembly}\" \"%~dpn0\" %*\r\n@exit /b %errorlevel%\r\n");
-                else
-                {
-                    static string Quote(string value) => "'" + value.Replace("'", "'\\''") + "'";
-                    File.WriteAllText(file, $"#!/bin/sh\nexec {Quote(ProviderShim.Host)} {Quote(assembly)} \"$0\" \"$@\"\n");
-                    File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-                }
+                static string Quote(string value) => "'" + value.Replace("'", "'\\''") + "'";
+                File.WriteAllText(path, $"#!/bin/sh\nexec {Quote(ProviderShim.Host)} {Quote(assembly)} \"$0\" \"$@\"\n");
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
                 File.WriteAllText(path + ".args", JsonSerializer.Serialize(arguments));
                 if (response != null) File.WriteAllText(path + ".reply", response);
             }
@@ -290,13 +270,8 @@ public class LocalClientTests
                 Assert.Equal(false, ((TomlTable)((TomlTable)config["tools"])["experimental_request_user_input"])["enabled"]);
                 File.Delete(ScriptPath("codex"));
                 Script("claude", claudeArgs, Claude("end_turn"));
-                if (!OperatingSystem.IsWindows())
-                {
-                    string blocked = ScriptPath("codex");
-                    Script("codex", codexArgs, null);
-                    File.SetUnixFileMode(blocked, UnixFileMode.OtherExecute);
-                    if (CliProcess.access(blocked, 1) == 0) File.Delete(blocked);
-                }
+                Script("codex", codexArgs, null);
+                File.SetUnixFileMode(ScriptPath("codex"), UnixFileMode.UserRead);
                 Assert.Equal(0, Run());
                 File.Delete(ScriptPath("claude"));
                 void Pi(string stop) => Script("pi", piArgs, Json(new { type = "message_end", message = new { role = "assistant", stopReason = stop, content = new[] { new { type = "text", text = body } } } }));
@@ -309,33 +284,30 @@ public class LocalClientTests
                 Pi("stop");
                 Assert.Equal(0, Run("--model", "model with spaces"));
                 Assert.Equal(3, Rows());
-                if (!OperatingSystem.IsWindows())
+                Script("pi", piArgs, "wait");
+                foreach (string signal in new[] { "-INT", "-TERM" })
                 {
-                    Script("pi", piArgs, "wait");
-                    foreach (string signal in new[] { "-INT", "-TERM" })
+                    string active = Path.Combine(bin, "pi.active");
+                    var start = new ProcessStartInfo(ProviderShim.Host) { UseShellExecute = false };
+                    foreach (string arg in new[] { typeof(Program).Assembly.Location, "lift", "--tier", "2", "--chat-client", "pi", "--model", "model with spaces", "--binary", pe, "--metadata", metadata, "--out", Path.Combine(root, signal), "--reference", Path.Combine(AppContext.BaseDirectory, "reference") })
+                        start.ArgumentList.Add(arg);
+                    using var cli = Process.Start(start)!;
+                    try
                     {
-                        string active = Path.Combine(bin, "pi.active");
-                        var start = new ProcessStartInfo(ProviderShim.Host) { UseShellExecute = false };
-                        foreach (string arg in new[] { typeof(Program).Assembly.Location, "lift", "--tier", "2", "--chat-client", "pi", "--model", "model with spaces", "--binary", pe, "--metadata", metadata, "--out", Path.Combine(root, signal), "--reference", Path.Combine(AppContext.BaseDirectory, "reference") })
-                            start.ArgumentList.Add(arg);
-                        using var cli = Process.Start(start)!;
-                        try
-                        {
-                            Assert.True(SpinWait.SpinUntil(() => File.Exists(active) || cli.HasExited, TimeSpan.FromSeconds(10)));
-                            string work = File.ReadAllText(active);
-                            using var send = Process.Start(new ProcessStartInfo("/bin/kill") { ArgumentList = { signal, cli.Id.ToString() } })!;
-                            send.WaitForExit();
-                            Assert.True(cli.WaitForExit(5000));
-                            Assert.Equal(3, cli.ExitCode);
-                            Assert.False(Directory.Exists(work));
-                            using var lease = File.Open(Path.Combine(bin, "pi.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-                            Assert.False(File.Exists(Path.Combine(root, signal, "cache.sqlite")));
-                        }
-                        finally
-                        {
-                            if (!cli.HasExited) cli.Kill(true);
-                            File.Delete(active);
-                        }
+                        Assert.True(SpinWait.SpinUntil(() => File.Exists(active) || cli.HasExited, TimeSpan.FromSeconds(10)));
+                        string work = File.ReadAllText(active);
+                        using var send = Process.Start(new ProcessStartInfo("/bin/kill") { ArgumentList = { signal, cli.Id.ToString() } })!;
+                        send.WaitForExit();
+                        Assert.True(cli.WaitForExit(5000));
+                        Assert.Equal(3, cli.ExitCode);
+                        Assert.False(Directory.Exists(work));
+                        using var lease = File.Open(Path.Combine(bin, "pi.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                        Assert.False(File.Exists(Path.Combine(root, signal, "cache.sqlite")));
+                    }
+                    finally
+                    {
+                        if (!cli.HasExited) cli.Kill(true);
+                        File.Delete(active);
                     }
                 }
             }

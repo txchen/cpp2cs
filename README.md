@@ -1,67 +1,135 @@
 # cpp2cs
 
-Recover C# source and managed assemblies from a Windows AMD64 IL2CPP PE image and its matching `global-metadata.dat`. cpp2cs accepts recognized layouts with metadata header values 27–31. It rejects ambiguous or unsupported layouts. See the [tested layouts](docs/m4.md). Run on Linux, macOS or Windows. The tool reads the input files without executing the native image.
+cpp2cs recovers C# source and managed assemblies from a Windows x86-64 IL2CPP image and its matching `global-metadata.dat`, without executing the image. **Verified** means the selected scope compiled against its references, every required body was accounted for, and the enabled parity checks and native evidence requirements passed.
 
-**Verified** means the selected scope compiled against the supplied references, every required body was accounted for, and the enabled parity checks and required native evidence passed. This is not proof of equivalence for arbitrary machine code. A DLL in `build/` can contain throwing placeholders.
+[![Release](https://img.shields.io/github/v/release/txchen/cpp2cs)](https://github.com/txchen/cpp2cs/releases)
+[![.NET 11](https://img.shields.io/badge/.NET-11-512BD4)](https://dotnet.microsoft.com/download)
+[![Hosts: macOS and Linux](https://img.shields.io/badge/hosts-macOS%20%7C%20Linux-blue)](#install)
+[![MIT license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+## Highlights
+
+- Read PE64 and IL2CPP metadata directly. Emit declaration DLLs with `dummy` without Cpp2IL or Unity Editor.
+- Compare CIL against native evidence with 57 parity rules. The in-memory Roslyn edit loop took [3.515 ms at p95 on the synthetic Repair workload](docs/m3.md#release-measurements).
+- Reuse a logged-in `codex`, `claude` or `pi` CLI, select one with `auto`, or use local `ollama`. No additional API key is needed. Submit your own edits with `apply`.
+- Stage and repair an AssetRipper export with `repair-assets`. Check scripts, shaders, sprites, audio and importer settings across CPU cores with `audit-assets`.
 
 ## Install
 
-- **Standalone:** Download the archive for your host from [GitHub Releases](https://github.com/txchen/cpp2cs/releases). Check its SHA-256 against `SHA256SUMS.txt`. Extract `Cpp2Cs` (Linux x64, macOS Arm64) or `Cpp2Cs.exe` (Windows x64). Put it on `PATH` as `cpp2cs` or `cpp2cs.exe`. No SDK is required.
-- **.NET tool:** With the .NET 11 SDK, download the release `.nupkg` into `packages/`. Check the package SHA-256 against `SHA256SUMS.txt`. Run `dotnet tool install --global Cpp2Cs --version 0.5.0 --source ./packages`.
-- **Agent skill:** Run `npx skills add txchen/cpp2cs`. Install the CLI separately.
+### Standalone binary
 
-Run `cpp2cs --version`. Expect `0.5.0`.
+Prebuilt binaries and CI target **macOS Arm64 (`osx-arm64`)** and **Linux x64 (`linux-x64`)**. Both analyze Windows AMD64 PE images. The standalone binary needs no .NET SDK.
 
-## Recover and check
+Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://github.com/txchen/cpp2cs/releases). Check the archive before extraction:
 
-Run these Bash commands outside the checkout. Select target images with `--assembly`. cpp2cs builds missing references from the native pair in memory. Add `--reference DIR` if the pair lacks a required compiler reference. Use `--dummy DIR` to supply declarations. For metadata before v29, supply dummy declarations when the image has custom attributes. Use the exact image and method token from `inspect` in place of the example key.
-
-```bash
-inputs=(--binary GameAssembly.dll --metadata global-metadata.dat)
-cpp2cs dummy "${inputs[@]}" --out declarations
-# Export a raw Unity project with AssetRipper before continuing.
-cpp2cs inspect "${inputs[@]}"
-inputs+=(--assembly Sample.dll)
-cpp2cs scaffold "${inputs[@]}" --out work --script-identity-map
-cpp2cs lift "${inputs[@]}" --out work --tier 0
-cpp2cs slice "${inputs[@]}" --method 'Sample.dll!0x06000001'
-cpp2cs verify "${inputs[@]}" --out work
+```sh
+# Set rid=linux-x64 on Linux.
+rid=osx-arm64
+archive="cpp2cs-v0.5.1-$rid.tar.gz"
+awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-Tier 0 runs offline. For an open body, inspect `work/needs-review.json` and its draft. To submit a body from your host agent, use `apply`. It reads one block or matching method declaration from a file or standard input. A rejected edit leaves the source and build unchanged.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.5.1`.
 
-```bash
-cpp2cs apply "${inputs[@]}" --out work --method 'Sample.dll!0x06000001' --candidate body.cs
-cpp2cs verify "${inputs[@]}" --out work
+### .NET 11 global tool
+
+Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
+
+```sh
+dotnet tool install --global Cpp2Cs --version 0.5.1 --source ./packages
 ```
 
-For several methods, run `cpp2cs apply "${inputs[@]}" --out work --candidates candidates.json`. The [candidate file](skills/cpp2cs/REFERENCE.md#model-repair) contains method keys and C# bodies. Exit 2 can mean that only some edits passed. Check the report before retrying.
+### Agent skill
 
-To request model repair, authorize disclosure to the provider. Use an installed CLI with its existing login:
-
-```bash
-cpp2cs lift "${inputs[@]}" --out work --method 'Sample.dll!0x06000001' --tier 1 --chat-client auto
+```sh
+npx skills add txchen/cpp2cs
 ```
 
-Use `--tier 2` for loops or generated families. Select `codex`, `claude` or `pi` directly, or use `auto` to try them in that order. Omit `--model` to use the CLI default. For local inference, use `--chat-client ollama --model MODEL`. For remote OpenAI, use `--chat-client openai --model MODEL` and set `OPENAI_API_KEY`. For a trusted `IChatClient` adapter, supply `--model MODEL` and select `'Adapter.dll#Namespace.Factory'`. Run `verify` again after edits. Repeat `--assembly NAME` to select exact image names from `inspect`. Use the same selection for scaffold, lift, apply and verify. Unselected images provide compiler references, not recovery targets. Dummy declarations may use a different metadata row order. Method keys always use the native image name and token. Only full source verification of the selected images can publish matching source and assemblies in `work/verified/`.
+Install the CLI separately. The skill guides recovery and report triage.
 
-## Repair and audit a Unity export
+### Build from source
 
-First generate dummy declarations. Export the project with AssetRipper outside this checkout. Keep that raw export unchanged. Run the recovery steps above with `--script-identity-map` and verify the source. Then run:
+On other platforms you can try a source build with the .NET 11 SDK. These hosts are outside the CI matrix.
 
-```bash
+```sh
+dotnet build Cpp2Cs.slnx -c Release
+dotnet test Cpp2Cs.slnx -c Release --no-build
+dotnet run --project src/Cpp2Cs -c Release --no-build -- --help
+```
+
+## End-to-end workflow
+
+Work outside the checkout. Put `GameAssembly.dll` and `global-metadata.dat` in the current directory. Use the exact target image name from `inspect` in place of `Assembly-CSharp.dll`. cpp2cs accepts [recognized layouts](docs/m4.md#evidence) with metadata headers 27–31.
+
+**1. Generate dummy DLLs for AssetRipper.**
+
+```sh
+cpp2cs inspect --binary GameAssembly.dll --metadata global-metadata.dat
+cpp2cs dummy --binary GameAssembly.dll --metadata global-metadata.dat --out declarations
+```
+
+Use the declaration DLLs with AssetRipper and export to `raw-project/`. Keep its `.meta` files. Dummy DLLs contain declarations, not recovered behavior. If a pre-v29 image needs custom attribute values, supply matching external dummy DLLs for recovery.
+
+**2. Scaffold and lift C# source.**
+
+```sh
+cpp2cs scaffold --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work --script-identity-map
+cpp2cs lift --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work --tier 0
+```
+
+Read `work/needs-review.json` on exit 2. Use `slice` to inspect an open method and `apply` to check an edit. A compiling stub is not a recovered body.
+
+**3. Repair and stage the Unity project.**
+
+```sh
 cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src \
   --identity-map work/script-identity-map.json --original player-data --report repairs.json
-cpp2cs audit-assets --project repaired-project --original player-data --report audit.json
 ```
 
-The asset verbs do not need a native image or Unity Editor. Omit `--original` if the original Sprite data is unavailable. Use a new or empty output directory outside all inputs. Read the ordered findings on exit 2. For `DUMMY_SHADER_PRESENT`, reconstruct the shader in the repaired tree from authorized shader source or documented material requirements. Keep its GUID. Check its material properties and render behavior. Run the audit again.
+Use a new or empty output directory separate from all inputs. Omit `--original player-data` if the original serialized assets are unavailable; Sprite padding restoration needs that input.
 
-| Exit | Meaning |
+**4. Audit the assets and verify code parity.**
+
+```sh
+cpp2cs audit-assets --project repaired-project --original player-data --report audit.json
+cpp2cs verify --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work
+```
+
+Check each result separately. Omit `--original` here too if unavailable. For `DUMMY_SHADER_PRESENT`, reconstruct the shader from authorized source or material requirements, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
+
+## Command overview
+
+| Command | Purpose |
+|---|---|
+| `inspect` | List native images and exact method keys. |
+| `dummy` | Emit managed declaration DLLs. |
+| `scaffold` | Generate C# declarations and an optional script identity map. |
+| `lift` | Recover method bodies and record open items. |
+| `slice` | Print the native evidence and draft for one method. |
+| `apply` | Check a candidate body or batch before accepting edits. |
+| `verify` | Check source or supplied assemblies against native evidence. |
+| `repair-assets` | Repair a separate copy of an exported project. |
+| `audit-assets` | Find static asset defects without changing the project. |
+
+## AI & host-agent modes
+
+| Mode | When to use it |
+|---|---|
+| `lift --tier 0` | Deterministic offline recovery. No model or credentials. |
+| `lift --tier 1 --chat-client auto` | Use the first installed CLI in order: `codex`, `claude`, `pi`. Select a name directly to require that CLI. |
+| `lift --tier 1 --chat-client ollama --model ID` | Use a model on a local Ollama server. |
+| `lift --tier 1 --chat-client openai --model ID` | Use a trusted OpenAI-compatible endpoint. Set `OPENAI_API_KEY` for remote calls. |
+| `cpp2cs apply` | Supply a body with `--method KEY --candidate FILE`, or a batch with `--candidates FILE`. No provider call. |
+
+Use `--tier 2` for loops and generated method families. Authorize disclosure before sending code or native slices to a provider.
+
+## Exit codes
+
+| Code | Meaning |
 |---:|---|
-| 0 | The command produced its requested artifact or the selected checks passed. |
-| 1 | Check the command, inputs or setup. |
-| 2 | Recovery or verification is incomplete, or the asset audit found defects. Keep the report and working files. |
-| 3 | A tool, I/O or provider failure stopped the run. |
+| 0 | The command produced its artifact or the selected checks passed. |
+| 1 | Correct the invocation, inputs or setup. |
+| 2 | Recovery or verification is incomplete, or the asset audit found defects. Keep the report. |
+| 3 | A tool, I/O or provider failure stopped the command. |
 
-See the [architecture](docs/architecture.md) for input limits and verification rules. See the [agent skill](skills/cpp2cs/SKILL.md) for workspace and triage steps.
+[Architecture and CLI contract](docs/architecture.md) · [Agent workflow](skills/cpp2cs/SKILL.md) · [Report schemas and triage reference](skills/cpp2cs/REFERENCE.md)
