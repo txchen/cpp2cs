@@ -110,6 +110,115 @@ public class BinaryReaderTests
         });
     }
 
+    [Fact]
+    public void RejectUnprovenStringViewFactoryAndWrapper()
+    {
+        var sample = new BinarySample();
+        BinarySample.Put(sample.Image, 264, 0x2300);
+        BinarySample.Put(sample.Image, 268, 64);
+        sample.Data(768 + 20, 3, 3, 0x2340, 0x2350, 0x2360);
+        sample.Data(832, 0x1010, 0x1020, 0x1030);
+        sample.Data(848, 0x2380, 0x23b0, 0x23e0);
+        sample.Data(864, 0x10000, 2);
+        void Text(int offset, string value) => System.Text.Encoding.ASCII.GetBytes(value + "\0").CopyTo(sample.Image, 1024 + offset);
+        Text(896, "il2cpp_raise_exception"); Text(944, "il2cpp_exception_from_name_msg"); Text(992, "il2cpp_get_corlib");
+        Text(1040, "System"); Text(1088, "NullReferenceException");
+        int pos;
+        void Bytes(string hex) { var bytes = Convert.FromHexString(hex); bytes.CopyTo(sample.Image, pos); pos += bytes.Length; }
+        void Relative(string op, int rva) { Bytes(op); BinarySample.Put(sample.Image, pos, rva - (pos - 512 + 4096 + 4)); pos += 4; }
+        pos = 512 + 0x10; Bytes("4883ec2833d2"); Relative("e8", 0x1040); Bytes("cc");
+        pos = 512 + 0x80; Bytes("4883ec28"); Relative("e8", 0x10a0); Bytes("cc");
+        pos = 512 + 0xa0; Bytes("4883ec38488d4c2420"); Relative("e8", 0x1050); Bytes("488bc8"); Relative("e8", 0x10d0); Bytes("cc");
+        pos = 512 + 0xd0; Bytes("4883ec28"); Relative("e8", 0x1100); Bytes("488bc833d2"); Relative("e8", 0x1040); Bytes("cc");
+        // Unproven factory: loads corlib + strings and returns without constructing an exception.
+        pos = 512 + 0x100; Bytes("574883ec20488bf9"); Relative("e8", 0x1030); Relative("4c8d05", 0x2440); Bytes("488bc8"); Relative("488d15", 0x2410); Bytes("c3");
+        sample.Read((pe, _) =>
+        {
+            var exports = new ExceptionExports(pe, []);
+            Assert.False(exports.NullThrow(pe.Base + 0x1080));
+            Assert.False(exports.BoundsThrow(pe.Base + 0x1080));
+            return 0;
+        });
+    }
+
+    [Theory]
+    [InlineData("NullReferenceException", true)]
+    [InlineData("IndexOutOfRangeException", false)]
+    public void ProveFullStringViewNullThrowChain(string type, bool expected)
+    {
+        var sample = new BinarySample();
+        BinarySample.Put(sample.Image, 264, 0x2300);
+        BinarySample.Put(sample.Image, 268, 64);
+        // 6 exports in sorted order:
+        // 0: il2cpp_class_from_name(0x1040), 1: il2cpp_exception_from_name_msg(0x1020), 2: il2cpp_get_corlib(0x1030),
+        // 3: il2cpp_object_new(0x1050), 4: il2cpp_raise_exception(0x1010), 5: il2cpp_runtime_object_init(0x1060)
+        sample.Data(768 + 20, 6, 6, 0x2340, 0x2360, 0x2380);
+        sample.Data(832, 0x1040, 0x1020, 0x1030, 0x1050, 0x1010, 0x1060);
+        sample.Data(864, 0x2390, 0x23a8, 0x23c8, 0x23dc, 0x23f0, 0x2408);
+        sample.Data(896, 0x00010000, 0x00030002, 0x00050004);
+        void Text(int offset, string value) => System.Text.Encoding.ASCII.GetBytes(value + "\0").CopyTo(sample.Image, 1024 + offset);
+        Text(0x390, "il2cpp_class_from_name"); Text(0x3a8, "il2cpp_exception_from_name_msg"); Text(0x3c8, "il2cpp_get_corlib");
+        Text(0x3dc, "il2cpp_object_new"); Text(0x3f0, "il2cpp_raise_exception"); Text(0x408, "il2cpp_runtime_object_init");
+        Text(0x428, "System"); Text(0x438, type);
+        int pos;
+        void Bytes(string hex) { var bytes = Convert.FromHexString(hex); bytes.CopyTo(sample.Image, pos); pos += bytes.Length; }
+        void Relative(string op, int rva) { Bytes(op); BinarySample.Put(sample.Image, pos, rva - (pos - 512 + 4096 + 4)); pos += 4; }
+        // 0x1010 (il2cpp_raise_exception): sub rsp, 28h; xor edx, edx; call 0x1070; int3
+        pos = 512 + 0x10; Bytes("4883ec2833d2"); Relative("e8", 0x1070); Bytes("cc");
+        // 0x1050 (il2cpp_object_new): sub rsp, 28h; call 0x1078; add rsp, 28h; ret
+        pos = 512 + 0x50; Bytes("4883ec28"); Relative("e8", 0x1078); Bytes("4883c428c3");
+        // 0x1080 (entry): sub rsp, 28h; call 0x10a0; int3
+        pos = 512 + 0x80; Bytes("4883ec28"); Relative("e8", 0x10a0); Bytes("cc");
+        // 0x1090 (empty StringView init): xor eax, eax; mov [rcx], rax; mov [rcx+8], rax; mov rax, rcx; ret
+        pos = 512 + 0x90; Bytes("33c048890148894108488bc1c3");
+        // 0x10a0 (StringView wrapper): sub rsp, 38h; lea rcx, [rsp+20h]; call 0x1090; mov rcx, rax; call 0x10d0; int3
+        pos = 512 + 0xa0; Bytes("4883ec38488d4c2420"); Relative("e8", 0x1090); Bytes("488bc8"); Relative("e8", 0x10d0); Bytes("cc");
+        // 0x10d0 (raise): sub rsp, 28h; call 0x1100; mov rcx, rax; xor edx, edx; call 0x1070; int3
+        pos = 512 + 0xd0; Bytes("4883ec28"); Relative("e8", 0x1100); Bytes("488bc833d2"); Relative("e8", 0x1070); Bytes("cc");
+        // 0x1100 (factory): push rdi; sub rsp, 20h; mov rdi, rcx; call corlib; lea r8, [type]; mov rcx, rax; lea rdx, [System];
+        //   call class_from_name; mov rcx, rax; call inner_object_new; mov rcx, rax; mov rbx, rax; call object_init;
+        //   cmp qword ptr [rdi+8], 0; jbe 0x1150; int3
+        pos = 512 + 0x100;
+        Bytes("574883ec20488bf9"); Relative("e8", 0x1030); Relative("4c8d05", 0x2438); Bytes("488bc8"); Relative("488d15", 0x2428);
+        Relative("e8", 0x1040); Bytes("488bc8"); Relative("e8", 0x1078); Bytes("488bc8488bd8"); Relative("e8", 0x1060);
+        Bytes("48837f080076"); int rel = 0x1150 - (pos - 512 + 4096 + 1); sample.Image[pos++] = (byte)rel; Bytes("cc");
+        // 0x1150 (tail): mov rax, rbx; add rsp, 20h; pop rdi; ret
+        pos = 512 + 0x150; Bytes("488bc34883c4205fc3");
+        sample.Read((pe, _) =>
+        {
+            var exports = new ExceptionExports(pe, []);
+            Assert.Equal(expected, exports.NullThrow(pe.Base + 0x1080));
+            Assert.Equal(!expected, exports.BoundsThrow(pe.Base + 0x1080));
+            // Direct call to the inner raise helper without the proven empty-StringView wrapper must be rejected.
+            Assert.False(exports.NullThrow(pe.Base + 0x10d0));
+            return 0;
+        });
+
+        if (expected)
+        {
+            // Clobbered factory epilogue (mov rax, rbx; mov rax, rdi; add rsp, 20h; pop rdi; ret) must be rejected.
+            pos = 512 + 0x150; Bytes("488bc3488bc74883c4205fc3");
+            sample.Read((pe, _) => { Assert.False(new ExceptionExports(pe, []).NullThrow(pe.Base + 0x1080)); return 0; });
+
+            // Restore clean epilogue, then make il2cpp_object_new clobber RAX before returning (xor eax, eax; add rsp, 28h; ret).
+            pos = 512 + 0x150; Bytes("488bc34883c4205fc3");
+            pos = 512 + 0x50; Bytes("4883ec28"); Relative("e8", 0x1078); Bytes("33c04883c428c3");
+            sample.Read((pe, _) => { Assert.False(new ExceptionExports(pe, []).NullThrow(pe.Base + 0x1080)); return 0; });
+
+            // Restore il2cpp_object_new, then test rejected prologues:
+            // (a) mutating [rdi+8] = 1, (b) caller stack write beyond home space (mov [rsp+0x88], rbx), (c) non-immediate sub rsp, rax, (d) 16-bit push ax.
+            pos = 512 + 0x50; Bytes("4883ec28"); Relative("e8", 0x1078); Bytes("4883c428c3");
+            foreach (string badPrologue in new[] { "574883ec20488bf948c7470801000000", "48899c2488000000574883ec20488bf9", "574829c4488bf9", "66504883ec20488bf9" })
+            {
+                pos = 512 + 0x100;
+                Bytes(badPrologue); Relative("e8", 0x1030); Relative("4c8d05", 0x2438); Bytes("488bc8"); Relative("488d15", 0x2428);
+                Relative("e8", 0x1040); Bytes("488bc8"); Relative("e8", 0x1078); Bytes("488bc8488bd8"); Relative("e8", 0x1060);
+                Bytes("48837f080076"); int relMut = 0x1150 - (pos - 512 + 4096 + 1); sample.Image[pos++] = (byte)relMut; Bytes("cc");
+                sample.Read((pe, _) => { Assert.False(new ExceptionExports(pe, []).NullThrow(pe.Base + 0x1080)); return 0; });
+            }
+        }
+    }
+
     [Theory]
     [InlineData(0x01, 0x0f, true)]
     [InlineData(0x02, 0x0f, false)]

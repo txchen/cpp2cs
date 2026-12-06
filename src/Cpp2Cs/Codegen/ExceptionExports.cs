@@ -9,7 +9,61 @@ sealed class ExceptionExports(IBinaryImage pe, ulong[] entries)
     readonly ulong? raise = RuntimeExports.Entry(pe, "il2cpp_raise_exception");
     readonly ulong? create = RuntimeExports.Entry(pe, "il2cpp_exception_from_name_msg");
     readonly ulong? core = RuntimeExports.Entry(pe, "il2cpp_get_corlib");
+    readonly ulong? classFromName = RuntimeExports.Entry(pe, "il2cpp_class_from_name");
+    readonly ulong? objectNew = RuntimeExports.Entry(pe, "il2cpp_object_new");
+    readonly ulong? objectInit = RuntimeExports.Entry(pe, "il2cpp_runtime_object_init");
     readonly Dictionary<(ulong Address, bool Bounds), bool> checkedTargets = [];
+    ulong? innerRaise, innerObjectNew;
+    bool innerRaiseResolved, innerObjectNewResolved;
+
+    ulong? InnerRaise()
+    {
+        if (innerRaiseResolved) return innerRaise;
+        innerRaiseResolved = true;
+        if (raise is ulong export && Read(export) is [var frame, var zero, { Code: Code.Call_rel32_64 } next, var trap] &&
+            Frame(frame) && Zero(zero, Register.EDX) && Trap(trap))
+            innerRaise = next.NearBranchTarget;
+        return innerRaise;
+    }
+
+    ulong? InnerObjectNew()
+    {
+        if (innerObjectNewResolved) return innerObjectNew;
+        innerObjectNewResolved = true;
+        if (objectNew is not ulong export) return null;
+        try
+        {
+            var code = pe.Read(export, 32, SectionCharacteristics.MemExecute);
+            var decoder = Iced.Intel.Decoder.Create(64, code.ToArray(), export);
+            var first = decoder.Decode();
+            var second = decoder.Decode();
+            var third = decoder.Decode();
+            if (!Frame(first) || second.Code != Code.Call_rel32_64) return null;
+            static bool Epilogue(Instruction add, Instruction ret) =>
+                add is { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 } && ret.Code == Code.Retnq;
+            if (Epilogue(third, decoder.Decode()))
+                innerObjectNew = second.NearBranchTarget;
+            else if (third.FlowControl == FlowControl.UnconditionalBranch)
+            {
+                var tailCode = pe.Read(third.NearBranchTarget, 16, SectionCharacteristics.MemExecute);
+                var tailDecoder = Iced.Intel.Decoder.Create(64, tailCode.ToArray(), third.NearBranchTarget);
+                if (Epilogue(tailDecoder.Decode(), tailDecoder.Decode()))
+                    innerObjectNew = second.NearBranchTarget;
+            }
+        }
+        catch (InvalidDataException) { }
+        return innerObjectNew;
+    }
+
+    bool IsEmptyStringViewInit(ulong entry)
+    {
+        var ops = Read(entry);
+        return ops is [var zero, var lo, var hi, var retVal, { Code: Code.Retnq }] &&
+            Zero(zero, Register.EAX) &&
+            lo is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory, MemoryBase: Register.RCX, MemoryIndex: Register.None, MemoryDisplacement64: 0, Op1Register: Register.RAX } &&
+            hi is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory, MemoryBase: Register.RCX, MemoryIndex: Register.None, MemoryDisplacement64: 8, Op1Register: Register.RAX } &&
+            retVal is { Mnemonic: Mnemonic.Mov, Op0Register: Register.RAX, Op1Register: Register.RCX };
+    }
 
     Instruction[] Read(ulong entry) => RuntimeExports.Instructions(pe, entry, entries);
 
@@ -41,11 +95,79 @@ sealed class ExceptionExports(IBinaryImage pe, ulong[] entries)
         return inputs == 15;
     }
 
-    bool Factory(ulong entry, bool bounds)
+    bool Factory(ulong entry, bool bounds, bool allowStringView = false)
     {
-        var ops = Read(entry);
-        return ops is [var frame, .., { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 }, { Code: Code.Retnq }] &&
-            Frame(frame) && Creates(ops.AsSpan(1, ops.Length - 3), bounds);
+        var ops = RuntimeExports.Instructions(pe, entry, entries, limit: 24);
+        if (ops is [var frame, .., { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 }, { Code: Code.Retnq }] &&
+            Frame(frame) && Creates(ops.AsSpan(1, ops.Length - 3), bounds))
+            return true;
+        return allowStringView && StringViewFactory(ops, bounds);
+    }
+
+    bool StringViewFactory(Instruction[] ops, bool bounds)
+    {
+        if (classFromName == null || objectNew == null || objectInit == null || ops.Length < 12) return false;
+        // Prove: save rdi = rcx; corlib -> class_from_name("System", type) -> object_new -> rbx = rax -> object_init(rax) -> cmp [rdi+8], 0; jbe/je ret_target; ret_target: mov rax, rbx; ...; ret.
+        int i = 0;
+        bool savedRdi = false;
+        ulong frameSize = 0;
+        while (i < ops.Length && ops[i].FlowControl == FlowControl.Next)
+        {
+            var op = ops[i];
+            if (op is { Mnemonic: Mnemonic.Mov, Op0Register: Register.RDI, Op1Register: Register.RCX }) savedRdi = true;
+            else if (op is { Mnemonic: Mnemonic.Push, Op0Kind: OpKind.Register } && op.Op0Register.IsGPR64()) frameSize += 8;
+            else if (op is { Mnemonic: Mnemonic.Sub, Op0Register: Register.RSP, Op1Kind: OpKind.Immediate8 or OpKind.Immediate8to64 or OpKind.Immediate32to64 })
+            {
+                ulong imm = op.GetImmediate(1);
+                if (imm > 0x1000 || (imm & 7) != 0) return false;
+                frameSize += imm;
+            }
+            else if (op is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory, MemoryBase: Register.RSP, MemoryIndex: Register.None, Op1Kind: OpKind.Register })
+            {
+                ulong disp = op.MemoryDisplacement64;
+                bool inLocalFrame = frameSize >= 8 && disp <= frameSize - 8;
+                bool inHomeSpace = disp >= frameSize + 8 && disp <= frameSize + 0x20;
+                if (!inLocalFrame && !inHomeSpace) return false;
+            }
+            else if (op is not { Mnemonic: Mnemonic.Lea, Op0Register: Register.RBP, MemoryBase: Register.RSP, MemoryIndex: Register.None })
+                return false;
+            i++;
+        }
+        if (!savedRdi || i >= ops.Length || !Call(ops[i++], core)) return false;
+        int args = 0;
+        while (i < ops.Length && ops[i].FlowControl == FlowControl.Next)
+        {
+            var op = ops[i++];
+            if (Result(op)) args |= 1;
+            else if (Literal(op, Register.RDX, "System\0"u8)) args |= 2;
+            else if (Literal(op, Register.R8, bounds ? "IndexOutOfRangeException\0"u8 : "NullReferenceException\0"u8)) args |= 4;
+            else return false;
+        }
+        if (args != 7 || i >= ops.Length || !Call(ops[i++], classFromName)) return false;
+        if (i >= ops.Length || !Result(ops[i++])) return false;
+        if (i >= ops.Length || !(Call(ops[i], objectNew) || Call(ops[i], InnerObjectNew()))) return false;
+        i++;
+        int saved = 0;
+        while (i < ops.Length && ops[i].FlowControl == FlowControl.Next)
+        {
+            var op = ops[i++];
+            if (Result(op)) saved |= 1;
+            else if (op is { Mnemonic: Mnemonic.Mov, Op0Register: Register.RBX, Op1Register: Register.RAX }) saved |= 2;
+            else return false;
+        }
+        if (saved != 3 || i >= ops.Length || !Call(ops[i++], objectInit)) return false;
+        if (i + 1 >= ops.Length || ops[i] is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory, MemoryBase: Register.RDI, MemoryIndex: Register.None, MemoryDisplacement64: 8 } cmp ||
+            cmp.Op1Kind is not (OpKind.Immediate8 or OpKind.Immediate8to64 or OpKind.Immediate32to64) || cmp.GetImmediate(1) != 0) return false;
+        var branch = ops[i + 1];
+        if (branch.Mnemonic is not (Mnemonic.Jbe or Mnemonic.Je)) return false;
+        var tail = RuntimeExports.Instructions(pe, branch.NearBranchTarget, entries, limit: 8);
+        return tail.Length >= 2 &&
+            tail[0] is { Mnemonic: Mnemonic.Mov, Op0Register: Register.RAX, Op1Register: Register.RBX } &&
+            tail[^1].Code == Code.Retnq &&
+            tail[1..^1].All(op => op.FlowControl == FlowControl.Next &&
+                (op is { Mnemonic: Mnemonic.Add, Op0Register: Register.RSP } ||
+                 op is { Mnemonic: Mnemonic.Pop } && op.Op0Register.GetFullRegister() != Register.RAX ||
+                 op is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, Op1Kind: OpKind.Memory, MemoryBase: Register.RSP } && op.Op0Register.GetFullRegister() != Register.RAX));
     }
 
     public bool NullThrow(ulong entry) => Throw(entry, false);
@@ -54,17 +176,21 @@ sealed class ExceptionExports(IBinaryImage pe, ulong[] entries)
     bool Throw(ulong entry, bool bounds)
     {
         if (checkedTargets.TryGetValue((entry, bounds), out bool known)) return known;
-        bool Check(ulong address, int remaining)
+        bool Check(ulong address, int remaining, bool emptyView)
         {
             if (!bounds && RuntimeExports.ForwardsTo(pe, address, dedicated, entries)) return true;
             if (raise == null || core == null || create == null) return false;
             var ops = Read(address);
-            if (remaining > 0 && ops is [var start, { Code: Code.Call_rel32_64 } next, var stop] && Frame(start) && Trap(stop)) return Check(next.NearBranchTarget, remaining - 1);
+            if (remaining > 0 && ops is [var start, { Code: Code.Call_rel32_64 } next, var stop] && Frame(start) && Trap(stop)) return Check(next.NearBranchTarget, remaining - 1, emptyView);
+            if (remaining > 0 && ops is [{ Code: Code.Sub_rm64_imm8, Op0Register: Register.RSP, Immediate8: 56 }, { Code: Code.Lea_r64_m, Op0Register: Register.RCX, MemoryBase: Register.RSP }, { Code: Code.Call_rel32_64 } initView, var pass, { Code: Code.Call_rel32_64 } forward, var end] && IsEmptyStringViewInit(initView.NearBranchTarget) && Result(pass) && Trap(end))
+                return Check(forward.NearBranchTarget, remaining - 1, true);
             if (ops is not [var frame, .., var exception, var zero, var call, var trap] || !Frame(frame) ||
-                !Result(exception) || !Zero(zero, Register.EDX) || !Call(call, raise) || !Trap(trap)) return false;
+                !Result(exception) || !Zero(zero, Register.EDX) || !(Call(call, raise) || Call(call, InnerRaise())) || !Trap(trap)) return false;
             var setup = ops.AsSpan(1, ops.Length - 5);
-            return Creates(setup, bounds) || setup is [var arg, { Code: Code.Call_rel32_64 } factory] && Zero(arg, Register.ECX) && Factory(factory.NearBranchTarget, bounds);
+            return Creates(setup, bounds)
+                || setup is [var arg, { Code: Code.Call_rel32_64 } factory] && Zero(arg, Register.ECX) && Factory(factory.NearBranchTarget, bounds)
+                || emptyView && setup is [{ Code: Code.Call_rel32_64 } viewFactory] && Factory(viewFactory.NearBranchTarget, bounds, allowStringView: true);
         }
-        return checkedTargets[(entry, bounds)] = Check(entry, 2);
+        return checkedTargets[(entry, bounds)] = Check(entry, 3, false);
     }
 }

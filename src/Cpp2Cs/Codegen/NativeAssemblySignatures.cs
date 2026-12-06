@@ -65,6 +65,51 @@ sealed partial class NativeAssembly
         }
     }
 
+    readonly Dictionary<int, HashSet<uint>> readOnlyParamsByImage = [];
+    EntityHandle inAttribute;
+
+    HashSet<uint> ReadOnlyParams(int imageIndex)
+    {
+        if (readOnlyParamsByImage.TryGetValue(imageIndex, out var cached)) return cached;
+        HashSet<uint> found = [];
+        var declaringImage = catalog.Images[imageIndex];
+        if (declaringImage.AttributeCount > 0 && catalog.Version >= 29)
+        {
+            var ranges = catalog.AttributeRanges(declaringImage);
+            for (int r = 0; r < ranges.Count; r++)
+            {
+                var data = catalog.AttributeData(ranges.Start + r, out uint token);
+                if (token >> 24 != 8) continue;
+                var reader = new NativeAttributes.Reader(data);
+                int count = reader.Count();
+                if (count > reader.Remaining / 4) continue;
+                var indices = reader.Take(count * 4);
+                for (int i = 0; i < count; i++)
+                {
+                    int method = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(indices[(4 * i)..]);
+                    if ((uint)method >= catalog.Methods.Length) continue;
+                    var owner = catalog.Types[catalog.Methods[method].Owner];
+                    if (owner is { Name: "IsReadOnlyAttribute", Namespace: "System.Runtime.CompilerServices" })
+                    {
+                        found.Add(token);
+                        break;
+                    }
+                }
+            }
+        }
+        return readOnlyParamsByImage[imageIndex] = found;
+    }
+
+    EntityHandle InAttributeHandle()
+    {
+        if (!inAttribute.IsNil) return inAttribute;
+        if (contractTypes.TryGetValue(Interop + "InAttribute", out var contract)) return inAttribute = contract;
+        int found = Array.FindIndex(catalog.Types, t => t is { Name: "InAttribute", Namespace: "System.Runtime.InteropServices" });
+        if (found >= 0) return inAttribute = Definition(found);
+        Primitive("System.Object");
+        return inAttribute = builder.AddTypeReference(framework, Text("System.Runtime.InteropServices"), Text("InAttribute"));
+    }
+
     BlobHandle MethodSignature(MethodRow method)
     {
         var sig = new BlobBuilder();
@@ -72,7 +117,19 @@ sealed partial class NativeAssembly
         if (method.Container >= 0) sig.WriteCompressedInteger(catalog.Containers[method.Container].Parameters.Count);
         sig.WriteCompressedInteger(method.Parameters.Count);
         WriteType(sig, runtime.DeclarationSignature(method.Result));
-        foreach (int i in Indices(method.Parameters)) WriteType(sig, runtime.DeclarationSignature(catalog.Parameters[i].Type));
+        bool isVirtual = (method.Flags & (ushort)MethodAttributes.Virtual) != 0;
+        var readOnlyParams = isVirtual ? ReadOnlyParams(catalog.TypeImages[method.Owner]) : null;
+        foreach (int i in Indices(method.Parameters))
+        {
+            var p = catalog.Parameters[i];
+            var type = runtime.DeclarationSignature(p.Type);
+            if (isVirtual && type.Code == 0x10 && readOnlyParams!.Contains(p.Token))
+            {
+                sig.WriteByte(0x1f);
+                sig.WriteCompressedInteger(CodedIndex.TypeDefOrRef(InAttributeHandle()));
+            }
+            WriteType(sig, type);
+        }
         return builder.GetOrAddBlob(sig);
     }
 

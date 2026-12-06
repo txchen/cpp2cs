@@ -33,7 +33,11 @@ record ReturnSite(ulong Site, string Type, string? Value)
 record Predicate(ulong Site, Instruction? Flags, Mnemonic Condition, ulong Taken, ulong Fallthrough, FlowEdge[] Arms)
 {
     public string? BoolCall { get; init; }
+    public bool IsNullTrap { get; init; }
 }
+record NullTrapCheck(ulong Site, string Origin);
+record NullBranch(ulong Site, string Origin, ulong NullTarget, ulong NonNullTarget);
+record ElementWrite(ulong Site, string? Receiver);
 record BoolOperands(string Left, string Right);
 record FieldTest(ulong Site, ulong Read, string Field, string Type, string? Constant, int Outcomes);
 record StringSink(ulong Store, ulong Call, string Target, int Parameter, FrameValue? Value = null);
@@ -73,6 +77,9 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public DelegateBinding[] Delegates { get; init; } = [];
     public FieldTest[] FieldTests { get; init; } = [];
     public Predicate[] Predicates { get; init; } = [];
+    public NullTrapCheck[] NullTraps { get; init; } = [];
+    public NullBranch[] NullBranches { get; init; } = [];
+    public ElementWrite[] ElementWrites { get; init; } = [];
     public VectorUse[] Vectors { get; init; } = [];
     public ReturnSite[] Returns { get; init; } = [];
     public Obligation[] Unknowns { get; init; } = [];

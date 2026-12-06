@@ -36,6 +36,8 @@
 
 ## Model repair
 
+Match native null handling faithfully when lifting from `slice` drafts. Treat `[null-trap]` branches as compiler-generated null dereference checks, not business logic. Do not invent speculative `!= null &&` guards inside `if (...) ... else ...` conditions that route `null` into the `else` branch, and do not add silent `?.` or default fallbacks in setters or constructors that allow partial collection mutation. Preserve what happens on null, including any writes before the return or throw.
+
 A host agent can run `apply --method KEY --out DIR --candidate FILE` with the same inputs and policy as `verify`. Submit one block, a matching method declaration, or its matching enclosing type with only the selected method. A single C# fence is allowed. Exit 2 leaves source and assemblies unchanged. Read `needs-review.json` before another attempt. Run full `verify` after success.
 
 For batch input, replace `--method` and `--candidate` with `--candidates FILE`. Use this JSON shape:
@@ -85,7 +87,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 57 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 58 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -149,6 +151,7 @@ The tables list 57 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `BOOL_SHORTCIRCUIT_INVERSION` | H | Two non-negated bool calls change between conjunction and disjunction. |
 | `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
 | `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
+| `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
 | `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or floating unordered/NaN behavior changes. |
 | `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. |
 | `RECURSIVE_OPERATOR_CYCLE` | H | Equality/inequality operators recurse for a null, identical or distinct reference pair. Trace call cycles with symbolic reference identities. |

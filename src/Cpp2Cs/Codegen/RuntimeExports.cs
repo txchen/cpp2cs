@@ -6,7 +6,7 @@ namespace Cpp2Cs;
 
 static class RuntimeExports
 {
-    public static Instruction[] Instructions(IBinaryImage pe, ulong entry, ulong[] entries, bool conditional = false, bool indirectCalls = false)
+    public static Instruction[] Instructions(IBinaryImage pe, ulong entry, ulong[] entries, bool conditional = false, bool indirectCalls = false, int limit = 12)
     {
         int index = Array.BinarySearch(entries, entry);
         if (index >= 0) return [];
@@ -14,7 +14,7 @@ static class RuntimeExports
         if (region.Owner?.HasHandler == true) return [];
         ulong end = ~index < entries.Length ? Math.Min(region.End, entries[~index]) : region.End;
         List<Instruction> ops = [];
-        for (ulong ip = entry; ip < end && ops.Count < 12;)
+        for (ulong ip = entry; ip < end && ops.Count < limit;)
         {
             int length = (int)Math.Min(15, end - ip);
             ReadOnlySpan<byte> code = [];

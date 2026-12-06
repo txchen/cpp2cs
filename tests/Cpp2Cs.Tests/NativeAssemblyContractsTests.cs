@@ -125,4 +125,33 @@ public class NativeAssemblyContractsTests
             return 0;
         });
     }
+
+    [Fact]
+    public void CompileDefaultInterfaceImplementationAndInParameterContract()
+    {
+        var sample = NativeCoreCliTests.Create();
+        sample.Read((pe, catalog) =>
+        {
+            var runtime = new RuntimeTypes(pe, catalog, Registrations.Find(pe, catalog));
+            var reference = NativeAssembly.EmitCompilerReference(catalog.Images[1], catalog, runtime);
+            const string source = """
+                public interface IFeature
+                {
+                    int Compute() { return 1; }
+                }
+                public struct Impl : IFeature
+                {
+                    public int Read(in int value) => value;
+                }
+                """;
+            var compilation = CSharpCompilation.Create("Features", [CSharpSyntaxTree.ParseText(source)], [MetadataReference.CreateFromImage(reference)], new(OutputKind.DynamicallyLinkedLibrary));
+            var result = compilation.Emit(Stream.Null);
+            Assert.True(result.Success, string.Join("\n", result.Diagnostics));
+            using var peRef = new PEReader(new MemoryStream(reference));
+            var reader = peRef.GetMetadataReader();
+            Assert.Contains(reader.TypeDefinitions, h => reader.GetString(reader.GetTypeDefinition(h).Name) == "RuntimeFeature");
+            Assert.Contains(reader.TypeDefinitions, h => reader.GetString(reader.GetTypeDefinition(h).Name) == "InAttribute");
+            return 0;
+        });
+    }
 }

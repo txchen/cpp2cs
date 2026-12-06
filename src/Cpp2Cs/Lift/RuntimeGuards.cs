@@ -10,6 +10,34 @@ record MetadataGuard(GuardProjection Projection, ulong Helper, ulong[] Slots, ul
 
 static class RuntimeGuards
 {
+    public static bool IsNullTrapBlock(BasicBlock block, Func<ulong, bool> unregistered, Register firstArgRegister, ulong? nullThrow = null, Func<ulong, bool>? forwardsToNullThrow = null)
+    {
+        if (block.Edges.Length != 0 || block.Instructions is not [.., var raise, var trap]) return false;
+        if (raise.FlowControl != FlowControl.Call || !unregistered(raise.NearBranchTarget) || trap.Mnemonic is not (Mnemonic.Int3 or Mnemonic.Ud2)) return false;
+        if (!(raise.NearBranchTarget == nullThrow || forwardsToNullThrow?.Invoke(raise.NearBranchTarget) == true)) return false;
+        return block.Instructions.Length == 2 ||
+            block.Instructions is [{ Mnemonic: Mnemonic.Xor, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } zero, _, _] &&
+            zero.Op0Register == zero.Op1Register && zero.Op0Register.GetFullRegister() == firstArgRegister;
+    }
+
+    public static bool IsNullTest(Instruction? flags, out Register register)
+    {
+        register = Register.None;
+        if (flags is not { } f) return false;
+        if (f.Mnemonic == Mnemonic.Test && f.Op0Kind == OpKind.Register && f.Op1Kind == OpKind.Register && f.Op0Register == f.Op1Register && f.Op0Register.IsGPR64())
+        {
+            register = f.Op0Register;
+            return true;
+        }
+        if (f.Mnemonic == Mnemonic.Cmp && f.Op0Kind == OpKind.Register && f.Op0Register.IsGPR64() &&
+            f.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to64 or OpKind.Immediate32to64 && f.GetImmediate(1) == 0)
+        {
+            register = f.Op0Register;
+            return true;
+        }
+        return false;
+    }
+
     public static BasicBlock[] Project(BasicBlock[] blocks, GuardProjection[] guards, ulong entry)
     {
         if (guards.Length == 0) return blocks;

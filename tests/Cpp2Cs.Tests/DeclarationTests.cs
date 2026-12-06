@@ -400,4 +400,98 @@ public class DeclarationTests
         var field = compiled.GetTypeByMetadataName("Examples.Data")!.GetMembers("Value").OfType<IFieldSymbol>().Single();
         Assert.Equal("old", field.GetAttributes().Single().ConstructorArguments.Single().Value);
     }
+
+    [Fact]
+    public void ScaffoldCompilerGeneratedGenericsNegativeEnumsPrivateDisplaysAndOptionalOrder()
+    {
+        const string source = """
+            using System;
+            public enum Mode { None = -1, Active = 1 }
+            [AttributeUsage(AttributeTargets.Method)]
+            public sealed class TagAttribute : Attribute { public TagAttribute(Outer.Mask mask, sbyte offset) { } }
+            public sealed class Outer
+            {
+                public enum Mask { All = -1, First = 1 }
+                [Tag((Mask)(-1), (sbyte)(-2))]
+                public int Run(int seed, Mode mode = (Mode)(-1), Mask mask = (Mask)(-1))
+                {
+                    int total = seed;
+                    int Add(int delta = 1) { total += delta; return total; }
+                    var pair = new { Value = Add(), Label = "ok" };
+                    return pair.Value;
+                }
+            }
+            """;
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, metadataImportOptions: MetadataImportOptions.All);
+        var original = CSharpCompilation.Create("SyntheticEdge", [CSharpSyntaxTree.ParseText(source)], [core], options);
+        using var buffer = new MemoryStream();
+        var emit = original.Emit(buffer);
+        Assert.True(emit.Success, string.Join('\n', emit.Diagnostics));
+        var reference = MetadataReference.CreateFromImage(buffer.ToArray());
+        var dummy = (IAssemblySymbol)CSharpCompilation.Create("Reader", references: [core, reference], options: options).GetAssemblyOrModuleSymbol(reference)!;
+        var trees = dummy.GlobalNamespace.GetTypeMembers().Select(t => Declarations.Source(t)).ToArray();
+        Assert.Contains(trees, tree => tree.ToString().Contains("__metadata_", StringComparison.Ordinal));
+        var recompiled = CSharpCompilation.Create("RecoveredEdge", trees, [core], options);
+        var check = recompiled.Emit(Stream.Null);
+        Assert.True(check.Success, string.Join('\n', check.Diagnostics));
+    }
+
+    [Fact]
+    public void PreserveOptionalDefaultBeforeRequiredParameterAndPrivateNestedHelperAccessibility()
+    {
+        const string source = """
+            using System;
+            using System.Runtime.CompilerServices;
+            using System.Runtime.InteropServices;
+            public static class OptionalBeforeRequired
+            {
+                public static int Invoke([Optional, DefaultParameterValue(7)] int n, bool flag) => flag ? n : 0;
+                public static decimal InvokeDecimal([Optional, DecimalConstant(0, 0, 0, 0, 7)] decimal n, bool flag) => flag ? n : 0m;
+            }
+            public sealed class OuterWithLambda
+            {
+                private sealed class Item { public int Value; }
+                private sealed class Inner
+                {
+                    public int Compute(int seed)
+                    {
+                        int total = seed;
+                        int Add(int d) => total + d;
+                        return Add(1);
+                    }
+                }
+                public int Run()
+                {
+                    Func<Item, int> read = item => item.Value;
+                    return read(new Item { Value = new Inner().Compute(2) });
+                }
+            }
+            """;
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, metadataImportOptions: MetadataImportOptions.All);
+        var original = CSharpCompilation.Create("EdgeOrigin", [CSharpSyntaxTree.ParseText(source)], [core], options);
+        using var originStream = new MemoryStream();
+        var originEmit = original.Emit(originStream);
+        Assert.True(originEmit.Success, string.Join('\n', originEmit.Diagnostics));
+        var originRef = MetadataReference.CreateFromImage(originStream.ToArray());
+        var dummy = (IAssemblySymbol)CSharpCompilation.Create("Reader", references: [core, originRef], options: options).GetAssemblyOrModuleSymbol(originRef)!;
+        var trees = dummy.GlobalNamespace.GetTypeMembers().Select(t => Declarations.Source(t)).ToArray();
+
+        // Verify the private nested <>c lambda helper retains internal accessibility so OuterWithLambda can call it.
+        var outerTree = trees.Single(t => t.ToString().Contains("class @OuterWithLambda", StringComparison.Ordinal)).ToString();
+        Assert.Contains("internal int @__metadata_", outerTree);
+
+        // Emit the scaffolded assembly and verify a caller can invoke Invoke(flag: true) using the preserved default!
+        var scaffolded = CSharpCompilation.Create("ScaffoldedEdge", trees, [core], options);
+        using var scaffoldStream = new MemoryStream();
+        var scaffoldEmit = scaffolded.Emit(scaffoldStream);
+        Assert.True(scaffoldEmit.Success, string.Join('\n', scaffoldEmit.Diagnostics));
+
+        var caller = CSharpCompilation.Create("Caller",
+            [CSharpSyntaxTree.ParseText("public static class Use { public static int Go() => OptionalBeforeRequired.Invoke(flag: true); public static decimal GoDec() => OptionalBeforeRequired.InvokeDecimal(flag: true); }")],
+            [core, MetadataReference.CreateFromImage(scaffoldStream.ToArray())], options);
+        var callerEmit = caller.Emit(Stream.Null);
+        Assert.True(callerEmit.Success, string.Join('\n', callerEmit.Diagnostics));
+    }
 }

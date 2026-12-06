@@ -15,7 +15,7 @@ static class Declarations
         { Kind: TypedConstantKind.Type, Value: ITypeSymbol type } => "typeof(" + Type(type) + ")",
         { Kind: TypedConstantKind.Enum, Type: { } type } => Constant(type, value.Value),
         { Type.SpecialType: SpecialType.System_Single or SpecialType.System_Double } => Constant(value.Type, value.Value),
-        { Type.SpecialType: SpecialType.System_Byte or SpecialType.System_SByte or SpecialType.System_Int16 or SpecialType.System_UInt16 } => "(" + Type(value.Type!) + ")" + value.ToCSharpString(),
+        { Type.SpecialType: SpecialType.System_Byte or SpecialType.System_SByte or SpecialType.System_Int16 or SpecialType.System_UInt16 } => value.ToCSharpString() is var literal && literal.StartsWith('-') ? "(" + Type(value.Type!) + ")(" + literal + ")" : "(" + Type(value.Type!) + ")" + literal,
         _ => value.ToCSharpString()
     };
     static string Attributes(ISymbol member, string target = "") => Implementation(member) + AttributeList(member.GetAttributes(), target, member);
@@ -29,7 +29,10 @@ static class Declarations
         return flags == 0 ? "" : $"[global::System.Runtime.CompilerServices.MethodImpl((global::System.Runtime.CompilerServices.MethodImplOptions){flags})] ";
     }
 
-    public static string Type(ITypeSymbol type) => string.Concat(type.ToDisplayParts(SymbolDisplayFormat.FullyQualifiedFormat).Select(p => p.Symbol is INamedTypeSymbol named && p.ToString() == named.Name && !SyntaxFacts.IsValidIdentifier(named.Name) ? Id(named.Name) : p.ToString()));
+    public static string Type(ITypeSymbol type) => string.Concat(type.ToDisplayParts(SymbolDisplayFormat.FullyQualifiedFormat).Select(p =>
+        p.Symbol is INamedTypeSymbol named && p.ToString() == named.Name && !SyntaxFacts.IsValidIdentifier(named.Name) ? Id(named.Name) :
+        p.Symbol is ITypeParameterSymbol param && p.ToString() == param.Name && !SyntaxFacts.IsValidIdentifier(param.Name) ? Id(param.Name) :
+        p.ToString()));
     static string Access(ISymbol symbol) => symbol.DeclaredAccessibility switch
     {
         Accessibility.Public => "public ",
@@ -41,7 +44,40 @@ static class Declarations
         _ => ""
     };
     static string Flags(ISymbol symbol) => (symbol.IsStatic ? "static " : "") + (symbol.IsSealed && symbol.IsOverride ? "sealed " : "") + (symbol.IsAbstract && (symbol.IsStatic || symbol.ContainingType.TypeKind != TypeKind.Interface) ? "abstract " : "") + (symbol.IsOverride ? "override " : symbol.IsVirtual ? "virtual " : "");
-    static string Parameters(IEnumerable<IParameterSymbol> parameters) => string.Join(", ", parameters.Select(p => Attributes(p) + (p.Ordinal == 0 && p.ContainingSymbol is IMethodSymbol { IsExtensionMethod: true } ? "this " : "") + (p.IsParams ? "params " : p.RefKind switch { RefKind.Ref => "ref ", RefKind.Out => "out ", RefKind.In => "in ", RefKind.RefReadOnlyParameter => "ref readonly ", _ => "" }) + Type(p.Type) + " " + Id(p.Name) + (p.HasExplicitDefaultValue ? " = " + Constant(p.Type, p.ExplicitDefaultValue) : "")));
+    static string Parameters(IEnumerable<IParameterSymbol> parameters)
+    {
+        var list = parameters as IList<IParameterSymbol> ?? [.. parameters];
+        return string.Join(", ", list.Select((p, i) =>
+        {
+            bool mustUseAttributes = p.HasExplicitDefaultValue && list.Skip(i + 1).Any(next => !next.HasExplicitDefaultValue && !next.IsParams);
+            string optionalAttributes = "";
+            if (mustUseAttributes)
+            {
+                bool hasOptional = p.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.InteropServices.OptionalAttribute");
+                bool hasDefault = p.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() is "System.Runtime.InteropServices.DefaultParameterValueAttribute" or "System.Runtime.CompilerServices.DecimalConstantAttribute");
+                if (!hasOptional) optionalAttributes += "[global::System.Runtime.InteropServices.Optional] ";
+                if (!hasDefault && !(p.ExplicitDefaultValue == null && p.Type.IsValueType))
+                {
+                    if (p.Type.SpecialType == SpecialType.System_Decimal && p.ExplicitDefaultValue is decimal dec)
+                    {
+                        int[] bits = decimal.GetBits(dec);
+                        byte scale = (byte)((bits[3] >> 16) & 0x7f);
+                        byte sign = (byte)(bits[3] < 0 ? 0x80 : 0);
+                        uint hi = unchecked((uint)bits[2]), mid = unchecked((uint)bits[1]), lo = unchecked((uint)bits[0]);
+                        optionalAttributes += $"[global::System.Runtime.CompilerServices.DecimalConstant({scale}, {sign}, {hi}u, {mid}u, {lo}u)] ";
+                    }
+                    else
+                    {
+                        string val = Constant(p.Type, p.ExplicitDefaultValue);
+                        if (p.Type.SpecialType is SpecialType.System_Byte or SpecialType.System_SByte or SpecialType.System_Int16 or SpecialType.System_UInt16)
+                            val = "(" + Type(p.Type) + ")" + (val.StartsWith('-') ? "(" + val + ")" : val);
+                        optionalAttributes += "[global::System.Runtime.InteropServices.DefaultParameterValue(" + val + ")] ";
+                    }
+                }
+            }
+            return optionalAttributes + Attributes(p) + (p.Ordinal == 0 && p.ContainingSymbol is IMethodSymbol { IsExtensionMethod: true } ? "this " : "") + (p.IsParams ? "params " : p.RefKind switch { RefKind.Ref => "ref ", RefKind.Out => "out ", RefKind.In => "in ", RefKind.RefReadOnlyParameter => "ref readonly ", _ => "" }) + Type(p.Type) + " " + Id(p.Name) + (p.HasExplicitDefaultValue && !mustUseAttributes ? " = " + Constant(p.Type, p.ExplicitDefaultValue) : "");
+        }));
+    }
     static string Constant(ITypeSymbol type, object? value)
     {
         if (value == null) return "default";
@@ -54,7 +90,8 @@ static class Declarations
             decimal d => d.ToString(System.Globalization.CultureInfo.InvariantCulture) + "m",
             _ => SymbolDisplay.FormatPrimitive(value, true, false)!
         };
-        return (type.TypeKind == TypeKind.Enum ? "(" + Type(type) + ")" : "") + text;
+        if (type.TypeKind != TypeKind.Enum) return text;
+        return "(" + Type(type) + ")" + (text.StartsWith('-') ? "(" + text + ")" : text);
     }
     static string ByRef(RefKind kind) => kind switch { RefKind.Ref => "ref ", RefKind.RefReadOnly => "ref readonly ", _ => "" };
     static string Generics(IEnumerable<ITypeParameterSymbol> parameters)
@@ -94,6 +131,38 @@ static class Declarations
         foreach (var attribute in missing)
             report($"Omitted {attribute} in {type} at line {attribute.GetLocation().GetLineSpan().StartLinePosition.Line + 1}. The target constructor does not resolve.");
         return tree.WithRootAndOptions(root.RemoveNodes(missing.Select(a => a.Parent!), SyntaxRemoveOptions.KeepNoTrivia)!, tree.Options);
+    }
+
+    static bool AccessibleInMethodScope(IMethodSymbol method, INamedTypeSymbol privateType)
+    {
+        var scope = privateType.ContainingType;
+        if (scope == null) return false;
+        bool hasPrivateEnclosing = method.DeclaredAccessibility == Accessibility.Private;
+        for (var current = method.ContainingType; current != null; current = current.ContainingType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(current, scope)) return hasPrivateEnclosing;
+            if (current.DeclaredAccessibility == Accessibility.Private) hasPrivateEnclosing = true;
+        }
+        return false;
+    }
+
+    static bool HasLessAccessibleType(IMethodSymbol method, ITypeSymbol type) => type switch
+    {
+        INamedTypeSymbol named =>
+            (named.DeclaredAccessibility == Accessibility.Private && !AccessibleInMethodScope(method, named)) ||
+            (named.ContainingType != null && HasLessAccessibleType(method, named.ContainingType)) ||
+            named.TypeArguments.Any(arg => HasLessAccessibleType(method, arg)),
+        IArrayTypeSymbol array => HasLessAccessibleType(method, array.ElementType),
+        IPointerTypeSymbol pointer => HasLessAccessibleType(method, pointer.PointedAtType),
+        _ => false
+    };
+
+    static string MemberAccess(IMethodSymbol m)
+    {
+        if (!SyntaxFacts.IsValidIdentifier(m.Name) && !m.IsVirtual && !m.IsOverride && !m.IsAbstract && m.ExplicitInterfaceImplementations.IsEmpty &&
+            (HasLessAccessibleType(m, m.ReturnType) || m.Parameters.Any(p => HasLessAccessibleType(m, p.Type))))
+            return "private ";
+        return Access(m);
     }
 
     static bool Pointer(ITypeSymbol type) => type is IPointerTypeSymbol or IFunctionPointerTypeSymbol || type is IArrayTypeSymbol array && Pointer(array.ElementType);
@@ -195,7 +264,7 @@ static class Declarations
                 }
                 bool external = overrideImport ? recovered != null : m.IsExtern;
                 var explicitMethod = m.ExplicitInterfaceImplementations.SingleOrDefault();
-                return AttributeList(m.GetReturnTypeAttributes(), "return: ", m) + Attributes(m) + import + (explicitMethod == null ? Access(m) + Flags(m) : m.IsStatic ? "static " : "") + (external ? "extern " : "") + ByRef(m.RefKind) + Type(m.ReturnType) + " " + (explicitMethod == null ? Id(m.Name) : Type(explicitMethod.ContainingType) + "." + Id(explicitMethod.Name)) + Generics(m.TypeParameters) + "(" + Parameters(m.Parameters) + ")" + (m.IsOverride || explicitMethod != null ? "" : Constraints(m.TypeParameters)) + (m.IsAbstract || external ? ";" : bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
+                return AttributeList(m.GetReturnTypeAttributes(), "return: ", m) + Attributes(m) + import + (explicitMethod == null ? MemberAccess(m) + Flags(m) : m.IsStatic ? "static " : "") + (external ? "extern " : "") + ByRef(m.RefKind) + Type(m.ReturnType) + " " + (explicitMethod == null ? Id(m.Name) : Type(explicitMethod.ContainingType) + "." + Id(explicitMethod.Name)) + Generics(m.TypeParameters) + "(" + Parameters(m.Parameters) + ")" + (m.IsOverride || explicitMethod != null ? "" : Constraints(m.TypeParameters)) + (m.IsAbstract || external ? ";" : bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
             default: throw new InvalidDataException($"Unsupported declaration: {member.MetadataName}.");
         }
     }

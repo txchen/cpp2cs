@@ -157,7 +157,14 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
 
                 }
             }
+            var abi = Abi.For(image.Format);
+            var firstArgReg = abi.Argument(0, false).Register;
             var branches = blocks.Where(b => b.Instructions[^1].FlowControl == FlowControl.ConditionalBranch).ToDictionary(b => b.Instructions[^1].IP, b => b.Edges);
+            var nullTrapBlocks = blocks.Where(b => RuntimeGuards.IsNullTrapBlock(b, a => !entries.Contains(a), firstArgReg, forwardsToNullThrow: a => (exceptions ??= new(image, sorted)).NullThrow(a))).Select(b => b.Start).ToHashSet();
+            Dictionary<ulong, string?> nullTestOrigins = [];
+            List<NullTrapCheck> nullTraps = [];
+            HashSet<string> userNullChecks = new(StringComparer.Ordinal);
+            static bool TrackedNullOrigin(string origin) => origin.StartsWith("arg", StringComparison.Ordinal) || origin.StartsWith("this.", StringComparison.Ordinal);
             var literalBySite = literals.ToDictionary(l => l.Site);
             var calls = CallAnalysis.Analyze(metadata, types, reg, m, blocks, literalBySite, targets, owners, InterfaceMethods, (i, frame) =>
             {
@@ -182,11 +189,28 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     if (a is { Kind: "scalar field" }) floatTests[i.IP] = (a, Zero(b) ? "0" : null, false);
                     else if (b is { Kind: "scalar field" }) floatTests[i.IP] = (b, Zero(a) ? "0" : null, true);
                 }
+                if (RuntimeGuards.IsNullTest(i, out var nullTestedReg))
+                {
+                    string? testedOrigin = frame.Value(nullTestedReg) is { Kind: "receiver", Origin.Length: > 0 } tested && TrackedNullOrigin(tested.Origin) ? tested.Origin : null;
+                    if (!nullTestOrigins.TryGetValue(i.IP, out var prior)) nullTestOrigins[i.IP] = testedOrigin;
+                    else if (prior != testedOrigin) nullTestOrigins[i.IP] = null;
+                }
                 if (branches.TryGetValue(i.IP, out var edges))
                 {
                     var flags = frame.Flags;
                     if (flags is { } f && ((f.RflagsWritten | f.RflagsSet | f.RflagsCleared) & i.RflagsRead) != i.RflagsRead) flags = null;
-                    predicates.Add(new(i.IP, flags, i.Mnemonic, i.NearBranchTarget, i.NextIP, edges));
+                    bool isNullTrap = false;
+                    if (RuntimeGuards.IsNullTest(flags, out _) && i.Mnemonic is Mnemonic.Je or Mnemonic.Jne)
+                    {
+                        ulong nullTarget = i.Mnemonic == Mnemonic.Je ? i.NearBranchTarget : i.NextIP;
+                        isNullTrap = nullTrapBlocks.Contains(nullTarget);
+                        if (nullTestOrigins.TryGetValue(flags!.Value.IP, out var testedOrigin) && testedOrigin != null)
+                        {
+                            if (isNullTrap) nullTraps.Add(new(i.IP, testedOrigin));
+                            else userNullChecks.Add(testedOrigin);
+                        }
+                    }
+                    predicates.Add(new(i.IP, flags, i.Mnemonic, i.NearBranchTarget, i.NextIP, edges) { IsNullTrap = isNullTrap });
                     if (flags is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory } idTest && i.Mnemonic is Mnemonic.Je or Mnemonic.Jne && idTest.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 && fields.FirstOrDefault(f => f.Site == idTest.IP && f.Access == OpAccess.Read) is { } idField && owners.TryGetValue(idField.Type, out int enumType) && (metadata.Types[enumType].Bits & 2) != 0 && idTest.GetImmediate(1) is >= 2 and <= 0x0fffffff)
                         tests.Add(new(i.IP, idTest.IP, idField.Receiver + "." + idField.Field, idField.Type, idTest.GetImmediate(1).ToString(System.Globalization.CultureInfo.InvariantCulture), i.Mnemonic == Mnemonic.Je ? 2 : 5));
                     if (flags is { } compare && floatTests.TryGetValue(compare.IP, out var evidence))
@@ -299,6 +323,49 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             unknowns.AddRange(calls.Where(c => c.Candidates.Length != 1 || c.Result == null).Select(c => new Obligation(c.Site, "unresolved call")));
             if (physical.Handler) unknowns.Add(new(entry, "opaque exception handler"));
             if (!physical.Complete) unknowns.Add(new(entry, "incomplete native extent"));
+            var blockBySite = projected.SelectMany(b => b.Instructions.Select(i => (i.IP, Block: b))).ToDictionary(p => p.IP, p => p.Block);
+            bool ControlsBranch(ulong callSite)
+            {
+                if (!blockBySite.TryGetValue(callSite, out var block) || block.Instructions[^1].FlowControl != FlowControl.ConditionalBranch) return false;
+                var branch = block.Instructions[^1];
+                if (predicates.FirstOrDefault(p => p.Site == branch.IP) is not { IsNullTrap: false, Flags: { } f }) return false;
+                if (f.IP <= callSite || !(f.Mnemonic == Mnemonic.Test && f.Op0Kind == OpKind.Register && f.Op0Register == Register.AL && f.Op1Register == Register.AL
+                    || f.Mnemonic == Mnemonic.Cmp && f.Op0Kind == OpKind.Register && f.Op0Register == Register.AL && f.Op1Kind == OpKind.Immediate8 && f.GetImmediate(1) == 0))
+                    return false;
+                foreach (var ins in block.Instructions)
+                {
+                    if (ins.IP <= callSite || ins.IP >= f.IP) continue;
+                    if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall) return false;
+                    foreach (var regUse in info.GetInfo(ins).GetUsedRegisters())
+                        if (regUse.Access != OpAccess.Read && regUse.Register.GetFullRegister() == Register.RAX) return false;
+                }
+                return true;
+            }
+            static bool IsNullArg(BoundArgument arg) => arg.Value is { Kind: "integer", Bits: 0 } or { Kind: "null" };
+            foreach (var call in calls)
+            {
+                if (call.Candidates is not [var target] || !ControlsBranch(call.Site)) continue;
+                string callee = target.Split(" slot ", 2)[0];
+                string? checkedOrigin = null;
+                if (callee.EndsWith("!UnityEngine.Object::op_Implicit(UnityEngine.Object)->System.Boolean", StringComparison.Ordinal))
+                {
+                    if (call.Arguments.FirstOrDefault(a => a.Value is { Kind: "receiver", Origin.Length: > 0 })?.Value?.Origin is string origin && TrackedNullOrigin(origin))
+                        checkedOrigin = origin;
+                }
+                else if (callee.EndsWith("!UnityEngine.Object::op_Equality(UnityEngine.Object,UnityEngine.Object)->System.Boolean", StringComparison.Ordinal) ||
+                    callee.EndsWith("!UnityEngine.Object::op_Inequality(UnityEngine.Object,UnityEngine.Object)->System.Boolean", StringComparison.Ordinal))
+                {
+                    var operands = call.Arguments.Where(a => a.Role != "method").ToArray();
+                    if (operands.Length == 2 && (IsNullArg(operands[0]) ^ IsNullArg(operands[1])))
+                    {
+                        var nonNull = IsNullArg(operands[0]) ? operands[1] : operands[0];
+                        if (nonNull.Value is { Kind: "receiver", Origin.Length: > 0 } recv && TrackedNullOrigin(recv.Origin))
+                            checkedOrigin = recv.Origin;
+                    }
+                }
+                if (checkedOrigin != null) userNullChecks.Add(checkedOrigin);
+            }
+            var unresolvedNullTraps = nullTraps.Where(t => !userNullChecks.Contains(t.Origin)).GroupBy(t => t.Origin, StringComparer.Ordinal).Select(g => g.First()).ToArray();
             contracts.Add(new(Key(metadata, m), types.Method(m), entry, identity)
             {
                 Flow = [.. projected.Select(b => new ContractBlock(b.Start, [.. b.Instructions.Select(i => i.IP)], b.Edges))],
@@ -318,6 +385,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 Calls = calls,
                 Delegates = delegates,
                 Predicates = predicates.ToArray(),
+                NullTraps = unresolvedNullTraps,
                 FieldTests = [.. tests.Where(t => live.Contains(t.Site) && live.Contains(t.Read))],
                 Vectors = vectors.ToArray(),
                 Returns = returns.ToArray(),
@@ -397,16 +465,17 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             foreach (var v in c.Vectors) Note(v.Site, $"Vector3.{v.Axis}");
             foreach (var r in c.Returns) Note(r.Site, $"return {r.Value ?? "unknown"};");
             foreach (var state in c.Transitions) Note(state.Site, $"state = {state.State}");
-            foreach (var p in c.Predicates) Note(p.Site, $"{PredicateText(p)} goto {Site(p.Taken)}; else goto {Site(p.Fallthrough)};");
+            foreach (var p in c.Predicates) Note(p.Site, $"{PredicateText(p)} goto {Site(p.Taken)}; else goto {Site(p.Fallthrough)};" + (p.IsNullTrap ? " [null-trap]" : ""));
             foreach (var d in c.Delegates) Note(d.Site, $"bind {d.Method}");
+            var trapBlocks = c.Predicates.Where(p => p.IsNullTrap).Select(p => p.Condition == Mnemonic.Je ? p.Taken : p.Fallthrough).ToHashSet();
             foreach (var b in c.Blocks)
             {
-                output.AppendLine($"block {Site(b.Start)}:");
+                output.AppendLine(trapBlocks.Contains(b.Start) ? $"block {Site(b.Start)} [null-trap]:" : $"block {Site(b.Start)}:");
                 foreach (var i in b.Instructions)
                     output.AppendLine(notes.TryGetValue(i.IP, out var note) ? $"  {Site(i.IP)} {note}  // {i}" : $"  {Site(i.IP)} native({i});");
                 foreach (var edge in b.Edges) output.AppendLine($"  {edge.Kind} {string.Join(",", edge.Cases)} -> {Site(edge.Target)}");
             }
-            foreach (var g in c.Guards) output.AppendLine($"projected {g.Reason} {Site(g.Test)} -> {Site(g.UserPath)}");
+            foreach (var g in c.Guards) output.AppendLine($"projected {g.Reason}{(g.Reason == "cold null fault" ? " [null-trap]" : "")} {Site(g.Test)} -> {Site(g.UserPath)}");
             foreach (var eh in c.CallSites) output.AppendLine($"eh [{Site(eh.Start)}, {Site(eh.End)}) -> {(eh.LandingPad != 0 ? Site(eh.LandingPad) : "none")} action {eh.Action}");
             foreach (var map in c.Switches)
             {

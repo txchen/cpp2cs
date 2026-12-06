@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Reflection.Emit;
 using System.Reflection.Metadata;
@@ -17,6 +18,10 @@ static class CilContract
         var names = new CallNames(metadata, [.. methodArguments ?? []], [.. typeArguments ?? []]);
         var definition = metadata.GetMethodDefinition(handle);
         var signature = definition.DecodeSignature(names, default);
+        var referenceParameters = definition.DecodeSignature(ReferenceKind.Instance, default).ParameterTypes;
+        HashSet<string> referenceOrigins = new(StringComparer.Ordinal);
+        for (int p = 0; p < referenceParameters.Length; p++)
+            if (referenceParameters[p]) referenceOrigins.Add($"arg{p}");
         string type = names.GetTypeFromDefinition(metadata, definition.GetDeclaringType(), 0);
         string image = metadata.GetString(metadata.GetModuleDefinition().Name);
         uint token = (uint)MetadataTokens.GetToken(handle);
@@ -36,6 +41,8 @@ static class CilContract
         Dictionary<int, NumericOperation> operations = [];
         Dictionary<int, ScalarOperation> scalarOperations = [];
         Dictionary<int, Predicate> predicates = [];
+        Dictionary<int, NullBranch> nullBranches = [];
+        Dictionary<int, ElementWrite> elementWrites = [];
         Dictionary<int, FieldTest> fieldTests = [];
         Dictionary<int, SwitchMap> switches = [];
         Dictionary<int, DelegateBinding> delegates = [];
@@ -138,6 +145,9 @@ static class CilContract
                         "bgt.un" => Iced.Intel.Mnemonic.Ja, "bge.un" => Iced.Intel.Mnemonic.Jae, "blt.un" => Iced.Intel.Mnemonic.Jb, "ble.un" => Iced.Intel.Mnemonic.Jbe, _ => Iced.Intel.Mnemonic.INVALID
                     };
                     predicates[at] = new(site, null, condition, (ulong)i.Targets[0], next, [new("taken", (ulong)i.Targets[0], []), new("otherwise", next, [])]) { BoolCall = (name is "brfalse" or "brfalse.s" or "brtrue" or "brtrue.s") && stack.LastOrDefault() is { Kind: "result" } source && source.Text.EndsWith("->System.Boolean", StringComparison.Ordinal) ? source.Text : null };
+                    nullBranches.Remove(at);
+                    if (DetectNullBranch(name.Replace(".s", "", StringComparison.Ordinal), stack, calls, referenceOrigins, site, (ulong)i.Targets[0], next) is { } nb)
+                        nullBranches[at] = nb;
                 }
             }
             if (name.StartsWith("ldc.i4", StringComparison.Ordinal) || op == OpCodes.Ldc_I8)
@@ -163,7 +173,7 @@ static class CilContract
                 if (name.StartsWith("ldarga", StringComparison.Ordinal)) stack.Add(new("buffer", argumentType, Origin: arguments == null ? origin : bound?.Origin ?? "?"));
                 else if (changedArgs.Contains(arg)) stack.Add(null);
                 else if (arguments != null) stack.Add(bound);
-                else if (position < 0 || argumentType is "System.Object" or "System.String" || argumentType.EndsWith(']') || !argumentType.StartsWith("System.", StringComparison.Ordinal)) stack.Add(new("receiver", argumentType, Origin: origin));
+                else if (position < 0 || referenceParameters[position] || !argumentType.StartsWith("System.", StringComparison.Ordinal)) stack.Add(new("receiver", argumentType, Origin: origin));
                 else stack.Add(new("parameter", origin));
             }
             else if (op == OpCodes.Ldobj)
@@ -217,22 +227,30 @@ static class CilContract
                 var value = write ? Pop() : null;
                 var receiver = name.Contains("sfld", StringComparison.Ordinal) ? new FrameValue("receiver", "static") : Pop();
                 string field, fieldType, declaringType;
+                bool fieldIsReference;
                 if (i.Member.Kind == HandleKind.FieldDefinition)
                 {
                     var f = metadata.GetFieldDefinition((FieldDefinitionHandle)i.Member);
                     declaringType = names.GetTypeFromDefinition(metadata, f.GetDeclaringType(), 0);
                     field = metadata.GetString(f.Name); fieldType = f.DecodeSignature(names, default);
+                    fieldIsReference = f.DecodeSignature(ReferenceKind.Instance, default);
                 }
                 else
                 {
                     var f = metadata.GetMemberReference((MemberReferenceHandle)i.Member);
                     declaringType = names.Owner(f.Parent);
                     field = metadata.GetString(f.Name); fieldType = f.DecodeFieldSignature(names, default);
+                    fieldIsReference = f.DecodeFieldSignature(ReferenceKind.Instance, default);
                 }
                 string origin = receiver is { Origin.Length: > 0 } ? receiver.Origin : receiver?.Text ?? "?";
                 string? stored = fieldType == "System.Boolean" && value is { Kind: "integer", Bits: <= 1 } ? (value.Bits == 0 ? "false" : "true") : value?.Text;
                 fields[at] = new(site, origin, field, fieldType, write ? OpAccess.Write : OpAccess.Read, stored) { DeclaringType = declaringType };
-                if (!write) stack.Add(receiver == null ? null : !name.EndsWith('a') && fieldType is "System.Single" or "System.Double" or "System.Int32" ? new("scalar field", fieldType, site, origin + "." + field) : new("receiver", fieldType, Origin: origin + "." + field));
+                if (!write)
+                {
+                    if (!name.EndsWith('a') && fieldIsReference && receiver != null && TrackedNullOrigin(origin + "." + field))
+                        referenceOrigins.Add(origin + "." + field);
+                    stack.Add(receiver == null ? null : !name.EndsWith('a') && fieldType is "System.Single" or "System.Double" or "System.Int32" ? new("scalar field", fieldType, site, origin + "." + field) : new("receiver", fieldType, Origin: origin + "." + field));
+                }
             }
             else if (operations.ContainsKey(at))
             {
@@ -268,6 +286,13 @@ static class CilContract
                 returns[at] = new(site, signature.ReturnType, signature.ReturnType == "System.Void" ? "" : value is { Origin.Length: > 0 } ? value.Origin : value?.Text) { StringValue = value, SourceCall = value is { Kind: "result" } && value.Origin.StartsWith("call:", StringComparison.Ordinal) && ulong.TryParse(value.Origin.AsSpan(5), out ulong source) ? source : null };
             }
             else if (op == OpCodes.Leave || op == OpCodes.Leave_S) stack.Clear();
+            else if (name.StartsWith("stelem", StringComparison.Ordinal))
+            {
+                Pop();
+                Pop();
+                var array = Pop();
+                elementWrites[at] = new(site, array?.Origin is { Length: > 0 } origin ? origin : null);
+            }
             else
             {
                 if (op.StackBehaviourPop == StackBehaviour.Varpop || op.StackBehaviourPush == StackBehaviour.Varpush)
@@ -314,6 +339,83 @@ static class CilContract
             foreach (var value in state.Stack.TakeLast(count))
                 if (value?.Kind is "usage" or "formal" or "string choice" or "call term" or "result") stringReads.Add(value);
         }
-        return contract with { Flow = body.Blocks(), StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], FieldTests = [.. fieldTests.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = [.. calls.OrderBy(p => p.Key).Select(p => p.Value)], Fields = [.. fields.OrderBy(p => p.Key).Select(p => p.Value)], Returns = [.. returns.Values], Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = body.Blocks(), StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], FieldTests = [.. fieldTests.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = [.. calls.OrderBy(p => p.Key).Select(p => p.Value)], Fields = [.. fields.OrderBy(p => p.Key).Select(p => p.Value)], Returns = [.. returns.Values], Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+    }
+
+    sealed class ReferenceKind : ISignatureTypeProvider<bool, object?>
+    {
+        public static readonly ReferenceKind Instance = new();
+        public bool GetPrimitiveType(PrimitiveTypeCode typeCode) => typeCode is PrimitiveTypeCode.Object or PrimitiveTypeCode.String;
+        public bool GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind) => rawTypeKind == 0x12;
+        public bool GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind) => rawTypeKind == 0x12;
+        public bool GetTypeFromSpecification(MetadataReader reader, object? genericContext, TypeSpecificationHandle handle, byte rawTypeKind) => rawTypeKind == 0x12;
+        public bool GetSZArrayType(bool elementType) => true;
+        public bool GetArrayType(bool elementType, ArrayShape shape) => true;
+        public bool GetGenericInstantiation(bool genericType, ImmutableArray<bool> typeArguments) => genericType;
+        public bool GetModifiedType(bool modifier, bool unmodifiedType, bool isRequired) => unmodifiedType;
+        public bool GetPinnedType(bool elementType) => elementType;
+        public bool GetByReferenceType(bool elementType) => false;
+        public bool GetPointerType(bool elementType) => false;
+        public bool GetFunctionPointerType(MethodSignature<bool> signature) => false;
+        public bool GetGenericMethodParameter(object? genericContext, int index) => false;
+        public bool GetGenericTypeParameter(object? genericContext, int index) => false;
+    }
+
+    static bool TrackedNullOrigin(string? origin) =>
+        origin is { Length: > 0 } && (origin.StartsWith("arg", StringComparison.Ordinal) || origin.StartsWith("this.", StringComparison.Ordinal));
+
+    static NullBranch? DetectNullBranch(string shortOp, List<FrameValue?> stack, Dictionary<int, CallSite> calls, HashSet<string> referenceOrigins, ulong site, ulong target, ulong next)
+    {
+        bool IsNullReferenceOrigin(string? origin) => TrackedNullOrigin(origin) && referenceOrigins.Contains(origin!);
+        if (shortOp is "beq" or "bne.un" && stack.Count >= 2)
+        {
+            var a = stack[^2]; var b = stack[^1];
+            string? origin = a?.Kind == "null" && b?.Kind == "receiver" ? b.Origin : b?.Kind == "null" && a?.Kind == "receiver" ? a.Origin : null;
+            if (!IsNullReferenceOrigin(origin)) return null;
+            return shortOp == "beq" ? new(site, origin!, target, next) : new(site, origin!, next, target);
+        }
+        if (shortOp is not ("brfalse" or "brtrue") || stack.Count < 1) return null;
+        var top = stack[^1];
+        if (top is { Kind: "receiver" } && IsNullReferenceOrigin(top.Origin))
+            return shortOp == "brfalse" ? new(site, top.Origin, target, next) : new(site, top.Origin, next, target);
+        if (top is { Kind: "expression", Text: var expr })
+        {
+            bool isEq = expr.StartsWith("ceq(", StringComparison.Ordinal);
+            bool isNe = !isEq && expr.StartsWith("cgt.un(", StringComparison.Ordinal);
+            if ((isEq || isNe) && expr.EndsWith(')'))
+            {
+                string inner = expr[(isEq ? 4 : 7)..^1];
+                int comma = inner.IndexOf(',');
+                if (comma > 0 && inner.IndexOf(',', comma + 1) < 0)
+                {
+                    string lhs = inner[..comma], rhs = inner[(comma + 1)..];
+                    string? origin = lhs == "null" ? rhs : rhs == "null" ? lhs : null;
+                    if (IsNullReferenceOrigin(origin))
+                    {
+                        bool branchOnNull = isEq ? shortOp == "brtrue" : shortOp == "brfalse";
+                        return branchOnNull ? new(site, origin!, target, next) : new(site, origin!, next, target);
+                    }
+                }
+            }
+        }
+        if (top is { Kind: "result" } && top.Origin.StartsWith("call:", StringComparison.Ordinal) &&
+            int.TryParse(top.Origin.AsSpan(5), out int callAt) && calls.TryGetValue(callAt, out var call) && call.Candidates is [var callee])
+        {
+            bool isEq = callee.EndsWith("!UnityEngine.Object::op_Equality(UnityEngine.Object,UnityEngine.Object)->System.Boolean", StringComparison.Ordinal);
+            bool isNe = callee.EndsWith("!UnityEngine.Object::op_Inequality(UnityEngine.Object,UnityEngine.Object)->System.Boolean", StringComparison.Ordinal);
+            bool isImplicit = callee.EndsWith("!UnityEngine.Object::op_Implicit(UnityEngine.Object)->System.Boolean", StringComparison.Ordinal);
+            string? origin = null;
+            if ((isEq || isNe) && call.Arguments is [var first, var second])
+                origin = first.Value?.Kind == "null" && second.Value?.Kind == "receiver" ? second.Value.Origin
+                    : second.Value?.Kind == "null" && first.Value?.Kind == "receiver" ? first.Value.Origin : null;
+            else if (isImplicit && call.Arguments is [{ Value: { Kind: "receiver" } recv }])
+                origin = recv.Origin;
+            if (IsNullReferenceOrigin(origin))
+            {
+                bool branchOnNull = isEq ? shortOp == "brtrue" : shortOp == "brfalse";
+                return branchOnNull ? new(site, origin!, target, next) : new(site, origin!, next, target);
+            }
+        }
+        return null;
     }
 }

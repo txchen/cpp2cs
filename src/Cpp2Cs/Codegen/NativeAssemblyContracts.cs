@@ -7,17 +7,22 @@ namespace Cpp2Cs;
 sealed partial class NativeAssembly
 {
     const string Interop = "System.Runtime.InteropServices.", Compiler = "System.Runtime.CompilerServices.";
-    sealed record Contract(string Name, string Base, string? Parameter, (string Name, string Type, int? Value)[] Fields);
+    sealed record Contract(string Name, string Base, string? Parameter, (string Name, string Type, object? Value)[] Fields);
     static readonly Contract[] Contracts = [
         new("System.Attribute", "System.Object", "", []),
-        new("System.AttributeTargets", "System.Enum", null, Enum.GetValues<AttributeTargets>().Select(v => (v.ToString(), "self", (int?)(int)v)).ToArray()),
+        new("System.AttributeTargets", "System.Enum", null, Enum.GetValues<AttributeTargets>().Select(v => (v.ToString(), "self", (object?)(int)v)).ToArray()),
         new("System.AttributeUsageAttribute", "System.Attribute", "System.AttributeTargets", []),
         new(Compiler + "RefSafetyRulesAttribute", "System.Attribute", "int", []),
-        new(Interop + "LayoutKind", "System.Enum", null, [("Auto", "self", 3), ("Explicit", "self", 2), ("Sequential", "self", 0)]),
-        new(Interop + "CharSet", "System.Enum", null, [("Auto", "self", 4), ("Ansi", "self", 2), ("Unicode", "self", 3)]),
+        new(Compiler + "DecimalConstantAttribute", "System.Attribute", "byte,byte,uint,uint,uint", []),
+        new(Compiler + "RuntimeFeature", "System.Object", null, [("DefaultImplementationsOfInterfaces", "string", "DefaultImplementationsOfInterfaces")]),
+        new(Interop + "LayoutKind", "System.Enum", null, [("Auto", "self", (object?)3), ("Explicit", "self", (object?)2), ("Sequential", "self", (object?)0)]),
+        new(Interop + "CharSet", "System.Enum", null, [("Auto", "self", (object?)4), ("Ansi", "self", (object?)2), ("Unicode", "self", (object?)3)]),
         new(Compiler + "MethodImplOptions", "System.Enum", null, []),
         new(Interop + "StructLayoutAttribute", "System.Attribute", Interop + "LayoutKind", [("Pack", "int", null), ("Size", "int", null), ("CharSet", Interop + "CharSet", null)]),
         new(Interop + "FieldOffsetAttribute", "System.Attribute", "int", []),
+        new(Interop + "InAttribute", "System.Attribute", "", []),
+        new(Interop + "OptionalAttribute", "System.Attribute", "", []),
+        new(Interop + "DefaultParameterValueAttribute", "System.Attribute", "object", []),
         new(Compiler + "MethodImplAttribute", "System.Attribute", Compiler + "MethodImplOptions", []),
         new(Compiler + "ExtensionAttribute", "System.Attribute", "", []),
         new("System.Configuration.Assemblies.AssemblyHashAlgorithm", "System.Enum", null, []),
@@ -65,7 +70,8 @@ sealed partial class NativeAssembly
         foreach (var c in Contracts.Where(c => missingContracts.Contains(c.Name)))
         {
             int split = c.Name.LastIndexOf('.');
-            builder.AddTypeDefinition(TypeAttributes.Public | (c.Name == "System.Attribute" ? TypeAttributes.Abstract : TypeAttributes.Sealed), Text(c.Name[..split]), Text(c.Name[(split + 1)..]), contractTypes[c.Base], MetadataTokens.FieldDefinitionHandle(Next(TableIndex.Field)), MetadataTokens.MethodDefinitionHandle(Next(TableIndex.MethodDef)));
+            var flags = TypeAttributes.Public | (c.Name == "System.Attribute" ? TypeAttributes.Abstract : c.Parameter == null && c.Base == "System.Object" ? TypeAttributes.Abstract | TypeAttributes.Sealed : TypeAttributes.Sealed);
+            builder.AddTypeDefinition(flags, Text(c.Name[..split]), Text(c.Name[(split + 1)..]), contractTypes[c.Base], MetadataTokens.FieldDefinitionHandle(Next(TableIndex.Field)), MetadataTokens.MethodDefinitionHandle(Next(TableIndex.MethodDef)));
             AddContractMembers(c.Name, -1);
         }
     }
@@ -106,30 +112,34 @@ sealed partial class NativeAssembly
         foreach (var f in c.Fields) Field(f.Name, f.Type, f.Value, 0);
         if (name == "System.AttributeUsageAttribute") AddUsageProperties(owner, index);
         if (c.Parameter is not { } parameter) return;
+        string[] paramTypes = parameter == "" ? [] : parameter.Split(',');
         var sig = new BlobBuilder();
         sig.WriteByte(0x20);
-        sig.WriteByte((byte)(parameter == "" ? 0 : 1));
+        sig.WriteByte((byte)paramTypes.Length);
         sig.WriteByte(1);
-        if (parameter != "" && !Write(sig, parameter)) return;
+        foreach (string pt in paramTypes) if (!Write(sig, pt)) return;
         var signature = builder.GetOrAddBlob(sig);
         if (index >= 0 && Indices(catalog.Types[index].Methods).Any(i => catalog.Methods[i].Name == ".ctor" && MethodSignature(catalog.Methods[i]) == signature)) return;
         var access = name == "System.Attribute" ? MethodAttributes.Family : MethodAttributes.Public;
         builder.AddMethodDefinition(access | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName | MethodAttributes.HideBySig, 0, Text(".ctor"), signature, 0, MetadataTokens.ParameterHandle(Next(TableIndex.Param)));
 
-        void Field(string field, string type, int? value, FieldAttributes flags)
+        void Field(string field, string type, object? value, FieldAttributes flags)
         {
             if (fields.Contains(field)) return;
             var blob = new BlobBuilder();
             blob.WriteByte(6);
             if (!Write(blob, type)) return;
-            if (value.HasValue) flags |= FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault;
+            if (value != null) flags |= FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault;
             var handle = builder.AddFieldDefinition(FieldAttributes.Public | flags, Text(field), builder.GetOrAddBlob(blob));
-            if (value.HasValue) constants.Add((handle, value.Value));
+            if (value != null) constants.Add((handle, value));
         }
         bool Write(BlobBuilder blob, string type)
         {
             if (type == "int") blob.WriteByte(8);
+            else if (type == "uint") blob.WriteByte(9);
+            else if (type == "byte") blob.WriteByte(5);
             else if (type == "string") blob.WriteByte(14);
+            else if (type == "object") blob.WriteByte(0x1c);
             else
             {
                 if (!contractTypes.TryGetValue(type == "self" ? name : type, out var handle)) return false;

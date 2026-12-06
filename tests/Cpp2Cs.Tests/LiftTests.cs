@@ -332,4 +332,182 @@ public class LiftTests
         Assert.Contains("generated child", result);
         Assert.Contains("Sample.dll!0x06000002", result);
     }
+
+    static void ExportNullThrow(BinarySample sample, int rva)
+    {
+        BinarySample.Put(sample.Image, 264, 0x2300);
+        BinarySample.Put(sample.Image, 268, 64);
+        sample.Data(768 + 20, 1, 1, 0x2340, 0x2350, 0x2360);
+        sample.Data(832, rva);
+        sample.Data(848, 0x2380);
+        sample.Data(864, 0);
+        System.Text.Encoding.ASCII.GetBytes("il2cpp_codegen_raise_null_reference_exception\0").CopyTo(sample.Image, 1024 + 896);
+    }
+
+    [Fact]
+    public void SliceAnnotatesNullTrapBranchesAndExcludesUserNullReturn()
+    {
+        var trapSample = new BinarySample();
+        // test rcx, rcx; je +4 (trap); mov eax, [rcx+16]; ret; trap: call +0x20 (RVA 0x102E); int3
+        new byte[] { 0x48, 0x85, 0xc9, 0x74, 4, 0x8b, 0x41, 16, 0xc3, 0xe8, 0x20, 0, 0, 0, 0xcc }.CopyTo(trapSample.Image, 512);
+        ExportNullThrow(trapSample, 0x102e);
+        string trapSlice = trapSample.Read((pe, m) =>
+        {
+            var reg = Registrations.Find(pe, m);
+            var contracts = Slice.Extract(pe, m, reg, new(pe, m, reg), Small.Key);
+            Assert.Contains(contracts[0].Predicates, p => p.IsNullTrap);
+            return Slice.Render(pe.Base, Small.Key, contracts);
+        });
+        Assert.Contains("[null-trap]", trapSlice);
+        Assert.Contains("block 0x00001009 [null-trap]:", trapSlice);
+
+        // Unidentified cold call without null-throw proof must not be labeled [null-trap].
+        var unknownSample = new BinarySample();
+        new byte[] { 0x48, 0x85, 0xc9, 0x74, 4, 0x8b, 0x41, 16, 0xc3, 0xe8, 0x20, 0, 0, 0, 0xcc }.CopyTo(unknownSample.Image, 512);
+        string unknownSlice = unknownSample.Read((pe, m) =>
+        {
+            var reg = Registrations.Find(pe, m);
+            var contracts = Slice.Extract(pe, m, reg, new(pe, m, reg), Small.Key);
+            Assert.DoesNotContain(contracts[0].Predicates, p => p.IsNullTrap);
+            return Slice.Render(pe.Base, Small.Key, contracts);
+        });
+        Assert.DoesNotContain("[null-trap]", unknownSlice);
+
+        var userSample = new BinarySample();
+        // test rcx, rcx; je +4 (done); mov eax, [rcx+16]; ret; done: xor eax, eax; ret
+        new byte[] { 0x48, 0x85, 0xc9, 0x74, 4, 0x8b, 0x41, 16, 0xc3, 0x31, 0xc0, 0xc3 }.CopyTo(userSample.Image, 512);
+        string userSlice = userSample.Read((pe, m) =>
+        {
+            var reg = Registrations.Find(pe, m);
+            var contracts = Slice.Extract(pe, m, reg, new(pe, m, reg), Small.Key);
+            Assert.DoesNotContain(contracts[0].Predicates, p => p.IsNullTrap);
+            return Slice.Render(pe.Base, Small.Key, contracts);
+        });
+        Assert.DoesNotContain("[null-trap]", userSlice);
+        Assert.Contains("[null-trap]", RepairSession.SystemPrompt);
+        Assert.Contains("Preserve what happens on null", RepairSession.SystemPrompt);
+    }
+
+    [Fact]
+    public void NullTrapBlockRequiresProvenNullThrowAndActiveAbiRegister()
+    {
+        // Win64: xor ecx, ecx; call rel32; int3
+        var win64Ops = Decode(0x31, 0xc9, 0xe8, 0x20, 0, 0, 0, 0xcc);
+        var win64Block = ControlFlow.Split(new(win64Ops, [], true, false), 0, new HashSet<ulong>())[0];
+        ulong win64Target = win64Ops[1].NearBranchTarget;
+        Assert.True(RuntimeGuards.IsNullTrapBlock(win64Block, _ => true, Register.RCX, nullThrow: win64Target));
+        Assert.False(RuntimeGuards.IsNullTrapBlock(win64Block, _ => true, Register.RCX, nullThrow: win64Target + 4));
+        Assert.False(RuntimeGuards.IsNullTrapBlock(win64Block, _ => true, Register.RDI, nullThrow: win64Target));
+
+        // SysV64: xor edi, edi; call rel32; ud2
+        var sysvOps = Decode(0x31, 0xff, 0xe8, 0x20, 0, 0, 0, 0x0f, 0x0b);
+        var sysvBlock = ControlFlow.Split(new(sysvOps, [], true, false), 0, new HashSet<ulong>())[0];
+        ulong sysvTarget = sysvOps[1].NearBranchTarget;
+        Assert.True(RuntimeGuards.IsNullTrapBlock(sysvBlock, _ => true, Register.RDI, nullThrow: sysvTarget));
+        Assert.False(RuntimeGuards.IsNullTrapBlock(sysvBlock, _ => true, Register.RDI, nullThrow: sysvTarget + 4));
+        Assert.False(RuntimeGuards.IsNullTrapBlock(sysvBlock, _ => true, Register.RCX, nullThrow: sysvTarget));
+    }
+
+    [Fact]
+    public void NullTrapCapturesOriginAtTestSiteNotOverwrittenRegister()
+    {
+        var sample = new BinarySample();
+        // Instance method with 2 reference parameters (arg0 in RDX, arg1 in R8):
+        // test rdx, rdx; mov rdx, r8; je trap; mov eax, 1; ret; trap: call +0x20 (RVA 0x1033); int3
+        sample.Set(5, 12, 0); sample.Set(5, 24, 0x86); sample.Set(5, 28, 0x2ffff);
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("first"), 0x08000001, 1));
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("second"), 0x08000002, 1));
+        new byte[] { 0x48, 0x85, 0xd2, 0x4c, 0x89, 0xc2, 0x74, 6, 0xb8, 1, 0, 0, 0, 0xc3, 0xe8, 0x20, 0, 0, 0, 0xcc }.CopyTo(sample.Image, 512);
+        ExportNullThrow(sample, 0x1033);
+        var contract = sample.Root();
+        var trap = Assert.Single(contract.NullTraps);
+        Assert.Equal("arg0", trap.Origin);
+    }
+
+    [Fact]
+    public void UnityEqualityBetweenTwoLiveObjectsDoesNotSuppressNullTraps()
+    {
+        var sample = new BinarySample();
+        sample.Set(19, 0, sample.Name("Object"));
+        sample.Set(19, 4, sample.Name("UnityEngine"));
+        sample.Set(19, 28, 1);
+        sample.Tables[19][64] = 2;
+        sample.Set(5, 0, sample.Name("Check"));
+        sample.Set(5, 12, 0); sample.Set(5, 24, 0x86); sample.Set(5, 28, 0x2ffff);
+        sample.Tables[5].AddRange(sample.Tables[5].ToArray());
+        sample.Set(5, 32, sample.Name("op_Equality"));
+        sample.Set(5, 40, 3); sample.Set(5, 44, 2); sample.Set(5, 52, 0x06000002); sample.Set(5, 56, 0x96); sample.Set(5, 60, 0x2ffff);
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("a"), 0x08000001, 1));
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("b"), 0x08000002, 1));
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("x"), 0x08000003, 1));
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("y"), 0x08000004, 1));
+        sample.Word(48, 2); sample.Pointer(56, 1400);
+        sample.Word(1400, BinarySample.Base + 4096); sample.Word(1408, BinarySample.Base + 4208);
+        sample.Word(176, 4); sample.Pointer(184, 720);
+        foreach (var (n, offset) in new[] { 264, 368, 384, 800 }.Index()) sample.Pointer(720 + 8 * n, offset);
+        sample.Data(808, 2 << 16); // System.Boolean
+        // Check(Object a [rdx], Object b [r8]):
+        // mov rcx, rdx; mov rdx, r8; call op_Equality (RVA 0x1070); test al, al; je done;
+        // test rcx, rcx; je trap; done: ret; trap: call nullThrow (RVA 0x1090); int3
+        List<byte> code = [0x48, 0x89, 0xd1, 0x4c, 0x89, 0xc2, 0xe8];
+        code.AddRange(BinarySample.Words(0x1070 - (0x1000 + code.Count + 4)));
+        code.AddRange([0x84, 0xc0, 0x74, 5, 0x48, 0x85, 0xc9, 0x74, 1, 0xc3, 0xe8]);
+        code.AddRange(BinarySample.Words(0x1090 - (0x1000 + code.Count + 4)));
+        code.Add(0xcc);
+        code.ToArray().CopyTo(sample.Image, 512);
+        sample.Image[512 + 0x70] = 0xc3;
+        ExportNullThrow(sample, 0x1090);
+        // Because op_Equality compared two live objects (a == b, neither is null), it must NOT suppress the null-trap on arg0 (saved in rcx -> note rcx is volatile across call, so use rdi to preserve arg0 across the call).
+        // Let's preserve arg0 in rdi across the call:
+        code.Clear();
+        code.AddRange([0x48, 0x89, 0xd7, 0x48, 0x89, 0xd1, 0x4c, 0x89, 0xc2, 0xe8]);
+        code.AddRange(BinarySample.Words(0x1070 - (0x1000 + code.Count + 4)));
+        code.AddRange([0x84, 0xc0, 0x74, 5, 0x48, 0x85, 0xff, 0x74, 1, 0xc3, 0xe8]);
+        code.AddRange(BinarySample.Words(0x1090 - (0x1000 + code.Count + 4)));
+        code.Add(0xcc);
+        code.ToArray().CopyTo(sample.Image, 512);
+        var contract = sample.Root();
+        Assert.Equal("arg0", Assert.Single(contract.NullTraps).Origin);
+    }
+
+    [Fact]
+    public void ClobberedAlBetweenUnityNullCheckAndBranchDoesNotSuppressNullTraps()
+    {
+        var sample = new BinarySample();
+        sample.Set(19, 0, sample.Name("Object"));
+        sample.Set(19, 4, sample.Name("UnityEngine"));
+        sample.Set(19, 28, 1);
+        sample.Tables[19][64] = 3;
+        sample.Set(5, 0, sample.Name("Check"));
+        sample.Set(5, 12, 0); sample.Set(5, 24, 0x86); sample.Set(5, 28, 0x1ffff);
+        sample.Tables[5].AddRange(sample.Tables[5].ToArray());
+        sample.Tables[5].AddRange(sample.Tables[5].Take(32).ToArray());
+        sample.Set(5, 32, sample.Name("op_Equality"));
+        sample.Set(5, 40, 3); sample.Set(5, 44, 1); sample.Set(5, 52, 0x06000002); sample.Set(5, 56, 0x96); sample.Set(5, 60, 0x2ffff);
+        sample.Set(5, 64, sample.Name("OtherBool"));
+        sample.Set(5, 72, 3); sample.Set(5, 76, 3); sample.Set(5, 84, 0x06000003); sample.Set(5, 88, 0x96); sample.Set(5, 92, 0x0ffff);
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("a"), 0x08000001, 1));
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("x"), 0x08000002, 1));
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("y"), 0x08000003, 1));
+        sample.Word(48, 3); sample.Pointer(56, 1400);
+        sample.Word(1400, BinarySample.Base + 4096); sample.Word(1408, BinarySample.Base + 4208); sample.Word(1416, BinarySample.Base + 4224);
+        sample.Word(176, 4); sample.Pointer(184, 720);
+        foreach (var (n, offset) in new[] { 264, 368, 384, 800 }.Index()) sample.Pointer(720 + 8 * n, offset);
+        sample.Data(808, 2 << 16); // System.Boolean
+        // mov rdi, rdx; mov rcx, rdx; xor edx, edx; call op_Equality(arg0, null); call OtherBool(); test al, al; je done;
+        // test rdi, rdi; je trap; done: ret; trap: call nullThrow; int3
+        List<byte> code = [0x48, 0x89, 0xd7, 0x48, 0x89, 0xd1, 0x31, 0xd2, 0xe8];
+        code.AddRange(BinarySample.Words(0x1070 - (0x1000 + code.Count + 4)));
+        code.Add(0xe8);
+        code.AddRange(BinarySample.Words(0x1080 - (0x1000 + code.Count + 4)));
+        code.AddRange([0x84, 0xc0, 0x74, 5, 0x48, 0x85, 0xff, 0x74, 1, 0xc3, 0xe8]);
+        code.AddRange(BinarySample.Words(0x1090 - (0x1000 + code.Count + 4)));
+        code.Add(0xcc);
+        code.ToArray().CopyTo(sample.Image, 512);
+        sample.Image[512 + 0x70] = 0xc3;
+        sample.Image[512 + 0x80] = 0xc3;
+        ExportNullThrow(sample, 0x1090);
+        var contract = sample.Root();
+        Assert.Equal("arg0", Assert.Single(contract.NullTraps).Origin);
+    }
 }

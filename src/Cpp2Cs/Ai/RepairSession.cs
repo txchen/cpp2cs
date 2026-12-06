@@ -8,7 +8,7 @@ namespace Cpp2Cs;
 sealed record RepairSession(ChatProvider Provider, string? Model, string Cache, int Limit, int Tier, CancellationToken Cancellation = default)
 {
     readonly string configuration = Provider.Configuration();
-    internal byte[] Key(Input input, string policy, string method, string slice, string declaration, List<ChatMessage> messages, string references = "") => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { tool = typeof(RepairSession).Module.ModuleVersionId, revisions = "ir1/rules1/prompt1", input, policy, method, slice, declaration, references, configuration, Model = Model ?? "cli-default", defaultModel = Model == null, messages = messages.Select(m => new[] { m.Role.Value, m.Text }) }));
+    internal byte[] Key(Input input, string policy, string method, string slice, string declaration, List<ChatMessage> messages, string references = "") => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { tool = typeof(RepairSession).Module.ModuleVersionId, revisions = "ir1/rules2/prompt2", input, policy, method, slice, declaration, references, configuration, Model = Model ?? "cli-default", defaultModel = Model == null, messages = messages.Select(m => new[] { m.Role.Value, m.Text }) }));
 
     readonly object cacheGate = new();
 
@@ -64,7 +64,9 @@ sealed record RepairSession(ChatProvider Provider, string? Model, string Cache, 
         lock (cacheGate) return Stored(key, response)!;
     }
 
-    static List<ChatMessage> Initial(string declaration, string slice) => [new(ChatRole.System, "Return only one C# block for the selected body. Preserve all native behavior."), new(ChatRole.User, declaration + "\n" + slice)];
+    internal const string SystemPrompt = "Return only one C# block for the selected body. Preserve all native behavior. Match native null handling faithfully. Do not turn a [null-trap] dereference into a speculative `!= null &&` guard inside an `if (...) ... else ...` condition, and do not add silent `?.` or default fallbacks in setters or constructors that allow partial state mutation. Preserve what happens on null, including any writes before the return or throw.";
+
+    static List<ChatMessage> Initial(string declaration, string slice) => [new(ChatRole.System, SystemPrompt), new(ChatRole.User, declaration + "\n" + slice)];
 
     public (Action Fetch, Func<bool> Check) Request(Input input, string policy, string method, string slice, string declaration, string references, Func<string, (Review? Review, object? Sites)> check, Action<Review> reject)
     {

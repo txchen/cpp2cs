@@ -183,4 +183,97 @@ public partial class ParityTests
         Assert.Empty(EffectParity.Compare(original, Read(x), 0, false));
         Assert.Equal(code, Assert.Single(EffectParity.Compare(original, Read(y), 0, false)).Code);
     }
+
+    [CatalogTheory]
+    [InlineData("NULL_ELSE_FALLTHROUGH")]
+    public void DetectNullElseFallthroughOnlyWhenNativeTrapsAndElseHasSideEffect(string code)
+    {
+        const string source = """
+            using System;
+            using System.Collections.Generic;
+            class Item { public bool Flag; public int Value; public void DoB() { Value = 9; } }
+            class Holder { public Item Child; }
+            sealed class OtherHolder { public Item Child; }
+            class Sample
+            {
+                int State;
+                Item Config;
+                void DoA() { State = 1; }
+                void DoB() { State = 2; }
+                void FallthroughCall(Item x) { if (x != null && x.Flag) DoA(); else DoB(); }
+                void FallthroughWrite(Item x) { if (x != null && x.Flag) DoA(); else State = 3; }
+                void FallthroughArrayWrite(Item x, int[] z) { if (x != null && x.Flag) DoA(); else z[0] = 1; }
+                void FallthroughField() { if (Config != null && Config.Flag) DoA(); else DoB(); }
+                void FallthroughList(List<int> items) { if (items != null && items.Count > 0) DoA(); else DoB(); }
+                void FallthroughAfterBenign(Item x) { if (x != null) DoA(); if (x != null && x.Flag) DoA(); else DoB(); }
+                void FallthroughAfterArgFieldReassign(Holder h, Item replacement) { if (h.Child.Flag) DoA(); h.Child = replacement; if (h.Child != null && h.Child.Flag) DoA(); else DoB(); }
+                void FallthroughAfterAliasedFieldReassign(Holder h, Holder other, Item replacement) { bool seen = h.Child.Flag; other.Child = replacement; if (h.Child != null && (seen || h.Child.Flag)) DoA(); else DoB(); }
+                void DominatedAfterUnrelatedSealedFieldWrite(Holder h, OtherHolder other, Item replacement) { bool seen = h.Child.Flag; other.Child = replacement; if (h.Child != null && (seen || h.Child.Flag)) DoA(); else DoB(); }
+                void FallthroughInLoop(Item x, int n) { for (int i = 0; i < n; i++) { if (x != null && x.Flag) DoA(); else DoB(); } }
+                void ElseNullFaultCall(Item x) { if (x != null && x.Flag) DoA(); else x.DoB(); }
+                void ElseNullFaultWrite(Item x) { if (x != null && x.Flag) DoA(); else x.Value = 1; }
+                void DominatedByPriorDeref(Item x) { if (x.Flag) DoA(); if (x != null && x.Flag) DoA(); else DoB(); }
+                void EnumCheck(DayOfWeek day) { if (day != 0) DoA(); else DoB(); }
+                void GenericCheck<T>(T value) { if (value != null) DoA(); }
+                void TryCatchNullFault(Item x) { try { if (x != null && x.Flag) DoA(); else x.DoB(); } catch (InvalidOperationException) { DoB(); } }
+                void SafeEarlyReturn(Item x) { if (x == null) return; if (x.Flag) DoA(); else DoB(); }
+                bool SafeEarlyReturnBool(Item x) { if (x == null) return false; return x.Flag; }
+                void PostIfContinuation(Item x) { if (x != null && x.Flag) DoA(); DoB(); }
+            }
+            """;
+        using var pe = Compile(source);
+        (MethodContract Contract, CilBody Decoded) Read(PEReader image, string name)
+        {
+            var reader = image.GetMetadataReader();
+            var handle = MetadataTokens.MethodDefinitionHandle(Token(image, name) & 0xffffff);
+            var body = image.GetMethodBody(reader.GetMethodDefinition(handle).RelativeVirtualAddress);
+            var decoded = CilBody.Read(body, reader);
+            return (CilContract.Read(image, handle, decoded: decoded), decoded);
+        }
+        Finding[] Check(PEReader image, MethodContract native, string name)
+        {
+            var (candidate, decoded) = Read(image, name);
+            return NullFallthroughParity.Compare(native, candidate, decoded, 0);
+        }
+
+        var nativeArgTrap = Body(1) with { CompleteExtent = true, NullTraps = [new(0x1000, "arg0")] };
+        var nativeArgFieldTrap = Body(1) with { CompleteExtent = true, NullTraps = [new(0x1000, "arg0.Child")] };
+        var nativeFieldTrap = Body(1) with { CompleteExtent = true, NullTraps = [new(0x1000, "this.Config")] };
+        var nativeUserNullCheck = Body(1) with { CompleteExtent = true, NullTraps = [] };
+
+        // Positive cases: native traps on null while CIL falls through into a side-effecting else arm.
+        Assert.Equal(code, Assert.Single(Check(pe, nativeArgTrap, "FallthroughCall")).Code);
+        Assert.Equal(code, Assert.Single(Check(pe, nativeArgTrap, "FallthroughWrite")).Code);
+        Assert.Equal(code, Assert.Single(Check(pe, nativeArgTrap, "FallthroughArrayWrite")).Code);
+        Assert.Equal(code, Assert.Single(Check(pe, nativeFieldTrap, "FallthroughField")).Code);
+        Assert.Equal(code, Assert.Single(Check(pe, nativeArgTrap, "FallthroughList")).Code);
+        Assert.Equal(code, Assert.Single(Check(pe, nativeArgTrap, "FallthroughAfterBenign")).Code);
+        Assert.Equal(code, Assert.Single(Check(pe, nativeArgFieldTrap, "FallthroughAfterArgFieldReassign")).Code);
+        Assert.Equal(code, Assert.Single(Check(pe, nativeArgFieldTrap, "FallthroughAfterAliasedFieldReassign")).Code);
+        Assert.Equal(code, Assert.Single(Check(pe, nativeArgTrap, "FallthroughInLoop")).Code);
+
+        // Positive case under Debug optimization (ldc.i4.0 -> bool local -> brfalse).
+        var core = Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var debugCompilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create("DebugSample",
+            [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source)],
+            [core, Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(System.Collections.Generic.List<>).Assembly.Location)],
+            new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary, optimizationLevel: Microsoft.CodeAnalysis.OptimizationLevel.Debug));
+        using var debugStream = new MemoryStream();
+        Assert.True(debugCompilation.Emit(debugStream).Success);
+        using var debugPe = new PEReader(new MemoryStream(debugStream.ToArray()));
+        Assert.Equal(code, Assert.Single(Check(debugPe, nativeArgTrap, "FallthroughCall")).Code);
+
+        // Negative cases: guaranteed null fault in else, dominated by prior deref, value-type/generic checks, try/catch opaque handler, safe early-return guards, native user null check, and post-if continuation.
+        Assert.Empty(Check(pe, nativeArgTrap, "ElseNullFaultCall"));
+        Assert.Empty(Check(pe, nativeArgTrap, "ElseNullFaultWrite"));
+        Assert.Empty(Check(pe, nativeArgTrap, "DominatedByPriorDeref"));
+        Assert.Empty(Check(pe, nativeArgFieldTrap, "DominatedAfterUnrelatedSealedFieldWrite"));
+        Assert.Empty(Read(pe, "EnumCheck").Contract.NullBranches);
+        Assert.Empty(Read(pe, "GenericCheck").Contract.NullBranches);
+        Assert.Empty(Check(pe, nativeArgTrap, "TryCatchNullFault"));
+        Assert.Empty(Check(pe, nativeArgTrap, "SafeEarlyReturn"));
+        Assert.Empty(Check(pe, nativeArgTrap, "SafeEarlyReturnBool"));
+        Assert.Empty(Check(pe, nativeUserNullCheck, "FallthroughCall"));
+        Assert.Empty(Check(pe, nativeArgTrap, "PostIfContinuation"));
+    }
 }
