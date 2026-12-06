@@ -10,7 +10,16 @@ namespace Cpp2Cs.Assets;
 
 public static class ShaderAudit
 {
-    sealed record Shader(string Path, string? Name, string Guid, bool Dummy, HashSet<string> Properties, string Text, string PropertyBlock);
+    sealed record Shader(string Path, string? Name, string Guid, bool Dummy, HashSet<string> Properties, string Text, string PropertyBlock, string BodyText);
+    sealed record ShaderUsage(Shader Shader, bool CompleteBody, HashSet<string> Identifiers)
+    {
+        public bool References(string property) => !CompleteBody ||
+            Identifiers.Contains(property) ||
+            Identifiers.Contains(property + "_ST") ||
+            Identifiers.Contains(property + "_TexelSize") ||
+            Identifiers.Contains(property + "_HDR") ||
+            Identifiers.Contains("sampler" + property);
+    }
 
     static readonly HashSet<string> BuiltInShaders = new(StringComparer.Ordinal)
     {
@@ -34,6 +43,47 @@ public static class ShaderAudit
     };
 
     static readonly Regex Tokens = new("//[^\\n]*|/\\*[\\s\\S]*?(?:\\*/|$)|\"(?:\\\\.|[^\"\\\\])*(?:\"|$)|[a-zA-Z_][a-zA-Z_0-9]*|[^\\s]", RegexOptions.Compiled);
+    static readonly Regex ShaderIdentifier = new(@"\b[A-Za-z_]\w*\b", RegexOptions.Compiled);
+    static readonly Regex BracketProperty = new(@"\[\s*([A-Za-z_]\w*)\s*\]", RegexOptions.Compiled);
+    static readonly Regex UsePassDirective = new(@"\bUsePass\s+""([^""]+)""", RegexOptions.Compiled);
+    static readonly Regex PassHeader = new(@"\bPass\s*\{", RegexOptions.Compiled);
+    static readonly Regex PassNameDirective = new(@"\bName\s+""([^""]+)""", RegexOptions.Compiled);
+
+    sealed record PassUsage(bool Complete, HashSet<string> Identifiers);
+
+    static Dictionary<string, PassUsage> ExtractNamedPasses(Shader shader, string maskedBody, ShaderPrograms.Program[] programs)
+    {
+        var result = new Dictionary<string, PassUsage>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match match in PassHeader.Matches(maskedBody))
+        {
+            int open = match.Index + match.Length - 1;
+            int depth = 1, i = open + 1;
+            for (; i < maskedBody.Length && depth > 0; i++)
+            {
+                if (maskedBody[i] == '{') depth++;
+                else if (maskedBody[i] == '}') depth--;
+            }
+            if (depth != 0) continue;
+            var nameMatch = PassNameDirective.Match(shader.BodyText, open, i - open);
+            if (!nameMatch.Success) continue;
+            string passName = nameMatch.Groups[1].Value;
+            var passPrograms = programs.Where(p => p.Start >= open && p.Start < i).ToArray();
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var p in passPrograms)
+                foreach (Match id in ShaderIdentifier.Matches(p.Code))
+                    ids.Add(id.Value);
+            foreach (Match prop in BracketProperty.Matches(maskedBody[open..i]))
+                ids.Add(prop.Groups[1].Value);
+            bool complete = passPrograms.All(p => p.Complete);
+            if (result.TryGetValue(passName, out var existing))
+            {
+                existing.Identifiers.UnionWith(ids);
+                result[passName] = new(existing.Complete && complete, existing.Identifiers);
+            }
+            else result[passName] = new(complete, ids);
+        }
+        return result;
+    }
 
     public static void Check(string[] files, Action<string, string, string> finding) =>
         Check(files, finding, CSharpCompilation.Create("ShaderSources", files.Where(path => Ends(path, ".cs"))
@@ -83,9 +133,55 @@ public static class ShaderAudit
                     runtimeKeywords.Add(value);
             }
         }
-        foreach (var shader in shaders) CheckSemantics(shader, runtimeKeywords, Resolve, finding);
+        var rawUsages = new Dictionary<string, (Shader Shader, bool Complete, HashSet<string> Ids, (string ShaderName, string PassName)[] UsePasses, Dictionary<string, PassUsage> NamedPasses)>(StringComparer.Ordinal);
+        foreach (var shader in shaders)
+        {
+            var programs = ShaderPrograms.Read(shader.Path, shader.Text, Resolve);
+            CheckSemantics(shader, programs, runtimeKeywords, finding);
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var program in programs)
+                foreach (Match id in ShaderIdentifier.Matches(program.Code))
+                    ids.Add(id.Value);
+            string maskedBody = ShaderPrograms.MaskStrings(shader.BodyText);
+            foreach (Match prop in BracketProperty.Matches(maskedBody))
+                ids.Add(prop.Groups[1].Value);
+            bool hasBody = programs.Length != 0 || Regex.IsMatch(maskedBody, @"\bSubShader\b");
+            bool complete = hasBody && programs.All(p => p.Complete);
+            var usePasses = UsePassDirective.Matches(shader.BodyText)
+                .Select(m => m.Groups[1].Value)
+                .Select(v => v.LastIndexOf('/') is int slash && slash > 0 && slash + 1 < v.Length
+                    ? (v[..slash], v[(slash + 1)..])
+                    : ("", ""))
+                .ToArray();
+            var namedPasses = ExtractNamedPasses(shader, maskedBody, programs);
+            rawUsages[shader.Path] = (shader, complete, ids, usePasses, namedPasses);
+        }
+        var byShaderName = shaders.Where(s => !string.IsNullOrEmpty(s.Name))
+            .GroupBy(s => s.Name!, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() == 1)
+            .ToDictionary(g => g.Key, g => g.Single().Path, StringComparer.OrdinalIgnoreCase);
+        var shaderUsages = new Dictionary<string, ShaderUsage>(StringComparer.Ordinal);
+        foreach (var shader in shaders)
+        {
+            var raw = rawUsages[shader.Path];
+            var ids = new HashSet<string>(raw.Ids, StringComparer.Ordinal);
+            bool complete = raw.Complete;
+            foreach (var (targetName, passName) in raw.UsePasses)
+            {
+                if (targetName.Length == 0 || passName.Length == 0 ||
+                    !byShaderName.TryGetValue(targetName, out string? targetPath) ||
+                    !rawUsages[targetPath].NamedPasses.TryGetValue(passName, out var passUsage))
+                {
+                    complete = false;
+                    continue;
+                }
+                if (!passUsage.Complete) complete = false;
+                ids.UnionWith(passUsage.Identifiers);
+            }
+            shaderUsages[shader.Path] = new(raw.Shader, complete, ids);
+        }
         var assigned = shaders.Where(s => s.Guid.Length != 0).GroupBy(s => s.Guid, StringComparer.OrdinalIgnoreCase)
-            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single(), StringComparer.OrdinalIgnoreCase);
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => shaderUsages[g.Single().Path], StringComparer.OrdinalIgnoreCase);
         var counts = new ConcurrentDictionary<string, int>();
         Parallel.ForEach(files, path =>
         {
@@ -108,11 +204,12 @@ public static class ShaderAudit
                 var reference = Regex.Match(doc, @"(?m)^[ \t]*m_Shader:[ \t]*\{([^}\r\n]*)\}");
                 var fields = reference.Groups[1].Value;
                 var guid = Regex.Match(fields, @"\bguid:\s*([\da-fA-F]{32})\b").Groups[1].Value;
-                var shader = Regex.IsMatch(fields, @"\bfileID:\s*-?[1-9]\d*\b") ? assigned.GetValueOrDefault(guid) : null;
+                var usage = Regex.IsMatch(fields, @"\bfileID:\s*-?[1-9]\d*\b") ? assigned.GetValueOrDefault(guid) : null;
+                var shader = usage?.Shader;
                 CheckCutoff(path, doc, shader, finding);
-                if (shader == null) continue;
+                if (shader == null || usage == null) continue;
                 if (shader.Dummy) { referenced.Add(shader.Path); continue; }
-                var missing = SavedProperties(doc).Where(p => !shader.Properties.Contains(p)).Distinct().Order(StringComparer.Ordinal).ToArray();
+                var missing = SavedProperties(doc).Where(p => !shader.Properties.Contains(p) && usage.References(p)).Distinct().Order(StringComparer.Ordinal).ToArray();
                 if (missing.Length != 0) finding(path, "MATERIAL_SHADER_PROP_MISSING", $"Shader {shader.Name} does not declare {string.Join(", ", missing)}.");
             }
             foreach (var shader in referenced) counts.AddOrUpdate(shader, 1, (_, count) => count + 1);
@@ -232,14 +329,23 @@ public static class ShaderAudit
             candidate = word == "(" && previous.Length != 0 && (previous[0] == '_' || char.IsAsciiLetter(previous[0])) ? previous : "";
             previous = word;
         }
-        return new(path, name, guid, dummy, props, new string(clean),
-            propertyEnd >= propertyStart ? new string(clean, propertyStart, propertyEnd - propertyStart) : "");
+        string cleanText = new string(clean);
+        string propertyBlock = propertyEnd >= propertyStart ? new string(clean, propertyStart, propertyEnd - propertyStart) : "";
+        string bodyText;
+        if (propertyEnd > propertyStart)
+        {
+            char[] body = (char[])clean.Clone();
+            for (int i = propertyStart; i < propertyEnd; i++)
+                if (body[i] is not ('\n' or '\r')) body[i] = ' ';
+            bodyText = new string(body);
+        }
+        else bodyText = cleanText;
+        return new(path, name, guid, dummy, props, cleanText, propertyBlock, bodyText);
     }
 
-    static void CheckSemantics(Shader shader, HashSet<string> runtimeKeywords, Func<string, string, string?> resolve,
+    static void CheckSemantics(Shader shader, ShaderPrograms.Program[] programs, HashSet<string> runtimeKeywords,
         Action<string, string, string> finding)
     {
-        var programs = ShaderPrograms.Read(shader.Path, shader.Text, resolve);
         bool ui = shader.Name?.StartsWith("UI/", StringComparison.Ordinal) == true || ShaderPrograms.HasGuiZTest(shader.Text) ||
             programs.Any(program => program.HasIdentifier("UNITY_UI_CLIP_RECT") || program.HasIdentifier("unity_GUIZTestMode"));
         var spritePrograms = programs.Where(program => program.SpritePass || program.HasIdentifier("unity_SpriteProps")).ToArray();

@@ -26,7 +26,8 @@ static class PlayerAssetChecks
         PlayerData original,
         PlayerData? builtData,
         HashSet<string> reportedPixelArtMetas,
-        Action<string, string, string> add)
+        Action<string, string, string> add,
+        string? packageCache = null)
     {
         var allByName = original.Textures
             .Where(t => t.Name.Length != 0)
@@ -77,6 +78,10 @@ static class PlayerAssetChecks
                     add(reportPath, "RUNTIME_INIT_ON_LOAD_MISSING", callback.Key);
             }
         }
+
+        RepairTmpAtlas(projectRoot, files, original, add, dryRun: true, audit: true, packageCache: packageCache, plannedText: null);
+        RepairResourcePaths(projectRoot, files, original, add, dryRun: true, audit: true, deletedPaths: null, createdPaths: null);
+        RepairMonoBehaviourFields(files, original, add, dryRun: true, audit: true, plannedText: null, plannedScripts: null);
     }
 
     static bool HasLossyCompression(string meta)
@@ -149,21 +154,31 @@ static class PlayerAssetChecks
         return CheckPendingEntry();
     }
 
-    public static void Repair(string stageRoot, string[] files, PlayerData original, Action<string, string, string> add)
+    public static void Repair(
+        string stageRoot,
+        string[] files,
+        PlayerData original,
+        Action<string, string, string> add,
+        bool dryRun = false,
+        string? packageCache = null,
+        IReadOnlyDictionary<string, string>? plannedText = null,
+        IReadOnlyDictionary<string, (string Assembly, string Namespace, string Class)>? plannedScripts = null)
     {
-        RepairHdrExr(files, original, add);
-        RepairTmpAtlas(stageRoot, files, original, add);
-        RepairResourcePaths(stageRoot, files, original, add);
-        RepairMonoBehaviourFields(files, original, add);
+        var (deleted, created) = RepairHdrExr(files, original, add, dryRun);
+        RepairTmpAtlas(stageRoot, files, original, add, dryRun, audit: false, packageCache, plannedText);
+        RepairResourcePaths(stageRoot, files, original, add, dryRun, audit: false, deleted, created);
+        RepairMonoBehaviourFields(files, original, add, dryRun, audit: false, plannedText, plannedScripts);
     }
 
-    static void RepairHdrExr(string[] files, PlayerData original, Action<string, string, string> add)
+    static (HashSet<string> Deleted, List<string> Created) RepairHdrExr(string[] files, PlayerData original, Action<string, string, string> add, bool dryRun)
     {
+        var deleted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var created = new List<string>();
         // Check name uniqueness across ALL original textures (HDR and non-HDR alike).
         var allByName = original.Textures
             .Where(t => t.Name.Length != 0)
             .ToLookup(t => t.Name, StringComparer.OrdinalIgnoreCase);
-        if (allByName.Count == 0) return;
+        if (allByName.Count == 0) return (deleted, created);
 
         var pngsByStem = files
             .Where(f => f.EndsWith(".png", StringComparison.OrdinalIgnoreCase) && File.Exists(f))
@@ -185,19 +200,34 @@ static class PlayerAssetChecks
                 byte[] rgbHalf = ImageCodecs.DecodeHdrToRgbHalf(tex.TextureFormat, tex.Width, tex.Height, tex.ImageCount, payload, tex.MipCount);
                 string exrPath = Path.ChangeExtension(pngPath, ".exr");
                 if (File.Exists(exrPath)) continue;
-                ImageCodecs.WriteRgbHalfExr(exrPath, rgbHalf, tex.Width, checked(tex.Height * tex.ImageCount));
-                File.Delete(pngPath);
-                string pngMeta = pngPath + ".meta";
-                string exrMeta = exrPath + ".meta";
-                if (File.Exists(pngMeta) && !File.Exists(exrMeta))
-                    File.Move(pngMeta, exrMeta);
-                add(exrPath, "HDR_PROBE_EXR", $"Decoded {tex.Name} ({tex.Width}x{tex.Height * tex.ImageCount}) from format {tex.TextureFormat}.");
+                int totalHeight = checked(tex.Height * tex.ImageCount);
+                if (!dryRun)
+                {
+                    ImageCodecs.WriteRgbHalfExr(exrPath, rgbHalf, tex.Width, totalHeight);
+                    File.Delete(pngPath);
+                    string pngMeta = pngPath + ".meta";
+                    string exrMeta = exrPath + ".meta";
+                    if (File.Exists(pngMeta) && !File.Exists(exrMeta))
+                        File.Move(pngMeta, exrMeta);
+                }
+                deleted.Add(pngPath);
+                created.Add(exrPath);
+                add(exrPath, "HDR_PROBE_EXR", $"Decoded {tex.Name} ({tex.Width}x{totalHeight}) from format {tex.TextureFormat}.");
             }
             catch (InvalidDataException) { }
         }
+        return (deleted, created);
     }
 
-    static void RepairTmpAtlas(string stageRoot, string[] files, PlayerData original, Action<string, string, string> add)
+    static void RepairTmpAtlas(
+        string stageRoot,
+        string[] files,
+        PlayerData original,
+        Action<string, string, string> add,
+        bool dryRun,
+        bool audit,
+        string? packageCache,
+        IReadOnlyDictionary<string, string>? plannedText)
     {
         // Check name uniqueness across ALL original textures BEFORE filtering by Alpha8/RGBA32.
         var allTexturesByName = original.Textures
@@ -206,15 +236,21 @@ static class PlayerAssetChecks
         if (allTexturesByName.Count == 0) return;
 
         var knownGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string meta in files.Where(f => f.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) && File.Exists(f)))
+        void IndexMeta(string meta)
         {
             var m = MetaGuid.Match(File.ReadAllText(meta));
             if (m.Success) knownGuids.Add(m.Groups[1].Value);
         }
+        foreach (string meta in files.Where(f => f.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) && File.Exists(f)))
+            IndexMeta(meta);
+        foreach (string meta in BuiltInPackageGuids.SelectProjectPackageFiles(stageRoot, packageCache)
+            .Where(f => f.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) && File.Exists(f) && File.Exists(f[..^5])))
+            IndexMeta(meta);
 
-        foreach (string assetPath in files.Where(f => f.EndsWith(".asset", StringComparison.OrdinalIgnoreCase) && File.Exists(f)))
+        var plannedOutputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string assetPath in files.Where(f => f.EndsWith(".asset", StringComparison.OrdinalIgnoreCase) && File.Exists(f)).OrderBy(f => f, StringComparer.Ordinal))
         {
-            string text = File.ReadAllText(assetPath);
+            string text = plannedText != null && plannedText.TryGetValue(assetPath, out var staged) ? staged : File.ReadAllText(assetPath);
             if (!text.Contains("atlas:", StringComparison.Ordinal) && !text.Contains("m_AtlasTextures:", StringComparison.Ordinal))
                 continue;
 
@@ -247,6 +283,7 @@ static class PlayerAssetChecks
 
             byte[]? payload = original.ReadPayload(tex);
             if (payload == null) continue;
+            if (!ImageCodecs.CanEncodePng(tex.Width, tex.Height, payload.Length, tex.TextureFormat == 1)) continue;
             try
             {
                 if (string.IsNullOrWhiteSpace(tex.Name) ||
@@ -254,70 +291,136 @@ static class PlayerAssetChecks
                     tex.Name.Contains("..", StringComparison.Ordinal) ||
                     Path.GetFileName(tex.Name) != tex.Name)
                     continue;
-                byte[] pngBytes = ImageCodecs.EncodePng(tex.Width, tex.Height, payload, alpha8: tex.TextureFormat == 1);
                 string dir = Path.GetDirectoryName(assetPath)!;
                 string outPng = Path.GetFullPath(Path.Combine(dir, tex.Name + ".png"));
                 string outMeta = Path.GetFullPath(outPng + ".meta");
-                if (File.Exists(outPng) || File.Exists(outMeta) ||
-                    !AssetPaths.Contains(stageRoot, outPng) || !AssetPaths.Contains(stageRoot, outMeta))
+                if (!AssetPaths.Contains(stageRoot, outPng) || !AssetPaths.Contains(stageRoot, outMeta))
+                    continue;
+                if (!audit && (File.Exists(outPng) || File.Exists(outMeta) || !plannedOutputs.Add(outPng)))
                     continue;
                 string guid = missingGuids[0].ToLowerInvariant();
-                File.WriteAllBytes(outPng, pngBytes);
-                string meta = $$"""
-                    fileFormatVersion: 2
-                    guid: {{guid}}
-                    TextureImporter:
-                      internalIDToNameTable: []
-                      externalObjects: {}
-                      serializedVersion: 12
-                      mipmaps:
-                        enableMipMap: 0
-                      sRGBTexture: 0
-                      alphaIsTransparency: 0
-                      textureCompression: 0
-                      textureFormat: {{(tex.TextureFormat == 1 ? 1 : 4)}}
-                      filterMode: {{tex.FilterMode}}
-                    """;
-                File.WriteAllText(outMeta, meta, new UTF8Encoding(false));
-                knownGuids.Add(guid);
-                add(outPng, "TMP_ATLAS_RESTORE", $"Reconstructed {tex.Name} ({tex.Width}x{tex.Height}) for {Path.GetFileName(assetPath)}.");
+                if (!dryRun)
+                {
+                    byte[] pngBytes = ImageCodecs.EncodePng(tex.Width, tex.Height, payload, alpha8: tex.TextureFormat == 1);
+                    File.WriteAllBytes(outPng, pngBytes);
+                    string meta = $$"""
+                        fileFormatVersion: 2
+                        guid: {{guid}}
+                        TextureImporter:
+                          internalIDToNameTable: []
+                          externalObjects: {}
+                          serializedVersion: 12
+                          mipmaps:
+                            enableMipMap: 0
+                          sRGBTexture: 0
+                          alphaIsTransparency: 0
+                          textureCompression: 0
+                          textureFormat: {{(tex.TextureFormat == 1 ? 1 : 4)}}
+                          filterMode: {{tex.FilterMode}}
+                        """;
+                    File.WriteAllText(outMeta, meta, new UTF8Encoding(false));
+                }
+                if (audit)
+                    add(assetPath, "TMP_ATLAS_MISSING", $"Missing atlas texture {tex.Name} ({tex.Width}x{tex.Height}) for {Path.GetFileName(assetPath)}.");
+                else
+                {
+                    knownGuids.Add(guid);
+                    add(outPng, "TMP_ATLAS_RESTORE", $"Reconstructed {tex.Name} ({tex.Width}x{tex.Height}) for {Path.GetFileName(assetPath)}.");
+                }
             }
             catch (InvalidDataException) { }
         }
     }
 
-    static void RepairResourcePaths(string stageRoot, string[] files, PlayerData original, Action<string, string, string> add)
+    static bool TryGetResourceKey(string assetsDir, string filePath, out string key)
+    {
+        key = "";
+        if (!AssetPaths.Contains(assetsDir, filePath)) return false;
+        string[] parts = Path.GetRelativePath(assetsDir, filePath).Split(Path.DirectorySeparatorChar);
+        int resourcesIndex = -1;
+        for (int i = 0; i < parts.Length - 1; i++)
+            if (parts[i].Equals("Resources", StringComparison.OrdinalIgnoreCase))
+                resourcesIndex = i;
+        if (resourcesIndex < 0) return false;
+        string[] tail = parts[(resourcesIndex + 1)..];
+        tail[^1] = Path.GetFileNameWithoutExtension(tail[^1]);
+        key = string.Join('/', tail);
+        return key.Length != 0;
+    }
+
+    static void RepairResourcePaths(
+        string stageRoot,
+        string[] files,
+        PlayerData original,
+        Action<string, string, string> add,
+        bool dryRun,
+        bool audit,
+        HashSet<string>? deletedPaths,
+        List<string>? createdPaths)
     {
         if (original.Resources.Count == 0) return;
         string assetsDir = Path.Combine(stageRoot, "Assets");
         string resourcesDir = Path.Combine(assetsDir, "Resources");
 
-        var byStem = files
-            .Where(f => File.Exists(f) && !f.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) &&
-                        AssetPaths.Contains(assetsDir, f) &&
-                        !AssetPaths.Contains(resourcesDir, f))
-            .ToLookup(f => Path.GetFileNameWithoutExtension(f), StringComparer.OrdinalIgnoreCase);
+        var createdSet = createdPaths == null
+            ? null
+            : new HashSet<string>(createdPaths, StringComparer.OrdinalIgnoreCase);
+        bool IsLive(string f) =>
+            (createdSet != null && createdSet.Contains(f)) ||
+            (File.Exists(f) && (deletedPaths == null || !deletedPaths.Contains(f)));
+
+        var declaredKeys = original.Resources
+            .Select(e => e.ResourcePath.Replace('\\', '/').TrimStart('/'))
+            .Where(k => k.Length != 0 && !k.Contains("..", StringComparison.Ordinal))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var existingResourceKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<string> candidates = [];
+        var allLive = createdPaths == null ? files : files.Concat(createdPaths);
+        foreach (string f in allLive.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!IsLive(f) || f.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) || !AssetPaths.Contains(assetsDir, f)) continue;
+            if (TryGetResourceKey(assetsDir, f, out string key))
+            {
+                existingResourceKeys.Add(key);
+                if (declaredKeys.Contains(key)) continue;
+            }
+            candidates.Add(f);
+        }
+
+        var byStem = candidates.ToLookup(f => Path.GetFileNameWithoutExtension(f), StringComparer.OrdinalIgnoreCase);
+        var movedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var plannedDestinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var entry in original.Resources)
         {
             if (string.IsNullOrWhiteSpace(entry.ResourcePath) || string.IsNullOrWhiteSpace(entry.ObjectName)) continue;
             string cleanRel = entry.ResourcePath.Replace('\\', '/').TrimStart('/');
             if (cleanRel.Length == 0 || cleanRel.Contains("..", StringComparison.Ordinal)) continue;
+            if (existingResourceKeys.Contains(cleanRel)) continue;
 
-            var matches = byStem[entry.ObjectName].Where(File.Exists).ToArray();
+            var matches = byStem[entry.ObjectName].Where(f => IsLive(f) && !movedSources.Contains(f)).ToArray();
             if (matches.Length != 1) continue;
             string source = matches[0];
             string ext = Path.GetExtension(source);
             string dest = Path.GetFullPath(Path.Combine(resourcesDir, cleanRel + ext));
-            if (!AssetPaths.Contains(resourcesDir, dest) || File.Exists(dest)) continue;
+            if (!AssetPaths.Contains(resourcesDir, dest) || File.Exists(dest) || !plannedDestinations.Add(dest)) continue;
+            movedSources.Add(source);
+            existingResourceKeys.Add(cleanRel);
 
-            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-            File.Move(source, dest);
-            string sourceMeta = source + ".meta";
-            string destMeta = dest + ".meta";
-            if (File.Exists(sourceMeta) && !File.Exists(destMeta))
-                File.Move(sourceMeta, destMeta);
-            add(dest, "RESOURCE_PATH_RESTORE", $"Moved {entry.ObjectName} to Resources/{cleanRel}{ext}.");
+            if (!dryRun)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                File.Move(source, dest);
+                string sourceMeta = source + ".meta";
+                string destMeta = dest + ".meta";
+                if (File.Exists(sourceMeta) && !File.Exists(destMeta))
+                    File.Move(sourceMeta, destMeta);
+            }
+            if (audit)
+                add(source, "RESOURCE_PATH_MISPLACED", $"Resource {entry.ObjectName} belongs at Resources/{cleanRel}{ext}.");
+            else
+                add(dest, "RESOURCE_PATH_RESTORE", $"Moved {entry.ObjectName} to Resources/{cleanRel}{ext}.");
         }
     }
 
@@ -340,7 +443,14 @@ static class PlayerAssetChecks
         return "Assembly-CSharp";
     }
 
-    static void RepairMonoBehaviourFields(string[] files, PlayerData original, Action<string, string, string> add)
+    static void RepairMonoBehaviourFields(
+        string[] files,
+        PlayerData original,
+        Action<string, string, string> add,
+        bool dryRun,
+        bool audit,
+        IReadOnlyDictionary<string, string>? plannedText,
+        IReadOnlyDictionary<string, (string Assembly, string Namespace, string Class)>? plannedScripts)
     {
         var byIdentity = original.MonoBehaviours
             .Where(mb => !string.IsNullOrWhiteSpace(mb.ScriptClassName))
@@ -371,16 +481,20 @@ static class PlayerAssetChecks
                 .OrderByDescending(a => a.Dir.Length).Select(a => a.Name).FirstOrDefault() ?? "Assembly-CSharp";
             scriptGuidToIdentity.TryAdd(m.Groups[1].Value, (asm, ns, cls.Identifier.ValueText));
         }
+        if (plannedScripts != null)
+            foreach (var (guid, id) in plannedScripts)
+                scriptGuidToIdentity[guid] = (NormalizeAssemblyName(id.Assembly), id.Namespace, id.Class);
         if (scriptGuidToIdentity.Count == 0) return;
 
         var yamlFiles = files.Where(f => File.Exists(f) &&
             Path.GetExtension(f).ToLowerInvariant() is ".unity" or ".prefab" or ".asset").ToArray();
+        string ReadYaml(string path) => plannedText != null && plannedText.TryGetValue(path, out var staged) ? staged : File.ReadAllText(path);
 
         // First pass: count project-wide occurrences of each (PathId, FullScriptIdentity) so multi-scene collisions are skipped.
         var exportCounts = new Dictionary<(long PathId, string Assembly, string Namespace, string Class), int>();
         foreach (string path in yamlFiles)
         {
-            string text = File.ReadAllText(path);
+            string text = ReadYaml(path);
             if (!text.Contains("--- !u!114 &", StringComparison.Ordinal)) continue;
             var headers = DocHeader.Matches(text);
             for (int i = 0; i < headers.Count; i++)
@@ -397,7 +511,7 @@ static class PlayerAssetChecks
 
         foreach (string path in yamlFiles)
         {
-            string text = File.ReadAllText(path);
+            string text = ReadYaml(path);
             if (!text.Contains("--- !u!114 &", StringComparison.Ordinal)) continue;
 
             var headers = DocHeader.Matches(text);
@@ -445,9 +559,15 @@ static class PlayerAssetChecks
 
             if (changed)
             {
-                sb.Append(text, cursor, text.Length - cursor);
-                File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
-                add(path, "MONOBEHAVIOUR_FIELD_RESTORE", $"Restored {string.Join(", ", restoredFields)}.");
+                if (!dryRun)
+                {
+                    sb.Append(text, cursor, text.Length - cursor);
+                    File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+                }
+                if (audit)
+                    add(path, "MONOBEHAVIOUR_FIELD_DROPPED", $"Missing {string.Join(", ", restoredFields)}.");
+                else
+                    add(path, "MONOBEHAVIOUR_FIELD_RESTORE", $"Restored {string.Join(", ", restoredFields)}.");
             }
         }
     }

@@ -9,14 +9,18 @@ sealed record AssetReport(int SchemaVersion, string Command, AssetCount[] Counts
 
 static class AssetCommands
 {
-    public static int Run(string project, string? output, string? original, string? identityMap, string? code, string? report, string? addressablesSpec = null, string? builtData = null, string[]? shimDirs = null, string? guidRemapPath = null, string? writeManifest = null, string? verifyManifest = null)
+    public static int Run(string project, string? output, string? original, string? identityMap, string? code, string? report, string? addressablesSpec = null, string? builtData = null, string[]? shimDirs = null, string? guidRemapPath = null, string? writeManifest = null, string? verifyManifest = null, bool repairMode = false, bool dryRun = false, string? packageCache = null)
     {
         if (writeManifest != null && verifyManifest != null)
             throw new InvalidDataException("Use either --write-manifest or --verify-manifest, not both.");
+        if (dryRun && output != null)
+            throw new InvalidDataException("Use either --out or --dry-run, not both.");
+        bool repair = repairMode || output != null;
         project = AssetPaths.DirectoryInput(project);
         if (!Directory.Exists(Path.Combine(project, "Assets"))) throw new InvalidDataException("Select a Unity project that contains Assets.");
         if (original != null) original = AssetPaths.DirectoryInput(original);
         if (builtData != null) builtData = AssetPaths.DirectoryInput(builtData);
+        if (packageCache != null) packageCache = AssetPaths.DirectoryInput(packageCache);
         shimDirs = (shimDirs ?? []).Select(AssetPaths.DirectoryInput).Distinct().ToArray();
         if (code != null) code = AssetPaths.DirectoryInput(code);
         if (identityMap != null)
@@ -39,7 +43,7 @@ static class AssetCommands
             verifyManifest = AssetPaths.Resolve(verifyManifest);
             if (!File.Exists(verifyManifest)) throw new InvalidDataException("The asset manifest file does not exist.");
         }
-        var inputs = new[] { project, original, builtData, code, identityMap, addressablesSpec, guidRemapPath, verifyManifest }.OfType<string>().Concat(shimDirs).ToArray();
+        var inputs = new[] { project, original, builtData, packageCache, code, identityMap, addressablesSpec, guidRemapPath, verifyManifest }.OfType<string>().Concat(shimDirs).ToArray();
         if (output != null)
         {
             output = AssetPaths.Resolve(output);
@@ -82,18 +86,18 @@ static class AssetCommands
                 stage = Directory.CreateDirectory(Path.Combine(parent, $".asset-stage-{Guid.NewGuid():N}")).FullName;
                 AssetPaths.CopyProject(project, stage);
             }
-            var scripts = ScriptIndex.Load(project, rawFiles, identityMap, code, stage);
+            var scripts = ScriptIndex.Load(project, rawFiles, identityMap, code, stage, dryRun, packageCache);
             string root = stage ?? project;
             var files = stage == null ? rawFiles : AssetPaths.ProjectFiles(stage);
             var importers = ImporterRules.Load(files);
             ConcurrentBag<AssetItem> items = [];
             ConcurrentDictionary<string, byte> reportedPixelArtMetas = new(StringComparer.Ordinal);
+            ConcurrentDictionary<string, string>? plannedText = repair && dryRun && playerOriginal != null ? new(StringComparer.Ordinal) : null;
             void Add(string path, string id, string detail)
             {
                 if (id == "PIXEL_ART_LOSSY_COMPRESSION") reportedPixelArtMetas.TryAdd(path, 0);
                 items.Add(new(Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/'), id, detail));
             }
-            bool repair = stage != null;
             var audit = repair ? null : new UnityAssetAudit(root, files, addressablesSpec);
             if (audit != null) ShaderAudit.Check(files, Add, audit.Sources, root);
             var pmaTextures = repair ? null : ImporterRules.PremultipliedTextures(files);
@@ -102,7 +106,7 @@ static class AssetCommands
                 string ext = Path.GetExtension(path).ToLowerInvariant();
                 if (ext == ".ogg")
                 {
-                    if (repair && OggHeader.Check(path, true)) Add(path, "OGG_HEADER_CRC", "Vorbis identification page");
+                    if (repair && OggHeader.Check(path, true, write: !dryRun)) Add(path, "OGG_HEADER_CRC", "Vorbis identification page");
                     if (!repair && AudioAudit.Ogg(path) is { } issue) Add(path, "AUDIO_OGG_CHANNEL_OR_CRC", issue);
                     return;
                 }
@@ -121,7 +125,7 @@ static class AssetCommands
                         string remapped = guidRemap.Apply(before, out int count);
                         if (count > 0)
                         {
-                            File.WriteAllText(path, remapped, encoding);
+                            if (!dryRun) File.WriteAllText(path, remapped, encoding);
                             Add(path, "GUID_REMAP", $"Remapped {count} reference(s).");
                         }
                     }
@@ -158,12 +162,16 @@ static class AssetCommands
                         after = remapped;
                     }
                 }
-                if (repair && before != after) File.WriteAllText(path, after, encoding);
+                if (repair && before != after)
+                {
+                    if (dryRun) { if (plannedText != null) plannedText[path] = after; }
+                    else File.WriteAllText(path, after, encoding);
+                }
             });
             if (!repair)
             {
                 if (playerOriginal != null)
-                    PlayerAssetChecks.Audit(root, files, playerOriginal, playerBuilt, reportedPixelArtMetas.Keys.ToHashSet(StringComparer.Ordinal), Add);
+                    PlayerAssetChecks.Audit(root, files, playerOriginal, playerBuilt, reportedPixelArtMetas.Keys.ToHashSet(StringComparer.Ordinal), Add, packageCache);
                 if (shimDirs.Length != 0)
                     ShimAudit.Check(root, files, shimDirs, Add);
                 if (verifyManifest != null)
@@ -173,7 +181,7 @@ static class AssetCommands
             }
             else if (playerOriginal != null)
             {
-                PlayerAssetChecks.Repair(root, files, playerOriginal, Add);
+                PlayerAssetChecks.Repair(root, files, playerOriginal, Add, dryRun, packageCache, plannedText, dryRun ? scripts.PlannedScripts : null);
             }
             var ordered = items.OrderBy(i => i.Code, StringComparer.Ordinal).ThenBy(i => i.Path, StringComparer.Ordinal).ThenBy(i => i.Detail, StringComparer.Ordinal).ToArray();
             var counts = ordered.GroupBy(i => i.Code).Select(g => new AssetCount(g.Key, g.Count())).ToArray();

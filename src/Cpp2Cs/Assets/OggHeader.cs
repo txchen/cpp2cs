@@ -4,10 +4,11 @@ namespace Cpp2Cs.Assets;
 
 public static class OggHeader
 {
-    public static bool Check(string path, bool repair)
+    public static bool Check(string path, bool repair, bool write = true)
     {
-        using var file = new FileStream(path, FileMode.Open, repair ? FileAccess.ReadWrite : FileAccess.Read,
-            repair ? FileShare.None : FileShare.Read);
+        bool modify = repair && write;
+        using var file = new FileStream(path, FileMode.Open, modify ? FileAccess.ReadWrite : FileAccess.Read,
+            modify ? FileShare.None : FileShare.Read);
         Span<byte> page = stackalloc byte[58];
         if (file.ReadAtLeast(page, page.Length, false) != page.Length || !page[..4].SequenceEqual("OggS"u8) ||
             page[4] != 0 || page[5] != 2 || UInt32(page[18..]) != 0 || page[26] != 1 || page[27] != 30 ||
@@ -38,7 +39,7 @@ public static class OggHeader
             crc = Checksum(page);
         }
         if (crc == stored && originalChannels == page[39]) return false;
-        if (repair)
+        if (modify)
         {
             BinaryPrimitives.WriteUInt32LittleEndian(page[22..], crc);
             file.Position = 0;

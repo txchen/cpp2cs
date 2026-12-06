@@ -2,8 +2,10 @@
 
 ## Asset repair and audit
 
-1. Run `cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src --identity-map work/script-identity-map.json --original player-data [--guid-remap remaps.json] --report repairs.json`. Select a new or empty output directory. Use source from the same recovery as the map. Omit the code options to keep existing scripts. Omit the original directory to skip Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager path restoration and MonoBehaviour field restoration.
-2. Run `cpp2cs audit-assets --project repaired-project [--original player-data] [--built-data built-player-data] [--shim-dir Assets/Shims] [--addressables-spec spec.json] [--write-manifest manifest.json | --verify-manifest manifest.json] --report audit.json`. Keep the audit report outside the project. On exit 2, use each item's project-relative path to locate the finding.
+`repair-assets` and `audit-assets` work on IL2CPP recoveries, Mono games and standalone Unity projects. They do not require native IL2CPP binaries or Unity Editor.
+
+1. Run `cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src --identity-map work/script-identity-map.json --original player-data [--guid-remap remaps.json] --report repairs.json`. Select a new or empty output directory. Pass `--dry-run` (omitting `--out`) to preview every repair in `--report repairs.json` without copying or modifying project files. Use source from the same recovery as the map. Omit the code options to keep existing scripts. Omit the original directory to skip Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager path restoration and MonoBehaviour field restoration.
+2. Run `cpp2cs audit-assets --project repaired-project [--original player-data] [--built-data built-player-data] [--package-cache DIR] [--shim-dir Assets/Shims] [--addressables-spec spec.json] [--write-manifest manifest.json | --verify-manifest manifest.json] --report audit.json`. Keep the audit report outside the project. Pass `--package-cache DIR` to index external UPM package `.cs.meta` and `.dll.meta` files when `Library/PackageCache` is absent. On exit 2, use each item's project-relative path to locate the finding.
 3. Triage the remaining items. For missing scripts, check source, DLL and installed package metadata. For dummy shaders, prioritize by material reference count. Reconstruct the shader from authorized source or known material requirements. Preserve its metadata GUID and property names. Test the result in the target renderer and repeat the audit.
 
 | Repair code or action | Audit code |
@@ -16,13 +18,21 @@
 | `PIXEL_ART_META` | `PIXEL_ART_LOSSY_COMPRESSION` |
 | `ALPHA_CUTOFF` | `SPRITE_MASK_CUTOFF_ONE` |
 | `HDR_PROBE_EXR` | `HDR_CUBEMAP_CLIPPED_TO_UNORM` |
-| `TMP_ATLAS_RESTORE` | Missing TMP font atlas texture |
-| `RESOURCE_PATH_RESTORE` | ResourceManager asset outside `Assets/Resources` |
-| `MONOBEHAVIOUR_FIELD_RESTORE` | Dropped serialized MonoBehaviour fields |
+| `TMP_ATLAS_RESTORE` | `TMP_ATLAS_MISSING` |
+| `RESOURCE_PATH_RESTORE` | `RESOURCE_PATH_MISPLACED` |
+| `MONOBEHAVIOUR_FIELD_RESTORE` | `MONOBEHAVIOUR_FIELD_DROPPED` |
 | `GUID_REMAP` | Config-driven YAML GUID migration |
 | Manual or agent triage | `DUMMY_SHADER_PRESENT`, `MATERIAL_SHADER_PROP_MISSING`, `TILE_EMPTY_SPRITE`, `SHADER_FIND_MISSING`, `SHADER_RUNTIME_KEYWORD_STRIPPED`, `MATERIAL_ALPHATEST_CUTOFF_ONE`, `SHADER_DOUBLE_VERTEX_COLOR`, `SHADER_SPRITE_MISSING_RENDERER_COLOR`, `SHADER_UI_MISSING_PER_RENDERER_DATA` |
 | Manual or agent triage | `ANIM_EVENT_MISSING_RECEIVER`, `UNITY_EVENT_BROKEN_BINDING`, `CONTROLLER_BROKEN_REF`, `ADDRESSABLE_GUID_MISSING`, `QUALITY_STANDALONE_MISMATCH`, `RUNTIME_INIT_ON_LOAD_MISSING` |
 | Manual or agent triage | `SPINE_PMA_ALPHA_IS_TRANSPARENCY`, `TEXTURE3D_ZERO_FLIPBOOK`, `WAV_INVALID_HEADER`, `SHIM_SCRIPT_AMBIGUOUS`, `SHIM_FIELD_UNREAD`, `CLIP_TRANSITION_EARLY_END`, `MANIFEST_FILE_MISSING`, `MANIFEST_HASH_MISMATCH`, `MANIFEST_UNEXPECTED_FILE` |
+
+### Triage notes
+
+- **`audit-assets` vs `repair-assets`:** `audit-assets` is strictly read-only and exits 2 when findings exist. `repair-assets` stages a copy and fixes supported defects (exiting 0). `repair-assets --dry-run` checks the exact repair pipeline without copying or modifying files. With `--original`, `audit-assets` also reports `TMP_ATLAS_MISSING`, `RESOURCE_PATH_MISPLACED` and `MONOBEHAVIOUR_FIELD_DROPPED`.
+- **Runtime `AddComponent` animation receivers:** `audit-assets` suppresses `ANIM_EVENT_MISSING_RECEIVER` when project C# scripts attach a compatible receiver via `AddComponent` (or a generic wrapper around `AddComponent`). Remaining items indicate a missing method name or an incompatible parameter signature.
+- **Missing `Library/PackageCache`:** Clean archived projects often omit `Library/PackageCache`. `audit-assets` resolves built-in `com.unity.ugui` and `com.unity.textmeshpro` script GUIDs automatically when `Packages/manifest.json` or `Packages/packages-lock.json` declares those packages. For other UPM packages, pass `--package-cache DIR` pointing to a cached package directory.
+- **Stale material properties:** Switching a material away from a shader such as `Standard` leaves unused entries in `m_SavedProperties`. When the active shader body is complete, `MATERIAL_SHADER_PROP_MISSING` reports only undeclared properties that the shader code or bracketed render state actually references. When body evidence is incomplete (for example, an unresolved `#include` or `UsePass`), it falls back to reporting undeclared saved properties without proving use.
+- **Intentional shim field omissions:** `SHIM_FIELD_UNREAD` flags serialized YAML fields that a replacement shim script never reads. Confirm whether the omission is intentional (for example, editor-only or unsupported middleware telemetry) before adding fields back.
 
 ## Model repair
 

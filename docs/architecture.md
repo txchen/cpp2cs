@@ -1,6 +1,6 @@
 # cpp2cs architecture
 
-cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.6.1 covers PE32+ x86-64, Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
+cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.6.2 covers PE32+ x86-64, Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
 
 **Verified** means the selected scope compiled against the declared references, all required bodies were accounted for, the enabled parity checks passed and every required native contract fact was discharged. This is an evidence-based claim about a particular input, configuration and output. Compilation alone establishes syntax, types and accessibility. Missing evidence, an unsupported instruction with observable effects, an unpaired required body or an opaque exception region leaves the body in review. Behavioral equivalence for arbitrary machine code is beyond this verifier.
 
@@ -45,8 +45,8 @@ Target `net11.0` and RyuJIT. Publish each supported host RID with `dotnet publis
 | `apply B R [--assembly NAME]... --out DIR (--method KEY [--candidate FILE] or --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity]` | Read one replacement from a file or standard input, or read the version 1 candidate list. Check each method family on the current assembly snapshot. Retain passing edits and record rejected edits in the review report. Run full source verification to publish. |
 | `lift B R [--assembly NAME]... --out DIR [--method KEY] [--tier 0\|1\|2] [--config FILE] [--chat-client SPEC] [--model ID] [--cache FILE] [--attempts 2\|3] [--script-identity-map]` | Scaffold on first use, run deterministic emitters, then optionally attempt harder methods. Emit compilable source, drafts, working assemblies and `needs-review.json`. A method selection includes its generated children. |
 | `verify B R [--assembly NAME]... --out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity]` | Compile `DIR/src` or read candidate DLLs from `--assemblies`, then compare emitted metadata and CIL to B and original declarations. Write `needs-review.json` and print coverage/finding counts. Baseline creation is explicit. |
-| `repair-assets --raw DIR --out DIR [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--report FILE]` | Copy the export to a separate, new or empty directory. Use APFS clones when available. Read the optional original player data for Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager paths and MonoBehaviour fields. Use recovered source and its identity map for script references, and `--guid-remap FILE` for config-driven YAML GUID migration. |
-| `audit-assets --project DIR [--original DIR] [--built-data DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE \| --verify-manifest FILE] [--report FILE]` | Check Assets and ProjectSettings without changing them. Exit 2 for findings, 0 for none, 1 for invalid input and 3 for I/O failure. |
+| `repair-assets --raw DIR (--out DIR \| --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--report FILE]` | Copy the export to a separate, new or empty directory, or simulate all repairs in place without writing project files when `--dry-run` is set. Use APFS clones when available. Read the optional original player data for Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager paths and MonoBehaviour fields. Use recovered source and its identity map for script references, and `--guid-remap FILE` for config-driven YAML GUID migration. |
+| `audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE \| --verify-manifest FILE] [--report FILE]` | Check Assets and ProjectSettings without changing them. Supply `--package-cache DIR` to index external UPM packages when `Library/PackageCache` is absent. Exit 2 for findings, 0 for none, 1 for invalid input and 3 for I/O failure. |
 
 ### Asset reports
 
@@ -62,9 +62,9 @@ Both asset verbs write a closed v1 JSON object with four required members. `sche
 | PIXEL_ART_META | PIXEL_ART_LOSSY_COMPRESSION |
 | ALPHA_CUTOFF | SPRITE_MASK_CUTOFF_ONE |
 | HDR_PROBE_EXR | HDR_CUBEMAP_CLIPPED_TO_UNORM |
-| TMP_ATLAS_RESTORE | No separate audit code |
-| RESOURCE_PATH_RESTORE | No separate audit code |
-| MONOBEHAVIOUR_FIELD_RESTORE | No separate audit code |
+| TMP_ATLAS_RESTORE | TMP_ATLAS_MISSING |
+| RESOURCE_PATH_RESTORE | RESOURCE_PATH_MISPLACED |
+| MONOBEHAVIOUR_FIELD_RESTORE | MONOBEHAVIOUR_FIELD_DROPPED |
 | GUID_REMAP | No separate audit code |
 | No automatic repair | DUMMY_SHADER_PRESENT, MATERIAL_SHADER_PROP_MISSING, TILE_EMPTY_SPRITE, SHADER_FIND_MISSING, SHADER_RUNTIME_KEYWORD_STRIPPED, MATERIAL_ALPHATEST_CUTOFF_ONE, SHADER_DOUBLE_VERTEX_COLOR, SHADER_SPRITE_MISSING_RENDERER_COLOR, SHADER_UI_MISSING_PER_RENDERER_DATA |
 | No automatic repair | ANIM_EVENT_MISSING_RECEIVER, UNITY_EVENT_BROKEN_BINDING, CONTROLLER_BROKEN_REF, ADDRESSABLE_GUID_MISSING, QUALITY_STANDALONE_MISMATCH, RUNTIME_INIT_ON_LOAD_MISSING |

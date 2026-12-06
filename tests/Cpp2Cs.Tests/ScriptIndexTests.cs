@@ -141,4 +141,247 @@ public class ScriptIndexTests
         }
         finally { Directory.Delete(root, true); }
     }
+
+    [Fact]
+    public void ResolveBuiltInUpmScriptGuidsFromManifestWithoutPackageCache()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            const string uguiImageGuid = "fe87c0e1cc204ed48ad3b37840f39efc";
+            const string tmpTextGuid = "f4688fdb7df04437aeb418b961361dc5";
+            const string unknownGuid = "deadbeefdeadbeefdeadbeefdeadbeef";
+            string assets = Directory.CreateDirectory(Path.Combine(root, "Assets")).FullName;
+            string prefab = $$"""
+                %YAML 1.1
+                --- !u!114 &1
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{uguiImageGuid}}, type: 3}
+                --- !u!114 &2
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{tmpTextGuid}}, type: 3}
+                --- !u!114 &3
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{unknownGuid}}, type: 3}
+                """;
+            File.WriteAllText(Path.Combine(assets, "Panel.prefab"), prefab);
+
+            var withoutManifest = ScriptIndex.Load(root, AssetPaths.ProjectFiles(root), null, null, null);
+            Assert.Equal(new[] { unknownGuid, tmpTextGuid, uguiImageGuid }.Order(StringComparer.Ordinal),
+                withoutManifest.Missing(prefab).Order(StringComparer.Ordinal));
+
+            string packages = Directory.CreateDirectory(Path.Combine(root, "Packages")).FullName;
+            File.WriteAllText(Path.Combine(packages, "manifest.json"), """
+                {
+                  "dependencies": {
+                    "com.unity.ugui": "1.0.0",
+                    "com.unity.textmeshpro": "3.0.6"
+                  }
+                }
+                """);
+
+            var withManifest = ScriptIndex.Load(root, AssetPaths.ProjectFiles(root), null, null, null);
+            Assert.Equal([unknownGuid], withManifest.Missing(prefab));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void ResolveScriptGuidsFromExternalPackageCacheOption()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            const string externalGuid = "abcdef0123456789abcdef0123456789";
+            string project = Path.Combine(root, "project");
+            string assets = Directory.CreateDirectory(Path.Combine(project, "Assets")).FullName;
+            File.WriteAllText(Path.Combine(assets, "Scene.prefab"), $$"""
+                %YAML 1.1
+                --- !u!114 &1
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{externalGuid}}, type: 3}
+                """);
+
+            string cache = Directory.CreateDirectory(Path.Combine(root, "ext-cache", "com.example.pkg@1.0.0", "Runtime")).FullName;
+            File.WriteAllText(Path.Combine(cache, "Widget.cs"), "public class Widget {}\n");
+            File.WriteAllText(Path.Combine(cache, "Widget.cs.meta"), $"fileFormatVersion: 2\nguid: {externalGuid}\n");
+
+            Assert.Equal(2, Program.Main(["audit-assets", "--project", project]));
+            Assert.Equal(0, Program.Main(["audit-assets", "--project", project, "--package-cache", Path.Combine(root, "ext-cache")]));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void FilterExternalPackageCacheByManifestVersionAndRequireCompanionDll()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            const string staleGuid = "11111111111111111111111111111111";
+            const string activeGuid = "22222222222222222222222222222222";
+            const string orphanDllGuid = "33333333333333333333333333333333";
+            string project = Path.Combine(root, "project");
+            string assets = Directory.CreateDirectory(Path.Combine(project, "Assets")).FullName;
+            string packages = Directory.CreateDirectory(Path.Combine(project, "Packages")).FullName;
+            File.WriteAllText(Path.Combine(packages, "manifest.json"), """
+                { "dependencies": { "com.example.pkg": "2.0.0" } }
+                """);
+            string prefab = $$"""
+                %YAML 1.1
+                --- !u!114 &1
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{staleGuid}}, type: 3}
+                --- !u!114 &2
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{activeGuid}}, type: 3}
+                --- !u!114 &3
+                MonoBehaviour:
+                  m_Script: {fileID: 42, guid: {{orphanDllGuid}}, type: 3}
+                """;
+            File.WriteAllText(Path.Combine(assets, "Scene.prefab"), prefab);
+
+            string cacheRoot = Path.Combine(root, "ext-cache");
+            string staleDir = Directory.CreateDirectory(Path.Combine(cacheRoot, "com.example.pkg@1.0.0", "Runtime")).FullName;
+            File.WriteAllText(Path.Combine(staleDir, "Old.cs"), "public class Old {}\n");
+            File.WriteAllText(Path.Combine(staleDir, "Old.cs.meta"), $"guid: {staleGuid}\n");
+            string activeDir = Directory.CreateDirectory(Path.Combine(cacheRoot, "com.example.pkg@2.0.0", "Runtime")).FullName;
+            File.WriteAllText(Path.Combine(activeDir, "New.cs"), "public class New {}\n");
+            File.WriteAllText(Path.Combine(activeDir, "New.cs.meta"), $"guid: {activeGuid}\n");
+            File.WriteAllText(Path.Combine(activeDir, "Orphan.dll.meta"), $"guid: {orphanDllGuid}\n");
+
+            var index = ScriptIndex.Load(project, AssetPaths.ProjectFiles(project), null, null, null, packageCache: cacheRoot);
+            Assert.Equal([staleGuid, orphanDllGuid], index.Missing(prefab).Order(StringComparer.Ordinal).ToArray());
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void ParseBomManifestRejectNullDependencyAndFallbackFromCorruptLock()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            const string uguiImageGuid = "fe87c0e1cc204ed48ad3b37840f39efc";
+            const string tmpTextGuid = "f4688fdb7df04437aeb418b961361dc5";
+            Directory.CreateDirectory(Path.Combine(root, "Assets"));
+            string packages = Directory.CreateDirectory(Path.Combine(root, "Packages")).FullName;
+            File.WriteAllText(Path.Combine(packages, "packages-lock.json"), "{ invalid json");
+            File.WriteAllText(Path.Combine(packages, "manifest.json"), """
+                {
+                  "dependencies": {
+                    "com.unity.ugui": "1.0.0",
+                    "com.unity.textmeshpro": null
+                  }
+                }
+                """, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            string prefab = $$"""
+                %YAML 1.1
+                --- !u!114 &1
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{uguiImageGuid}}, type: 3}
+                --- !u!114 &2
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{tmpTextGuid}}, type: 3}
+                """;
+            var index = ScriptIndex.Load(root, AssetPaths.ProjectFiles(root), null, null, null);
+            Assert.Equal([tmpTextGuid], index.Missing(prefab));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void ReadPackageJsonForHashNamedCacheDirsAndDirectPackageRoot()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            const string wrongVerGuid = "44444444444444444444444444444444";
+            const string directGuid = "55555555555555555555555555555555";
+            const string noPkgJsonGuid = "66666666666666666666666666666666";
+            const string gitPkgGuid = "77777777777777777777777777777777";
+            string project = Path.Combine(root, "project");
+            string assets = Directory.CreateDirectory(Path.Combine(project, "Assets")).FullName;
+            string packages = Directory.CreateDirectory(Path.Combine(project, "Packages")).FullName;
+            File.WriteAllText(Path.Combine(packages, "packages-lock.json"), """
+                {
+                  "dependencies": {
+                    "com.example.pkg": { "version": "2.0.0", "source": "registry" },
+                    "com.example.nopkg": { "version": "2.0.0", "source": "registry" },
+                    "com.example.gitpkg": { "version": "https://example.invalid/gitpkg.git", "source": "git", "hash": "1234567890abcdef1234567890abcdef12345678" }
+                  }
+                }
+                """);
+            string prefab = $$"""
+                %YAML 1.1
+                --- !u!114 &1
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{wrongVerGuid}}, type: 3}
+                --- !u!114 &2
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{directGuid}}, type: 3}
+                --- !u!114 &3
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{noPkgJsonGuid}}, type: 3}
+                --- !u!114 &4
+                MonoBehaviour:
+                  m_Script: {fileID: 11500000, guid: {{gitPkgGuid}}, type: 3}
+                """;
+            File.WriteAllText(Path.Combine(assets, "Scene.prefab"), prefab);
+
+            // (a) Hash-named folder with conflicting package.json (1.0.0 vs 2.0.0),
+            //     hash-named folder without package.json (no version evidence -> rejected),
+            //     and Git dependency matched by locked commit hash prefix (accepted).
+            string hashCache = Path.Combine(root, "hash-cache");
+            string hashPkg = Directory.CreateDirectory(Path.Combine(hashCache, "com.example.pkg@abcdef1234", "Runtime")).FullName;
+            File.WriteAllText(Path.Combine(hashCache, "com.example.pkg@abcdef1234", "package.json"), """
+                { "name": "com.example.pkg", "version": "1.0.0" }
+                """);
+            File.WriteAllText(Path.Combine(hashPkg, "Old.cs"), "public class Old {}\n");
+            File.WriteAllText(Path.Combine(hashPkg, "Old.cs.meta"), $"guid: {wrongVerGuid}\n");
+
+            string noPkgDir = Directory.CreateDirectory(Path.Combine(hashCache, "com.example.nopkg@deadbeef12", "Runtime")).FullName;
+            File.WriteAllText(Path.Combine(noPkgDir, "NoMeta.cs"), "public class NoMeta {}\n");
+            File.WriteAllText(Path.Combine(noPkgDir, "NoMeta.cs.meta"), $"guid: {noPkgJsonGuid}\n");
+
+            string gitDir = Directory.CreateDirectory(Path.Combine(hashCache, "com.example.gitpkg@1234567890", "Runtime")).FullName;
+            File.WriteAllText(Path.Combine(hashCache, "com.example.gitpkg@1234567890", "package.json"), """
+                { "name": "com.example.gitpkg", "version": "0.1.0" }
+                """);
+            File.WriteAllText(Path.Combine(gitDir, "GitWidget.cs"), "public class GitWidget {}\n");
+            File.WriteAllText(Path.Combine(gitDir, "GitWidget.cs.meta"), $"guid: {gitPkgGuid}\n");
+
+            var rejected = ScriptIndex.Load(project, AssetPaths.ProjectFiles(project), null, null, null, packageCache: hashCache);
+            var missingFromHashCache = rejected.Missing(prefab).Order(StringComparer.Ordinal).ToArray();
+            Assert.Equal([wrongVerGuid, directGuid, noPkgJsonGuid], missingFromHashCache);
+
+            // (b) Direct package root passed to --package-cache with matching name and version
+            string directRoot = Path.Combine(root, "direct-pkg");
+            string directRuntime = Directory.CreateDirectory(Path.Combine(directRoot, "Runtime")).FullName;
+            File.WriteAllText(Path.Combine(directRoot, "package.json"), """
+                { "name": "com.example.pkg", "version": "2.0.0" }
+                """);
+            File.WriteAllText(Path.Combine(directRuntime, "Widget.cs"), "public class Widget {}\n");
+            File.WriteAllText(Path.Combine(directRuntime, "Widget.cs.meta"), $"guid: {directGuid}\n");
+
+            var accepted = ScriptIndex.Load(project, AssetPaths.ProjectFiles(project), null, null, null, packageCache: directRoot);
+            Assert.DoesNotContain(directGuid, accepted.Missing(prefab));
+            Assert.Contains(wrongVerGuid, accepted.Missing(prefab));
+
+            // (c) Manifest-only Git URL pinned to a commit SHA rejects a cache folder with a different revision
+            string pinnedProject = Path.Combine(root, "pinned-project");
+            Directory.CreateDirectory(Path.Combine(pinnedProject, "Assets"));
+            string pinnedPackages = Directory.CreateDirectory(Path.Combine(pinnedProject, "Packages")).FullName;
+            File.WriteAllText(Path.Combine(pinnedPackages, "manifest.json"), """
+                {
+                  "dependencies": {
+                    "com.example.gitpkg": "https://example.invalid/gitpkg.git#abcdef1234567890abcdef1234567890abcdef12"
+                  }
+                }
+                """);
+            var pinnedRejected = ScriptIndex.Load(pinnedProject, AssetPaths.ProjectFiles(pinnedProject), null, null, null, packageCache: hashCache);
+            Assert.Contains(gitPkgGuid, pinnedRejected.Missing(prefab));
+        }
+        finally { Directory.Delete(root, true); }
+    }
 }

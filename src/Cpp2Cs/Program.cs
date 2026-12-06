@@ -15,8 +15,8 @@ public static class Program
 {
     static readonly Dictionary<string, string> Options = new()
     {
-        ["repair-assets"] = "--raw --out --original --identity-map --code --guid-remap --report",
-        ["audit-assets"] = "--project --original --built-data --shim-dir --addressables-spec --write-manifest --verify-manifest --report",
+        ["repair-assets"] = "--raw --out --dry-run --original --identity-map --code --guid-remap --report",
+        ["audit-assets"] = "--project --original --built-data --package-cache --shim-dir --addressables-spec --write-manifest --verify-manifest --report",
         ["inspect"] = "--assembly --project --out --coupling",
         ["dummy"] = "--assembly --out",
         ["scaffold"] = "--assembly --out --script-identity-map",
@@ -95,8 +95,8 @@ public static class Program
             if (verb is "repair-assets" or "audit-assets")
             {
                 Console.WriteLine(verb == "repair-assets"
-                    ? "cpp2cs repair-assets --raw DIR --out DIR [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--report FILE]"
-                    : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--report FILE]");
+                    ? "cpp2cs repair-assets --raw DIR (--out DIR | --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--report FILE]"
+                    : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--report FILE]");
                 return 0;
             }
             string usage = verb switch
@@ -126,7 +126,7 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key is not ("--script-identity-map" or "--include-debug" or "--check-float-multiplicity"))
+            if (key is not ("--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--dry-run"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -149,9 +149,15 @@ public static class Program
         string? Arg(string key) => values.GetValueOrDefault(key);
         string Need(string key) => Arg(key) ?? throw new InvalidDataException($"Missing {key}.");
         if (verb == "repair-assets")
-            return Assets.AssetCommands.Run(Need("--raw"), Need("--out"), Arg("--original"), Arg("--identity-map"), Arg("--code"), Arg("--report"), guidRemapPath: Arg("--guid-remap"));
+        {
+            bool dryRun = values.ContainsKey("--dry-run");
+            if (dryRun && Arg("--out") != null)
+                throw new InvalidDataException("Use either --out or --dry-run, not both.");
+            string? outDir = dryRun ? null : Need("--out");
+            return Assets.AssetCommands.Run(Need("--raw"), outDir, Arg("--original"), Arg("--identity-map"), Arg("--code"), Arg("--report"), guidRemapPath: Arg("--guid-remap"), repairMode: true, dryRun: dryRun);
+        }
         if (verb == "audit-assets")
-            return Assets.AssetCommands.Run(Need("--project"), null, Arg("--original"), null, null, Arg("--report"), Arg("--addressables-spec"), Arg("--built-data"), shimDirs.ToArray(), writeManifest: Arg("--write-manifest"), verifyManifest: Arg("--verify-manifest"));
+            return Assets.AssetCommands.Run(Need("--project"), null, Arg("--original"), null, null, Arg("--report"), Arg("--addressables-spec"), Arg("--built-data"), shimDirs.ToArray(), writeManifest: Arg("--write-manifest"), verifyManifest: Arg("--verify-manifest"), packageCache: Arg("--package-cache"));
         if (verb == "inspect" && Arg("--out") != null && Arg("--project") == null)
             throw new InvalidDataException("Use --out with --project on inspect.");
         string tier = Arg("--tier") ?? "0";

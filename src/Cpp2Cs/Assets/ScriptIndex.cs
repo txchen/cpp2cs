@@ -13,8 +13,11 @@ sealed class ScriptIndex
     readonly HashSet<string> libraries = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<(string, int), string> targets = [];
     readonly HashSet<string> sources = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, (string Assembly, string Namespace, string Class)> plannedScripts = new(StringComparer.OrdinalIgnoreCase);
 
-    public static ScriptIndex Load(string raw, string[] projectFiles, string? identityMap, string? code, string? output)
+    public IReadOnlyDictionary<string, (string Assembly, string Namespace, string Class)> PlannedScripts => plannedScripts;
+
+    public static ScriptIndex Load(string raw, string[] projectFiles, string? identityMap, string? code, string? output, bool dryRun = false, string? packageCache = null)
     {
         ScriptIndex index = new();
         var map = identityMap == null ? new ScriptIdentityMap(1, []) : Reports.Load<ScriptIdentityMap>(identityMap);
@@ -33,6 +36,18 @@ sealed class ScriptIndex
             else if (meta.EndsWith(".dll.meta", StringComparison.OrdinalIgnoreCase) && ReadGuid(meta) is string dllGuid)
                 index.libraries.Add(dllGuid);
         }
+        if (packageCache != null)
+        {
+            var deps = BuiltInPackageGuids.TryReadDependencies(raw, out var declared) ? declared : null;
+            foreach (string meta in BuiltInPackageGuids.SelectCacheFiles(packageCache, deps))
+            {
+                if (meta.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase) && File.Exists(meta[..^5]) && ReadGuid(meta) is string sourceGuid)
+                    index.packageSources.Add(sourceGuid);
+                else if (meta.EndsWith(".dll.meta", StringComparison.OrdinalIgnoreCase) && File.Exists(meta[..^5]) && ReadGuid(meta) is string dllGuid)
+                    index.libraries.Add(dllGuid);
+            }
+        }
+        BuiltInPackageGuids.AddDeclared(raw, index.packageSources);
         List<ScriptIdentity> identities = [.. map.Scripts];
         void Bind(string guid, int id, string target)
         {
@@ -42,13 +57,37 @@ sealed class ScriptIndex
         }
         foreach (string path in projectFiles.Where(p => p.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase)))
             if (File.Exists(path[..^5]) && ReadGuid(path) is string guid) index.sources.Add(guid);
-        if (identities.Count == 0 && (output == null || code == null)) return index;
+        bool writeFiles = output != null && !dryRun;
+        if (identities.Count == 0 && (code == null || (!writeFiles && !dryRun))) return index;
         Dictionary<string, string> rawNamespaces = [];
         string RawNamespace(string path) => rawNamespaces.TryGetValue(path, out string? value) ? value : rawNamespaces[path] = NamespaceOf(path);
         var originals = projectFiles.Where(p => p.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)).ToLookup(Path.GetFileNameWithoutExtension, StringComparer.Ordinal);
-        if (code != null && output != null)
+        var projectAsmdefs = new Dictionary<string, (string Dir, string Name)>(StringComparer.OrdinalIgnoreCase);
+        if (dryRun)
         {
-            string assets = Directory.Exists(Path.Combine(raw, "Assets")) ? Path.Combine(output, "Assets") : output;
+            foreach (string def in projectFiles.Where(p => p.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase) && File.Exists(p)))
+            {
+                try
+                {
+                    using var json = JsonDocument.Parse(File.ReadAllBytes(def));
+                    if (json.RootElement.ValueKind == JsonValueKind.Object &&
+                        json.RootElement.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String &&
+                        !string.IsNullOrWhiteSpace(n.GetString()))
+                        projectAsmdefs[Path.GetFullPath(def)] = (Path.GetDirectoryName(Path.GetFullPath(def))!, AssemblyName(n.GetString()!));
+                }
+                catch (JsonException) { }
+            }
+        }
+        string DestinationAssembly(string destPath) => projectAsmdefs.Values
+            .Where(a => AssetPaths.Contains(a.Dir, destPath))
+            .OrderByDescending(a => a.Dir.Length)
+            .Select(a => a.Name)
+            .FirstOrDefault() ?? "Assembly-CSharp";
+
+        if (code != null && (writeFiles || dryRun))
+        {
+            string stageRoot = output ?? raw;
+            string assets = Directory.Exists(Path.Combine(raw, "Assets")) ? Path.Combine(stageRoot, "Assets") : stageRoot;
             var files = AssetPaths.Entries(code).Where(File.Exists).ToHashSet(StringComparer.Ordinal);
             HashSet<string> copied = new(StringComparer.OrdinalIgnoreCase);
             var definitions = new Dictionary<string, string>();
@@ -58,11 +97,18 @@ sealed class ScriptIndex
                 if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String || name.GetString() is not string assembly || string.IsNullOrWhiteSpace(assembly))
                     throw new InvalidDataException("Missing assembly name.");
                 definitions.Add(Path.GetDirectoryName(definition)!, assembly);
-                string destination = Path.Combine(assets, "Scripts", Path.GetRelativePath(code, definition));
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                AssetPaths.CopyWritable(definition, destination, true);
-                if (files.Contains(definition + ".meta")) AssetPaths.CopyWritable(definition + ".meta", destination + ".meta", true);
-                else File.WriteAllText(destination + ".meta", $"fileFormatVersion: 2\nguid: {Reports.Hash(Encoding.UTF8.GetBytes("asmdef:" + assembly))[..32]}\nAssemblyDefinitionImporter:\n  externalObjects: {{}}\n");
+                string destination = Path.GetFullPath(Path.Combine(assets, "Scripts", Path.GetRelativePath(code, definition)));
+                if (writeFiles)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    AssetPaths.CopyWritable(definition, destination, true);
+                    if (files.Contains(definition + ".meta")) AssetPaths.CopyWritable(definition + ".meta", destination + ".meta", true);
+                    else File.WriteAllText(destination + ".meta", $"fileFormatVersion: 2\nguid: {Reports.Hash(Encoding.UTF8.GetBytes("asmdef:" + assembly))[..32]}\nAssemblyDefinitionImporter:\n  externalObjects: {{}}\n");
+                }
+                else
+                {
+                    projectAsmdefs[destination] = (Path.GetDirectoryName(destination)!, AssemblyName(assembly));
+                }
             }
             var assemblyNames = map.Scripts.Select(s => AssemblyName(s.Assembly)).Concat(dlls.Select(g => g.Key)).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var byName = map.Scripts.ToLookup(s => SourcePaths.Escape(s.TypeName), StringComparer.Ordinal);
@@ -94,20 +140,33 @@ sealed class ScriptIndex
                     existing = existing.Where(p => Path.GetRelativePath(raw, p).Split(Path.DirectorySeparatorChar).Any(part => AssemblyName(part) == AssemblyName(matches.SingleOrDefault()?.Assembly ?? assembly))).ToArray();
                     if (existing.Length != 1) throw new InvalidDataException("Ambiguous original source file.");
                 }
-                if (existing.Length == 1) destination = Path.Combine(output, Path.GetRelativePath(raw, existing[0]));
+                if (existing.Length == 1) destination = Path.Combine(stageRoot, Path.GetRelativePath(raw, existing[0]));
                 if (!destinations.Add(destination)) throw new InvalidDataException("Conflicting script source destinations.");
                 if (!copied.Add(guid)) throw new InvalidDataException("Duplicate source script GUID.");
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                AssetPaths.CopyWritable(source, destination, true);
-                string? metadata = priorGuid != null ? source + ".meta" : existing.Length == 1 && File.Exists(existing[0] + ".meta") && ReadGuid(existing[0] + ".meta") != null ? existing[0] + ".meta" : null;
-                if (metadata != null)
-                    File.WriteAllText(destination + ".meta", GuidLine.Replace(File.ReadAllText(metadata), m => m.Value.Replace(m.Groups[1].Value, guid, StringComparison.Ordinal)));
-                else File.WriteAllText(destination + ".meta", $"fileFormatVersion: 2\nguid: {guid}\nMonoImporter:\n  externalObjects: {{}}\n  serializedVersion: 2\n  defaultReferences: []\n  executionOrder: 0\n  icon: {{fileID: 0}}\n");
+                if (writeFiles)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    AssetPaths.CopyWritable(source, destination, true);
+                    string? metadata = priorGuid != null ? source + ".meta" : existing.Length == 1 && File.Exists(existing[0] + ".meta") && ReadGuid(existing[0] + ".meta") != null ? existing[0] + ".meta" : null;
+                    if (metadata != null)
+                        File.WriteAllText(destination + ".meta", GuidLine.Replace(File.ReadAllText(metadata), m => m.Value.Replace(m.Groups[1].Value, guid, StringComparison.Ordinal)));
+                    else File.WriteAllText(destination + ".meta", $"fileFormatVersion: 2\nguid: {guid}\nMonoImporter:\n  externalObjects: {{}}\n  serializedVersion: 2\n  defaultReferences: []\n  executionOrder: 0\n  icon: {{fileID: 0}}\n");
+                }
+                else
+                {
+                    if (existing.Length == 1 && File.Exists(existing[0] + ".meta") && ReadGuid(existing[0] + ".meta") is string oldGuid)
+                        index.sources.Remove(oldGuid);
+                    index.sources.Add(guid);
+                    index.plannedScripts[guid] = (DestinationAssembly(destination), space, simpleName);
+                }
             }
-            index.sources.Clear();
-            if (Directory.Exists(assets))
-                foreach (string meta in AssetPaths.Entries(assets).Where(p => p.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase) && File.Exists(p[..^5])))
-                    if (ReadGuid(meta) is string guid) index.sources.Add(guid);
+            if (writeFiles)
+            {
+                index.sources.Clear();
+                if (Directory.Exists(assets))
+                    foreach (string meta in AssetPaths.Entries(assets).Where(p => p.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase) && File.Exists(p[..^5])))
+                        if (ReadGuid(meta) is string guid) index.sources.Add(guid);
+            }
         }
         if (identities.Count == 0) return index;
         var names = identities.ToLookup(s => (s.Namespace, s.TypeName));
@@ -125,11 +184,18 @@ sealed class ScriptIndex
             if (matches.Length != 1) continue;
             string target = matches[0].DeterministicGuid;
             Bind(guid, SourceId, target);
-            if (output != null && !index.sources.Contains(target))
+            if ((writeFiles || dryRun) && !index.sources.Contains(target))
             {
-                string staged = Path.Combine(output, Path.GetRelativePath(raw, meta));
-                if (!File.Exists(staged[..^5]) || !File.Exists(staged)) continue;
-                File.WriteAllText(staged, GuidLine.Replace(File.ReadAllText(staged), m => m.Value.Replace(m.Groups[1].Value, target, StringComparison.Ordinal)));
+                if (writeFiles)
+                {
+                    string staged = Path.Combine(output!, Path.GetRelativePath(raw, meta));
+                    if (!File.Exists(staged[..^5]) || !File.Exists(staged)) continue;
+                    File.WriteAllText(staged, GuidLine.Replace(File.ReadAllText(staged), m => m.Value.Replace(m.Groups[1].Value, target, StringComparison.Ordinal)));
+                }
+                else
+                {
+                    index.plannedScripts[target] = (DestinationAssembly(source), matches[0].Namespace, WithoutArity(matches[0].TypeName));
+                }
                 index.sources.Remove(guid);
                 index.sources.Add(target);
             }

@@ -21,6 +21,7 @@ sealed class UnityAssetAudit
     readonly ILookup<string, IMethodSymbol> receivers;
     readonly ILookup<string, (INamedTypeSymbol Type, string Assembly)> namedTypes;
     readonly Dictionary<string, INamedTypeSymbol> scriptTypes = new(StringComparer.Ordinal);
+    readonly HashSet<INamedTypeSymbol> dynamicComponents = new(SymbolEqualityComparer.Default);
     readonly ILookup<string, AnimationTarget> animationTargets;
     internal static readonly MetadataReference? CoreRef = CreateCoreReference();
 
@@ -75,6 +76,9 @@ sealed class UnityAssetAudit
         }
         receivers = methods.ToLookup(method => method.Name, StringComparer.Ordinal);
         namedTypes = types.Distinct().ToLookup(entry => TypeName(entry.Type), StringComparer.Ordinal);
+        var simpleTypes = types.Select(entry => entry.Type).Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
+            .ToLookup(type => type.Name, StringComparer.Ordinal);
+        CollectDynamicComponents(trees, simpleTypes);
         completeSources = trees.Length > 0 && !trees.Any(tree => tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error)) &&
             !files.Any(path => path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
                 path.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase) && !File.Exists(path[..^5])) &&
@@ -105,10 +109,11 @@ sealed class UnityAssetAudit
                     if (method.Length == 0) continue;
                     if (animationTargets.Contains(path))
                     {
-                        foreach (var target in animationTargets[path])
-                            if (target.Components.All(type => type != null &&
-                                HasMethod(type, method, AnimationReceiver) == false))
-                                Add("ANIM_EVENT_MISSING_RECEIVER", $"{method} on {target.Site}");
+                        if (!HasDynamicReceiver(method))
+                            foreach (var target in animationTargets[path])
+                                if (target.Components.All(type => type != null &&
+                                    HasMethod(type, method, AnimationReceiver) == false))
+                                    Add("ANIM_EVENT_MISSING_RECEIVER", $"{method} on {target.Site}");
                     }
                     else if (completeSources && receivers[method].All(candidate => AnimationReceiver(candidate) == false))
                         Add("ANIM_EVENT_MISSING_RECEIVER", method);
@@ -267,6 +272,146 @@ sealed class UnityAssetAudit
 
     static bool IsCallable(IMethodSymbol method) => !method.IsGenericMethod && method.ReturnsVoid &&
         method.Parameters.All(parameter => parameter.RefKind == RefKind.None);
+
+    void CollectDynamicComponents(SyntaxTree[] trees, ILookup<string, INamedTypeSymbol> simpleTypes)
+    {
+        static SimpleNameSyntax? CalleeName(ExpressionSyntax expression) => expression switch
+        {
+            MemberAccessExpressionSyntax member => member.Name,
+            MemberBindingExpressionSyntax binding => binding.Name,
+            SimpleNameSyntax simple => simple,
+            _ => null
+        };
+
+        static IMethodSymbol OriginalDef(IMethodSymbol symbol) => (symbol.ReducedFrom ?? symbol).OriginalDefinition;
+
+        static bool IsComponentCandidate(INamedTypeSymbol type)
+        {
+            if (type.TypeKind != TypeKind.Class) return false;
+            for (var current = type.BaseType; current != null; current = current.BaseType)
+            {
+                if (TypeName(current) is "UnityEngine.MonoBehaviour" or "UnityEngine.Component" or "MonoBehaviour" or "Component")
+                    return true;
+            }
+            return false;
+        }
+
+        static bool IsUnityGameObjectReceiver(ExpressionSyntax receiver, SemanticModel model)
+        {
+            var type = model.GetTypeInfo(receiver).Type;
+            if (type != null && TypeName(type) is "UnityEngine.GameObject" or "GameObject")
+                return true;
+            if (receiver is ObjectCreationExpressionSyntax creation &&
+                creation.Type.ToString().Split('.').Last() == "GameObject")
+                return true;
+            if (receiver is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax factory } &&
+                factory.Name.Identifier.ValueText is "Find" or "FindWithTag" or "FindGameObjectWithTag" or "CreatePrimitive" &&
+                factory.Expression.ToString().Replace("global::", "", StringComparison.Ordinal) is "GameObject" or "UnityEngine.GameObject")
+                return true;
+            string? memberName = receiver switch
+            {
+                IdentifierNameSyntax id => id.Identifier.ValueText,
+                MemberAccessExpressionSyntax ma => ma.Name.Identifier.ValueText,
+                MemberBindingExpressionSyntax mb => mb.Name.Identifier.ValueText,
+                _ => null
+            };
+            return memberName == "gameObject";
+        }
+
+        static bool IsExternalUnityAddComponent(InvocationExpressionSyntax call, SemanticModel model)
+        {
+            ExpressionSyntax? receiver = call.Expression switch
+            {
+                MemberAccessExpressionSyntax access => access.Expression,
+                MemberBindingExpressionSyntax when call.Parent is ConditionalAccessExpressionSyntax cond => cond.Expression,
+                _ => null
+            };
+            if (receiver == null || !IsUnityGameObjectReceiver(receiver, model))
+                return false;
+            var info = model.GetSymbolInfo(call);
+            if (info.Symbol is IMethodSymbol resolved)
+                return !resolved.Locations.Any(loc => loc.IsInSource);
+            if (info.CandidateSymbols.OfType<IMethodSymbol>().Any(m => m.Locations.Any(loc => loc.IsInSource)))
+                return false;
+            return true;
+        }
+
+        var wrappers = new HashSet<(IMethodSymbol Method, int Index)>();
+        var genericCalls = new List<(InvocationExpressionSyntax Call, GenericNameSyntax Name, SemanticModel Model, IMethodSymbol? Enclosing)>();
+
+        void RecordType(ITypeSymbol? resolved, IMethodSymbol? enclosing)
+        {
+            if (resolved is INamedTypeSymbol namedType && namedType.TypeKind != TypeKind.Error && IsComponentCandidate(namedType))
+                dynamicComponents.Add(namedType);
+            else if (resolved is ITypeParameterSymbol param && enclosing != null)
+            {
+                int index = enclosing.TypeParameters.IndexOf(param);
+                if (index >= 0) wrappers.Add((enclosing.OriginalDefinition, index));
+            }
+        }
+
+        foreach (var tree in trees)
+        {
+            var model = Sources.GetSemanticModel(tree);
+            foreach (var call in tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
+            {
+                var callee = CalleeName(call.Expression);
+                if (callee == null) continue;
+                var enclosingSyntax = call.Ancestors().OfType<MethodDeclarationSyntax>().FirstOrDefault();
+                var enclosing = enclosingSyntax == null ? null : model.GetDeclaredSymbol(enclosingSyntax);
+                if (callee is GenericNameSyntax generic && generic.TypeArgumentList.Arguments.Count > 0)
+                    genericCalls.Add((call, generic, model, enclosing));
+                if (callee.Identifier.ValueText != "AddComponent" || !IsExternalUnityAddComponent(call, model)) continue;
+                if (callee is GenericNameSyntax addGeneric && addGeneric.TypeArgumentList.Arguments.Count == 1)
+                {
+                    RecordType(model.GetTypeInfo(addGeneric.TypeArgumentList.Arguments[0]).Type, enclosing);
+                    continue;
+                }
+                foreach (var arg in call.ArgumentList.Arguments)
+                {
+                    if (arg.Expression is TypeOfExpressionSyntax typeOf)
+                        RecordType(model.GetTypeInfo(typeOf.Type).Type, enclosing);
+                    else if (arg.Expression is LiteralExpressionSyntax literal && literal.IsKind(SyntaxKind.StringLiteralExpression))
+                    {
+                        string typeName = literal.Token.ValueText;
+                        foreach (var match in namedTypes[typeName].Select(e => e.Type).Concat(simpleTypes[typeName]))
+                            if (IsComponentCandidate(match)) dynamicComponents.Add(match);
+                    }
+                }
+            }
+        }
+
+        bool changed = wrappers.Count > 0;
+        while (changed)
+        {
+            changed = false;
+            foreach (var (call, name, model, enclosing) in genericCalls)
+            {
+                var info = model.GetSymbolInfo(call);
+                var targets = info.Symbol is IMethodSymbol sym
+                    ? [OriginalDef(sym)]
+                    : info.CandidateSymbols.OfType<IMethodSymbol>().Select(OriginalDef).ToArray();
+                if (targets.Length == 0) continue;
+                int arity = name.TypeArgumentList.Arguments.Count;
+                var indices = targets.SelectMany(t => Enumerable.Range(0, arity).Where(i => wrappers.Contains((t, i)))).Distinct();
+                foreach (int i in indices)
+                {
+                    var resolved = model.GetTypeInfo(name.TypeArgumentList.Arguments[i]).Type;
+                    if (resolved is INamedTypeSymbol namedType && namedType.TypeKind != TypeKind.Error && IsComponentCandidate(namedType))
+                        dynamicComponents.Add(namedType);
+                    else if (resolved is ITypeParameterSymbol param && enclosing != null)
+                    {
+                        int index = enclosing.TypeParameters.IndexOf(param);
+                        if (index >= 0 && wrappers.Add((enclosing.OriginalDefinition, index)))
+                            changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    bool HasDynamicReceiver(string method) =>
+        dynamicComponents.Any(type => HasMethod(type, method, AnimationReceiver) == true);
 
     static bool? AnimationReceiver(IMethodSymbol method)
     {

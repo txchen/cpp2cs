@@ -54,6 +54,11 @@ static class ImageCodecs
         catch (IOException) { return false; }
     }
 
+    public static bool CanEncodePng(int width, int height, int payloadLength, bool alpha8) =>
+        width > 0 && width <= MaxDimension &&
+        height > 0 && height <= MaxDimension &&
+        (long)width * height * (alpha8 ? 1 : 4) <= payloadLength;
+
     public static byte[] EncodePng(int width, int height, ReadOnlySpan<byte> pixels, bool alpha8)
     {
         ValidateDimensions(width, height);

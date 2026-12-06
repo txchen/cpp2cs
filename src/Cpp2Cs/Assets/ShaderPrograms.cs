@@ -14,8 +14,8 @@ static class ShaderPrograms
     static readonly Regex FunctionBody = new(@"\b\w+\s+\w+\s*\([^;{}]*\)\s*(?::\s*\w+)?\s*\{");
     internal const string SpriteTag = """(?:"LightMode"\s*=\s*"Universal2D"|\bName\s+"Sprite\s+(?:Lit|Unlit)")""";
 
-    sealed record Block(string Text, string Language, bool Shared, int[] Scope, bool SpritePass);
-    internal sealed record Program(string Code, string Pragmas, bool Complete, bool SpritePass)
+    sealed record Block(string Text, string Language, bool Shared, int[] Scope, bool SpritePass, int Start);
+    internal sealed record Program(string Code, string Pragmas, bool Complete, bool SpritePass, int Start)
     {
         public bool HasIdentifier(string name) =>
             Regex.IsMatch(Code, $@"\b{name}\b");
@@ -46,7 +46,7 @@ static class ShaderPrograms
             int start = scope.Count == 0 ? 0 : scope.Peek();
             blocks.Add(new(shader.Substring(body.Index, body.Length), match.Groups[1].Value,
                 match.Groups[2].Value == "INCLUDE", scope.Reverse().ToArray(),
-                Regex.IsMatch(shader[start..match.Index], SpriteTag)));
+                Regex.IsMatch(shader[start..match.Index], SpriteTag), match.Index));
             index = match.Index + match.Length;
         }
         return blocks.Where(block => !block.Shared).Select(program => Expand(program,
@@ -79,7 +79,7 @@ static class ShaderPrograms
             }
         }
         foreach (var block in blocks) ReadPart(block.Text, path, true, 0);
-        return new(string.Join('\n', code), string.Join('\n', pragmas), complete, program.SpritePass);
+        return new(string.Join('\n', code), string.Join('\n', pragmas), complete, program.SpritePass, program.Start);
     }
 
     static readonly Regex DefineDirective = new(@"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?:\(([^)]*)\))?[ \t]*([^\r\n]*)");

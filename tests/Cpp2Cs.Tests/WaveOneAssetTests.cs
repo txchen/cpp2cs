@@ -781,5 +781,173 @@ public sealed class WaveOneAssetTests : IDisposable
         Assert.Equal(finding ? ["SHADER_UI_MISSING_PER_RENDERER_DATA"] : [], Audit());
     }
 
+    [Fact]
+    public void SkipAnimationEventMissingReceiverWhenAttachedViaAddComponent()
+    {
+        Write("Assets/RuntimeReceiver.cs", """
+            class RuntimeReceiver : MonoBehaviour
+            {
+                void OnHit() { }
+                void OnStep(bool unsupported) { }
+            }
+            class FakeTarget : MonoBehaviour
+            {
+                void OnFakeLocal() { }
+            }
+            class PlainTarget
+            {
+                void OnPlain() { }
+            }
+            class Record : ExternalBase
+            {
+                void OnRecord() { }
+            }
+            class FakeHost
+            {
+                public T AddComponent<T>() => default;
+            }
+            class Spawner
+            {
+                void Setup(GameObject go, FakeHost host, ExternalRegistry registry)
+                {
+                    go.AddComponent<RuntimeReceiver>();
+                    go.AddComponent<PlainTarget>();
+                    host.AddComponent<FakeTarget>();
+                    registry.AddComponent<Record>();
+                }
+            }
+            """);
+        Write("Assets/RuntimeReceiver.cs.meta", $"guid: {ScriptGuid}\n");
+        Write("Assets/Clip.anim", "AnimationClip:\n  m_Events:\n  - functionName: OnHit\n  - functionName: OnStep\n  - functionName: OnFakeLocal\n  - functionName: OnPlain\n  - functionName: OnRecord\n  - functionName: OnGhost\n");
+        Write("Assets/Clip.anim.meta", $"guid: {MotionGuid}\n");
+        Write("Assets/Unit.prefab", $$"""
+            --- !u!1 &1
+            GameObject:
+              m_Component:
+              - component: {fileID: 2}
+              - component: {fileID: 3}
+            --- !u!111 &2
+            Animation:
+              m_GameObject: {fileID: 1}
+              m_Animation: {fileID: 7400000, guid: {{MotionGuid}}, type: 2}
+            --- !u!4 &3
+            Transform:
+              m_GameObject: {fileID: 1}
+            """);
+        Assert.Equal(5, Audit().Length);
+        var details = Findings().Where(f => f.Code == "ANIM_EVENT_MISSING_RECEIVER").Select(f => f.Detail).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal([
+            "OnFakeLocal on Assets/Unit.prefab fileID 1",
+            "OnGhost on Assets/Unit.prefab fileID 1",
+            "OnPlain on Assets/Unit.prefab fileID 1",
+            "OnRecord on Assets/Unit.prefab fileID 1",
+            "OnStep on Assets/Unit.prefab fileID 1"
+        ], details);
+    }
+
+    [Fact]
+    public void SkipAnimationEventMissingReceiverWhenAttachedViaGenericWrapper()
+    {
+        Write("Assets/Wrapper.cs", """
+            class EventBridge : MonoBehaviour
+            {
+                void OnImpact(float force) { }
+            }
+            class UnattachedClass : MonoBehaviour
+            {
+                void OnUnused() { }
+            }
+            class FakeReceiver : MonoBehaviour
+            {
+                void OnFake() { }
+            }
+            class RegistryReceiver : MonoBehaviour
+            {
+                void OnRegistryHit() { }
+            }
+            static class ComponentHelper
+            {
+                public static T Attach<T>(this GameObject target) => target.AddComponent<T>();
+                public static T GetOrAdd<T>(GameObject target) => target.AddComponent<T>();
+                public static T UnusedWrapper<T>(this GameObject target) => target.AddComponent<T>();
+                static bool CanAddComponent<T>() => true;
+                static void Boot(GameObject go, ExternalRegistry registry)
+                {
+                    go.Attach<EventBridge>();
+                    registry.GetOrAdd<RegistryReceiver>();
+                    CanAddComponent<FakeReceiver>();
+                }
+            }
+            """);
+        Write("Assets/Wrapper.cs.meta", $"guid: {ScriptGuid}\n");
+        Write("Assets/Clip.anim", "AnimationClip:\n  m_Events:\n  - functionName: OnImpact\n  - functionName: OnUnused\n  - functionName: OnFake\n  - functionName: OnRegistryHit\n  - functionName: OnMissing\n");
+        Write("Assets/Clip.anim.meta", $"guid: {MotionGuid}\n");
+        Write("Assets/Unit.prefab", $$"""
+            --- !u!1 &1
+            GameObject:
+              m_Component:
+              - component: {fileID: 2}
+              - component: {fileID: 3}
+            --- !u!111 &2
+            Animation:
+              m_GameObject: {fileID: 1}
+              m_Animation: {fileID: 7400000, guid: {{MotionGuid}}, type: 2}
+            --- !u!4 &3
+            Transform:
+              m_GameObject: {fileID: 1}
+            """);
+        Assert.Equal(4, Audit().Length);
+        var details = Findings().Where(f => f.Code == "ANIM_EVENT_MISSING_RECEIVER").Select(f => f.Detail).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal([
+            "OnFake on Assets/Unit.prefab fileID 1",
+            "OnMissing on Assets/Unit.prefab fileID 1",
+            "OnRegistryHit on Assets/Unit.prefab fileID 1",
+            "OnUnused on Assets/Unit.prefab fileID 1"
+        ], details);
+    }
+
+    [Fact]
+    public void DynamicReceiverWithUnresolvedBaseAndConditionalAccess()
+    {
+        Write("Assets/Widget.cs", """
+            class Widget : MonoBehaviour
+            {
+                void OnHit() { }
+            }
+            class FindReceiver : MonoBehaviour
+            {
+                void OnFindHit() { }
+            }
+            class Loader
+            {
+                void Attach(GameObject go)
+                {
+                    go?.AddComponent<Widget>();
+                    UnityEngine.GameObject.Find("Unit").AddComponent<FindReceiver>();
+                }
+            }
+            """);
+        Write("Assets/Widget.cs.meta", $"guid: {ScriptGuid}\n");
+        Write("Assets/Clip.anim", "AnimationClip:\n  m_Events:\n  - functionName: OnHit\n  - functionName: OnFindHit\n  - functionName: OnGhost\n");
+        Write("Assets/Clip.anim.meta", $"guid: {MotionGuid}\n");
+        Write("Assets/Unit.prefab", $$"""
+            --- !u!1 &1
+            GameObject:
+              m_Component:
+              - component: {fileID: 2}
+              - component: {fileID: 3}
+            --- !u!111 &2
+            Animation:
+              m_GameObject: {fileID: 1}
+              m_Animation: {fileID: 7400000, guid: {{MotionGuid}}, type: 2}
+            --- !u!4 &3
+            Transform:
+              m_GameObject: {fileID: 1}
+            """);
+        Assert.Equal(["ANIM_EVENT_MISSING_RECEIVER"], Audit());
+        var details = Findings().Where(f => f.Code == "ANIM_EVENT_MISSING_RECEIVER").Select(f => f.Detail).ToArray();
+        Assert.Equal(["OnGhost on Assets/Unit.prefab fileID 1"], details);
+    }
+
     public void Dispose() => Directory.Delete(root, true);
 }

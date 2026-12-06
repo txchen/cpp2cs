@@ -179,12 +179,30 @@ public sealed class WaveTwoAssetTests : IDisposable
         Assert.Contains("HDR_CUBEMAP_CLIPPED_TO_UNORM", codes);
         Assert.Contains("PIXEL_ART_LOSSY_COMPRESSION", codes);
         Assert.Contains("RUNTIME_INIT_ON_LOAD_MISSING", codes);
+        Assert.Contains("TMP_ATLAS_MISSING", codes);
+        Assert.Contains("RESOURCE_PATH_MISPLACED", codes);
+        Assert.Contains("MONOBEHAVIOUR_FIELD_DROPPED", codes);
+
+        string dryReport = Path.Combine(root, "dry-repairs.json");
+        Assert.Equal(0, Program.Main(["repair-assets", "--raw", Project, "--dry-run", "--original", Original, "--report", dryReport]));
+        using var dryDoc = JsonDocument.Parse(File.ReadAllBytes(dryReport));
+        var dryItems = dryDoc.RootElement.GetProperty("items").EnumerateArray()
+            .Select(i => (i.GetProperty("code").GetString()!, i.GetProperty("path").GetString()!, i.GetProperty("detail").GetString()!)).ToArray();
+        Assert.Contains(dryItems, i => i.Item1 == "HDR_PROBE_EXR");
+        Assert.Contains(dryItems, i => i.Item1 == "TMP_ATLAS_RESTORE");
+        Assert.Contains(dryItems, i => i.Item1 == "RESOURCE_PATH_RESTORE");
+        Assert.Contains(dryItems, i => i.Item1 == "MONOBEHAVIOUR_FIELD_RESTORE");
+        Assert.True(File.Exists(Path.Combine(Project, "Assets/Art/IconTex.png")));
+        Assert.False(File.Exists(Path.Combine(Project, "Assets/Resources/ui/icon.png")));
+        Assert.False(Directory.Exists(Out));
 
         int repairStatus = Program.Main(["repair-assets", "--raw", Project, "--out", Out, "--original", Original, "--report", Report]);
         Assert.Equal(0, repairStatus);
         using var repDoc = JsonDocument.Parse(File.ReadAllBytes(Report));
-        var repairedCodes = repDoc.RootElement.GetProperty("items").EnumerateArray()
-            .Select(i => i.GetProperty("code").GetString()!).ToArray();
+        var repairedItems = repDoc.RootElement.GetProperty("items").EnumerateArray()
+            .Select(i => (i.GetProperty("code").GetString()!, i.GetProperty("path").GetString()!, i.GetProperty("detail").GetString()!)).ToArray();
+        Assert.Equal(dryItems, repairedItems);
+        var repairedCodes = repairedItems.Select(i => i.Item1).ToArray();
         Assert.Contains("HDR_PROBE_EXR", repairedCodes);
         Assert.Contains("TMP_ATLAS_RESTORE", repairedCodes);
         Assert.Contains("RESOURCE_PATH_RESTORE", repairedCodes);
@@ -929,6 +947,228 @@ public sealed class WaveTwoAssetTests : IDisposable
         metaBytes.CopyTo(file, 48);
         dataBytes.CopyTo(file, (int)dataOffset);
         return file;
+    }
+
+    [Fact]
+    public void DryRunMatchesRealRepairAcrossInteractingPasses()
+    {
+        const string oldDllGuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const string newScriptGuid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const string probeGuid = "cccccccccccccccccccccccccccccccc";
+        int fileId = ScriptFileId.For("", "Hero");
+
+        byte[] probeRaw = new byte[4 * 8]; // 2x2 RGBAHalf
+        for (int i = 0; i < 4; i++)
+        {
+            BinaryPrimitives.WriteHalfLittleEndian(probeRaw.AsSpan(i * 8 + 0), (Half)2.0f);
+            BinaryPrimitives.WriteHalfLittleEndian(probeRaw.AsSpan(i * 8 + 2), (Half)1.0f);
+            BinaryPrimitives.WriteHalfLittleEndian(probeRaw.AsSpan(i * 8 + 4), (Half)0.5f);
+            BinaryPrimitives.WriteHalfLittleEndian(probeRaw.AsSpan(i * 8 + 6), (Half)1.0f);
+        }
+
+        WriteFile(Original, "sharedassets0.assets", BuildSerializedFile(
+            unityVersion: "2022.3.0f1",
+            textures: [(10, 28, "SkyProbe", 2, 2, 17, 1, 1, probeRaw, "", 0, 0)],
+            resources: [("probes/SkyProbe", 0, 10)],
+            runtimeInits: [],
+            monoBehaviour: (500, "Hero", 4.5f, "hero", true, -2, 0, 0)
+        ));
+
+        byte[] png = ImageCodecs.EncodePng(2, 2, new byte[2 * 2 * 4], alpha8: false);
+        WriteFile(Project, "Assets/Probes/SkyProbe.png", png);
+        WriteText(Project, "Assets/Probes/SkyProbe.png.meta", $"fileFormatVersion: 2\nguid: {probeGuid}\n");
+        WriteFile(Project, "Assets/Plugins/Assembly-CSharp.dll", [0]);
+        WriteText(Project, "Assets/Plugins/Assembly-CSharp.dll.meta", $"fileFormatVersion: 2\nguid: {oldDllGuid}\n");
+        WriteText(Project, "Assets/Scenes/Main.unity", $$"""
+            %YAML 1.1
+            --- !u!114 &500
+            MonoBehaviour:
+              m_Script: {fileID: {{fileId}}, guid: {{oldDllGuid}}, type: 3}
+              m_Name: Hero
+            """);
+
+        string codeDir = Path.Combine(root, "recovered-code");
+        WriteText(codeDir, "Assembly-CSharp/Hero.cs", "public class Hero {}\n");
+        string mapPath = Path.Combine(root, "script-identity-map.json");
+        Reports.Save(mapPath, new ScriptIdentityMap(1, [new("Assembly-CSharp.dll", "", "Hero", newScriptGuid, 11500000)]));
+
+        string dryReport = Path.Combine(root, "dry.json");
+        Assert.Equal(0, Program.Main(["repair-assets", "--raw", Project, "--dry-run", "--original", Original, "--code", codeDir, "--identity-map", mapPath, "--report", dryReport]));
+        Assert.Equal(0, Program.Main(["repair-assets", "--raw", Project, "--out", Out, "--original", Original, "--code", codeDir, "--identity-map", mapPath, "--report", Report]));
+
+        static (string, string, string)[] Items(string path)
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            return doc.RootElement.GetProperty("items").EnumerateArray()
+                .Select(i => (i.GetProperty("code").GetString()!, i.GetProperty("path").GetString()!, i.GetProperty("detail").GetString()!))
+                .ToArray();
+        }
+
+        var dryItems = Items(dryReport);
+        var realItems = Items(Report);
+        Assert.Equal(realItems, dryItems);
+        Assert.Contains(dryItems, i => i.Item1 == "HDR_PROBE_EXR");
+        Assert.Contains(dryItems, i => i.Item1 == "SCRIPT_REMAP");
+        Assert.Contains(dryItems, i => i.Item1 == "MONOBEHAVIOUR_FIELD_RESTORE");
+        Assert.Contains(dryItems, i => i.Item1 == "RESOURCE_PATH_RESTORE" && i.Item2 == "Assets/Resources/probes/SkyProbe.exr");
+        Assert.True(File.Exists(Path.Combine(Out, "Assets/Resources/probes/SkyProbe.exr")));
+        Assert.Equal(0, Program.Main(["audit-assets", "--project", Out, "--original", Original]));
+
+        // Verify destination .asmdef mismatch keeps dry-run and real repair identical
+        string asmProject = Path.Combine(root, "asm-proj");
+        string asmOut = Path.Combine(root, "asm-out");
+        WriteFile(asmProject, "Assets/Plugins/Assembly-CSharp.dll", [0]);
+        WriteText(asmProject, "Assets/Plugins/Assembly-CSharp.dll.meta", $"fileFormatVersion: 2\nguid: {oldDllGuid}\n");
+        WriteText(asmProject, "Assets/Scripts/Assembly-CSharp/Custom.asmdef", """{ "name": "CustomAsm" }""");
+        WriteText(asmProject, "Assets/Scenes/Main.unity", $$"""
+            %YAML 1.1
+            --- !u!114 &500
+            MonoBehaviour:
+              m_Script: {fileID: {{fileId}}, guid: {{oldDllGuid}}, type: 3}
+              m_Name: Hero
+            """);
+        string asmDry = Path.Combine(root, "asm-dry.json");
+        string asmReal = Path.Combine(root, "asm-real.json");
+        Assert.Equal(0, Program.Main(["repair-assets", "--raw", asmProject, "--dry-run", "--original", Original, "--code", codeDir, "--identity-map", mapPath, "--report", asmDry]));
+        Assert.Equal(0, Program.Main(["repair-assets", "--raw", asmProject, "--out", asmOut, "--original", Original, "--code", codeDir, "--identity-map", mapPath, "--report", asmReal]));
+        Assert.Equal(Items(asmReal), Items(asmDry));
+        Assert.DoesNotContain(Items(asmDry), i => i.Item1 == "MONOBEHAVIOUR_FIELD_RESTORE");
+
+        // When --code overwrites that destination .asmdef with "Assembly-CSharp", dry-run and real repair both restore fields
+        string replaceCodeDir = Path.Combine(root, "replace-asm-code");
+        WriteText(replaceCodeDir, "Assembly-CSharp/Custom.asmdef", """{ "name": "Assembly-CSharp" }""");
+        WriteText(replaceCodeDir, "Assembly-CSharp/Hero.cs", "public class Hero {}\n");
+        string replaceOut = Path.Combine(root, "asm-replace-out");
+        string replaceDry = Path.Combine(root, "asm-replace-dry.json");
+        string replaceReal = Path.Combine(root, "asm-replace-real.json");
+        Assert.Equal(0, Program.Main(["repair-assets", "--raw", asmProject, "--dry-run", "--original", Original, "--code", replaceCodeDir, "--identity-map", mapPath, "--report", replaceDry]));
+        Assert.Equal(0, Program.Main(["repair-assets", "--raw", asmProject, "--out", replaceOut, "--original", Original, "--code", replaceCodeDir, "--identity-map", mapPath, "--report", replaceReal]));
+        Assert.Equal(Items(replaceReal), Items(replaceDry));
+        Assert.Contains(Items(replaceDry), i => i.Item1 == "MONOBEHAVIOUR_FIELD_RESTORE");
+    }
+
+    [Fact]
+    public void AcceptNestedResourcesPackageTmpAtlasAndRejectOversizedAtlas()
+    {
+        const string pkgAtlasGuid = "12121212121212121212121212121212";
+        const string stalePkgAtlasGuid = "13131313131313131313131313131313";
+        const string bigAtlasGuid = "34343434343434343434343434343434";
+        const string orphanPkgAtlasGuid = "78787878787878787878787878787878";
+        const string competeGuidA = "91919191919191919191919191919191";
+        const string competeGuidB = "92929292929292929292929292929292";
+
+        WriteFile(Original, "sharedassets0.assets", BuildSerializedFile(
+            unityVersion: "2022.3.0f1",
+            textures:
+            [
+                (10, 28, "PkgFont Atlas", 2, 2, 1, 1, 1, [1, 2, 3, 4], "", 0, 0),
+                (11, 28, "HugeFont Atlas", 32768, 1, 1, 1, 1, new byte[32768], "", 0, 0),
+                (12, 28, "Badge", 2, 2, 4, 1, 1, new byte[16], "", 0, 0),
+                (13, 28, "WrongBadge", 2, 2, 4, 1, 1, new byte[16], "", 0, 0),
+                (14, 28, "OrphanPkg Atlas", 2, 2, 1, 1, 1, [1, 2, 3, 4], "", 0, 0),
+                (15, 28, "SharedFont Atlas", 2, 2, 1, 1, 1, [1, 2, 3, 4], "", 0, 0),
+                (16, 28, "StalePkg Atlas", 2, 2, 1, 1, 1, [1, 2, 3, 4], "", 0, 0)
+            ],
+            resources: [("icons/Badge", 0, 12), ("icons/WrongBadge", 0, 13)],
+            runtimeInits: [],
+            monoBehaviour: null
+        ));
+
+        byte[] png = ImageCodecs.EncodePng(2, 2, new byte[16], alpha8: false);
+        WriteText(Project, "Packages/packages-lock.json", """
+            { "dependencies": { "com.example.fonts": { "version": "2.0.0", "source": "registry" } } }
+            """);
+        WriteFile(Project, "Assets/UI/Resources/icons/Badge.png", png);
+        WriteText(Project, "Assets/UI/Resources/icons/Badge.png.meta", "fileFormatVersion: 2\nguid: 56565656565656565656565656565656\n");
+        WriteFile(Project, "Assets/UI/Resources/wrong/WrongBadge.png", png);
+        WriteText(Project, "Assets/UI/Resources/wrong/WrongBadge.png.meta", "fileFormatVersion: 2\nguid: 57575757575757575757575757575757\n");
+        WriteFile(Project, "Library/PackageCache/com.example.fonts@2.0.0/PkgFont Atlas.png", png);
+        WriteText(Project, "Library/PackageCache/com.example.fonts@2.0.0/PkgFont Atlas.png.meta", $"fileFormatVersion: 2\nguid: {pkgAtlasGuid}\n");
+        // Inactive 1.0.0 folder in Library/PackageCache must NOT satisfy locked 2.0.0 dependency
+        WriteFile(Project, "Library/PackageCache/com.example.fonts@1.0.0/StalePkg Atlas.png", png);
+        WriteText(Project, "Library/PackageCache/com.example.fonts@1.0.0/StalePkg Atlas.png.meta", $"fileFormatVersion: 2\nguid: {stalePkgAtlasGuid}\n");
+        // Package .meta WITHOUT companion PNG must NOT satisfy TMP atlas check
+        WriteText(Project, "Library/PackageCache/com.example.fonts@2.0.0/OrphanPkg Atlas.png.meta", $"fileFormatVersion: 2\nguid: {orphanPkgAtlasGuid}\n");
+        WriteText(Project, "Assets/Fonts/PkgFont.asset", $$"""
+            %YAML 1.1
+            --- !u!114 &1
+            MonoBehaviour:
+              m_Name: PkgFont
+              atlas: {fileID: 2800000, guid: {{pkgAtlasGuid}}, type: 3}
+            """);
+        WriteText(Project, "Assets/Fonts/StalePkg.asset", $$"""
+            %YAML 1.1
+            --- !u!114 &1
+            MonoBehaviour:
+              m_Name: StalePkg
+              atlas: {fileID: 2800000, guid: {{stalePkgAtlasGuid}}, type: 3}
+            """);
+        WriteText(Project, "Assets/Fonts/OrphanPkg.asset", $$"""
+            %YAML 1.1
+            --- !u!114 &1
+            MonoBehaviour:
+              m_Name: OrphanPkg
+              atlas: {fileID: 2800000, guid: {{orphanPkgAtlasGuid}}, type: 3}
+            """);
+        WriteText(Project, "Assets/Fonts/HugeFont.asset", $$"""
+            %YAML 1.1
+            --- !u!114 &1
+            MonoBehaviour:
+              m_Name: HugeFont
+              atlas: {fileID: 2800000, guid: {{bigAtlasGuid}}, type: 3}
+            """);
+        // Two competing fonts in the same directory targeting the same output atlas path
+        WriteText(Project, "Assets/Fonts/CompeteA.asset", $$"""
+            %YAML 1.1
+            --- !u!114 &1
+            MonoBehaviour:
+              m_Name: SharedFont
+              atlas: {fileID: 2800000, guid: {{competeGuidA}}, type: 3}
+            """);
+        WriteText(Project, "Assets/Fonts/CompeteB.asset", $$"""
+            %YAML 1.1
+            --- !u!114 &1
+            MonoBehaviour:
+              m_Name: SharedFont
+              atlas: {fileID: 2800000, guid: {{competeGuidB}}, type: 3}
+            """);
+
+        Assert.Equal(2, Program.Main(["audit-assets", "--project", Project, "--original", Original, "--report", Report]));
+        using var auditDoc = JsonDocument.Parse(File.ReadAllBytes(Report));
+        var auditItems = auditDoc.RootElement.GetProperty("items").EnumerateArray()
+            .Select(i => (Code: i.GetProperty("code").GetString()!, Path: i.GetProperty("path").GetString()!))
+            .ToArray();
+        Assert.DoesNotContain(auditItems, i => i.Code == "RESOURCE_PATH_MISPLACED" && i.Path.EndsWith("Badge.png", StringComparison.Ordinal) && !i.Path.EndsWith("WrongBadge.png", StringComparison.Ordinal));
+        Assert.Contains(auditItems, i => i.Code == "RESOURCE_PATH_MISPLACED" && i.Path == "Assets/UI/Resources/wrong/WrongBadge.png");
+        Assert.DoesNotContain(auditItems, i => i.Code == "TMP_ATLAS_MISSING" && i.Path == "Assets/Fonts/PkgFont.asset");
+        Assert.DoesNotContain(auditItems, i => i.Code == "TMP_ATLAS_MISSING" && i.Path == "Assets/Fonts/HugeFont.asset");
+        Assert.Contains(auditItems, i => i.Code == "TMP_ATLAS_MISSING" && i.Path == "Assets/Fonts/StalePkg.asset");
+        Assert.Contains(auditItems, i => i.Code == "TMP_ATLAS_MISSING" && i.Path == "Assets/Fonts/OrphanPkg.asset");
+        // Audit reports BOTH competing fonts independently
+        Assert.Contains(auditItems, i => i.Code == "TMP_ATLAS_MISSING" && i.Path == "Assets/Fonts/CompeteA.asset");
+        Assert.Contains(auditItems, i => i.Code == "TMP_ATLAS_MISSING" && i.Path == "Assets/Fonts/CompeteB.asset");
+
+        string dryReport = Path.Combine(root, "dry-edge.json");
+        string realReport = Path.Combine(root, "real-edge.json");
+        Assert.Equal(0, Program.Main(["repair-assets", "--raw", Project, "--dry-run", "--original", Original, "--report", dryReport]));
+        Assert.Equal(0, Program.Main(["repair-assets", "--raw", Project, "--out", Out, "--original", Original, "--report", realReport]));
+
+        static (string, string, string)[] ReadItems(string path)
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            return doc.RootElement.GetProperty("items").EnumerateArray()
+                .Select(i => (i.GetProperty("code").GetString()!, i.GetProperty("path").GetString()!, i.GetProperty("detail").GetString()!))
+                .ToArray();
+        }
+        Assert.Equal(ReadItems(realReport), ReadItems(dryReport));
+        Assert.True(File.Exists(Path.Combine(Out, "Assets/Resources/icons/WrongBadge.png")));
+
+        // After repair writes one atlas PNG for CompeteA, audit still reports TMP_ATLAS_MISSING for CompeteB
+        string postAuditReport = Path.Combine(root, "post-audit.json");
+        Assert.Equal(2, Program.Main(["audit-assets", "--project", Out, "--original", Original, "--report", postAuditReport]));
+        var postItems = ReadItems(postAuditReport);
+        Assert.DoesNotContain(postItems, i => i.Item1 == "TMP_ATLAS_MISSING" && i.Item2 == "Assets/Fonts/CompeteA.asset");
+        Assert.Contains(postItems, i => i.Item1 == "TMP_ATLAS_MISSING" && i.Item2 == "Assets/Fonts/CompeteB.asset");
     }
 
     public void Dispose() => Directory.Delete(root, true);

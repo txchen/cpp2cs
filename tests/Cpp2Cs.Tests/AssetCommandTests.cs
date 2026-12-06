@@ -113,4 +113,37 @@ public sealed class AssetCommandTests : IDisposable
         Assert.Equal("keep", File.ReadAllText(Path.Combine(Raw, asset)));
         Assert.False(Directory.Exists(Out));
     }
+
+    [Fact]
+    public void RepairAssetsDryRunReportsWithoutModifyingOrCopying()
+    {
+        string clip = Path.Combine("Assets", "sound.ogg.meta");
+        string mask = Path.Combine("Assets", "mask.prefab");
+        string originalMeta = "fileFormatVersion: 2\nAudioImporter:\n  defaultSettings:\n    quality: 0\n";
+        string originalMask = "%YAML 1.1\n--- !u!331 &1\nSpriteMask:\n  m_MaskAlphaCutoff: 1\n";
+        File.WriteAllText(Path.Combine(Raw, clip), originalMeta);
+        File.WriteAllText(Path.Combine(Raw, mask), originalMask);
+        var ogg = OggHeaderTests.ValidClip;
+        ogg[22] ^= 1;
+        byte[] originalOgg = (byte[])ogg.Clone();
+        File.WriteAllBytes(Path.Combine(Raw, "Assets", "sound.ogg"), ogg);
+        string player = Directory.CreateDirectory(Path.Combine(root, "original")).FullName;
+        File.WriteAllBytes(Path.Combine(player, "sprites.bundle"), SpriteIndexTests.Bundle(SpriteIndexTests.Serialized(), true));
+        File.WriteAllText(Path.Combine(Raw, "Assets", "frame.asset"), SpriteIndexTests.Yaml);
+
+        Assert.Equal(0, Program.Main(["repair-assets", "--raw", Raw, "--dry-run", "--original", player, "--report", Report]));
+        using var planned = JsonDocument.Parse(File.ReadAllBytes(Report));
+        Assert.Equal("repair-assets", planned.RootElement.GetProperty("command").GetString());
+        Assert.Equal(new[] { "ALPHA_CUTOFF", "AUDIO_QUALITY_META", "OGG_HEADER_CRC", "SPRITE_PADDING" }, Codes(planned));
+        Assert.Equal(originalMeta, File.ReadAllText(Path.Combine(Raw, clip)));
+        Assert.Equal(originalMask, File.ReadAllText(Path.Combine(Raw, mask)));
+        Assert.Equal(originalOgg, File.ReadAllBytes(Path.Combine(Raw, "Assets", "sound.ogg")));
+        Assert.False(Directory.Exists(Out));
+
+        Directory.CreateDirectory(Out);
+        string sentinel = Path.Combine(Out, "sentinel.txt");
+        File.WriteAllText(sentinel, "preserve");
+        Assert.Equal(1, Program.Main(["repair-assets", "--raw", Raw, "--out", Out, "--dry-run", "--report", sentinel]));
+        Assert.Equal("preserve", File.ReadAllText(sentinel));
+    }
 }
