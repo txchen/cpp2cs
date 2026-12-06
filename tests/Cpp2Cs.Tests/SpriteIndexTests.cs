@@ -45,10 +45,11 @@ public class SpriteIndexTests
             File.WriteAllBytes(path, bundle ? Bundle(bytes, directoryAtEnd) : bytes);
             var index = SpriteIndex.Load([path]);
             string unrelated = Yaml.Replace("!u!213", "!u!114"), yaml = unrelated + "\n" + Yaml;
-            string expected = Yaml.Replace("x: 1.25", "x: 1").Replace("y: 0\n    width: 7\n    height: 8", "y: 2\n    width: 3\n    height: 4").Replace("      x: 1\n", "      x: 1.25\n").Replace("m_Offset: {x: 0, y: 0}", "m_Offset: {x: 5, y: 6}").Replace("m_Border: {x: 0, y: 0, z: 0, w: 0}", "m_Border: {x: 7, y: 8, z: 9, w: 10}").Replace("m_Pivot: {x: 0, y: 0}", "m_Pivot: {x: 11, y: 12}").Replace("textureRectOffset: {x: 0, y: 0}", "textureRectOffset: {x: 13, y: 14}");
+            string expected = Yaml.Replace("    x: 1.25", "    x: 1").Replace("      x: 1", "      x: 1.25").Replace("    y: 0", "    y: 2").Replace("      y: 2", "      y: 0").Replace("    width: 7", "    width: 3").Replace("      width: 3", "      width: 7").Replace("    height: 8", "    height: 4").Replace("      height: 4", "      height: 8").Replace("m_Offset: {x: 0, y: 0}", "m_Offset: {x: 5, y: 6}").Replace("m_Border: {x: 0, y: 0, z: 0, w: 0}", "m_Border: {x: 7, y: 8, z: 9, w: 10}").Replace("m_Pivot: {x: 0, y: 0}", "m_Pivot: {x: 11, y: 12}").Replace("textureRectOffset: {x: 0, y: 0}", "textureRectOffset: {x: 13, y: 14}");
             Assert.Equal(yaml, index.Repair(yaml));
             string repaired = index.Repair(Yaml);
             Assert.Equal(expected, repaired);
+            Assert.Equal(expected.ReplaceLineEndings("\r\n"), index.Repair(Yaml.ReplaceLineEndings("\r\n")));
             Assert.Equal(expected.Replace("1.25", "1"), index.Repair(Yaml.Replace("1.25", "1")));
             Assert.Equal(repaired, index.Repair(repaired));
             string missing = Yaml.Replace("-37", "-38"); Assert.Equal(missing, index.Repair(missing));
