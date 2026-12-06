@@ -64,6 +64,41 @@ public class ImageScaffoldTests
     }
 
     [Fact]
+    public void CompileWithTransitiveDummyReferencesButNotAnUnrelatedTypeOfTheSameName()
+    {
+        var sample = new BinarySample();
+        sample.Image[512] = 0xc3;
+        sample.Files((binary, metadata) =>
+        {
+            string root = Path.GetDirectoryName(binary)!;
+            Small.Create(root);
+            string refs = Path.Combine(root, "refs"), dummies = Path.Combine(root, "dummy");
+            var runtime = MetadataReference.CreateFromFile(Path.Combine(refs, "System.Runtime.dll"));
+            MetadataReference Emit(string name, string source, params MetadataReference[] dependencies)
+            {
+                string path = Path.Combine(dummies, name + ".dll");
+                using (var dll = File.Create(path))
+                    Assert.True(CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(source)], [runtime, .. dependencies], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Emit(dll).Success);
+                return MetadataReference.CreateFromFile(path);
+            }
+            var foundation = Emit("Foundation", "public class Mark : System.Attribute { }");
+            var labels = Emit("Labels", "public class LabelAttribute : Mark { }", foundation);
+            Emit("OtherLabels", "public class LabelAttribute : System.Attribute { }");
+            Emit("Sample", "[Label] public static class DoubleConstReturnSample { public static double Read() => 1; }", foundation, labels);
+            string work = Path.Combine(root, "work");
+            int Scaffold() => Program.Main(["scaffold", "--binary", binary, "--metadata", metadata, "--dummy", dummies, "--reference", refs, "--out", work]);
+            Assert.Equal(0, Scaffold());
+            Assert.Contains("LabelAttribute", File.ReadAllText(Directory.GetFiles(Path.Combine(work, "src"), "*.cs", SearchOption.AllDirectories).Single()));
+            Directory.Delete(work, true);
+            File.Copy(Path.Combine(dummies, "OtherLabels.dll"), Path.Combine(refs, "OtherLabels.dll"));
+            Assert.Equal(2, Scaffold());
+            var report = Reports.Load<Report>(Path.Combine(work, "needs-review.json"));
+            Assert.Contains(report.Items.SelectMany(i => i.Diagnostics), d => d.Contains("CS0433", StringComparison.Ordinal));
+            return 0;
+        });
+    }
+
+    [Fact]
     public void CompileDependencyBeforeImageWithSameMethodToken()
     {
         var sample = new BinarySample();

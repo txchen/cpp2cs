@@ -1,12 +1,30 @@
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
+using Microsoft.CodeAnalysis.CSharp;
 
 namespace Cpp2Cs;
 
 static class DeclarationMetadata
 {
-    public static bool Matches(PEReader original, PEReader candidate, bool globalsOnly = false, IReadOnlyDictionary<uint, uint>? localTokens = null)
+    public static bool NativeGlobalsMatch(PEReader original, PEReader candidate, CSharpCompilation compilation)
+    {
+        var reader = original.GetMetadataReader();
+        if (reader.GetModuleDefinition().GetCustomAttributes().Count != 0)
+            return Matches(original, candidate, globalsOnly: true);
+        using var bytes = new MemoryStream();
+        // Roslyn emits module ref safety metadata only when the source declares a type.
+        var empty = CSharpSyntaxTree.ParseText("internal interface Marker { }", compilation.SyntaxTrees.FirstOrDefault()?.Options as CSharpParseOptions);
+        if (!compilation.RemoveAllSyntaxTrees().AddSyntaxTrees(empty).Emit(bytes).Success) return false;
+        bytes.Position = 0;
+        using var snapshot = new PEReader(bytes);
+        return Matches(original, candidate, true, null, snapshot.GetMetadataReader());
+    }
+
+    public static bool Matches(PEReader original, PEReader candidate, bool globalsOnly = false, IReadOnlyDictionary<uint, uint>? localTokens = null) =>
+        Matches(original, candidate, globalsOnly, localTokens, null);
+
+    static bool Matches(PEReader original, PEReader candidate, bool globalsOnly, IReadOnlyDictionary<uint, uint>? localTokens, MetadataReader? attributeSource)
     {
         var left = original.GetMetadataReader();
         var right = candidate.GetMetadataReader();
@@ -29,10 +47,12 @@ static class DeclarationMetadata
                 }
                 return values.ToArray();
             }
-            bool Same(CustomAttributeHandleCollection x, CustomAttributeHandleCollection y) =>
-                Attributes(left, x) is { } first && Attributes(right, y) is { } second && first.SequenceEqual(second);
-            if (!Same(left.GetAssemblyDefinition().GetCustomAttributes(), right.GetAssemblyDefinition().GetCustomAttributes())
-                || !Same(left.GetModuleDefinition().GetCustomAttributes(), right.GetModuleDefinition().GetCustomAttributes())) return false;
+            bool Same(MetadataReader source, CustomAttributeHandleCollection x, CustomAttributeHandleCollection y) =>
+                Attributes(source, x) is { } first && Attributes(right, y) is { } second && first.SequenceEqual(second);
+            var assemblySource = left.GetAssemblyDefinition().GetCustomAttributes().Count == 0 ? attributeSource ?? left : left;
+            var moduleSource = left.GetModuleDefinition().GetCustomAttributes().Count == 0 ? attributeSource ?? left : left;
+            if (!Same(assemblySource, assemblySource.GetAssemblyDefinition().GetCustomAttributes(), right.GetAssemblyDefinition().GetCustomAttributes())
+                || !Same(moduleSource, moduleSource.GetModuleDefinition().GetCustomAttributes(), right.GetModuleDefinition().GetCustomAttributes())) return false;
         }
         var a = original.GetMetadata();
         var b = candidate.GetMetadata();

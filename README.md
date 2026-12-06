@@ -1,24 +1,26 @@
 # cpp2cs
 
-Recover C# source and managed assemblies from a Windows AMD64 IL2CPP PE image and its matching `global-metadata.dat`. v0.2 accepts recognized layouts with metadata header values 27–31. It rejects ambiguous or unsupported layouts. See the [tested layouts](docs/m4.md). Run on Linux, macOS or Windows. The tool reads the input files without executing the native image.
+Recover C# source and managed assemblies from a Windows AMD64 IL2CPP PE image and its matching `global-metadata.dat`. cpp2cs accepts recognized layouts with metadata header values 27–31. It rejects ambiguous or unsupported layouts. See the [tested layouts](docs/m4.md). Run on Linux, macOS or Windows. The tool reads the input files without executing the native image.
 
 **Verified** means the selected scope compiled against the supplied references, every required body was accounted for, and the enabled parity checks and required native evidence passed. This is not proof of equivalence for arbitrary machine code. A DLL in `build/` can contain throwing placeholders.
 
 ## Install
 
 - **Standalone:** Download the archive for your host from [GitHub Releases](https://github.com/txchen/cpp2cs/releases). Check its SHA-256 against `SHA256SUMS.txt`. Extract `Cpp2Cs` (Linux x64, macOS Arm64) or `Cpp2Cs.exe` (Windows x64). Put it on `PATH` as `cpp2cs` or `cpp2cs.exe`. No SDK is required.
-- **.NET tool:** With the .NET 11 SDK, download the release `.nupkg` into `packages/`. Check the package SHA-256 against `SHA256SUMS.txt`. Run `dotnet tool install --global Cpp2Cs --version 0.3.0 --source ./packages`.
+- **.NET tool:** With the .NET 11 SDK, download the release `.nupkg` into `packages/`. Check the package SHA-256 against `SHA256SUMS.txt`. Run `dotnet tool install --global Cpp2Cs --version 0.4.0 --source ./packages`.
 - **Agent skill:** Run `npx skills add txchen/cpp2cs`. Install the CLI separately.
 
-Run `cpp2cs --version`. Expect `0.3.0`.
+Run `cpp2cs --version`. Expect `0.4.0`.
 
 ## Recover and check
 
-Run these Bash commands outside the checkout. Supply your own target references. Add `--dummy DIR` for original declarations if needed. Use the exact image and method token from `inspect` in place of the example key.
+Run these Bash commands outside the checkout. Select target images with `--assembly`. cpp2cs builds missing references from the native pair in memory. Add `--reference DIR` if the pair lacks a required compiler reference. Use `--dummy DIR` to supply declarations. For metadata before v29, supply dummy declarations when the image has custom attributes. Use the exact image and method token from `inspect` in place of the example key.
 
 ```bash
-inputs=(--binary GameAssembly.dll --metadata global-metadata.dat --reference refs)
+inputs=(--binary GameAssembly.dll --metadata global-metadata.dat)
 cpp2cs inspect "${inputs[@]}"
+cpp2cs dummy "${inputs[@]}" --out declarations
+inputs+=(--assembly Sample.dll)
 cpp2cs scaffold "${inputs[@]}" --out work --script-identity-map
 cpp2cs lift "${inputs[@]}" --out work --tier 0
 cpp2cs slice "${inputs[@]}" --method 'Sample.dll!0x06000001'
@@ -32,13 +34,15 @@ cpp2cs apply "${inputs[@]}" --out work --method 'Sample.dll!0x06000001' --candid
 cpp2cs verify "${inputs[@]}" --out work
 ```
 
+For several methods, run `cpp2cs apply "${inputs[@]}" --out work --candidates candidates.json`. The [candidate file](skills/cpp2cs/REFERENCE.md#model-repair) contains method keys and C# bodies. Exit 2 can mean that only some edits passed. Check the report before retrying.
+
 To request model repair, authorize disclosure to the provider. Use an installed CLI with its existing login:
 
 ```bash
 cpp2cs lift "${inputs[@]}" --out work --method 'Sample.dll!0x06000001' --tier 1 --chat-client auto
 ```
 
-Use `--tier 2` for loops or generated families. Select `codex`, `claude` or `pi` directly, or use `auto` to try them in that order. Omit `--model` to use the CLI default. For local inference, use `--chat-client ollama --model MODEL`. For remote OpenAI, use `--chat-client openai --model MODEL` and set `OPENAI_API_KEY`. For a trusted `IChatClient` adapter, supply `--model MODEL` and select `'Adapter.dll#Namespace.Factory'`. Run `verify` again after edits. Repeat `--assembly NAME` to select exact image names from `inspect`. Use the same selection for scaffold, lift, apply and verify. Supply unselected dependencies through `--reference` or `--dummy`. Dummy declarations may use a different metadata row order. Method keys always use the native image name and token. Only full source verification of the selected images can publish matching source and assemblies in `work/verified/`.
+Use `--tier 2` for loops or generated families. Select `codex`, `claude` or `pi` directly, or use `auto` to try them in that order. Omit `--model` to use the CLI default. For local inference, use `--chat-client ollama --model MODEL`. For remote OpenAI, use `--chat-client openai --model MODEL` and set `OPENAI_API_KEY`. For a trusted `IChatClient` adapter, supply `--model MODEL` and select `'Adapter.dll#Namespace.Factory'`. Run `verify` again after edits. Repeat `--assembly NAME` to select exact image names from `inspect`. Use the same selection for scaffold, lift, apply and verify. Unselected images provide compiler references, not recovery targets. Dummy declarations may use a different metadata row order. Method keys always use the native image name and token. Only full source verification of the selected images can publish matching source and assemblies in `work/verified/`.
 
 | Exit | Meaning |
 |---:|---|

@@ -58,8 +58,8 @@ public class DeclarationTests
         sample.Read((pe, catalog) =>
         {
             var registration = Registrations.Find(pe, catalog);
-            var error = Assert.Throws<InvalidDataException>(() => NativeDeclarations.Emit(catalog.Images[0], catalog, new(pe, catalog, registration), [], new(OutputKind.DynamicallyLinkedLibrary)));
-            Assert.Contains("custom attribute evidence", error.Message);
+            var error = Assert.Throws<InvalidDataException>(() => NativeAssembly.Emit(catalog.Images[0], catalog, new(pe, catalog, registration)));
+            Assert.Contains("attribute", error.Message, StringComparison.OrdinalIgnoreCase);
             return 0;
         });
     }
@@ -95,6 +95,47 @@ public class DeclarationTests
             using var mutation = Compile(changed);
             Assert.False(DeclarationMetadata.Matches(before, mutation, localTokens: pairs));
         }
+    }
+
+    [Fact]
+    public void PreserveExtensionReceiverAndNamedIndexer()
+    {
+        var tree = CSharpSyntaxTree.ParseText("public class Table { [System.Runtime.CompilerServices.IndexerName(\"Entry\")] public int this[int i] => i; } public static class Readers { public static int Read(this Table table) => table[0]; }");
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var compilation = CSharpCompilation.Create("Tables", [tree], [core], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        using var original = new MemoryStream();
+        Assert.True(compilation.Emit(original).Success);
+        var reference = MetadataReference.CreateFromImage(original.ToArray());
+        var reader = compilation.RemoveAllSyntaxTrees().WithAssemblyName("Reader").AddReferences(reference);
+        var assembly = (IAssemblySymbol)reader.GetAssemblyOrModuleSymbol(reference)!;
+        var declarations = assembly.GlobalNamespace.GetTypeMembers().Where(type => type.Name != "<Module>").Select(type => Declarations.Source(type));
+        var recovered = compilation.RemoveAllSyntaxTrees().AddSyntaxTrees(declarations);
+        using var output = new MemoryStream();
+        var emitted = recovered.Emit(output);
+        Assert.True(emitted.Success, string.Join('\n', emitted.Diagnostics));
+        Assert.True(recovered.GetTypeByMetadataName("Readers")!.GetMembers("Read").OfType<IMethodSymbol>().Single().IsExtensionMethod);
+        Assert.Equal("Entry", recovered.GetTypeByMetadataName("Table")!.GetMembers().OfType<IPropertySymbol>().Single().MetadataName);
+    }
+
+    [Fact]
+    public void PreserveFloatingPointAttributeBits()
+    {
+        var attribute = CSharpSyntaxTree.ParseText("public class ValuesAttribute(float[] singles, double[] doubles) : System.Attribute { }");
+        var target = CSharpSyntaxTree.ParseText("[Values(new float[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity, -0f }, new double[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity, -0d })] public class Target { }");
+        var compilation = CSharpCompilation.Create("Attributes", [attribute, target], [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var recovered = compilation.ReplaceSyntaxTree(target, Declarations.Source(compilation.GetTypeByMetadataName("Target")!));
+        byte[] AttributeBlob(CSharpCompilation input)
+        {
+            using var output = new MemoryStream();
+            var result = input.Emit(output);
+            Assert.True(result.Success, string.Join('\n', result.Diagnostics));
+            output.Position = 0;
+            using var pe = new System.Reflection.PortableExecutable.PEReader(output);
+            var reader = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+            var type = reader.TypeDefinitions.Select(reader.GetTypeDefinition).Single(t => reader.StringComparer.Equals(t.Name, "Target"));
+            return reader.GetBlobBytes(reader.GetCustomAttribute(Assert.Single(type.GetCustomAttributes())).Value);
+        }
+        Assert.Equal(AttributeBlob(compilation), AttributeBlob(recovered));
     }
 
     [Fact]

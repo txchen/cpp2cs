@@ -76,6 +76,11 @@ public class CodegenTests
             Assert.True(File.Exists(Path.Combine(workspace, "verified", "Sample.dll")));
             string file = Directory.GetFiles(Path.Combine(workspace, "src"), "*.cs", SearchOption.AllDirectories).Single();
             string current = File.ReadAllText(file);
+            string batch = Path.Combine(root, "candidates.json");
+            Reports.Save(batch, new CandidateList(1, [new("Sample.dll!0x06000009", "{}")]));
+            Assert.Equal(2, Run("apply", "--candidates", batch));
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            Assert.Equal(0, Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Passed);
             string candidate = Path.Combine(root, "body.cs");
             int Apply(string body)
             {
@@ -91,6 +96,18 @@ public class CodegenTests
                 Assert.Equal(before, File.ReadAllBytes(build));
                 Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
             }
+            File.WriteAllText(batch, System.Text.Json.JsonSerializer.Serialize(new { schemaVersion = 1, items = new[] {
+                new { method = Small.Key, code = "{ return missing; }" },
+                new { method = "Sample.dll!0x06000002", code = "{ return 1.000d; }" }
+            } }));
+            Assert.Equal(2, Run("apply", "--candidates", batch));
+            Assert.Contains("return 1.000d;", File.ReadAllText(file));
+            Assert.DoesNotContain("missing", File.ReadAllText(file));
+            File.WriteAllText(batch, System.Text.Json.JsonSerializer.Serialize(new { schemaVersion = 1, items = new[] {
+                new { method = "Sample.dll!0x06000002", code = "{ return 1d; }" }
+            } }));
+            Assert.Equal(0, Run("apply", "--candidates", batch));
+            Assert.Equal(0, Run("verify"));
             Assert.Equal(0, Apply("```cs\n{ return 1.0; }\n```"));
             Assert.Contains("return 1.0;", File.ReadAllText(file));
             Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));

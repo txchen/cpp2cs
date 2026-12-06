@@ -4,6 +4,14 @@
 
 A host agent can run `apply --method KEY --out DIR --candidate FILE` with the same inputs and policy as `verify`. Submit one block, a matching method declaration, or its matching enclosing type with only the selected method. A single C# fence is allowed. Exit 2 leaves source and assemblies unchanged. Read `needs-review.json` before another attempt. Run full `verify` after success.
 
+For batch input, replace `--method` and `--candidate` with `--candidates FILE`. Use this JSON shape:
+
+```json
+{"schemaVersion":1,"items":[{"method":"Sample.dll!0x06000001","code":"{ return 1; }"}]}
+```
+
+A failed item does not undo accepted siblings. Check `needs-review.json` after exit 2. Verify the complete assembly set after editing.
+
 For tiers 1 and 2, use `--chat-client auto` to select codex, claude or pi on PATH, in that order. Select the name directly to require one CLI. Omit `--model` for its configured default. For a loopback Ollama server, use `--chat-client ollama --model ID`. Set `OLLAMA_HOST` to change the default port 11434.
 
 Use `--tier 1` or `--tier 2` with `--chat-client openai --model ID`. Set `OPENAI_API_KEY` for remote calls. It is optional on loopback. `OPENAI_BASE_URL` defaults to `https://api.openai.com/v1`. Use HTTPS for remote services. Confirm permission to send declarations and native slices before calling a provider.
@@ -32,7 +40,7 @@ Derive the script GUID from the first 16 bytes of SHA-256 over the UTF-8 strings
 
 Use exact signatures from `inspect` for config selectors: `Image.dll!Namespace.Type::Method(ParamType,...)->ReturnType`. Keep generic arity and by-ref markers. Use exact image names for `shimAssemblies`. A selector enables a check. It cannot supply missing evidence.
 
-Repeat `--assembly NAME` to select exact image names on inspect, scaffold, lift, apply and verify. Use native method tokens even when a dummy DLL uses a different row order. A proven primitive leaf or abstract interface declaration counts as passed in batch and method-only checks. An open type item can still block publication even when all methods pass. Subtract `passed` from `checked` for the number of open methods. The item count also includes type items. Only complete source verification without `--method` can publish the selected assemblies. Supply other dependencies through `--reference` or `--dummy`.
+Repeat `--assembly NAME` to select exact image names on inspect, scaffold, lift, apply and verify. Use native method tokens even when a dummy DLL uses a different row order. A proven primitive leaf or abstract interface declaration counts as passed in batch and method-only checks. An open type item can still block publication even when all methods pass. Subtract `passed` from `checked` for the number of open methods. The item count also includes type items. Only complete source verification without `--method` can publish the selected assemblies. Missing references come from the other metadata images. Use `dummy --out DIR` to write declaration DLLs outside the workspace. Repeat `--assembly NAME` to limit dummy output. Dummy method bodies are placeholders, not recovered implementations. The `dummy` command stops if an image needs custom attribute values stored in native code (pre-v29). For recovery of that image, use a supplied `--dummy` directory.
 
 Use `verify --write-baseline FILE` with a fresh destination outside the workspace. The command writes a baseline only after a complete whole-scope comparison. Every remaining item must be a parity finding with zero unresolved obligations. Use `verify --baseline FILE` to compare findings for the same input and policy. Compare fingerprints rather than RVAs. Known findings still block verified publication.
 

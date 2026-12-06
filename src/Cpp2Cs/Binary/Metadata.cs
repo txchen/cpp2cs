@@ -6,12 +6,16 @@ namespace Cpp2Cs;
 readonly record struct Rows(int Start, int Count);
 record ImageRow(string Name, int Assembly, Rows Types, int AttributeCount = 0, int AttributeStart = 0);
 record TypeRow(string Name, string Namespace, int Self, int Declaring, int Parent, int Element, int Container, uint Flags, Rows Fields, Rows Methods, Rows Events, Rows Properties, Rows Nested, Rows Interfaces, Rows Vtable, Rows InterfaceOffsets, uint Bits, uint Token);
-record MethodRow(string Name, int Owner, int Result, Rows Parameters, int Container, uint Token, ushort Flags, ushort Implementation, ushort Slot);
+record MethodRow(string Name, int Owner, int Result, Rows Parameters, int Container, uint Token, ushort Flags, ushort Implementation, ushort Slot, uint ReturnToken = 0);
 record MemberRow(string Name, int Type, uint Token);
 record DefaultRow(int Member, int Type, int Data);
 record ContainerRow(int Owner, bool IsMethod, Rows Parameters);
 record GenericParameterRow(string Name, int Container, Rows Constraints, ushort Position, ushort Flags);
-record AssemblyRow(string Name, string Culture, Version Version, uint Flags, ulong PublicKeyToken, int Image, uint Token, Rows References);
+record AssemblyRow(string Name, string Culture, Version Version, uint Flags, ulong PublicKeyToken, int Image, uint Token, Rows References)
+{
+    public byte[] PublicKey { get; init; } = [];
+    public System.Reflection.AssemblyHashAlgorithm HashAlgorithm { get; init; }
+}
 record PropertyRow(string Name, int Get, int Set, uint Flags, uint Token);
 record EventRow(string Name, int Type, int Add, int Remove, int Raise, uint Token);
 
@@ -79,6 +83,17 @@ sealed class Metadata
     }
     static readonly UTF8Encoding Encoding = new(false, true);
     static int Index(int index, int limit, int t, bool optional = false) => (uint)index < limit || optional && index == -1 ? index : throw Invalid(t);
+    byte[] PublicKey(int index)
+    {
+        var heap = tables[2];
+        if ((uint)index >= heap.Count) throw Invalid(21);
+        var blob = file.Bytes.Slice(heap.Start + index, heap.Count - index);
+        int prefix = blob[0] < 128 ? 1 : blob[0] < 192 ? 2 : blob[0] < 224 ? 4 : throw Invalid(21);
+        if (blob.Length < prefix) throw Invalid(21);
+        int length = prefix switch { 1 => blob[0], 2 => BinaryPrimitives.ReadUInt16BigEndian(blob) & 0x3fff, _ => BinaryPrimitives.ReadInt32BigEndian(blob) & 0x1fffffff };
+        if (length == 0 || length > blob.Length - prefix) throw Invalid(21);
+        return blob.Slice(prefix, length).ToArray();
+    }
     public Metadata(MappedFile file)
     {
         this.file = file;
@@ -149,7 +164,11 @@ sealed class Metadata
             var version = new Version(Int(p + 40), Int(p + 44), Int(p + 48), Int(p + 52));
             return new AssemblyRow(Text(p + 16), Int(p + 20) == -1 ? "" : Text(p + 20), version, (uint)Int(p + 36),
                 BinaryPrimitives.ReadUInt64LittleEndian(file.Bytes[(p + 56)..]), Index(Int(p), Count(20, 40), 21),
-                (uint)Int(p + 4), Range(Int(p + 8), Int(p + 12), Count(23, 4), 23));
+                (uint)Int(p + 4), Range(Int(p + 8), Int(p + 12), Count(23, 4), 23))
+            {
+                PublicKey = (Int(p + 36) & 1) == 0 ? [] : PublicKey(Int(p + 24)),
+                HashAlgorithm = (System.Reflection.AssemblyHashAlgorithm)Int(p + 28)
+            };
         });
         Images = Read(20, 40, p => new ImageRow(Text(p), Index(Int(p + 4), Assemblies.Length, 20), Range(Int(p + 8), Int(p + 12), Types.Length, 20), Int(p + 36), Int(p + 32)));
         TypeImages = Owners(Images.Select(i => i.Types), Types.Length, 20);
@@ -170,7 +189,7 @@ sealed class Metadata
             return new MethodRow(Text(p), owner, Int(p + 8),
                 Range(Int(tail - 20), Short(tail - 2), Parameters.Length, 10),
                 Index(Int(tail - 16), Containers.Length, 5, true), token,
-                Short(tail - 8), Short(tail - 6), Short(tail - 4));
+                Short(tail - 8), Short(tail - 6), Short(tail - 4), MethodStride == 36 ? (uint)Int(p + 12) : 0);
         });
         foreach (var c in Containers)
             Index(c.Owner, c.IsMethod ? Methods.Length : Types.Length, 14);
@@ -250,6 +269,18 @@ sealed class Metadata
             throw Invalid(t);
         return owners;
     }
+    public Rows AttributeRanges(ImageRow image) => Range(image.AttributeStart, image.AttributeCount, Count(25, 8), 25);
+
+    public ReadOnlySpan<byte> AttributeData(int index, out uint token)
+    {
+        int count = Count(25, 8);
+        int row = tables[25].Start + 8 * Index(index, count, 25);
+        token = (uint)Int(row);
+        int start = Int(row + 4), end = index + 1 == count ? tables[24].Count : Int(row + 12);
+        if (start < 0 || end < start || end > tables[24].Count) throw Invalid(24);
+        return file.Bytes.Slice(tables[24].Start + start, end - start);
+    }
+
     public int? MarkerConstructor(ImageRow image, uint token)
     {
         if (Version < 29 || image.AttributeCount == 0) return null;

@@ -1,12 +1,16 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Xunit;
 
 namespace Cpp2Cs.Tests;
 
-public class ScaleTests
+public class ScaleTests(Xunit.Abstractions.ITestOutputHelper output)
 {
-    static void Create(string root)
+    static void Create(string root, int types = 300)
     {
-        const int types = 300, methods = types * 10, code = 66560;
+        const int code = 66560;
+        int methods = types * 10;
         var s = new BinarySample();
         Array.Resize(ref s.Image, code + 98304);
         s.Image[134] = 3;
@@ -19,12 +23,12 @@ public class ScaleTests
         BinarySample.Words(98304, 0x20000, 98304, code).CopyTo(s.Image, 480);
         BinarySample.Put(s.Image, 508, 0x60000020);
         s.Set(20, 12, types);
-        s.Word(48, methods); s.Pointer(56, 1024);
-        s.Word(176, types + 2); s.Pointer(184, 26000);
+        s.Word(48, (uint)methods); s.Pointer(56, 1024);
+        s.Word(176, (uint)types + 2); s.Pointer(184, 26000);
         s.Pointer(26000, 264); s.Data(264, 0, 0, 8 << 16);
         s.Pointer(26008, 384);
-        s.Word(208, types); s.Pointer(216, 35000);
-        s.Word(224, types); s.Pointer(232, 38000);
+        s.Word(208, (uint)types); s.Pointer(216, 35000);
+        s.Word(224, (uint)types); s.Pointer(232, 38000);
         var type = s.Tables[19].ToArray(); s.Tables[19].Clear();
         var method = s.Tables[5].ToArray(); s.Tables[5].Clear();
         int parameter = s.Name("value");
@@ -65,6 +69,51 @@ public class ScaleTests
         File.Copy(Path.Combine(AppContext.BaseDirectory, "reference", "System.Runtime.dll"), Path.Combine(root, "refs", "System.Runtime.dll"));
         File.WriteAllBytes(Path.Combine(root, "scale.dll"), s.Image);
         File.WriteAllBytes(Path.Combine(root, "global-metadata.dat"), s.Metadata());
+    }
+
+    [Fact]
+    public void CompareTwentyCandidatesWithScopedVerification()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            Create(root, 2);
+            string workspace = Path.Combine(root, "work");
+            string[] inputs = ["--binary", Path.Combine(root, "scale.dll"), "--metadata", Path.Combine(root, "global-metadata.dat"), "--reference", Path.Combine(root, "refs"), "--out", workspace];
+            var candidates = Enumerable.Range(0, 20).Select(i => new {
+                method = $"Sample.dll!0x{0x06000001 + i:X8}",
+                code = (i % 10) switch {
+                    1 => "{ return missing; }",
+                    2 or 8 or 9 => "{ return -10; }",
+                    < 5 => $"{{ return {i}; }}",
+                    _ => $"{{ return value + {i}; }}"
+                }
+            }).ToArray();
+            string manifest = Path.Combine(root, "candidates.json");
+            File.WriteAllText(manifest, System.Text.Json.JsonSerializer.Serialize(new { schemaVersion = 1, items = candidates }));
+            Assert.Equal(0, Program.Main(["scaffold", .. inputs]));
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            Assert.Equal(2, Program.Main(["apply", .. inputs, "--candidates", manifest]));
+            output.WriteLine($"20 candidates, batch apply: {clock.ElapsedMilliseconds} ms");
+            var rejected = Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Items.Select(r => r.Method).ToHashSet();
+            clock.Restart();
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                bool accepted = i % 10 is 0 or 3 or 4 or 5 or 6 or 7;
+                Assert.Equal(!accepted, rejected.Contains(candidates[i].method));
+                string file = Directory.GetFiles(Path.Combine(workspace, "src"), $"*Group{i / 10:D3}*.cs", SearchOption.AllDirectories).Single();
+                string source = File.ReadAllText(file);
+                var tree = CSharpSyntaxTree.ParseText(source).GetRoot();
+                var method = tree.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == $"Read{i:D4}");
+                var proposal = SyntaxFactory.ParseStatement(candidates[i].code);
+                Assert.Equal(accepted, SyntaxFactory.AreEquivalent(method.Body, proposal));
+                File.WriteAllText(file, tree.ReplaceNode(method.Body!, proposal).ToFullString());
+                Assert.Equal(accepted ? 0 : 2, Program.Main(["verify", .. inputs, "--method", candidates[i].method]));
+                File.WriteAllText(file, source);
+            }
+            output.WriteLine($"20 single-method verifications: {clock.ElapsedMilliseconds} ms");
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [Fact]

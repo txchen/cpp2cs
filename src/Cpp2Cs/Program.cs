@@ -8,15 +8,19 @@ using Microsoft.CodeAnalysis.CSharp;
 
 namespace Cpp2Cs;
 
+sealed record CandidateList(int SchemaVersion, CandidateItem[] Items);
+sealed record CandidateItem(string Method, string Code);
+
 public static class Program
 {
     static readonly Dictionary<string, string> Options = new()
     {
         ["inspect"] = "--assembly",
+        ["dummy"] = "--assembly --out",
         ["scaffold"] = "--assembly --out --script-identity-map",
         ["slice"] = "--method",
         ["lift"] = "--assembly --out --method --tier --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity",
-        ["apply"] = "--assembly --out --method --candidate --config --include-debug --check-float-multiplicity",
+        ["apply"] = "--assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity",
         ["verify"] = "--assembly --out --method --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity",
     };
 
@@ -82,28 +86,29 @@ public static class Program
         if (args is ["--help"])
         {
             Console.WriteLine(
-                "cpp2cs inspect | scaffold | slice | lift | apply | verify\nUse VERB --help for options."
+                "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify\nUse VERB --help for options."
             );
             return 0;
         }
         if (args.Length == 0 || !Options.TryGetValue(args[0], out var options))
             throw new InvalidDataException("Select a supported verb. Use --help.");
         string verb = args[0],
-            grammar = "--binary --metadata --reference --dummy " + options;
+            grammar = (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
         if (args is [_, "--help"])
         {
             string usage = verb switch
             {
                 "inspect" => "",
+                "dummy" => "--out DIR",
                 "scaffold" => "--out DIR [--script-identity-map]",
                 "slice" => "--method KEY",
-                "apply" => "--out DIR --method KEY [--candidate FILE] [--config FILE] [--include-debug] [--check-float-multiplicity]",
+                "apply" => "--out DIR (--method KEY [--candidate FILE] | --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity]",
                 "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity]",
                 _ =>
                     "--out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity]",
             };
             Console.WriteLine(
-                $"cpp2cs {verb} --binary FILE --metadata FILE [--reference DIR] [--dummy DIR] {(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
+                $"cpp2cs {verb} --binary FILE --metadata FILE {(verb == "dummy" ? "" : "[--reference DIR] [--dummy DIR] ")}{(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
             );
             return 0;
         }
@@ -140,24 +145,66 @@ public static class Program
         using var provider = tier == "0" ? null : loadProvider(Need("--chat-client"));
         var repair = provider == null ? null : new RepairSession(provider, Arg("--model"), Arg("--cache") ?? Path.Combine(Need("--out"), "cache.sqlite"), int.Parse(Arg("--attempts") ?? "2"), int.Parse(tier), cancellation);
         string? submission = null;
-        if (verb == "apply")
+        Dictionary<string, string>? submissions = null;
+        if (Arg("--candidates") is string manifest)
+        {
+            if (Arg("--method") != null || Arg("--candidate") != null) throw new InvalidDataException("Use --candidates without --method or --candidate.");
+            var list = Reports.Load<CandidateList>(manifest);
+            if (list.SchemaVersion != 1 || list.Items is not { Length: > 0 }) throw new InvalidDataException("Supply a version 1 candidate file with items.");
+            submissions = new(StringComparer.Ordinal);
+            foreach (var item in list.Items)
+                if (item == null || string.IsNullOrWhiteSpace(item.Method) || string.IsNullOrWhiteSpace(item.Code) || !submissions.TryAdd(item.Method, item.Code))
+                    throw new InvalidDataException("Supply one method and code string per candidate. Use each method once.");
+        }
+        else if (verb == "apply")
         {
             Need("--method");
             submission = Arg("--candidate") is string file ? File.ReadAllText(file) : Console.In.ReadToEnd();
             if (string.IsNullOrWhiteSpace(submission)) throw new InvalidDataException("Supply a candidate body.");
         }
+        if (submission != null) submissions = new() { [Need("--method")] = submission };
         using var binary = new MappedFile(Need("--binary"));
         using var metadata = new MappedFile(Need("--metadata"));
         var imageFile = new PeImage(binary);
         var catalog = new Metadata(metadata);
         if (assemblies.Except(catalog.Images.Select(i => i.Name), StringComparer.Ordinal).Any()) throw new InvalidDataException("Unknown metadata image.");
-        if (assemblies.Count != 0 && Arg("--method") is string selectedKey && !assemblies.Any(name => selectedKey.StartsWith(name + "!", StringComparison.Ordinal))) throw new InvalidDataException("Select a method in the assembly set.");
+        bool OutsideSelection(string key) => !assemblies.Any(name => key.LastIndexOf('!') == name.Length && key.StartsWith(name, StringComparison.Ordinal));
+        if (assemblies.Count != 0 && (submissions?.Keys.Any(OutsideSelection) == true || Arg("--method") is string selectedKey && OutsideSelection(selectedKey)))
+            throw new InvalidDataException("Select a method in the assembly set.");
         var registration = Registrations.Find(imageFile, catalog);
         var runtime = new RuntimeTypes(imageFile, catalog, registration);
+        if (verb == "dummy")
+        {
+            string directory = Need("--out");
+            var images = catalog.Images.Where(i => assemblies.Count == 0 || assemblies.Contains(i.Name)).ToArray();
+            static string FileName(ImageRow i) => Path.HasExtension(i.Name) ? i.Name : i.Name + ".dll";
+            if (images.Select(FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count() != images.Length || images.Any(i => SourcePaths.Escape(i.Name) != i.Name))
+                throw new InvalidDataException("Unsafe or conflicting image file names.");
+            if (images.Any(i => File.Exists(Path.Combine(directory, FileName(i))))) throw new InvalidDataException("Select an output directory without matching assembly files.");
+            var outputs = images.Select(i => (Path: Path.Combine(directory, FileName(i)), Bytes: NativeAssembly.Emit(i, catalog, runtime))).ToArray();
+            Directory.CreateDirectory(directory);
+            List<string> created = [];
+            try
+            {
+                foreach (var (path, bytes) in outputs)
+                {
+                    using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+                    created.Add(path);
+                    file.Write(bytes);
+                }
+            }
+            catch
+            {
+                foreach (string path in created) File.Delete(path);
+                throw;
+            }
+            Console.WriteLine($"Emitted {images.Length} declaration assemblies.");
+            return 0;
+        }
         var g = verb is "inspect" or "slice" ? null : Native.ProvenScalar(imageFile, catalog, registration, runtime);
         bool batch = verb is not ("inspect" or "slice") && g == null;
         if (
-            !batch && verb != "slice" && Arg("--method") is string method && method != g?.Key
+            !batch && verb is not ("slice" or "apply") && Arg("--method") is string method && method != g?.Key
         )
             throw new InvalidDataException("Unsupported tier or scope.");
         var referenceSet = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -202,13 +249,14 @@ public static class Program
         if (batch)
         {
             var batchInput = new Input(Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes), Reports.Digest(dependencies));
-            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submission, assemblies);
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies);
         }
         if (g == null)
         {
             Native.WriteInspection(Console.Out, imageFile, catalog, registration, runtime, assemblies);
             return 0;
         }
+        bool unknownCandidate = false;
         var tree = Managed.Declaration(g);
         string site = $"0x{g.Rva:X8}";
         Console.WriteLine(
@@ -293,6 +341,15 @@ public static class Program
         {
             ClearApproval();
             if (prior != null) Reports.Invalidate(report, prior, [g.Key]);
+            if (submissions != null)
+            {
+                foreach (string key in submissions.Keys.Where(key => key != g.Key))
+                {
+                    Console.Error.WriteLine($"Unknown candidate method: {key}");
+                    unknownCandidate = true;
+                }
+                if (!submissions.TryGetValue(g.Key, out submission)) return 2;
+            }
             var compilation = Managed.Compile(g, tree, referenceSet.Values);
             var lifted = Managed.Replace(tree, g.Result, g.Value);
             var candidate = verb == "lift" ? lifted : tree;
@@ -454,6 +511,6 @@ public static class Program
         }
         int status = Finish(open, (verb == "verify" || repair != null) && Arg("--method") == null && !supplied
             ? () => Workspace.Publish(dir, new Dictionary<string, byte[]> { [relative] = verifiedSource ?? System.Text.Encoding.UTF8.GetBytes(text), [g.Image] = assembly }) : null);
-        return verb == "scaffold" ? 0 : status;
+        return verb == "scaffold" ? 0 : unknownCandidate ? 2 : status;
     }
 }

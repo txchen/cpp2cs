@@ -28,7 +28,7 @@ static class BodyEdits
         _ => throw new InvalidDataException("Missing body declaration.")
     };
     static string TypePath(SyntaxNode node) => string.Join("/", node.Ancestors().OfType<TypeDeclarationSyntax>().Select(t => t.Identifier.Text + t.TypeParameterList));
-    static string Key(SyntaxNode member)
+    public static string Key(SyntaxNode member)
     {
         string property = member is AccessorDeclarationSyntax && member.Parent?.Parent is BasePropertyDeclarationSyntax p ? p.WithAccessorList(null).NormalizeWhitespace().ToString() : "";
         return TypePath(member) + ":" + property + ":" + WithBody(member, null).NormalizeWhitespace().ToString();
@@ -138,6 +138,7 @@ static class BodyEdits
             }
             if (replacement?.Selected.Contains(Key(placeholders[i])) == true)
             {
+                if (scope != null) scope.Retained[Key(old[i])] = prior ?? "";
                 if ((legacyOwners.Contains(old[i]) || !indexed && regenerated.Contains(old[i])) && prior != Reports.Digest(Body(old[i])!.ToString()))
                     throw new InvalidDataException("Source edit conflict.");
                 continue;

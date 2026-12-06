@@ -200,6 +200,17 @@ public class ModelRepairTests
             Assert.Equal(0, Run(script, "--attempts", "3"));
             Assert.Equal(6, script.Calls);
             string source = Directory.GetFiles(Path.Combine(workspace, "src"), "*.cs", SearchOption.AllDirectories).Single();
+            if (version == 31 && !loop)
+            {
+                string prior = File.ReadAllText(source);
+                foreach (string attribute in new[] { "assembly: System.Reflection.AssemblyTitle(\"Changed\")", "assembly: System.Runtime.CompilerServices.CompilationRelaxations(0)", "module: System.CLSCompliant(false)", "assembly: System.Reflection.AssemblyVersion(\"9.0.0.0\")" })
+                {
+                    File.WriteAllText(source, $"[{attribute}]\n" + prior);
+                    Assert.Equal(2, Program.Main(["verify", "--out", workspace, .. args.Skip(11)]));
+                    Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+                }
+                File.WriteAllText(source, prior);
+            }
             if (family && !renumber)
             {
                 string prior = File.ReadAllText(source);

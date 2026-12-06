@@ -57,16 +57,37 @@ sealed class RuntimeTypes(PeImage pe, Metadata metadata, Registration registrati
     ulong Descriptor(int i) => (uint)i < registration.TypeCount ? pe.Word(registration.Types + 8UL * (uint)i) : throw Invalid("runtime types");
     public string Type(int i) => Decode(Descriptor(i), [], []);
 
-    public StorageType? StorageSignature(int type)
+    public StorageType DeclarationSignature(int type) => ReadSignature(type, true) ?? throw Invalid("declaration signatures");
+    public StorageType? StorageSignature(int type) => ReadSignature(type, false);
+
+    StorageType? ReadSignature(int type, bool declaration)
     {
         int visited = 0;
         StorageType? Read(ulong descriptor, int depth)
         {
             if (depth > 32 || ++visited > 256) return null;
             uint flags = (uint)Integer(descriptor + 8);
-            if ((flags & 1u << registration.ByRefBit) != 0) return null;
-            byte code = (byte)(flags >> 16);
-            if (code is >= 1 and <= 14 or 28) return new(code);
+            bool byRef = (flags & 1u << registration.ByRefBit) != 0;
+            if (byRef && !declaration) return null;
+            StorageType? result = Element(descriptor, (byte)(flags >> 16), depth);
+            return byRef && result != null ? new(0x10, Arguments: [result]) : result;
+        }
+        StorageType? Element(ulong descriptor, byte code, int depth)
+        {
+            if (code is >= 1 and <= 14 or 28 || declaration && code is 0x16 or 0x18 or 0x19)
+            {
+                if (!declaration) return new(code);
+                int i = Integer(descriptor);
+                return new(code, (uint)i < metadata.Types.Length && metadata.Types[i].Namespace == "System" && Name(i) == Decode(descriptor, [], []).TrimEnd('&') ? i : -1);
+            }
+            if (declaration && code is 0xf or 0x10 && Read(pe.Word(descriptor), depth + 1) is { } target) return new(code, Arguments: [target]);
+            if (declaration && code is 0x13 or 0x1e)
+            {
+                int i = Integer(descriptor);
+                if ((uint)i >= metadata.GenericParameters.Length) return null;
+                var p = metadata.GenericParameters[i];
+                return metadata.Containers[p.Container].IsMethod == (code == 0x1e) ? new(code, p.Position) : null;
+            }
             if (code is 0x11 or 0x12) return new(code, Definition(descriptor));
             if (code == 0x1d && Read(pe.Word(descriptor), depth + 1) is { } element) return new(code, Arguments: [element]);
             if (code == 0x14)
@@ -125,9 +146,10 @@ sealed class RuntimeTypes(PeImage pe, Metadata metadata, Registration registrati
         return ValueSize(definition) is int size ? Win64.HiddenBuffer(size) : null;
     }
 
-    public int? ValueSize(int definition)
+    public int? ValueSize(int definition) => (metadata.Types[definition].Bits & 1) == 0 ? null : DeclarationSize(definition);
+
+    public int? DeclarationSize(int definition)
     {
-        if ((metadata.Types[definition].Bits & 1) == 0) return null;
         ulong sizes = pe.Word(registration.MetadataAddress + 104);
         ulong row = pe.Word(sizes + 8u * (uint)definition);
         if (row == 0) return null;
@@ -300,6 +322,8 @@ sealed class RuntimeTypes(PeImage pe, Metadata metadata, Registration registrati
             arguments.Add(formals.Start + i, actuals[i]);
         return Format(actuals);
     }
+
+    public int SpecMethod(int index) => (uint)index < registration.Specs.Length ? registration.Specs[index].Method : throw Invalid("method specifications");
 
     public string Method(int index, int classInst = -1, int methodInst = -1) => Signature(index,classInst,methodInst).ToString();
 

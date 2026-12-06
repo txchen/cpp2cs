@@ -110,12 +110,43 @@ public class LocalClientTests
                 Console.SetIn(reader);
                 return Program.Main(["apply", .. inputs, "--method", Small.Key]);
             }
+            string manifest = Path.Combine(root.FullName, "candidates.json");
+            const string item = """{"method":"Sample.dll!0x06000001","code":"{}"}""";
+            File.WriteAllText(manifest, "{\"schemaVersion\":2,\"items\":[" + item + "]}");
+            Assert.Equal(1, Program.Main(["apply", .. inputs, "--candidates", manifest]));
+            foreach (var entries in new[] { "", "null", item + "," + item,
+                """{"method":"A","code":"{}","extra":1}""", """{"method":"A","code":"{}","code":"{}"}""",
+                """{"method":"A","code":""}""", """{"method":"A","code":null}""" })
+            {
+                File.WriteAllText(manifest, "{\"schemaVersion\":1,\"items\":[" + entries + "]}");
+                Assert.Equal(1, Program.Main(["apply", .. inputs, "--candidates", manifest]));
+            }
+            Assert.False(Directory.Exists(workspace));
+            File.WriteAllText(manifest, System.Text.Json.JsonSerializer.Serialize(new { schemaVersion = 1, items = new[] {
+                new { method = Small.Key, code = "{ return 1.000d; }" },
+                new { method = "Missing.dll!0x06000001", code = "{ return 1d; }" }
+            } }));
+            Assert.Equal(1, Program.Main(["apply", .. inputs, "--candidates", manifest, "--method", Small.Key]));
+            Assert.Equal(1, Program.Main(["apply", .. inputs, "--candidates", manifest, "--assembly", "Sample.dll"]));
+            Assert.False(Directory.Exists(workspace));
+            Assert.Equal(2, Program.Main(["apply", .. inputs, "--candidates", manifest]));
+            Assert.Contains("1.000d", File.ReadAllText(Directory.GetFiles(Path.Combine(workspace, "src"), "*.cs", SearchOption.AllDirectories).Single()));
             Assert.Equal(1, Apply(""));
             Assert.Equal(0, Apply("```\npublic static double Read() { return 1.00; }\n```"));
             Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
             Assert.Equal(0, Program.Main(["lift", .. inputs]));
             Assert.Equal(0, Program.Main(["verify", .. inputs]));
             string source = Directory.GetFiles(Path.Combine(workspace, "src"), "*.cs", SearchOption.AllDirectories).Single();
+            Reports.Save(manifest, new CandidateList(1, [new("Sample.dll!0x06000009", "{}")]));
+            string report = Path.Combine(workspace, "needs-review.json");
+            File.Move(report, report + ".saved");
+            Assert.Equal(1, Program.Main(["apply", .. inputs, "--candidates", manifest]));
+            Assert.True(Directory.Exists(Path.Combine(workspace, "verified")));
+            File.Move(report + ".saved", report);
+            Assert.Equal(2, Program.Main(["apply", .. inputs, "--candidates", manifest]));
+            Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
+            Assert.Equal(0, Reports.Load<Report>(report).Passed);
+            Assert.Equal(0, Program.Main(["verify", .. inputs]));
             string accepted = File.ReadAllText(source);
             Assert.Contains("1.00", accepted);
             using var cancel = new CancellationTokenSource();
