@@ -46,7 +46,7 @@ static class DeclarationJoin
         return member;
     }
 
-    public static (INamedTypeSymbol Type, List<(int Index, IMethodSymbol Member)> Methods) Pair(Metadata catalog, ImageRow image, int i, RuntimeTypes runtime, IAssemblySymbol original, MetadataReader originalMetadata, Dictionary<int, DefaultRow> defaults, HashSet<int> used)
+    public static (INamedTypeSymbol Type, List<(int Index, IMethodSymbol Member)> Methods) Pair(Metadata catalog, ImageRow image, int i, RuntimeTypes runtime, IAssemblySymbol original, MetadataReader originalMetadata, Dictionary<int, DefaultRow> defaults, HashSet<int> used, bool nativeView = false)
     {
         List<(int, IMethodSymbol)> methods = [];
         var row = catalog.Types[i];
@@ -93,7 +93,10 @@ static class DeclarationJoin
             int arity = method.Container < 0 ? 0 : catalog.Containers[method.Container].Parameters.Count;
             var member = Match(members[method.Name].Where(m => m.IsStatic == ((method.Flags & 16) != 0) && m.Arity == arity && Matches(m, signature) && RefModes(m, method, catalog, runtime)), method.Token, used, image.Name);
             var definition = originalMetadata.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(member.MetadataToken & 0xffffff));
-            if (method.Flags != (ushort)definition.Attributes || method.Implementation != (ushort)definition.ImplAttributes) throw new InvalidDataException($"Method flags differ: {image.Name}!0x{method.Token:X8}.");
+            var expected = nativeView && ((System.Reflection.MethodAttributes)method.Flags & System.Reflection.MethodAttributes.PinvokeImpl) != 0 &&
+                runtime.PInvoke(j)?.SetLastError == null ? NativeAssembly.UnresolvedImport(method) :
+                ((System.Reflection.MethodAttributes)method.Flags, (System.Reflection.MethodImplAttributes)method.Implementation);
+            if (expected != (definition.Attributes, definition.ImplAttributes)) throw new InvalidDataException($"Method flags differ: {image.Name}!0x{method.Token:X8}.");
             methods.Add((j, member));
         }
         int Accessor(int index) => index < 0 ? 0 : methods[index].Item2.MetadataToken;

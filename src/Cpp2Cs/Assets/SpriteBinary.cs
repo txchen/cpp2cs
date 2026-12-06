@@ -27,6 +27,7 @@ internal sealed class SpriteReader(ReadOnlyMemory<byte> data, bool big = false)
     public void Array(int stride) => Take(Count(stride) * stride);
     public void String() { Array(1); Align(); }
     public void Terminated() { int end = data.Span[Position..].IndexOf((byte)0); if (end < 0) throw new InvalidDataException("Missing string terminator."); Take(end + 1); }
+    public string TerminatedString() { int end = data.Span[Position..].IndexOf((byte)0); if (end < 0) throw new InvalidDataException("Missing string terminator."); string s = System.Text.Encoding.UTF8.GetString(Take(end).Span); Take(1); return s; }
     public float[] Values(int count)
     {
         var values = new float[count];

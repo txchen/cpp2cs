@@ -4,11 +4,11 @@
     <OutputType>Exe</OutputType>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <TargetFramework>net11.0</TargetFramework>
-    <Version>0.5.1</Version>
+    <Version>0.6.0</Version>
     <Authors>Tianxiang Chen</Authors>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/txchen/cpp2cs</RepositoryUrl>
-    <Description>Recover C# source and managed assemblies from Windows AMD64 IL2CPP images.</Description>
+    <Description>Recover C# source and managed assemblies from Windows AMD64 PE and Linux AMD64 ELF IL2CPP images.</Description>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackAsTool Condition="'$(PublishSingleFile)' != 'true'">true</PackAsTool>

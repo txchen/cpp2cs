@@ -12,8 +12,8 @@ static class Registrations
 {
     const SectionCharacteristics Read = SectionCharacteristics.MemRead;
     static InvalidDataException Invalid(string table) => new($"Invalid {table} table.");
-    static int Integer(PeImage pe, ulong address) => BinaryPrimitives.ReadInt32LittleEndian(pe.Read(address, 4, Read));
-    static int Array(PeImage pe, ulong count, ulong pointer, int stride, string table)
+    static int Integer(IBinaryImage pe, ulong address) => BinaryPrimitives.ReadInt32LittleEndian(pe.Read(address, 4, Read));
+    static int Array(IBinaryImage pe, ulong count, ulong pointer, int stride, string table)
     {
         if (count > int.MaxValue / (uint)stride)
             throw Invalid(table);
@@ -27,7 +27,7 @@ static class Registrations
         }
         return (int)count;
     }
-    public static Registration Find(PeImage pe, Metadata metadata)
+    public static Registration Find(IBinaryImage pe, Metadata metadata)
     {
         List<(ulong Hit, ulong[] Entries)> modules = [];
         List<Registration> registrations = [];
@@ -71,7 +71,7 @@ static class Registrations
         return valid[0];
     }
 
-    static ulong[] ReadModules(PeImage pe, Metadata m, byte[][] imageNames, ulong hit, ulong value)
+    static ulong[] ReadModules(IBinaryImage pe, Metadata m, byte[][] imageNames, ulong hit, ulong value)
     {
         var modulesPointer = pe.Word(hit + 8);
         Array(pe, value, modulesPointer, 8, "modules");
@@ -115,7 +115,7 @@ static class Registrations
         return entries;
     }
 
-    static Registration ReadMetadata(PeImage pe, Metadata m, ulong hit)
+    static Registration ReadMetadata(IBinaryImage pe, Metadata m, ulong hit)
     {
         ulong start = hit - 80;
         int[] counts = new int[7];
@@ -198,7 +198,7 @@ static class Registrations
         return candidate;
     }
 
-    static void ResolveFunctions(PeImage pe, Registration meta, (ulong Hit, ulong[] Entries) code, List<Registration> valid, SortedSet<string> reasons)
+    static void ResolveFunctions(IBinaryImage pe, Registration meta, (ulong Hit, ulong[] Entries) code, List<Registration> valid, SortedSet<string> reasons)
     {
         int count = (int)pe.Word(meta.MetadataAddress + 32);
         ulong rows = pe.Word(meta.MetadataAddress + 40);
@@ -264,7 +264,7 @@ static class Registrations
             }
             catch (InvalidDataException e) { reasons.Add(e.Message); }
     }
-    static bool Matches(PeImage pe, ulong address, byte[] name)
+    static bool Matches(IBinaryImage pe, ulong address, byte[] name)
     {
         try
         {

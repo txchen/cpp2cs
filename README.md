@@ -1,6 +1,6 @@
 # cpp2cs
 
-cpp2cs recovers C# source and managed assemblies from a Windows x86-64 IL2CPP image and its matching `global-metadata.dat`, without executing the image. **Verified** means the selected scope compiled against its references, every required body was accounted for, and the enabled parity checks and native evidence requirements passed.
+cpp2cs recovers C# source and managed assemblies from a Windows x86-64 PE or Linux x86-64 ELF IL2CPP image and its matching `global-metadata.dat`, without executing the image. **Verified** means the selected scope compiled against its references, every required body was accounted for, and the enabled parity checks and native evidence requirements passed.
 
 [![Release](https://img.shields.io/github/v/release/txchen/cpp2cs)](https://github.com/txchen/cpp2cs/releases)
 [![.NET 11](https://img.shields.io/badge/.NET-11-512BD4)](https://dotnet.microsoft.com/download)
@@ -9,10 +9,10 @@ cpp2cs recovers C# source and managed assemblies from a Windows x86-64 IL2CPP im
 
 ## Highlights
 
-- Read PE64 and IL2CPP metadata directly. Emit declaration DLLs with `dummy` without Cpp2IL or Unity Editor.
-- Compare CIL against native evidence with 57 parity rules. The in-memory Roslyn edit loop took [3.515 ms at p95 on the synthetic Repair workload](docs/m3.md#release-measurements).
+- Read Windows PE64 and Linux ELF64 SysV images with IL2CPP metadata (v27–v31), native EH landing pads and P/Invoke evidence directly. Emit declaration DLLs with `dummy` without Cpp2IL or Unity Editor.
+- Compare CIL against native evidence with 57 parity rules. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
 - Reuse a logged-in `codex`, `claude` or `pi` CLI, select one with `auto`, or use local `ollama`. No additional API key is needed. Submit your own edits with `apply`.
-- Stage and repair an AssetRipper export with `repair-assets`. Check scripts, shaders, sprites, audio and importer settings across CPU cores with `audit-assets`.
+- Stage and repair an AssetRipper export with `repair-assets` (including BC6H/HDR OpenEXR decoding, TMP atlas PNG reconstruction, ResourceManager path restoration, MonoBehaviour field restoration and `--guid-remap`). Audit scripts, shaders, sprites, audio, shims and snapshot manifests with `audit-assets`.
 
 ## Install
 
@@ -25,18 +25,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.5.1-$rid.tar.gz"
+archive="cpp2cs-v0.6.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.5.1`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.6.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.5.1 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.6.0 --source ./packages
 ```
 
 ### Agent skill

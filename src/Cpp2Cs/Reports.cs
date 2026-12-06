@@ -39,7 +39,8 @@ record Report(
     Review[] Items
 );
 
-record Entry(string Method, string Code, string Fingerprint);
+record Entry(string Method, string Code, string Fingerprint,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Reason = null);
 
 record Baseline(int SchemaVersion, Input Input, string PolicyHash, Entry[] Findings);
 
@@ -154,6 +155,7 @@ static class Reports
 
     public static void Triage(List<Review> items, HashSet<Entry> known, bool showCounts, string? baselineOutput, Input input, string policy, bool complete, Func<Entry, bool> compared)
     {
+        var reasons = known.ToDictionary(e => e with { Reason = null }, e => e.Reason);
         HashSet<Entry> current = [];
         for (int i = 0; i < items.Count; i++)
         {
@@ -162,13 +164,15 @@ static class Reports
             {
                 var entry = new Entry(review.Method, f.Code, f.Fingerprint);
                 current.Add(entry);
-                return f with { Baselined = known.Contains(entry) };
+                return f with { Baselined = reasons.ContainsKey(entry) };
             })] };
         }
         if (showCounts)
-            Console.WriteLine($"known {current.Intersect(known).Count()}; new {current.Except(known).Count()}; resolved {known.Except(current).Count(compared)}");
+            Console.WriteLine($"known {current.Intersect(reasons.Keys).Count()}; new {current.Except(reasons.Keys).Count()}; resolved {reasons.Keys.Except(current).Count(compared)}");
         if (baselineOutput != null && complete && items.All(r => r.Reason == "parity" && r.Unresolved.Length == 0))
-            Reports.Save(baselineOutput, new Baseline(1, input, policy, [.. current.OrderBy(e => e.Method, StringComparer.Ordinal).ThenBy(e => e.Code, StringComparer.Ordinal).ThenBy(e => e.Fingerprint, StringComparer.Ordinal)]));
+            Reports.Save(baselineOutput, new Baseline(1, input, policy, [.. current.OrderBy(e => e.Method, StringComparer.Ordinal)
+                .ThenBy(e => e.Code, StringComparer.Ordinal).ThenBy(e => e.Fingerprint, StringComparer.Ordinal)
+                .Select(e => e with { Reason = reasons.GetValueOrDefault(e) })]));
     }
 
     public static Baseline BaselineFor(string? path, Input input, string policy, Func<string, bool> subject)
@@ -177,7 +181,7 @@ static class Reports
         var baseline = Load<Baseline>(path);
         if (baseline.SchemaVersion != 1 || baseline.Input != input || baseline.PolicyHash != policy ||
             baseline.Findings.Any(e => e == null || !subject(e.Method) || !ParityCatalog.Rules.ContainsKey(e.Code) ||
-                !System.Text.RegularExpressions.Regex.IsMatch(e.Fingerprint, @"\A[a-f0-9]{64}\z")) ||
+                !System.Text.RegularExpressions.Regex.IsMatch(e.Fingerprint, @"\A[a-f0-9]{64}\z") || e.Reason != null && string.IsNullOrWhiteSpace(e.Reason)) ||
             baseline.Findings.DistinctBy(e => e.Fingerprint).Count() != baseline.Findings.Length)
             throw new InvalidDataException("Invalid baseline or input mismatch.");
         return baseline;

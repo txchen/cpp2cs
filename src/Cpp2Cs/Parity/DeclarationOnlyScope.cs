@@ -33,7 +33,7 @@ static class DeclarationOnlyScope
                 if (left.Attributes.HasFlag(MethodAttributes.PinvokeImpl))
                 {
                     var x = left.GetImport(); var y = right.GetImport();
-                    if (x.Attributes != y.Attributes || before.GetString(x.Name) != after.GetString(y.Name) || before.GetString(before.GetModuleReference(x.Module).Name) != after.GetString(after.GetModuleReference(y.Module).Name)) return false;
+                    if (x.Module.IsNil || y.Module.IsNil || x.Attributes != y.Attributes || before.GetString(x.Name) != after.GetString(y.Name) || before.GetString(before.GetModuleReference(x.Module).Name) != after.GetString(after.GetModuleReference(y.Module).Name)) return false;
                 }
                 else if (!left.Attributes.HasFlag(MethodAttributes.Abstract)) return false;
             }

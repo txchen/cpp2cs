@@ -6,6 +6,7 @@ record LiteralUse(ulong Site, int Width, ulong Bits, string Text);
 record BoundArgument(int Position, string Role, string Type, FrameValue? Value)
 {
     public bool IsEnum { get; init; }
+    public FrameValue? SecondValue { get; init; }
 }
 record DispatchWitness(string Owner, int Slot, FrameValue Receiver, ulong? TableBase, FrameValue? Function, FrameValue? MethodInfo);
 record ResultBinding(string Type, Register Register, bool Indirect, FrameValue? Buffer);
@@ -52,6 +53,7 @@ record NumericOperation(ulong Site, string Operator);
 record StateTransition(ulong Site, string State);
 record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Identity)
 {
+    public PInvokeInfo? PInvoke { get; init; }
     public ContractBlock[] Flow { get; init; } = [];
     public ScalarOperation[] ScalarOperations { get; init; } = [];
     public NumericOperation[] Operations { get; init; } = [];
@@ -75,6 +77,7 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public ReturnSite[] Returns { get; init; } = [];
     public Obligation[] Unknowns { get; init; } = [];
     public RuntimeFunction[] Fragments { get; init; } = [];
+    public EhCallSite[] CallSites { get; init; } = [];
     public bool CompleteExtent { get; init; }
     public bool OpaqueHandler { get; init; }
     public StateTransition[] Transitions { get; init; } = [];

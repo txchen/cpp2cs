@@ -10,8 +10,27 @@ record MethodSignature(string Name, string[] Parameters, string Result, string[]
     public override string ToString() => $"{Name}({string.Join(",", Parameters)})->{Result}";
 }
 
-sealed class RuntimeTypes(PeImage pe, Metadata metadata, Registration registration)
+sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration registration)
 {
+    readonly Lazy<ulong[]> nativeEntries = new(() => registration.Entries.Concat(registration.SpecEntries).Where(e => e != 0).Distinct().Order().ToArray());
+    readonly Lazy<ulong?> storeLastError = new(() => RuntimeExports.Entry(pe, "il2cpp_codegen_marshal_store_last_error"));
+    readonly Lazy<HashSet<ulong>> lastErrorImports = new(() => pe.ImportSlots("GetLastError", module =>
+        module.Equals("kernel32.dll", StringComparison.OrdinalIgnoreCase) ||
+        module.Equals("kernelbase.dll", StringComparison.OrdinalIgnoreCase) ||
+        module.StartsWith("api-ms-win-core-errorhandling-", StringComparison.OrdinalIgnoreCase)));
+    readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, bool?> lastErrorHelpers = [];
+    readonly System.Collections.Concurrent.ConcurrentDictionary<int, PInvokeInfo?> imports = [];
+
+    public PInvokeInfo? PInvoke(int index, PhysicalMethod? physical = null)
+    {
+        if (((System.Reflection.MethodAttributes)metadata.Methods[index].Flags & System.Reflection.MethodAttributes.PinvokeImpl) == 0 ||
+            (uint)index >= registration.Entries.Length || registration.Entries[index] == 0) return null;
+        return imports.GetOrAdd(index, m => PInvokeMetadata.For(pe,
+            (physical ?? PhysicalMethods.Trace(pe, registration.Entries[m], nativeEntries.Value)).Instructions,
+            address => lastErrorHelpers.GetOrAdd(address, target => target == storeLastError.Value ? true :
+                pe.Format == BinaryFormat.Pe64Win64 ? PInvokeMetadata.StoresWin64LastError(pe, nativeEntries.Value, target, lastErrorImports.Value) : null)));
+    }
+
     static InvalidDataException Invalid(string table) => new($"Invalid {table} index or type cycle.");
 
     public int Declaring(int index) => metadata.Types[index].Declaring < 0 ? -1 : Definition(Descriptor(metadata.Types[index].Declaring));
@@ -143,7 +162,7 @@ sealed class RuntimeTypes(PeImage pe, Metadata metadata, Registration registrati
         if ((uint)definition >= metadata.Types.Length) throw Invalid("type definitions");
         if ((metadata.Types[definition].Bits & 1) == 0) return false;
         if (kind == 0x15) return null;
-        return ValueSize(definition) is int size ? Win64.HiddenBuffer(size) : null;
+        return ValueSize(definition) is int size ? Abi.For(pe.Format).UsesHiddenBuffer(size) : null;
     }
 
     public int? ValueSize(int definition) => (metadata.Types[definition].Bits & 1) == 0 ? null : DeclarationSize(definition);

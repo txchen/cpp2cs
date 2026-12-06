@@ -3,26 +3,128 @@ using System.Reflection.PortableExecutable;
 
 namespace Cpp2Cs;
 
+enum BinaryFormat
+{
+    Pe64Win64,
+    Elf64SysV
+}
+
 interface IBinaryImage
 {
+    BinaryFormat Format { get; }
+    ulong Base { get; }
+    FunctionExtent[] Extents { get; }
+    (FunctionExtent? Owner, ulong End) Region(ulong address);
     ReadOnlySpan<byte> Read(
         ulong address,
         int size,
         SectionCharacteristics required,
         bool literal = false
     );
+    ulong Word(ulong address);
+    bool IsWritableFlag(ulong address);
+    bool IsWritableRange(ulong address, int size);
+    bool IsDataWord(ulong address);
+    IEnumerable<ulong> DataWords();
+    ulong? TryResolveSymbol(string name);
+    EhCallSite[] LandingPads(ulong functionStart);
+    HashSet<ulong> ImportSlots(string name, Func<string, bool> acceptModule);
+}
+
+static class BinaryImages
+{
+    public static IBinaryImage Open(MappedFile bytes) =>
+        bytes.Bytes.StartsWith("\u007fELF"u8) ? new ElfImage(bytes) : new PeImage(bytes);
 }
 
 sealed class PeImage : IBinaryImage
 {
     readonly MappedFile bytes;
     readonly PEHeaders headers;
+    public BinaryFormat Format => BinaryFormat.Pe64Win64;
     public FunctionExtent[] Extents { get; }
     readonly (ulong Start, ulong End)[] data;
     readonly (RuntimeFunction Part, FunctionExtent Owner)[] parts;
     readonly uint[] starts;
+    readonly Dictionary<ulong, EhCallSite[]> landingPads;
     public ulong Base => headers.PEHeader!.ImageBase;
     public DirectoryEntry Exports => headers.PEHeader!.ExportTableDirectory;
+
+    public EhCallSite[] LandingPads(ulong functionStart) =>
+        landingPads.TryGetValue(functionStart, out var sites) ? sites : [];
+
+    public ulong? TryResolveSymbol(string exportName)
+    {
+        var directory = Exports;
+        if (directory.RelativeVirtualAddress <= 0 || directory.Size < 40) return null;
+        ulong start = Base + (uint)directory.RelativeVirtualAddress;
+        const SectionCharacteristics read = SectionCharacteristics.MemRead;
+        uint ReadWord(ulong address) => BinaryPrimitives.ReadUInt32LittleEndian(Read(address, 4, read));
+        try
+        {
+            uint functions = ReadWord(start + 20), count = ReadWord(start + 24);
+            if (count > 100000 || functions > 100000) return null;
+            ulong entries = Base + ReadWord(start + 28), names = Base + ReadWord(start + 32), ordinals = Base + ReadWord(start + 36);
+            ulong? found = null;
+            var name = System.Text.Encoding.ASCII.GetBytes(exportName + "\0");
+            for (uint i = 0; i < count; i++)
+            {
+                ulong p = Base + ReadWord(names + 4 * i);
+                int n = 0;
+                while (n < name.Length && Read(p + (uint)n, 1, read)[0] == name[n]) n++;
+                if (n != name.Length) continue;
+                ushort ordinal = BinaryPrimitives.ReadUInt16LittleEndian(Read(ordinals + 2 * i, 2, read));
+                if (ordinal >= functions || found != null) return null;
+                ulong target = Base + ReadWord(entries + 4u * ordinal);
+                if (target >= start && target - start < (uint)directory.Size) return null;
+                Read(target, 1, SectionCharacteristics.MemExecute);
+                found = target;
+            }
+            return found;
+        }
+        catch (InvalidDataException) { return null; }
+    }
+
+    public HashSet<ulong> ImportSlots(string name, Func<string, bool> acceptModule)
+    {
+        HashSet<ulong> result = [];
+        var directory = headers.PEHeader!.ImportTableDirectory;
+        if (directory.RelativeVirtualAddress <= 0 || directory.Size < 20) return result;
+        ulong start = Base + (uint)directory.RelativeVirtualAddress;
+        byte[] expected = System.Text.Encoding.ASCII.GetBytes(name + "\0");
+        Span<byte> moduleName = stackalloc byte[128];
+        try
+        {
+            for (int offset = 0; offset <= directory.Size - 20 && offset < 20 * 4096; offset += 20)
+            {
+                var descriptor = Read(start + (uint)offset, 20, SectionCharacteristics.MemRead);
+                uint lookup = BinaryPrimitives.ReadUInt32LittleEndian(descriptor);
+                uint imports = BinaryPrimitives.ReadUInt32LittleEndian(descriptor[16..]);
+                if (imports == 0) break;
+                uint module = BinaryPrimitives.ReadUInt32LittleEndian(descriptor[12..]);
+                if (module == 0) continue;
+                int length = 0;
+                while (length < moduleName.Length)
+                {
+                    byte character = Read(Base + module + (uint)length, 1, SectionCharacteristics.MemRead)[0];
+                    if (character == 0) break;
+                    moduleName[length++] = character;
+                }
+                if (length == moduleName.Length || !acceptModule(System.Text.Encoding.ASCII.GetString(moduleName[..length]))) continue;
+                if (lookup == 0) lookup = imports;
+                for (uint slot = 0; slot < 65536; slot++)
+                {
+                    ulong entry = Word(Base + lookup + slot * 8);
+                    if (entry == 0) break;
+                    if (entry > uint.MaxValue - 2) continue;
+                    if (Read(Base + entry + 2, expected.Length, SectionCharacteristics.MemRead).SequenceEqual(expected))
+                        result.Add(Base + imports + slot * 8);
+                }
+            }
+        }
+        catch (InvalidDataException) { }
+        return result;
+    }
 
     public unsafe PeImage(MappedFile bytes)
     {
@@ -54,6 +156,7 @@ sealed class PeImage : IBinaryImage
         Extents = PeUnwind.Read(this, headers.PEHeader.ExceptionTableDirectory);
         parts = Extents.SelectMany(e => e.Fragments.Select(f => (Part: f, Owner: e))).OrderBy(p => p.Part.Begin).ToArray();
         starts = parts.Select(p => p.Part.Begin).ToArray();
+        landingPads = Extents.Where(e => e.CallSites.Length != 0).ToDictionary(e => Base + e.Root.Begin, e => e.CallSites);
     }
 
     public (FunctionExtent? Owner, ulong End) Region(ulong address)
@@ -109,6 +212,11 @@ sealed class PeImage : IBinaryImage
     public bool IsWritableFlag(ulong address) => headers.SectionHeaders.Any(s => s.Name is ".data" or ".bss" &&
         (s.SectionCharacteristics & (SectionCharacteristics.MemWrite | SectionCharacteristics.MemExecute)) == SectionCharacteristics.MemWrite &&
         address >= Base + (uint)s.VirtualAddress && address - (Base + (uint)s.VirtualAddress) < (uint)s.VirtualSize);
+
+    public bool IsWritableRange(ulong address, int size) => size > 0 && headers.SectionHeaders.Any(section =>
+        (section.SectionCharacteristics & (SectionCharacteristics.MemWrite | SectionCharacteristics.MemExecute)) == SectionCharacteristics.MemWrite &&
+        section.VirtualSize >= size && address >= Base + (uint)section.VirtualAddress &&
+        address - (Base + (uint)section.VirtualAddress) <= (uint)(section.VirtualSize - size));
 
     public bool IsDataWord(ulong address) => (address & 7)==0 && data.Any(r => address>=r.Start && address<r.End && r.End-address>=8);
 

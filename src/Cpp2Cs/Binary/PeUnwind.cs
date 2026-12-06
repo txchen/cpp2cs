@@ -5,7 +5,12 @@ namespace Cpp2Cs;
 
 readonly record struct RuntimeFunction(uint Begin, uint End, uint Unwind);
 
-sealed record FunctionExtent(RuntimeFunction Root, RuntimeFunction[] Fragments, bool HasHandler);
+readonly record struct EhCallSite(ulong Start, ulong End, ulong LandingPad, uint Action);
+
+sealed record FunctionExtent(RuntimeFunction Root, RuntimeFunction[] Fragments, bool HasHandler)
+{
+    public EhCallSite[] CallSites { get; init; } = [];
+}
 
 static class PeUnwind
 {
@@ -26,6 +31,10 @@ static class PeUnwind
         var rows = Data((uint)directory.RelativeVirtualAddress, directory.Size);
         Dictionary<RuntimeFunction, RuntimeFunction?> parents = [];
         HashSet<RuntimeFunction> handlers = [];
+        Dictionary<RuntimeFunction, EhCallSite[]> scopeTables = [];
+        HashSet<ulong> cHandlerSlots = image.ImportSlots("__C_specific_handler", _ => true);
+        cHandlerSlots.UnionWith(image.ImportSlots("__C_specific_handler_noexcept", _ => true));
+        ulong? cHandlerExport = image.TryResolveSymbol("__C_specific_handler") ?? image.TryResolveSymbol("__C_specific_handler_noexcept");
         uint previousEnd = 0;
         for (int offset = 0; offset < rows.Length; offset += 12)
         {
@@ -55,6 +64,11 @@ static class PeUnwind
                 uint handler = BinaryPrimitives.ReadUInt32LittleEndian(info[trailer..]);
                 image.Read(image.Base + handler, 1, SectionCharacteristics.MemExecute);
                 handlers.Add(row);
+                if (IsCSpecificHandler(image, image.Base + handler, cHandlerSlots, cHandlerExport))
+                {
+                    var sites = TryReadScopeTable(image, row, row.Unwind + (uint)trailer + 4);
+                    if (sites.Length != 0) scopeTables[row] = sites;
+                }
             }
         }
         Dictionary<RuntimeFunction, RuntimeFunction> roots = [];
@@ -75,7 +89,63 @@ static class PeUnwind
                 roots.Add(fragment, root);
         }
         return parents.Keys.GroupBy(row => roots[row])
-            .Select(group => new FunctionExtent(group.Key, group.ToArray(), group.Any(handlers.Contains)))
+            .Select(group => new FunctionExtent(group.Key, group.ToArray(), group.Any(handlers.Contains))
+            {
+                CallSites = group.SelectMany(row => scopeTables.GetValueOrDefault(row, [])).ToArray()
+            })
             .ToArray();
+    }
+
+    static bool IsCSpecificHandler(PeImage image, ulong handlerAddress, HashSet<ulong> importSlots, ulong? exportAddress)
+    {
+        if (exportAddress == handlerAddress) return true;
+        if (importSlots.Count == 0) return false;
+        try
+        {
+            var code = image.Read(handlerAddress, 6, SectionCharacteristics.MemExecute);
+            if (code[0] == 0xFF && code[1] == 0x25)
+            {
+                ulong targetSlot = unchecked(handlerAddress + 6 + (ulong)BinaryPrimitives.ReadInt32LittleEndian(code[2..]));
+                return importSlots.Contains(targetSlot);
+            }
+        }
+        catch (InvalidDataException) { }
+        return false;
+    }
+
+    static EhCallSite[] TryReadScopeTable(PeImage image, RuntimeFunction row, ulong scopeOffset)
+    {
+        if (scopeOffset > uint.MaxValue - 4) return [];
+        try
+        {
+            uint count = BinaryPrimitives.ReadUInt32LittleEndian(image.Read(image.Base + scopeOffset, 4, SectionCharacteristics.MemRead));
+            if (count == 0 || count > 4096) return [];
+            ulong byteCount = (ulong)count * 16;
+            if (byteCount > int.MaxValue || scopeOffset + 4 > uint.MaxValue - byteCount) return [];
+            var table = image.Read(image.Base + scopeOffset + 4, (int)byteCount, SectionCharacteristics.MemRead);
+            List<EhCallSite> sites = new((int)count);
+            for (int i = 0; i < count; i++)
+            {
+                var entry = table.Slice(i * 16, 16);
+                uint begin = BinaryPrimitives.ReadUInt32LittleEndian(entry);
+                uint end = BinaryPrimitives.ReadUInt32LittleEndian(entry[4..]);
+                uint handler = BinaryPrimitives.ReadUInt32LittleEndian(entry[8..]);
+                uint jump = BinaryPrimitives.ReadUInt32LittleEndian(entry[12..]);
+                if (begin >= end || begin < row.Begin || end > row.End) return [];
+                if (jump != 0)
+                {
+                    if (jump < row.Begin || jump >= row.End) return [];
+                    image.Read(image.Base + jump, 1, SectionCharacteristics.MemExecute);
+                }
+                if (handler > 1) image.Read(image.Base + handler, 1, SectionCharacteristics.MemExecute);
+                ulong landingPad = jump != 0 ? image.Base + jump : (handler > 1 ? image.Base + handler : 0);
+                sites.Add(new(image.Base + begin, image.Base + end, landingPad, handler));
+            }
+            return sites.ToArray();
+        }
+        catch (InvalidDataException)
+        {
+            return [];
+        }
     }
 }

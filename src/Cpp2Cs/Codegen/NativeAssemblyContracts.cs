@@ -35,7 +35,7 @@ sealed partial class NativeAssembly
         Indices(image.Types).Any(i => catalog.Types[i] is { Namespace: "System", Name: "Object", Parent: < 0 });
 
     public static byte[] EmitCompilerReference(ImageRow image, Metadata catalog, RuntimeTypes runtime) =>
-        new NativeAssembly(image, catalog, runtime).Build(IsCoreLibrary(image, catalog), attributeGetters: true);
+        new NativeAssembly(image, catalog, runtime).Build(IsCoreLibrary(image, catalog), attributeGetters: true, allowUnresolvedImports: true);
 
     void PrepareContracts(int[] indices)
     {

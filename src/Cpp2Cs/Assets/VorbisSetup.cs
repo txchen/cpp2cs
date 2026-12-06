@@ -4,10 +4,16 @@ namespace Cpp2Cs.Assets;
 
 internal static class VorbisSetup
 {
-    internal static byte? ResolveChannels(byte[] packet, byte? checksumChannels, out bool ambiguous)
+    internal static bool ValidForChannels(ReadOnlySpan<byte> packet, byte channels) =>
+        Resolve(packet, channels, true, out _) == channels;
+
+    internal static byte? ResolveChannels(byte[] packet, byte? checksumChannels, out bool ambiguous) =>
+        Resolve(packet, checksumChannels, false, out ambiguous);
+
+    static byte? Resolve(ReadOnlySpan<byte> packet, byte? checksumChannels, bool exact, out bool ambiguous)
     {
         ambiguous = false;
-        if (!packet.AsSpan().StartsWith("\x05vorbis"u8)) return null;
+        if (!packet.StartsWith("\x05vorbis"u8)) return null;
         var bits = new Bits(packet, 56);
         try
         {
@@ -29,6 +35,7 @@ internal static class VorbisSetup
                 }
                 catch (InvalidDataException) { }
             }
+            if (exact) return null;
             byte? unique = null;
             for (int channels = 1; channels <= byte.MaxValue; channels++)
             {
@@ -167,9 +174,16 @@ internal static class VorbisSetup
         if (!condition) throw new InvalidDataException();
     }
 
-    private struct Bits(byte[] packet, int start)
+    private ref struct Bits
     {
-        private int position = start;
+        readonly ReadOnlySpan<byte> packet;
+        int position;
+
+        public Bits(ReadOnlySpan<byte> packet, int start)
+        {
+            this.packet = packet;
+            position = start;
+        }
         public bool EndsWithZeroPadding() => ((position + 7) >> 3) == packet.Length && Read(-position & 7) == 0;
 
         public void Skip(long count)

@@ -2,8 +2,8 @@
 
 ## Asset repair and audit
 
-1. Run `cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src --identity-map work/script-identity-map.json --original player-data --report repairs.json`. Select a new or empty output directory. Use source from the same recovery as the map. Omit the code options to keep existing scripts. Omit the original directory to skip Sprite padding restoration.
-2. Run `cpp2cs audit-assets --project repaired-project --original player-data --report audit.json`. Keep the audit report outside the project. On exit 2, use each item's project-relative path to locate the finding.
+1. Run `cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src --identity-map work/script-identity-map.json --original player-data [--guid-remap remaps.json] --report repairs.json`. Select a new or empty output directory. Use source from the same recovery as the map. Omit the code options to keep existing scripts. Omit the original directory to skip Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager path restoration and MonoBehaviour field restoration.
+2. Run `cpp2cs audit-assets --project repaired-project [--original player-data] [--built-data built-player-data] [--shim-dir Assets/Shims] [--addressables-spec spec.json] [--write-manifest manifest.json | --verify-manifest manifest.json] --report audit.json`. Keep the audit report outside the project. On exit 2, use each item's project-relative path to locate the finding.
 3. Triage the remaining items. For missing scripts, check source, DLL and installed package metadata. For dummy shaders, prioritize by material reference count. Reconstruct the shader from authorized source or known material requirements. Preserve its metadata GUID and property names. Test the result in the target renderer and repeat the audit.
 
 | Repair code or action | Audit code |
@@ -15,9 +15,14 @@
 | `TMP_SDF_META` | `TMP_ATLAS_NOT_ALPHA8`, `TMP_ZERO_UNITS_PER_EM` |
 | `PIXEL_ART_META` | `PIXEL_ART_LOSSY_COMPRESSION` |
 | `ALPHA_CUTOFF` | `SPRITE_MASK_CUTOFF_ONE` |
-| Manual or agent triage: reconstruct the shader | `DUMMY_SHADER_PRESENT` |
-| Manual or agent triage: check the assigned shader's Properties block | `MATERIAL_SHADER_PROP_MISSING` |
-| Manual or agent triage: restore the Tile's sprite reference | `TILE_EMPTY_SPRITE` |
+| `HDR_PROBE_EXR` | `HDR_CUBEMAP_CLIPPED_TO_UNORM` |
+| `TMP_ATLAS_RESTORE` | Missing TMP font atlas texture |
+| `RESOURCE_PATH_RESTORE` | ResourceManager asset outside `Assets/Resources` |
+| `MONOBEHAVIOUR_FIELD_RESTORE` | Dropped serialized MonoBehaviour fields |
+| `GUID_REMAP` | Config-driven YAML GUID migration |
+| Manual or agent triage | `DUMMY_SHADER_PRESENT`, `MATERIAL_SHADER_PROP_MISSING`, `TILE_EMPTY_SPRITE`, `SHADER_FIND_MISSING`, `SHADER_RUNTIME_KEYWORD_STRIPPED`, `MATERIAL_ALPHATEST_CUTOFF_ONE`, `SHADER_DOUBLE_VERTEX_COLOR`, `SHADER_SPRITE_MISSING_RENDERER_COLOR`, `SHADER_UI_MISSING_PER_RENDERER_DATA` |
+| Manual or agent triage | `ANIM_EVENT_MISSING_RECEIVER`, `UNITY_EVENT_BROKEN_BINDING`, `CONTROLLER_BROKEN_REF`, `ADDRESSABLE_GUID_MISSING`, `QUALITY_STANDALONE_MISMATCH`, `RUNTIME_INIT_ON_LOAD_MISSING` |
+| Manual or agent triage | `SPINE_PMA_ALPHA_IS_TRANSPARENCY`, `TEXTURE3D_ZERO_FLIPBOOK`, `WAV_INVALID_HEADER`, `SHIM_FIELD_UNREAD`, `CLIP_TRANSITION_EARLY_END`, `MANIFEST_FILE_MISSING`, `MANIFEST_HASH_MISMATCH`, `MANIFEST_UNEXPECTED_FILE` |
 
 ## Model repair
 
@@ -53,7 +58,9 @@ Each root requires integer `schemaVersion: 1`. Use only the listed fields. Keys 
 | `parity-config.json` root | `schemaVersion`. Optional fields `includeDebug: bool` and `checkFloatMultiplicity: bool` default false. `stringCalls`, `criticalCalls`, `logCalls`, `debugMethods`, `vectorConsumers` and `shimAssemblies` are optional string arrays defaulting to empty. |
 | `parity-baseline.json` root | `schemaVersion`, `input: Input`, `policyHash: hash`, `findings: BaselineEntry[]`. |
 | Input | `binarySha256: hash`, `metadataSha256: hash`, `referencesSha256: hash`. The last hash covers role, assembly identity and content digest for all reference and dummy inputs in ordinal order. |
-| BaselineEntry | `method: string` (KEY or image-scoped TypeDef token for a type finding), `code: string` (catalog ID), `fingerprint: hash`. Each fingerprint occurs once. |
+| BaselineEntry | `method: string` (KEY or image-scoped TypeDef token for a type finding), `code: string` (catalog ID), `fingerprint: hash`, optional `reason: string`. Each fingerprint occurs once. |
+| `guid-remap.json` root | `schemaVersion: 1`, `remaps: Remap[]`. Each remap requires 32-hex `fromGuid` and `toGuid`, plus optional `fromFileId: long?` and `toFileId: long?`. Keys `(fromGuid, fromFileId)` must be unique. |
+| `asset-manifest.json` root | `schemaVersion: 1`, `files: ManifestEntry[]` sorted ordinally by `path`. Each entry requires slash-separated `path`, non-negative `size`, and 64-hex lowercase `sha256`. |
 | `needs-review.json` root | `schemaVersion`, `input: Input`, `policyHash: hash`, `scope: string` (`all`, `assemblies:` plus sorted comma-separated escaped image names, or KEY; append `;method:KEY` for a method within selected images), `checked: integer`, `passed: integer`, `items: Review[]`. Counts are distinct selected native MethodDefs, including generated and declaration-only methods. `checked` includes abstentions. |
 | Review | `method: string` (scoped token as above), `reason: string` (`draft`, `unknown`, `unpaired`, `compile` or `parity`), `attempts: integer` (0–3), `draft: string?`, `diagnostics: string[]` (compiler IDs and messages), `findings: Finding[]`, `unresolved: string[]` (specific obligations). One entry per failing subject. |
 | Finding | `code: string`, `severity: string` (`HIGH`, `MEDIUM` or `LOW`), `site: string?` (native RVA), `expected: string`, `actual: string`, `fingerprint: hash`, `baselined: bool`. |
@@ -146,3 +153,16 @@ The tables list 57 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `SHIM_UNITY_API_MISSING` | H | Its original observable engine side effect is absent from the replacement's resolved call closure through depth 4. |
 
 Shim checks compare selected original image identities to managed candidates supplied for those images. Reachability starts from managed/native calls and public lifecycle signatures. It needs no scenes, project files or editor API.
+
+## Post-parity verification
+
+Static code parity and static asset audits do not prove runtime equivalence. Run these checks before release:
+
+1. **Clean-context pre-release review**: Review each critical subsystem in a fresh context from the original binary evidence and player data only. Do not assume earlier recovery notes are complete.
+2. **Multi-run state and event leaks**: Start, reset and reload gameplay sessions multiple times. Check static caches, singleton state and event subscriptions (`+=` without matching `-=`) for cross-run accumulation.
+3. **Localization and TMP glyph coverage**: Exercise every target locale. Confirm that every TMP font asset has valid atlas textures, non-zero `UnitsPerEM` and fallback coverage for all localized strings.
+4. **Audio mixer restoration**: Trigger `AudioSettings.Reset` or device changes. Confirm that AudioMixer snapshot weights, exposed volume parameters and bus routing restore cleanly.
+5. **Addressables re-entrancy**: Check synchronous `WaitForCompletion` calls inside load callbacks or nested asset loads for re-entrant deadlocks or ref-count leaks.
+6. **Target-GPU visual verification and DXBC-vs-ShaderLab fidelity**: Render scenes on the target GPU backend. Compare reconstructed ShaderLab passes, blend states, stencil ops, render queues and keywords against the original compiled shader bytecode.
+7. **Save round-trip diffing**: Capture a serialized save payload before deserialization, load it in the recovered build, re-save it and diff the raw payloads to catch silent field drops or defaults.
+8. **OSS-first middleware and platform porting**: Prefer upstream open-source packages over custom shims when binary-compatible. For mobile or WebGL IL2CPP targets, audit `link.xml` preservation rules, AOT generic instantiations and platform plugin boundaries.

@@ -26,7 +26,7 @@ public sealed class AssetCommandTests : IDisposable
         string player = Directory.CreateDirectory(Path.Combine(root, "original")).FullName;
         File.WriteAllBytes(Path.Combine(player, "sprites.bundle"), SpriteIndexTests.Bundle(SpriteIndexTests.Serialized(), true));
         File.WriteAllText(Path.Combine(Raw, "Assets", "frame.asset"), SpriteIndexTests.Yaml);
-        var ogg = OggHeaderTests.Mono;
+        var ogg = OggHeaderTests.ValidClip;
         ogg[22] ^= 1;
         File.WriteAllBytes(Path.Combine(Raw, "Assets", "sound.ogg"), ogg);
         File.WriteAllText(Path.Combine(Raw, "Assets", "grid.png.meta"), "TextureImporter:\n  filterMode: 0\n  textureCompression: 1\n");

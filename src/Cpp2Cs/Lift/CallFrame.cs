@@ -72,24 +72,26 @@ sealed class CallFrame
 
     public FrameValue? Value(Register register) => registers.GetValueOrDefault(register.GetFullRegister());
     public void Assign(Register register, FrameValue value) => registers[register.GetFullRegister()] = value;
-    public void EntryArgument(IAbiLowering abi, int position, bool scalar, FrameValue value, int width)
+    public void EntryLocation(ArgumentLocation location, FrameValue value, int width)
     {
-        var location = abi.Argument(position, scalar);
         if (location.Register != Register.None) Assign(location.Register, value);
         else stack[location.StackOffset + 8L] = (value, width);
     }
 
-    public FrameValue? Argument(IAbiLowering abi, int position, bool scalar, int width = 8)
-    {
-        var location = abi.Argument(position, scalar);
-        return location.Register != Register.None ? Value(location.Register) : depth is long offset && stack.TryGetValue(offset + location.StackOffset, out var saved) && saved.Width >= width ? saved.Value : null;
-    }
+    public void EntryArgument(IAbiLowering abi, int position, bool scalar, FrameValue value, int width) =>
+        EntryLocation(abi.Argument(position, scalar), value, width);
 
-    public void Step(Instruction i, Func<ulong, Usage?> usage, LiteralUse? literal, Func<ulong, string?>? methodAt = null)
+    public FrameValue? Argument(IAbiLowering abi, int position, bool scalar, int width = 8) =>
+        LocationValue(abi.Argument(position, scalar), width);
+
+    public FrameValue? LocationValue(ArgumentLocation location, int width = 8) =>
+        location.Register != Register.None ? Value(location.Register) : depth is long offset && stack.TryGetValue(offset + location.StackOffset, out var saved) && saved.Width >= width ? saved.Value : null;
+
+    public void Step(Instruction i, Func<ulong, Usage?> usage, LiteralUse? literal, Func<ulong, string?>? methodAt = null, IAbiLowering? abi = null)
     {
         if (i.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
         {
-            foreach (var r in new[] { Register.RAX, Register.RCX, Register.RDX, Register.R8, Register.R9, Register.R10, Register.R11, Register.XMM0, Register.XMM1, Register.XMM2, Register.XMM3, Register.XMM4, Register.XMM5 }) registers.Remove(r.GetFullRegister());
+            foreach (var r in (abi ?? new Win64()).VolatileRegisters) registers.Remove(r.GetFullRegister());
             Flags = null;
             stack.Clear();
             return;

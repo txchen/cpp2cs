@@ -1,6 +1,6 @@
 # cpp2cs architecture
 
-cpp2cs maps a Windows AMD64 IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.1 covers the PE32+ x86-64 format and the v27–v31 metadata family. Linux ELF64 SysV x86-64, Android ELF AArch64 and iOS Mach-O arm64 are v0.2 targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Both hosts analyze Windows AMD64 PE images. Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
+cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.6.0 covers PE32+ x86-64, Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
 
 **Verified** means the selected scope compiled against the declared references, all required bodies were accounted for, the enabled parity checks passed and every required native contract fact was discharged. This is an evidence-based claim about a particular input, configuration and output. Compilation alone establishes syntax, types and accessibility. Missing evidence, an unsupported instruction with observable effects, an unpaired required body or an opaque exception region leaves the body in review. Behavioral equivalence for arbitrary machine code is beyond this verifier.
 
@@ -38,15 +38,15 @@ Target `net11.0` and RyuJIT. Publish each supported host RID with `dotnet publis
 
 | Invocation | Behavior |
 |---|---|
-| `inspect B R [--assembly NAME]...` | Print format, metadata layout, image names, registration evidence, method keys, RVAs and extent/alias status as ordered text on stdout. An assembly name exactly selects a metadata image name including its extension. |
+| `inspect B R [--assembly NAME]... [--project DIR [--out DIR]] [--coupling PREFIX]...` | Print format (`PE32+ AMD64` or `ELF64 AMD64 SysV`), metadata layout, image names, registration evidence, method keys, RVAs and extent/alias status as ordered text on stdout. An assembly name exactly selects a metadata image name including its extension. Supply `--project DIR` (and optional `--out DIR`) to append a deterministic scene-rooted stub `Frontier:` section. Repeat `--coupling PREFIX` to append a `Coupling:` section with assemblies, direct methods and reverse-BFS caller closure. |
 | `scaffold B R [--assembly NAME]... --out DIR [--script-identity-map]` | Emit all recoverable declarations into `src/` under DIR and compile them against R. Record input digests and unresolved bodies in `needs-review.json`. Optionally export `script-identity-map.json`. An unresolved concrete body receives an explicit throwing placeholder. |
 | `slice B R --method KEY` | Print one annotated pseudo-C# draft with signature, ordered blocks, edges, calls, constants, source RVAs and unknowns. Generated children appear under the parent with separate body keys. |
 | `dummy B [--assembly NAME]... --out DIR` | Emit every selected image in memory before writing the first DLL. Add `.dll` to an extensionless image name. Do not overwrite existing files. |
 | `apply B R [--assembly NAME]... --out DIR (--method KEY [--candidate FILE] or --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity]` | Read one replacement from a file or standard input, or read the version 1 candidate list. Check each method family on the current assembly snapshot. Retain passing edits and record rejected edits in the review report. Run full source verification to publish. |
 | `lift B R [--assembly NAME]... --out DIR [--method KEY] [--tier 0\|1\|2] [--config FILE] [--chat-client SPEC] [--model ID] [--cache FILE] [--attempts 2\|3] [--script-identity-map]` | Scaffold on first use, run deterministic emitters, then optionally attempt harder methods. Emit compilable source, drafts, working assemblies and `needs-review.json`. A method selection includes its generated children. |
 | `verify B R [--assembly NAME]... --out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity]` | Compile `DIR/src` or read candidate DLLs from `--assemblies`, then compare emitted metadata and CIL to B and original declarations. Write `needs-review.json` and print coverage/finding counts. Baseline creation is explicit. |
-| `repair-assets --raw DIR --out DIR [--original DIR] [--identity-map FILE] [--code DIR] [--report FILE]` | Copy the export to a separate, new or empty directory. Use APFS clones when available. Read the optional original player data for Sprite padding. Use recovered source and its identity map for script references. |
-| `audit-assets --project DIR [--original DIR] [--report FILE]` | Check Assets and ProjectSettings without changing them. Exit 2 for findings, 0 for none, 1 for invalid input and 3 for I/O failure. |
+| `repair-assets --raw DIR --out DIR [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--report FILE]` | Copy the export to a separate, new or empty directory. Use APFS clones when available. Read the optional original player data for Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager paths and MonoBehaviour fields. Use recovered source and its identity map for script references, and `--guid-remap FILE` for config-driven YAML GUID migration. |
+| `audit-assets --project DIR [--original DIR] [--built-data DIR] [--shim-dir DIR] [--addressables-spec FILE] [--write-manifest FILE \| --verify-manifest FILE] [--report FILE]` | Check Assets and ProjectSettings without changing them. Exit 2 for findings, 0 for none, 1 for invalid input and 3 for I/O failure. |
 
 ### Asset reports
 
@@ -61,13 +61,26 @@ Both asset verbs write a closed v1 JSON object with four required members. `sche
 | TMP_SDF_META | TMP_ATLAS_NOT_ALPHA8, TMP_ZERO_UNITS_PER_EM |
 | PIXEL_ART_META | PIXEL_ART_LOSSY_COMPRESSION |
 | ALPHA_CUTOFF | SPRITE_MASK_CUTOFF_ONE |
-| No automatic repair | DUMMY_SHADER_PRESENT, MATERIAL_SHADER_PROP_MISSING, TILE_EMPTY_SPRITE |
+| HDR_PROBE_EXR | HDR_CUBEMAP_CLIPPED_TO_UNORM |
+| TMP_ATLAS_RESTORE | No separate audit code |
+| RESOURCE_PATH_RESTORE | No separate audit code |
+| MONOBEHAVIOUR_FIELD_RESTORE | No separate audit code |
+| GUID_REMAP | No separate audit code |
+| No automatic repair | DUMMY_SHADER_PRESENT, MATERIAL_SHADER_PROP_MISSING, TILE_EMPTY_SPRITE, SHADER_FIND_MISSING, SHADER_RUNTIME_KEYWORD_STRIPPED, MATERIAL_ALPHATEST_CUTOFF_ONE, SHADER_DOUBLE_VERTEX_COLOR, SHADER_SPRITE_MISSING_RENDERER_COLOR, SHADER_UI_MISSING_PER_RENDERER_DATA |
+| No automatic repair | ANIM_EVENT_MISSING_RECEIVER, UNITY_EVENT_BROKEN_BINDING, CONTROLLER_BROKEN_REF, ADDRESSABLE_GUID_MISSING, QUALITY_STANDALONE_MISMATCH, RUNTIME_INIT_ON_LOAD_MISSING |
+| No automatic repair | SPINE_PMA_ALPHA_IS_TRANSPARENCY, TEXTURE3D_ZERO_FLIPBOOK, WAV_INVALID_HEADER, SHIM_FIELD_UNREAD, CLIP_TRANSITION_EARLY_END, MANIFEST_FILE_MISSING, MANIFEST_HASH_MISMATCH, MANIFEST_UNEXPECTED_FILE |
 
-The Sprite reader supports the v22 SerializedFile Sprite layout and uncompressed or LZ4 UnityFS blocks. It reads standalone metadata and Sprite objects by file offset. It skips resource nodes in bundles and decompresses only blocks needed by serialized nodes. Individual metadata and object slices, serialized bundle nodes and decoded blocks have a 512 MiB limit. A repair requires a matching render data key. The Ogg reader checks the CRC on the Vorbis identification page. It changes a mono channel byte only when the setup packet and available CRC evidence establish a replacement count. If the setup excludes mono but permits several counts, the audit reports the file and repair leaves it unchanged. The tool does not transcode audio.
+The Sprite reader supports the v22 SerializedFile Sprite layout and uncompressed or LZ4 UnityFS blocks. It reads standalone metadata and Sprite objects by file offset. It skips resource nodes in bundles and decompresses only blocks needed by serialized nodes. Individual metadata and object slices, serialized bundle nodes and decoded blocks have a 512 MiB limit. A repair requires a matching render data key. Ogg repair checks the CRC on the Vorbis identification page. It changes a mono channel byte only when the setup packet and available CRC evidence establish a replacement count. If the setup excludes mono but permits several counts, the audit reports the file and repair leaves it unchanged. The tool does not transcode audio.
 
 The script audit resolves external type 3 references against project metadata and installed scripts in `Packages` and `Library/PackageCache`. Package lookup skips directories whose names start with `.` or end with `~`. Package files are not audit targets.
 
 The asset audit is static. It does not compile shaders, run scripts or prove rendering or audio parity. It has no effect on the source verification report.
+
+Audit mode checks the CRC of every Ogg page, validates the three Vorbis header packets, and requires an end page for each logical stream. It supports sequential chains and buffers only the current header packet. The WAV audit checks RIFF chunk bounds, format fields, and the presence of a data chunk. It supports PCM, IEEE float, A-law, mu-law, Microsoft ADPCM, IMA ADPCM, MPEG, and MP3.
+
+The Addressables check runs when the project contains an Addressables group asset or when you supply `--addressables-spec`. It resolves each `m_AssetGUID` against existing project assets and the GUIDs in the specification. Supply a JSON array of 32-digit hexadecimal GUIDs or an object with a `guids` array. An object can also supply `groups[].entries[]` with `guid`, `disk_guid`, or an `orig_guids` array.
+
+The shader audit checks keyword declarations in each program and follows resolved includes. A program with an unresolved include has incomplete evidence. Animation event checks use scene or prefab bindings when they can resolve them. Listener checks leave unresolved types and base classes open.
 
 `KEY` is the exact image name followed by `!` and the native metadata MethodDef token written as `0x` plus eight uppercase hex digits, e.g. `Sample.dll!0x06000001`. A token is scoped to its image and original build. Generic instantiations and generated children retain subsidiary identities internally. Scope selection never merges overloads by simple name. Repeat `--assembly NAME` on dummy, inspect, scaffold, lift, apply or verify to select exact metadata image names. Omit it to select all images. Keep supplied compiler references. For each target, follow its assembly references and their dependencies. Include the core library. Use supplied DLLs before synthesizing missing metadata. Do not synthesize unrelated images. Use the same image selection throughout a workspace. Omit `--method` to cover every method in those images. References alone are outside that scope. `--help` works globally and per verb, with no input requirements. Unknown options and conflicting selectors are errors. Diagnostics go to stderr.
 
@@ -95,7 +108,7 @@ All five JSON roots are objects with required integer `schemaVersion` equal to 1
 | `parity-config.json` root | `schemaVersion`. Optional fields `includeDebug: bool` and `checkFloatMultiplicity: bool` default false. `stringCalls`, `criticalCalls`, `logCalls`, `debugMethods`, `vectorConsumers` and `shimAssemblies` are optional string arrays defaulting to empty. |
 | `parity-baseline.json` root | `schemaVersion`, `input: Input`, `policyHash: hash`, `findings: BaselineEntry[]`. |
 | Input | `binarySha256: hash`, `metadataSha256: hash`, `referencesSha256: hash`. The last hash covers role, assembly identity and content digest for all reference and dummy inputs in ordinal order. |
-| BaselineEntry | `method: string` (KEY or image-scoped TypeDef token for a type finding), `code: string` (catalog ID), `fingerprint: hash`. Each fingerprint occurs once. |
+| BaselineEntry | `method: string` (KEY or image-scoped TypeDef token for a type finding), `code: string` (catalog ID), `fingerprint: hash`, and optional `reason: string?`. Each fingerprint occurs once. A reason string must contain a non-whitespace character. Triage matches the method, code, and fingerprint. |
 | `needs-review.json` root | `schemaVersion`, `input: Input`, `policyHash: hash`, `scope: string` (`all`, `assemblies:` plus sorted comma-separated escaped image names, or KEY; append `;method:KEY` for a method within selected images), `checked: integer`, `passed: integer`, `items: Review[]`. Counts are distinct selected native MethodDefs, including generated and declaration-only methods. `checked` includes abstentions. |
 | Review | `method: string` (scoped token as above), `reason: string` (`draft`, `unknown`, `unpaired`, `compile` or `parity`), `attempts: integer` (0–3), `draft: string?`, `diagnostics: string[]` (compiler IDs and messages), `findings: Finding[]`, `unresolved: string[]` (specific obligations). One entry per failing subject. |
 | Finding | `code: string`, `severity: string` (`HIGH`, `MEDIUM` or `LOW`), `site: string?` (native RVA), `expected: string`, `actual: string`, `fingerprint: hash`, `baselined: bool`. |
@@ -162,6 +175,10 @@ Index entry addresses from all images for boundaries and call targets. Trace onl
 v0.1 uses unwind chains for physical ownership. Detect language-handler flags and preserve exceptional edges/regions as opaque where semantic recovery is unproved. Suppress forward-only facts across an unknown handler. Full `__CxxFrameHandler3/4` language-specific catch/finally reconstruction is deferred. A method depending on it gets a draft and a review item. This prevents a clean normal-path comparison from certifying lost cleanup.
 
 ## Enriched IR and Win64 lowering
+
+For a Win64 P/Invoke wrapper, cpp2cs reads the stack arguments that the wrapper passes to the resolver in RCX. It validates the two StringViews and follows the resolver result to the indirect call or jump. The module name uses UTF-16 and the entry point uses a narrow string. A proven store or recognized storage helper establishes `SetLastError`. An incomplete path leaves that field unresolved.
+
+`inspect` and `slice` display the recovered import. `scaffold` writes the corresponding `DllImport` declaration. A supplied declaration can fill a gap in native evidence. Conflicts are reported on the method key and block verification. `dummy` writes the `ImplMap` row and shares a `ModuleRef` row for imports with the same module name. An unresolved import stops `dummy` before it writes any assemblies.
 
 Decode with Iced from owned entry points. Split at branch targets, conditional fallthrough, dispatch arms and terminators. Link known tail calls as calls with no fallthrough. Propagate register families, memory origin (field chain, stack, literal or unknown), scalar width, XMM lanes, flags and SSA-like value identities over the CFG. At a join keep a single fact only when all incoming paths prove it, or retain explicitly arm-tagged alternatives. A call invalidates volatile registers and flags per ABI. Preserve RVAs and unknown effects. Render the same blocks and facts in `slice` and the model prompt.
 
@@ -311,6 +328,8 @@ The inventory describes 56 invariants but enumerates **57 distinct reporting cod
 | `SHIM_UNITY_API_MISSING` | H | Its original observable engine side effect is absent from the replacement's resolved call closure through depth 4. |
 
 Shim checks compare selected original image identities to managed candidates supplied for those images. Reachability starts from managed/native calls and public lifecycle signatures. It needs no scenes, project files or editor API.
+
+A direct native call to a setter declared in `UnityEngine` or a `UnityEngine.*` assembly also matches a replacement that calls the setter through one helper. The helper must be nonvirtual and nongeneric. The helper and replacement method must have the same declaring type.
 
 ### Eight false-positive prevention rules
 

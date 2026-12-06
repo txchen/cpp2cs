@@ -6,7 +6,7 @@ namespace Cpp2Cs;
 
 static class RuntimeExports
 {
-    public static Instruction[] Instructions(PeImage pe, ulong entry, ulong[] entries, bool conditional = false)
+    public static Instruction[] Instructions(IBinaryImage pe, ulong entry, ulong[] entries, bool conditional = false, bool indirectCalls = false)
     {
         int index = Array.BinarySearch(entries, entry);
         if (index >= 0) return [];
@@ -27,13 +27,15 @@ static class RuntimeExports
             var op = new Amd64().Decode(code, ip);
             if (op.IsInvalid) break;
             ops.Add(op);
-            if (op.FlowControl is not (FlowControl.Next or FlowControl.Call) && !(conditional && op.FlowControl == FlowControl.ConditionalBranch)) return ops.ToArray();
+            if (op.FlowControl is not (FlowControl.Next or FlowControl.Call) &&
+                !(conditional && op.FlowControl == FlowControl.ConditionalBranch) &&
+                !(indirectCalls && op.FlowControl == FlowControl.IndirectCall)) return ops.ToArray();
             ip = op.NextIP;
         }
         return [];
     }
 
-    public static bool ResolvesTypeSlot(PeImage pe, ulong entry, ulong[] entries, ulong types)
+    public static bool ResolvesTypeSlot(IBinaryImage pe, ulong entry, ulong[] entries, ulong types)
     {
         bool Slot(Instruction op) => op.MemoryBase == Register.RCX && op.MemoryIndex == Register.None && op.MemoryDisplacement64 == 0 && op.SegmentPrefix == Register.None;
         var ops = Instructions(pe, entry, entries, conditional: true);
@@ -46,14 +48,15 @@ static class RuntimeExports
             store is { Code: Code.Mov_rm64_r64, Op1Register: Register.RAX } && Slot(store) && ret.Code == Code.Retnq;
     }
 
-    public static ulong? StaticFieldsOffset(PeImage pe, ulong[] entries)
+    public static ulong? StaticFieldsOffset(IBinaryImage pe, ulong[] entries)
     {
         if (Entry(pe, "il2cpp_class_get_static_field_data") is not ulong entry) return null;
+        var arg0 = Abi.For(pe.Format).Argument(0, false).Register;
         var trace = PhysicalMethods.Trace(pe, entry, entries.Append(entry).Distinct().Order().ToArray());
-        return trace.Complete && !trace.Handler && trace.Instructions is [{ Code: Iced.Intel.Code.Mov_r64_rm64, Op0Register: Iced.Intel.Register.RAX, MemoryBase: Iced.Intel.Register.RCX, MemoryIndex: Iced.Intel.Register.None, SegmentPrefix: Iced.Intel.Register.None } read, { Code: Iced.Intel.Code.Retnq }] ? read.MemoryDisplacement64 : null;
+        return trace.Complete && !trace.Handler && trace.Instructions is [{ Code: Iced.Intel.Code.Mov_r64_rm64, Op0Register: Iced.Intel.Register.RAX, MemoryIndex: Iced.Intel.Register.None, SegmentPrefix: Iced.Intel.Register.None } read, { Code: Iced.Intel.Code.Retnq }] && read.MemoryBase == arg0 ? read.MemoryDisplacement64 : null;
     }
 
-    static ulong? Tail(PeImage pe, ulong entry, ReadOnlySpan<byte> prefix, ulong[] entries)
+    static ulong? Tail(IBinaryImage pe, ulong entry, ReadOnlySpan<byte> prefix, ulong[] entries)
     {
         try
         {
@@ -70,13 +73,13 @@ static class RuntimeExports
         catch (InvalidDataException) { return null; }
     }
 
-    public static ulong? BarrierMark(PeImage pe, ulong export, ulong[] entries)
+    public static ulong? BarrierMark(IBinaryImage pe, ulong export, ulong[] entries)
     {
         var store = Tail(pe, export, [0x48, 0x8b, 0xca, 0x49, 0x8b, 0xd0], entries);
         return store is ulong entry ? Tail(pe, entry, [0x48, 0x89, 0x11], entries) : null;
     }
 
-    public static ulong? CardTable(PeImage pe, ulong mark, ulong[] entries)
+    public static ulong? CardTable(IBinaryImage pe, ulong mark, ulong[] entries)
     {
         try
         {
@@ -90,7 +93,7 @@ static class RuntimeExports
         catch (InvalidDataException) { return null; }
     }
 
-    public static bool ForwardsTo(PeImage pe, ulong entry, ulong? target, ulong[] entries)
+    public static bool ForwardsTo(IBinaryImage pe, ulong entry, ulong? target, ulong[] entries)
     {
         if (target == null || Array.BinarySearch(entries, entry) >= 0) return false;
         for (int i = 0; i <= 2; i++)
@@ -102,31 +105,5 @@ static class RuntimeExports
         return false;
     }
 
-    public static ulong? Entry(PeImage pe, string exportName)
-    {
-        var directory = pe.Exports;
-        if (directory.RelativeVirtualAddress <= 0 || directory.Size < 40) return null;
-        ulong start = pe.Base + (uint)directory.RelativeVirtualAddress;
-        const SectionCharacteristics read = SectionCharacteristics.MemRead;
-        uint Word(ulong address) => BinaryPrimitives.ReadUInt32LittleEndian(pe.Read(address, 4, read));
-        uint functions = Word(start + 20), count = Word(start + 24);
-        if (count > 100000 || functions > 100000) return null;
-        ulong entries = pe.Base + Word(start + 28), names = pe.Base + Word(start + 32), ordinals = pe.Base + Word(start + 36);
-        ulong? found = null;
-        var name = System.Text.Encoding.ASCII.GetBytes(exportName + "\0");
-        for (uint i = 0; i < count; i++)
-        {
-            ulong p = pe.Base + Word(names + 4 * i);
-            int n = 0;
-            while (n < name.Length && pe.Read(p + (uint)n, 1, read)[0] == name[n]) n++;
-            if (n != name.Length) continue;
-            ushort ordinal = BinaryPrimitives.ReadUInt16LittleEndian(pe.Read(ordinals + 2 * i, 2, read));
-            if (ordinal >= functions || found != null) return null;
-            ulong target = pe.Base + Word(entries + 4u * ordinal);
-            if (target >= start && target - start < (uint)directory.Size) return null;
-            pe.Read(target, 1, SectionCharacteristics.MemExecute);
-            found = target;
-        }
-        return found;
-    }
+    public static ulong? Entry(IBinaryImage pe, string exportName) => pe.TryResolveSymbol(exportName);
 }

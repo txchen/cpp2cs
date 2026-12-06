@@ -1,18 +1,89 @@
 using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace Cpp2Cs.Assets;
 
 public static class ShaderAudit
 {
-    sealed record Shader(string Path, string Name, string Guid, bool Dummy, HashSet<string> Properties);
+    sealed record Shader(string Path, string? Name, string Guid, bool Dummy, HashSet<string> Properties, string Text, string PropertyBlock);
+
+    static readonly HashSet<string> BuiltInShaders = new(StringComparer.Ordinal)
+    {
+        "Standard", "Standard (Specular setup)", "Diffuse", "Specular", "Bumped Diffuse", "Bumped Specular", "VertexLit",
+        "Hidden/InternalErrorShader", "Hidden/Internal-Colored", "Hidden/Internal-DepthNormalsTexture",
+        "Legacy Shaders/Diffuse", "Legacy Shaders/Specular", "Legacy Shaders/Bumped Diffuse", "Legacy Shaders/Bumped Specular",
+        "Legacy Shaders/VertexLit", "Legacy Shaders/Transparent/Diffuse", "Legacy Shaders/Transparent/VertexLit",
+        "Legacy Shaders/Transparent/Cutout/Diffuse", "Legacy Shaders/Particles/Additive", "Legacy Shaders/Particles/Alpha Blended",
+        "Sprites/Default", "Sprites/Diffuse", "UI/Default", "UI/DefaultETC1",
+        "Unlit/Color", "Unlit/Texture", "Unlit/Transparent", "Unlit/Transparent Cutout",
+        "Skybox/6 Sided", "Skybox/Cubemap", "Skybox/Panoramic", "Skybox/Procedural"
+    };
+
+    static readonly HashSet<string> BuiltInKeywords = new(StringComparer.Ordinal)
+    {
+        "FOG_LINEAR", "FOG_EXP", "FOG_EXP2", "INSTANCING_ON", "PROCEDURAL_INSTANCING_ON", "DOTS_INSTANCING_ON",
+        "STEREO_INSTANCING_ON", "STEREO_MULTIVIEW_ON", "LIGHTMAP_ON", "DYNAMICLIGHTMAP_ON", "DIRLIGHTMAP_COMBINED",
+        "SHADOWS_SHADOWMASK", "SHADOWS_SCREEN", "SHADOWS_DEPTH", "SHADOWS_CUBE", "SHADOWS_SOFT",
+        "LIGHTMAP_SHADOW_MIXING", "VERTEXLIGHT_ON", "POINT", "SPOT", "DIRECTIONAL", "POINT_COOKIE", "DIRECTIONAL_COOKIE",
+        "EDITOR_VISUALIZATION", "LOD_FADE_CROSSFADE", "ETC1_EXTERNAL_ALPHA", "PIXELSNAP_ON"
+    };
 
     static readonly Regex Tokens = new("//[^\\n]*|/\\*[\\s\\S]*?(?:\\*/|$)|\"(?:\\\\.|[^\"\\\\])*(?:\"|$)|[a-zA-Z_][a-zA-Z_0-9]*|[^\\s]", RegexOptions.Compiled);
 
-    public static void Check(string[] files, Action<string, string, string> finding)
+    public static void Check(string[] files, Action<string, string, string> finding) =>
+        Check(files, finding, CSharpCompilation.Create("ShaderSources", files.Where(path => Ends(path, ".cs"))
+            .Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), path: path))), null);
+
+    internal static void Check(string[] files, Action<string, string, string> finding, CSharpCompilation sources, string? root)
     {
         var paths = files.ToHashSet(StringComparer.Ordinal);
+        string[] packages = root == null ? [] : InstalledPackageFiles(root).ToArray();
+        paths.UnionWith(packages);
         var shaders = files.Where(path => Ends(path, ".shader")).AsParallel().Select(path => ReadShader(path, paths)).ToArray();
+        var shaderNames = shaders.Select(s => s.Name)
+            .Concat(packages.Where(path => Ends(path, ".shader")).Select(path => ReadShader(path, paths).Name))
+            .OfType<string>().ToHashSet(StringComparer.Ordinal);
+        ILookup<string, string>? packageIncludes = root == null ? null : packages
+            .Select(path => (Path: path, Parts: Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar)))
+            .Where(entry => entry.Parts is ["Library", "PackageCache", _, ..])
+            .ToLookup(entry => "Packages/" + entry.Parts[2].Split('@', 2)[0] + "/" + string.Join('/', entry.Parts.Skip(3)),
+                entry => entry.Path, StringComparer.Ordinal);
+        string? Resolve(string source, string include)
+        {
+            if (Path.IsPathRooted(include)) return null;
+            string relative = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(source)!, include));
+            if (paths.Contains(relative)) return relative;
+            if (root == null) return null;
+            string fromRoot = Path.GetFullPath(Path.Combine(root, include));
+            if (paths.Contains(fromRoot)) return fromRoot;
+            return packageIncludes![include.Replace('\\', '/')].Take(2).ToArray() is [var installed] ? installed : null;
+        }
+        HashSet<string> runtimeKeywords = new(StringComparer.Ordinal);
+        foreach (var source in sources.SyntaxTrees)
+        {
+            var model = sources.GetSemanticModel(source);
+            HashSet<string> missing = new(StringComparer.Ordinal);
+            foreach (var call in source.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
+            {
+                if (call.ArgumentList.Arguments is not [{ Expression: LiteralExpressionSyntax literal }] || !literal.IsKind(SyntaxKind.StringLiteralExpression)) continue;
+                string value = literal.Token.ValueText;
+                if (call.Expression is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Find" } find &&
+                    UnityReceiver(model, find.Expression, ["UnityEngine.Shader"], allowUnqualifiedShader: true) &&
+                    !BuiltInShaders.Contains(value) && !shaderNames.Contains(value) && missing.Add(value))
+                    finding(source.FilePath, "SHADER_FIND_MISSING", value);
+                if (call.Expression is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "EnableKeyword" or "DisableKeyword" } keyword &&
+                    UnityReceiver(model, keyword.Expression, ["UnityEngine.Shader", "UnityEngine.Material", "UnityEngine.ComputeShader"]) &&
+                    !BuiltInKeywords.Contains(value) &&
+                    !value.StartsWith("UNITY_", StringComparison.Ordinal) && !value.StartsWith("SHADER_API_", StringComparison.Ordinal))
+                    runtimeKeywords.Add(value);
+            }
+        }
+        foreach (var shader in shaders) CheckSemantics(shader, runtimeKeywords, Resolve, finding);
         var assigned = shaders.Where(s => s.Guid.Length != 0).GroupBy(s => s.Guid, StringComparer.OrdinalIgnoreCase)
             .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single(), StringComparer.OrdinalIgnoreCase);
         var counts = new ConcurrentDictionary<string, int>();
@@ -36,9 +107,10 @@ public static class ShaderAudit
                 }
                 var reference = Regex.Match(doc, @"(?m)^[ \t]*m_Shader:[ \t]*\{([^}\r\n]*)\}");
                 var fields = reference.Groups[1].Value;
-                if (!Regex.IsMatch(fields, @"\bfileID:\s*-?[1-9]\d*\b")) continue;
                 var guid = Regex.Match(fields, @"\bguid:\s*([\da-fA-F]{32})\b").Groups[1].Value;
-                if (!assigned.TryGetValue(guid, out var shader)) continue;
+                var shader = Regex.IsMatch(fields, @"\bfileID:\s*-?[1-9]\d*\b") ? assigned.GetValueOrDefault(guid) : null;
+                CheckCutoff(path, doc, shader, finding);
+                if (shader == null) continue;
                 if (shader.Dummy) { referenced.Add(shader.Path); continue; }
                 var missing = SavedProperties(doc).Where(p => !shader.Properties.Contains(p)).Distinct().Order(StringComparer.Ordinal).ToArray();
                 if (missing.Length != 0) finding(path, "MATERIAL_SHADER_PROP_MISSING", $"Shader {shader.Name} does not declare {string.Join(", ", missing)}.");
@@ -51,38 +123,170 @@ public static class ShaderAudit
 
     static bool Ends(string path, string suffix) => path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
 
+    static IEnumerable<string> InstalledPackageFiles(string root)
+    {
+        string packages = Path.Combine(root, "Packages");
+        string cache = Path.Combine(root, "Library", "PackageCache");
+        var files = AssetPaths.PackageFiles(root).ToArray();
+        foreach (string path in files.Where(path => AssetPaths.Contains(packages, path))) yield return path;
+        string lockPath = Path.Combine(packages, "packages-lock.json");
+        string manifest = File.Exists(lockPath) ? lockPath : Path.Combine(packages, "manifest.json");
+        static JsonDocument? ReadManifest(string path)
+        {
+            try { return File.Exists(path) ? JsonDocument.Parse(File.ReadAllBytes(path)) : null; }
+            catch (JsonException) { return null; }
+        }
+        using var document = ReadManifest(manifest);
+        if (document == null || document.RootElement.ValueKind != JsonValueKind.Object ||
+            !document.RootElement.TryGetProperty("dependencies", out var dependencies) || dependencies.ValueKind != JsonValueKind.Object) yield break;
+        var cached = files.Where(path => AssetPaths.Contains(cache, path))
+            .GroupBy(path => Path.GetRelativePath(cache, path).Split(Path.DirectorySeparatorChar, 2)[0], StringComparer.Ordinal)
+            .ToLookup(folder => folder.Key.Split('@', 2)[0], StringComparer.Ordinal);
+        foreach (var entry in dependencies.EnumerateObject())
+        {
+            var value = entry.Value;
+            if (value.ValueKind == JsonValueKind.Object && value.TryGetProperty("version", out var version)) value = version;
+            if (value.ValueKind != JsonValueKind.String) continue;
+            string expected = entry.Name + "@" + value.GetString();
+            var folders = cached[entry.Name].ToArray();
+            var folder = folders.FirstOrDefault(candidate => candidate.Key == expected);
+            if (folder == null && folders is [var only] &&
+                !Regex.IsMatch(only.Key, @"@\d+\.\d+\.\d+(?:[-+].*)?$")) folder = only;
+            if (folder != null) foreach (string path in folder) yield return path;
+        }
+    }
+
+    static bool UnityReceiver(SemanticModel model, ExpressionSyntax expression, string[] names, bool allowUnqualifiedShader = false)
+    {
+        var symbol = model.GetSymbolInfo(expression).Symbol;
+        var type = symbol as INamedTypeSymbol ?? model.GetTypeInfo(expression).Type;
+        if (type != null && type.TypeKind != TypeKind.Error)
+            return !type.Locations.Any(location => location.IsInSource) && names.Contains(type.ToDisplayString(), StringComparer.Ordinal);
+        string Name(SyntaxNode node) => string.Concat(node.DescendantTokens().Select(token => token.ValueText))
+            .Replace("global::", "", StringComparison.Ordinal);
+        string name = Name(expression);
+        if (symbol?.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is { } declaration)
+            name = declaration switch
+            {
+                VariableDeclaratorSyntax { Parent: VariableDeclarationSyntax variable, Initializer.Value: ObjectCreationExpressionSyntax creation }
+                    when variable.Type.IsVar => Name(creation.Type),
+                VariableDeclaratorSyntax { Parent: VariableDeclarationSyntax variable } => Name(variable.Type),
+                ParameterSyntax { Type: { } parameter } => Name(parameter),
+                PropertyDeclarationSyntax property => Name(property.Type),
+                _ => name
+            };
+        if (names.Contains(name, StringComparer.Ordinal)) return true;
+        if (type?.ToDisplayString() is { } typeName && names.Contains(typeName, StringComparer.Ordinal)) return true;
+        if (allowUnqualifiedShader && name == "Shader") return true;
+        if (!names.Contains("UnityEngine." + name, StringComparer.Ordinal)) return false;
+        return expression.Ancestors().SelectMany(node => node switch
+        {
+            CompilationUnitSyntax unit => unit.Usings,
+            BaseNamespaceDeclarationSyntax space => space.Usings,
+            _ => default
+        }).Any(import => import.Alias == null && import.Name?.ToString() == "UnityEngine") ||
+            expression.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().Any(space => space.Name.ToString() == "UnityEngine");
+    }
+
     static Shader ReadShader(string path, HashSet<string> paths)
     {
-        string name = Path.GetFileNameWithoutExtension(path);
+        string? name = null;
         var guid = paths.Contains(path + ".meta") ? Regex.Match(File.ReadAllText(path + ".meta"), @"(?m)^guid:[ \t]*([\da-fA-F]{32})\b").Groups[1].Value : "";
         var props = new HashSet<string>();
         bool dummy = false;
         string previous = "", candidate = "";
         int depth = 0, propertyDepth = -1;
-        foreach (Match token in Tokens.Matches(File.ReadAllText(path)))
+        int propertyStart = 0, propertyEnd = 0;
+        string text = File.ReadAllText(path);
+        char[] clean = text.ToCharArray();
+        foreach (Match token in Tokens.Matches(text))
         {
             var word = token.Value;
             if (word.StartsWith("//", StringComparison.Ordinal) || word.StartsWith("/*", StringComparison.Ordinal))
             {
                 dummy |= Regex.IsMatch(word, @"\bDummyShader(?:TextExporter)?\b", RegexOptions.IgnoreCase);
+                for (int i = token.Index; i < token.Index + token.Length; i++)
+                    if (clean[i] is not ('\n' or '\r')) clean[i] = ' ';
                 continue;
             }
             if (depth == 0 && previous == "Shader" && word.StartsWith('"')) name = word.Trim('"');
             if (word == "{")
             {
                 depth++;
-                if (depth == 2 && previous == "Properties") propertyDepth = depth;
+                if (depth == 2 && previous == "Properties")
+                {
+                    propertyDepth = depth;
+                    propertyStart = token.Index + 1;
+                }
             }
             else if (word == "}")
             {
-                if (depth == propertyDepth) propertyDepth = -1;
+                if (depth == propertyDepth)
+                {
+                    propertyDepth = -1;
+                    propertyEnd = token.Index;
+                }
                 depth--;
             }
             else if (depth == propertyDepth && previous == "(" && word.StartsWith('"') && candidate.Length != 0) props.Add(candidate);
             candidate = word == "(" && previous.Length != 0 && (previous[0] == '_' || char.IsAsciiLetter(previous[0])) ? previous : "";
             previous = word;
         }
-        return new(path, name, guid, dummy, props);
+        return new(path, name, guid, dummy, props, new string(clean),
+            propertyEnd >= propertyStart ? new string(clean, propertyStart, propertyEnd - propertyStart) : "");
+    }
+
+    static void CheckSemantics(Shader shader, HashSet<string> runtimeKeywords, Func<string, string, string?> resolve,
+        Action<string, string, string> finding)
+    {
+        var programs = ShaderPrograms.Read(shader.Path, shader.Text, resolve);
+        bool ui = shader.Name?.StartsWith("UI/", StringComparison.Ordinal) == true || ShaderPrograms.HasGuiZTest(shader.Text) ||
+            programs.Any(program => program.HasIdentifier("UNITY_UI_CLIP_RECT") || program.HasIdentifier("unity_GUIZTestMode"));
+        var spritePrograms = programs.Where(program => program.SpritePass || program.HasIdentifier("unity_SpriteProps")).ToArray();
+        if (spritePrograms.Length == 0 && Regex.IsMatch(shader.Text, ShaderPrograms.SpriteTag)) spritePrograms = programs;
+        if (!ui && spritePrograms.Any(program => program.Complete && !ShaderPrograms.UsesRendererColor(program)))
+            finding(shader.Path, "SHADER_SPRITE_MISSING_RENDERER_COLOR", "The sprite shader has no renderer color.");
+        if (ui && Regex.Match(ShaderPrograms.MaskStrings(shader.PropertyBlock), @"((?:\[[^\]]+\]\s*)*)\b_MainTex\s*\(") is { Success: true } mainTexture &&
+            !Regex.IsMatch(mainTexture.Groups[1].Value, @"\[\s*PerRendererData\s*\]"))
+            finding(shader.Path, "SHADER_UI_MISSING_PER_RENDERER_DATA", "_MainTex has no PerRendererData attribute.");
+
+        HashSet<string> missing = new(StringComparer.Ordinal);
+        foreach (var program in programs.Where(program => program.Complete))
+        {
+            var declared = DirectiveTokens(program.Pragmas, @"pragma[ \t]+(?:multi_compile|shader_feature)\w*[ \t]+")
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (string keyword in DirectiveTokens(program.Code, @"(?:if|elif|ifdef|ifndef)\b"))
+                if (runtimeKeywords.Contains(keyword) && !declared.Contains(keyword)) missing.Add(keyword);
+        }
+        foreach (string keyword in missing)
+            finding(shader.Path, "SHADER_RUNTIME_KEYWORD_STRIPPED", $"The shader tests {keyword} without declaring a variant.");
+        foreach (string fragment in programs.Where(program => program.Complete).SelectMany(ShaderPrograms.DoubleTint).Distinct())
+            finding(shader.Path, "SHADER_DOUBLE_VERTEX_COLOR", $"{fragment} multiplies the same channels by vertex color twice.");
+    }
+
+    static IEnumerable<string> DirectiveTokens(string text, string directive) =>
+        Regex.Matches(text, $@"(?m)^[ \t]*#[ \t]*{directive}([^\r\n]*)")
+            .SelectMany(match => Regex.Matches(match.Groups[1].Value, @"\b[A-Za-z_]\w*\b").Select(token => token.Value));
+
+    static void CheckCutoff(string path, string doc, Shader? shader, Action<string, string, string> finding)
+    {
+        doc = UnityAssetAudit.WithoutComments(doc);
+        var cutoff = Regex.Match(doc, @"(?m)^[ \t]*(?:-[ \t]+)?_Cutoff:[ \t]*(\S+)");
+        if (!double.TryParse(cutoff.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) ||
+            !double.IsFinite(value) || value < 0.99) return;
+
+        bool alphaTest = Regex.IsMatch(doc, @"(?m)^[ \t]*m_ShaderKeywords:[^\r\n]*\b_ALPHATEST_ON\b") ||
+            Regex.IsMatch(doc, @"(?m)^( *)m_ValidKeywords:[ \t]*(?:\[[^\r\n]*\b_ALPHATEST_ON\b|[ \t]*\r?\n(?:\1[ \t]*- [^\r\n]*\r?\n)*?\1[ \t]*- [ \t]*_ALPHATEST_ON\b)") ||
+            Regex.IsMatch(doc, """(?m)^[ \t]*(?:m_CustomRenderQueue:[ \t]*2450|Queue:[ \t]*['"]?AlphaTest(?:[+-]\d+)?['"]?|RenderType:[ \t]*['"]?(?:TransparentCutout|AlphaTest)['"]?)[ \t]*\r?$""");
+        if (!alphaTest && shader != null)
+        {
+            var queue = Regex.Match(doc, @"(?m)^[ \t]*m_CustomRenderQueue:[ \t]*(-?\d+)");
+            alphaTest = ((!queue.Success || queue.Groups[1].Value == "-1") &&
+                Regex.IsMatch(shader.Text, """"Queue"\s*=\s*"AlphaTest(?:[+-]\d+)?"""")) ||
+                Regex.IsMatch(shader.Text, """"RenderType"\s*=\s*"(?:TransparentCutout|AlphaTest)"""");
+        }
+        if (alphaTest)
+            finding(path, "MATERIAL_ALPHATEST_CUTOFF_ONE", $"AlphaTest uses a cutoff of {cutoff.Groups[1].Value}.");
     }
 
     static IEnumerable<string> SavedProperties(string doc)

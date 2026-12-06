@@ -22,6 +22,13 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
     static IEnumerable<int> Indices(Rows rows) => Enumerable.Range(Math.Max(0, rows.Start), rows.Count);
     static InvalidDataException Invalid(string part) => new($"Cannot emit declaration metadata: {part}.");
     public static byte[] Emit(ImageRow image, Metadata catalog, RuntimeTypes runtime) => new NativeAssembly(image, catalog, runtime).Build();
+    public static byte[] EmitDeclarationView(ImageRow image, Metadata catalog, RuntimeTypes runtime) =>
+        new NativeAssembly(image, catalog, runtime).Build(allowUnresolvedImports: true);
+
+    internal static (MethodAttributes Flags, MethodImplAttributes Implementation) UnresolvedImport(MethodRow method) =>
+        ((MethodAttributes)method.Flags & ~MethodAttributes.PinvokeImpl,
+        (MethodImplAttributes)method.Implementation & ~(MethodImplAttributes.CodeTypeMask | MethodImplAttributes.ManagedMask |
+            MethodImplAttributes.InternalCall | MethodImplAttributes.ForwardRef));
 
     AssemblyReferenceHandle Reference(int index)
     {
@@ -56,7 +63,7 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
         return methods[index] = MemberReference(Definition(m.Owner), Text(m.Name), MethodSignature(m));
     }
 
-    byte[] Build(bool compilerContracts = false, bool attributeGetters = false)
+    byte[] Build(bool compilerContracts = false, bool attributeGetters = false, bool allowUnresolvedImports = false)
     {
         var a = catalog.Assemblies[image.Assembly];
         var mvid = builder.ReserveGuid();
@@ -70,6 +77,7 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
         if (compilerContracts) PrepareContracts(indices);
         var fieldDefaults = catalog.FieldDefaults.ToDictionary(d => d.Member);
         var parameterDefaults = catalog.ParameterDefaults.ToDictionary(d => d.Member);
+        Dictionary<string, ModuleReferenceHandle> importModules = new(StringComparer.Ordinal);
         il.WriteByte(10); // Tiny method header for ldnull; throw.
         il.WriteByte(0x14);
         il.WriteByte(0x7a);
@@ -127,8 +135,22 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
             foreach (int n in Indices(t.Methods))
             {
                 var m = catalog.Methods[n];
-                bool noBody = (m.Flags & 0x2400) != 0 || (m.Implementation & 0x1003) != 0;
-                var method = builder.AddMethodDefinition((MethodAttributes)m.Flags, (MethodImplAttributes)m.Implementation, Text(m.Name), MethodSignature(m), noBody ? -1 : 0, MetadataTokens.ParameterHandle(Next(TableIndex.Param)));
+                var flags = (MethodAttributes)m.Flags;
+                var implementation = (MethodImplAttributes)m.Implementation;
+                var import = runtime.PInvoke(n);
+                if ((flags & MethodAttributes.PinvokeImpl) != 0 && import?.SetLastError == null)
+                {
+                    if (!allowUnresolvedImports) throw Invalid($"unresolved P/Invoke import for {image.Name}!0x{m.Token:X8}");
+                    (flags, implementation) = UnresolvedImport(m);
+                }
+                bool noBody = (flags & (MethodAttributes.PinvokeImpl | MethodAttributes.Abstract)) != 0 || ((int)implementation & 0x1003) != 0;
+                var method = builder.AddMethodDefinition(flags, implementation, Text(m.Name), MethodSignature(m), noBody ? -1 : 0, MetadataTokens.ParameterHandle(Next(TableIndex.Param)));
+                if (import is { SetLastError: not null })
+                {
+                    if (!importModules.TryGetValue(import.Module, out var module))
+                        importModules.Add(import.Module, module = builder.AddModuleReference(Text(import.Module)));
+                    builder.AddMethodImport(method, import.Attributes, Text(import.EntryPoint), module);
+                }
                 methods[n] = method;
                 parents.Add(m.Token, method);
                 if (m.Container >= 0) generics.Add((method, m.Container));

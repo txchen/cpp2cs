@@ -1,0 +1,785 @@
+using System.Buffers.Binary;
+using System.Text.Json;
+using Xunit;
+
+namespace Cpp2Cs.Tests;
+
+public sealed class WaveOneAssetTests : IDisposable
+{
+    const string ScriptGuid = "11111111111111111111111111111111";
+    const string MotionGuid = "22222222222222222222222222222222";
+    readonly string root = Directory.CreateTempSubdirectory().FullName;
+    string Project => Path.Combine(root, "project");
+    string Report => Path.Combine(root, "report.json");
+
+    void Write(string relative, string text) => Write(relative, System.Text.Encoding.UTF8.GetBytes(text));
+
+    void Write(string relative, byte[] bytes)
+    {
+        string path = Path.Combine(Project, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, bytes);
+    }
+
+    string[] Audit(params string[] options)
+    {
+        int status = Program.Main(["audit-assets", "--project", Project, "--report", Report, .. options]);
+        using var json = JsonDocument.Parse(File.ReadAllBytes(Report));
+        Assert.Equal(new[] { "schemaVersion", "command", "counts", "items" }, json.RootElement.EnumerateObject().Select(field => field.Name));
+        var codes = json.RootElement.GetProperty("items").EnumerateArray().Select(item => item.GetProperty("code").GetString()!).ToArray();
+        Assert.Equal(codes.Length == 0 ? 0 : 2, status);
+        return codes;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AuditShaderMaterialAndImporterSemantics(bool broken)
+    {
+        Write("Assets/Tints.cs", $$"""
+            class Tints
+            {
+                void Apply()
+                {
+                    UnityEngine.Shader.Find("{{(broken ? "Sample/Missing" : "Sample/Sprite")}}");
+                    Shader.Find("Sprites/Default");
+                    // Shader.Find("Sample/Comment");
+                    var literal = "Shader.Find(\"Sample/Text\")";
+                    UnityEngine.Shader.EnableKeyword(@"SAMPLE_TINT");
+                    UnityEngine.Shader.DisableKeyword("FOG_LINEAR");
+                }
+            }
+            """);
+        Write("Assets/Sprite.shader", $$"""
+            Shader "Sample/Sprite" {
+                SubShader {
+                    Pass {
+                        Tags { "LightMode" = "Universal2D" }
+                        HLSLPROGRAM
+                        {{(broken ? "// _RendererColor" : "float4 unity_SpriteColor;")}}
+                        #pragma fragment shade
+                        {{(broken ? "// #pragma shader_feature SAMPLE_TINT" : "#pragma multi_compile_local_fragment _ SAMPLE_TINT")}}
+                        #ifdef SAMPLE_TINT
+                        #endif
+                        #if defined(FOG_LINEAR)
+                        #endif
+                        half4 shade(Varyings input) : SV_Target {
+                            half4 color = SampleColor() * input.color;
+                            return {{(broken ? "color * input.color" : "color * unity_SpriteColor")}};
+                        }
+                        ENDHLSL
+                    }
+                }
+            }
+            """);
+        Write("Assets/Menu.shader", $$"""
+            Shader "UI/Sample" {
+                Properties {
+                    {{(broken ? "// [PerRendererData]" : "[PerRendererData]")}}
+                    _MainTex ("Texture", 2D) = "white" {}
+                }
+            }
+            """);
+        Write("Assets/Cutout.mat", $$"""
+            Material:
+              m_ValidKeywords:
+              - _ALPHATEST_ON
+              m_SavedProperties:
+                m_Floats:
+                - _Cutoff: {{(broken ? "0.99" : "0.98")}}
+            """);
+        Write("Assets/Tiles.atlas.txt", $"Page.png\nsize: 64,64\npma: true\nregion\n  pma: false\n\nOther.tga\npma: false\n");
+        Write("Assets/Page.png.meta", $"TextureImporter:\n  alphaIsTransparency: {(broken ? 1 : 0)}\n");
+        Write("Assets/Other.tga.meta", "TextureImporter:\n  alphaIsTransparency: 1\n  textureShape: 1\n  flipbookRows: 0\n");
+        Write("Assets/Volume.tga.meta", $"TextureImporter:\n  textureShape: 4\n  flipbookColumns: {(broken ? 0 : 1)}\n");
+        Assert.Equal(broken ? [
+            "MATERIAL_ALPHATEST_CUTOFF_ONE", "SHADER_DOUBLE_VERTEX_COLOR", "SHADER_FIND_MISSING",
+            "SHADER_RUNTIME_KEYWORD_STRIPPED", "SHADER_SPRITE_MISSING_RENDERER_COLOR", "SHADER_UI_MISSING_PER_RENDERER_DATA",
+            "SPINE_PMA_ALPHA_IS_TRANSPARENCY", "TEXTURE3D_ZERO_FLIPBOOK"
+        ] : [], Audit());
+
+        string copy = Path.Combine(root, "copy");
+        Assert.Equal(0, Program.Main(["repair-assets", "--raw", Project, "--out", copy, "--report", Report]));
+        Assert.Equal(File.ReadAllText(Path.Combine(Project, "Assets", "Page.png.meta")), File.ReadAllText(Path.Combine(copy, "Assets", "Page.png.meta")));
+        using var report = JsonDocument.Parse(File.ReadAllBytes(Report));
+        Assert.Equal(0, report.RootElement.GetProperty("items").GetArrayLength());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AuditAnimationEventsControllerAddressablesAndQuality(bool broken)
+    {
+        string method = broken ? "Missing" : "Receive";
+        Write("Assets/Receiver.cs", "class Receiver : Parent {} class Decoy { void Missing() {} }");
+        Write("Assets/Parent.cs", "class Parent { protected void Receive() {} }");
+        Write("Assets/Receiver.cs.meta", $"guid: {ScriptGuid}\n");
+        Write("Assets/Clip.anim", $"AnimationClip:\n  m_Events:\n  - time: 0\n    functionName: {(broken ? "Absent" : "Receive")}\n  other:\n    functionName: Ignore\n");
+        if (!broken) Write("Assets/Clip.anim.meta", $"guid: {MotionGuid}\n");
+        Write("Assets/State.controller", $"AnimatorState:\n  m_Motion: {{fileID: 7400000, guid: {MotionGuid}, type: 2}}\n");
+        Write("Assets/AddressableAssetsData/AssetGroups/Sample.asset", $"MonoBehaviour:\n  m_SerializeEntries:\n  - m_AssetGUID: {MotionGuid}\n");
+        Write("Assets/Event.prefab", $$"""
+            %YAML 1.1
+            --- !u!114 &10
+            MonoBehaviour:
+              m_Event:
+                m_PersistentCalls:
+                  m_Calls:
+                  - m_Target: {fileID: 11}
+                    m_MethodName: {{method}}
+                  - m_Target: {fileID: {{(broken ? 0 : 11)}}}
+                    m_MethodName: Receive
+                  - m_Target: {fileID: 0}
+                    m_MethodName:
+            --- !u!114 &11
+            MonoBehaviour:
+              m_Script: {fileID: 11500000, guid: {{ScriptGuid}}, type: 3}
+            """);
+        Write("ProjectSettings/QualitySettings.asset", $$"""
+            QualitySettings:
+              m_CurrentQuality: {{(broken ? 1 : 0)}}
+              m_QualitySettings:
+              - serializedVersion: 4
+                name: Default
+                excludedTargetPlatforms:
+                - Android
+              m_PerPlatformDefaultQuality:
+                {{(broken ? "Android: 0" : "Standalone: 0")}}
+            """);
+        Assert.Equal(broken ? [
+            "ADDRESSABLE_GUID_MISSING", "ANIM_EVENT_MISSING_RECEIVER", "CONTROLLER_BROKEN_REF",
+            "QUALITY_STANDALONE_MISMATCH", "QUALITY_STANDALONE_MISMATCH", "UNITY_EVENT_BROKEN_BINDING", "UNITY_EVENT_BROKEN_BINDING"
+        ] : [], Audit());
+        if (broken) Assert.Equal([
+            ("ADDRESSABLE_GUID_MISSING", "Assets/AddressableAssetsData/AssetGroups/Sample.asset", MotionGuid),
+            ("ANIM_EVENT_MISSING_RECEIVER", "Assets/Clip.anim", "Absent"),
+            ("CONTROLLER_BROKEN_REF", "Assets/State.controller", MotionGuid),
+            ("QUALITY_STANDALONE_MISMATCH", "ProjectSettings/QualitySettings.asset", "The Standalone default quality is missing."),
+            ("QUALITY_STANDALONE_MISMATCH", "ProjectSettings/QualitySettings.asset", "The current quality index is outside the quality levels."),
+            ("UNITY_EVENT_BROKEN_BINDING", "Assets/Event.prefab", "Receive has no target."),
+            ("UNITY_EVENT_BROKEN_BINDING", "Assets/Event.prefab", "The target script does not declare a compatible Missing method.")
+        ], Findings());
+    }
+
+    (string Code, string Path, string Detail)[] Findings()
+    {
+        using var report = JsonDocument.Parse(File.ReadAllBytes(Report));
+        return report.RootElement.GetProperty("items").EnumerateArray().Select(item =>
+            (item.GetProperty("code").GetString()!, item.GetProperty("path").GetString()!, item.GetProperty("detail").GetString()!)).ToArray();
+    }
+
+    [Fact]
+    public void UseAnExplicitAddressablesSpecAndSkipAnimationEventsWithoutSource()
+    {
+        Write("Assets/Clip.anim", $"AnimationClip:\n  m_Events:\n  - functionName: Missing\n  m_AssetGUID: {MotionGuid}\n");
+        Assert.Empty(Audit());
+        string spec = Path.Combine(root, "spec.json");
+        File.WriteAllText(spec, "[]");
+        Assert.Equal(["ADDRESSABLE_GUID_MISSING"], Audit("--addressables-spec", spec));
+        File.WriteAllText(spec, $$"""{"groups":[{"entries":[{"disk_guid":"{{ScriptGuid}}","orig_guids":["{{MotionGuid}}"]}]}]}""");
+        Assert.Empty(Audit("--addressables-spec", spec));
+        Assert.Equal(1, Program.Main(["audit-assets", "--project", Project, "--addressables-spec", spec, "--report", spec]));
+        Assert.Equal(0, Program.Main(["audit-assets", "--help"]));
+    }
+
+    [Theory]
+    [InlineData("AlphaTest", -1, true)]
+    [InlineData("AlphaTest", 2000, false)]
+    [InlineData("Geometry", 2450, true)]
+    [InlineData("Geometry", -1, false)]
+    public void AuditCutoffWithTheEffectiveMaterialQueue(string queue, int overrideQueue, bool finding)
+    {
+        Write("Assets/Tint.shader", $$"""
+            Shader "Sample/Tint" {
+                Properties { _Cutoff ("Cutoff", Float) = 1 }
+                SubShader { Tags { "Queue" = "{{queue}}" } }
+            }
+            """);
+        Write("Assets/Tint.shader.meta", $"guid: {MotionGuid}\n");
+        Write("Assets/Tint.mat", $$"""
+            Material:
+              m_Shader: {fileID: 4800000, guid: {{MotionGuid}}, type: 3}
+              m_CustomRenderQueue: {{overrideQueue}}
+              m_SavedProperties:
+                m_Floats:
+                - _Cutoff: 1
+            """);
+        Assert.Equal(finding ? ["MATERIAL_ALPHATEST_CUTOFF_ONE"] : [], Audit());
+    }
+
+    [Theory]
+    [InlineData("wave", null)]
+    [InlineData("magic", "WAV_INVALID_HEADER")]
+    [InlineData("riff-size", "WAV_INVALID_HEADER")]
+    [InlineData("chunk-size", "WAV_INVALID_HEADER")]
+    [InlineData("format", "WAV_INVALID_HEADER")]
+    [InlineData("align", "WAV_INVALID_HEADER")]
+    [InlineData("byte-rate", "WAV_INVALID_HEADER")]
+    [InlineData("rate-overflow", "WAV_INVALID_HEADER")]
+    [InlineData("channel", "WAV_INVALID_HEADER")]
+    [InlineData("sample-rate", "WAV_INVALID_HEADER")]
+    [InlineData("no-data", "WAV_INVALID_HEADER")]
+    public void AuditWaveChunks(string fault, string? code)
+    {
+        byte[] wav = Convert.FromHexString("5249464630000000574156454A554E4B010000000100666D7420100000000100010080BB0000007701000200100064617461020000000000");
+        switch (fault)
+        {
+            case "magic": wav[0] = 0; break;
+            case "riff-size": wav[4]++; break;
+            case "chunk-size": wav[16] = 255; break;
+            case "format": wav[30] = 0; break;
+            case "align": wav[42] = 1; break;
+            case "byte-rate": wav.AsSpan(38, 4).Clear(); break;
+            case "rate-overflow":
+                BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(34), uint.MaxValue);
+                BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(38), uint.MaxValue - 1);
+                break;
+            case "channel": wav[32] = 0; break;
+            case "sample-rate": wav.AsSpan(34, 4).Clear(); break;
+            case "no-data": wav[46] = 0; break;
+        }
+        Write("Assets/Tone.wav", wav);
+        Assert.Equal(code == null ? [] : [code], Audit());
+    }
+
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("magic")]
+    [InlineData("truncated")]
+    [InlineData("no-eos")]
+    [InlineData("comment-framing")]
+    [InlineData("comment-vendor")]
+    [InlineData("comment-length")]
+    [InlineData("identification")]
+    [InlineData("setup-missing")]
+    [InlineData("setup-invalid")]
+    [InlineData("channels")]
+    [InlineData("late-crc")]
+    public void AuditVorbisHeadersAndEveryPage(string fault)
+    {
+        byte[] clip = OggHeaderTests.ValidClip;
+        switch (fault)
+        {
+            case "magic": clip[0] = 0; break;
+            case "truncated": clip = clip[..^1]; break;
+            case "no-eos": clip = clip[..^29]; break;
+            case "comment-framing": clip[58 + 44] = 0; UpdateCrc(clip.AsSpan(58, clip.Length - 58 - 29)); break;
+            case "comment-vendor": clip[58 + 36] = 1; UpdateCrc(clip.AsSpan(58, clip.Length - 58 - 29)); break;
+            case "comment-length": clip[58 + 40] = 1; UpdateCrc(clip.AsSpan(58, clip.Length - 58 - 29)); break;
+            case "identification": clip[39] = 0; UpdateCrc(clip.AsSpan(0, 58)); break;
+            case "setup-missing": clip = clip[..58]; break;
+            case "setup-invalid": clip[58 + 49] = 0xff; UpdateCrc(clip.AsSpan(58, clip.Length - 58 - 29)); break;
+            case "channels": clip = [.. OggHeaderTests.Mono, .. Convert.FromHexString(OggHeaderTests.StereoSetup), .. clip[^29..]]; break;
+            case "late-crc": clip[^1] ^= 1; break;
+        }
+        Write("Assets/Tone.ogg", clip);
+        Assert.Equal(fault == "valid" ? [] : ["AUDIO_OGG_CHANNEL_OR_CRC"], Audit());
+        Assert.Equal(clip, File.ReadAllBytes(Path.Combine(Project, "Assets", "Tone.ogg")));
+    }
+
+    static void UpdateCrc(Span<byte> page)
+    {
+        page[22..26].Clear();
+        BinaryPrimitives.WriteUInt32LittleEndian(page[22..], Assets.OggHeader.Checksum(page));
+    }
+
+    [Theory]
+    [InlineData("[42]")]
+    [InlineData("[\"not-a-guid\"]")]
+    [InlineData("""{"guids":"abc"}""")]
+    [InlineData("""{"guids":"abc","guids":[]}""")]
+    [InlineData("""{"groups":{}}""")]
+    [InlineData("""{"groups":[null]}""")]
+    [InlineData("""{"groups":[{"entries":false}]}""")]
+    [InlineData("""{"groups":[{"entries":[[]]}]}""")]
+    [InlineData("""{"groups":[{"entries":[{"guid":null}]}]}""")]
+    [InlineData("""{"groups":[{"entries":[{"disk_guid":"bad"}]}]}""")]
+    [InlineData("""{"groups":[{"entries":[{"orig_guids":[false]}]}]}""")]
+    public void RejectMalformedAddressablesFields(string json)
+    {
+        Write("Assets/Entry.asset", "MonoBehaviour:\n");
+        string spec = Path.Combine(root, "spec.json");
+        File.WriteAllText(spec, json);
+        Assert.Equal(1, Program.Main(["audit-assets", "--project", Project, "--addressables-spec", spec, "--report", Report]));
+        Assert.False(File.Exists(Report));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RejectAReportThatAliasesTheSpecThroughASymlink(bool reportIsLink)
+    {
+        Write("Assets/Entry.asset", "MonoBehaviour:\n");
+        string spec = Path.Combine(root, "spec.json");
+        File.WriteAllText(spec, "[]");
+        File.CreateSymbolicLink(Report, spec);
+        Assert.Equal(1, Program.Main(["audit-assets", "--project", Project, "--addressables-spec", reportIsLink ? spec : Report,
+            "--report", reportIsLink ? Report : spec]));
+        Assert.Equal("[]", File.ReadAllText(spec));
+    }
+
+    [Theory]
+    [InlineData(2, 4, 8, "0400010001000000")]
+    [InlineData(6, 8, 1, "")]
+    [InlineData(7, 8, 1, "")]
+    [InlineData(0x11, 4, 8, "0900")]
+    [InlineData(0x50, 0, 1, "040000F4010008000000000000000000000000000000")]
+    [InlineData(0x55, 0, 1, "010000000000800101000000")]
+    public void ValidateCompressedWaveFormatExtensions(int tag, int bits, int alignment, string fields)
+    {
+        byte[] extension = Convert.FromHexString(fields);
+        var format = new byte[18 + extension.Length];
+        BinaryPrimitives.WriteUInt16LittleEndian(format, (ushort)tag);
+        BinaryPrimitives.WriteUInt16LittleEndian(format.AsSpan(2), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(format.AsSpan(4), 8000);
+        BinaryPrimitives.WriteUInt32LittleEndian(format.AsSpan(8), 8000);
+        BinaryPrimitives.WriteUInt16LittleEndian(format.AsSpan(12), (ushort)alignment);
+        BinaryPrimitives.WriteUInt16LittleEndian(format.AsSpan(14), (ushort)bits);
+        BinaryPrimitives.WriteUInt16LittleEndian(format.AsSpan(16), (ushort)extension.Length);
+        extension.CopyTo(format, 18);
+        byte[] wav = [.. "RIFF"u8, .. BinarySample.Words(20 + format.Length), .. "WAVEfmt "u8,
+            .. BinarySample.Words(format.Length), .. format, .. "data"u8, 0, 0, 0, 0];
+        Write("Assets/Compressed.wav", wav);
+        Assert.Empty(Audit());
+        if (extension.Length == 0) wav[36] = 1;
+        else wav[38] = 0;
+        Write("Assets/Compressed.wav", wav);
+        Assert.Equal(["WAV_INVALID_HEADER"], Audit());
+    }
+
+    [Theory]
+    [InlineData(0x0001, 16)]
+    [InlineData(0x0003, 32)]
+    [InlineData(0x0006, 8)]
+    [InlineData(0x0007, 8)]
+    public void AcceptSixChannelExtensibleWaveSubtypes(int subtype, int bits)
+    {
+        const int channels = 6, sampleRate = 48000;
+        int align = channels * bits / 8;
+        var format = new byte[40];
+        BinaryPrimitives.WriteUInt16LittleEndian(format, 0xfffe);
+        BinaryPrimitives.WriteUInt16LittleEndian(format.AsSpan(2), channels);
+        BinaryPrimitives.WriteUInt32LittleEndian(format.AsSpan(4), sampleRate);
+        BinaryPrimitives.WriteUInt32LittleEndian(format.AsSpan(8), (uint)(sampleRate * align));
+        BinaryPrimitives.WriteUInt16LittleEndian(format.AsSpan(12), (ushort)align);
+        BinaryPrimitives.WriteUInt16LittleEndian(format.AsSpan(14), (ushort)bits);
+        BinaryPrimitives.WriteUInt16LittleEndian(format.AsSpan(16), 22);
+        BinaryPrimitives.WriteUInt16LittleEndian(format.AsSpan(18), (ushort)bits);
+        BinaryPrimitives.WriteUInt32LittleEndian(format.AsSpan(20), 0x3f);
+        new Guid(subtype, 0, 0x10, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71).TryWriteBytes(format.AsSpan(24));
+        byte[] wav = [.. "RIFF"u8, .. BinarySample.Words(20 + format.Length + align), .. "WAVEfmt "u8,
+            .. BinarySample.Words(format.Length), .. format, .. "data"u8, .. BinarySample.Words(align), .. new byte[align]];
+        Write("Assets/Surround.wav", wav);
+        Assert.Empty(Audit());
+        wav[32]--;
+        Write("Assets/Surround.wav", wav);
+        Assert.Equal(["WAV_INVALID_HEADER"], Audit());
+    }
+
+    [Theory]
+    [InlineData(1, 0, true)]
+    [InlineData(0, 0, false)]
+    [InlineData(1, 1, false)]
+    public void AcceptZeroPaddedVorbisCommentsWithAFramingBit(byte framing, byte padding, bool valid)
+    {
+        byte[] clip = OggHeaderTests.ValidClip;
+        const int commentPage = 58, commentSizeLace = commentPage + 27, commentEnd = commentPage + 45;
+        byte[] padded = [.. clip[..commentEnd], 0, padding, 0, .. clip[commentEnd..]];
+        padded[commentSizeLace] += 3;
+        padded[commentEnd - 1] = framing;
+        UpdateCrc(padded.AsSpan(commentPage, padded.Length - commentPage - 29));
+        Write("Assets/Padded.ogg", padded);
+        Assert.Equal(valid ? [] : ["AUDIO_OGG_CHANNEL_OR_CRC"], Audit());
+    }
+
+    [Fact]
+    public void AcceptChainedVorbisAndRejectOverlappingLogicalStreams()
+    {
+        byte[] clip = OggHeaderTests.ValidClip;
+        byte[] next = [.. clip];
+        foreach (var (start, length) in new[] { (0, 58), (58, next.Length - 58 - 29), (next.Length - 29, 29) })
+        {
+            next[start + 14] = 1;
+            UpdateCrc(next.AsSpan(start, length));
+        }
+        Write("Assets/Chained.ogg", [.. clip, .. next]);
+        Assert.Empty(Audit());
+        Write("Assets/Chained.ogg", [.. clip[..58], .. next, .. clip[58..]]);
+        Assert.Equal(["AUDIO_OGG_CHANNEL_OR_CRC"], Audit());
+    }
+
+    [Fact]
+    public void ValidateLocalMotionIdsAndIgnoreOrphanMetadata()
+    {
+        Write("Assets/Unused.anim.meta", $"guid: {MotionGuid}\n");
+        Write("Assets/Folder.meta", $"guid: {ScriptGuid}\n");
+        Directory.CreateDirectory(Path.Combine(Project, "Assets", "Folder"));
+        Write("Assets/AddressableAssetsData/AssetGroups/Sample.asset", $$"""
+            MonoBehaviour:
+              m_SerializeEntries:
+              - m_AssetGUID: {{MotionGuid}}
+              - m_AssetGUID: {{ScriptGuid}}
+            """);
+        Write("Assets/State.controller", $$"""
+            --- !u!206 &3
+            BlendTree:
+              m_Childs:
+              - m_Motion: {fileID: 3}
+              - m_Motion: {fileID: 4}
+              - m_Motion: {fileID: 0}
+              - m_Motion: {fileID: 7400000, guid: {{MotionGuid}}}
+            """);
+        Assert.Equal(["ADDRESSABLE_GUID_MISSING", "CONTROLLER_BROKEN_REF", "CONTROLLER_BROKEN_REF"], Audit());
+        Assert.Equal([
+            ("ADDRESSABLE_GUID_MISSING", "Assets/AddressableAssetsData/AssetGroups/Sample.asset", MotionGuid),
+            ("CONTROLLER_BROKEN_REF", "Assets/State.controller", MotionGuid),
+            ("CONTROLLER_BROKEN_REF", "Assets/State.controller", "Local motion fileID 4 is missing.")
+        ], Findings());
+    }
+
+    [Theory]
+    [InlineData("    excludedTargetPlatforms: [Android, Standalone]")]
+    [InlineData("    excludedTargetPlatforms:\n    - Standalone")]
+    public void RejectAStandaloneLevelThatExcludesThePlatform(string exclusion)
+    {
+        Write("Assets/Settings.asset", "MonoBehaviour:\n");
+        Write("ProjectSettings/QualitySettings.asset", """
+            QualitySettings:
+              m_CurrentQuality: 0
+              m_PerPlatformDefaultQuality:
+                Standalone: 0
+              m_QualitySettings:
+              - name: Default
+            """ + "\n" + exclusion + "\n");
+        Assert.Equal(["QUALITY_STANDALONE_MISMATCH"], Audit());
+        Assert.Equal("The Standalone default quality level excludes Standalone.", Assert.Single(Findings()).Detail);
+    }
+
+    [Fact]
+    public void ResolveStaticAndInstanceUnityEventsWithSerializedArgumentTypes()
+    {
+        Write("Assets/Listener.cs", """
+            class Value { }
+            class Specific : Value { }
+            class Unrelated { }
+            class Parent { protected void Inherited(int value) { } }
+            class Listener : Parent {
+                public static void StaticCall() { }
+                public void InstanceOnly() { }
+                public void Number(int value) { }
+                public void Payload(Value value) { }
+                public void Other(Unrelated value) { }
+            }
+            """);
+        Write("Assets/Listener.cs.meta", $"guid: {ScriptGuid}\n");
+        Write("Assets/Uncertain.cs", "class Uncertain : UnavailableBase {}");
+        Write("Assets/Uncertain.cs.meta", $"guid: {MotionGuid}\n");
+        Write("Assets/Events.prefab", $$"""
+            --- !u!114 &1
+            MonoBehaviour:
+              Event:
+                m_PersistentCalls:
+                  m_Calls:
+                  - m_Target: {fileID: 0}
+                    m_TargetAssemblyTypeName: Listener, Assembly-CSharp
+                    m_MethodName: StaticCall
+                    m_Mode: 1
+                  - m_Target: {fileID: 0}
+                    m_TargetAssemblyTypeName: Listener, Assembly-CSharp
+                    m_MethodName: InstanceOnly
+                    m_Mode: 1
+                  - m_Target: {fileID: 6}
+                    m_MethodName: Dangling
+                    m_Mode: 1
+                  - m_Target: {fileID: 3}
+                    m_MethodName: NativeMethod
+                    m_Mode: 1
+                  - m_Target: {fileID: 2}
+                    m_MethodName: Number
+                    m_Mode: 4
+                  - m_Target: {fileID: 2}
+                    m_MethodName: Inherited
+                    m_Mode: 3
+                  - m_Target: {fileID: 2}
+                    m_MethodName: Payload
+                    m_Mode: 2
+                    m_Arguments:
+                      m_ObjectArgumentAssemblyTypeName: Specific, Assembly-CSharp
+                  - m_Target: {fileID: 2}
+                    m_MethodName: Other
+                    m_Mode: 2
+                    m_Arguments:
+                      m_ObjectArgumentAssemblyTypeName: Specific, Assembly-CSharp
+                  - m_Target: {fileID: 4}
+                    m_MethodName: PossiblyInherited
+                    m_Mode: 1
+            --- !u!114 &2
+            MonoBehaviour:
+              m_Script: {fileID: 11500000, guid: {{ScriptGuid}}, type: 3}
+            --- !u!4 &3
+            Transform:
+            --- !u!114 &4
+            MonoBehaviour:
+              m_Script: {fileID: 11500000, guid: {{MotionGuid}}, type: 3}
+            """);
+        Assert.Equal(Enumerable.Repeat("UNITY_EVENT_BROKEN_BINDING", 4), Audit());
+        Assert.Equal([
+            "Dangling targets missing local fileID 6.",
+            "The target script does not declare a compatible InstanceOnly method.",
+            "The target script does not declare a compatible Number method.",
+            "The target script does not declare a compatible Other method."
+        ], Findings().Select(item => item.Detail));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CheckAnimationEventSignaturesOnTheBoundGameObject(bool incomplete)
+    {
+        Write("Assets/Receiver.cs", $$"""
+            class Receiver {{(incomplete ? ": UnavailableBase" : "")}} {
+                void OnFrame(bool value) { }
+                void OnEnd(float value) { }
+            }
+            class Decoy { void OnFrame() { } }
+            """);
+        Write("Assets/Receiver.cs.meta", $"guid: {ScriptGuid}\n");
+        Write("Assets/Clip.anim", "AnimationClip:\n  m_Events:\n  - functionName: OnFrame\n  - functionName: OnEnd\n");
+        Write("Assets/Clip.anim.meta", $"guid: {MotionGuid}\n");
+        Write("Assets/Object.prefab", $$"""
+            --- !u!1 &1
+            GameObject:
+              m_Component:
+              - component: {fileID: 2}
+              - component: {fileID: 3}
+            --- !u!111 &2
+            Animation:
+              m_GameObject: {fileID: 1}
+              m_Animation: {fileID: 7400000, guid: {{MotionGuid}}, type: 2}
+            --- !u!114 &3
+            MonoBehaviour:
+              m_GameObject: {fileID: 1}
+              m_Script: {fileID: 11500000, guid: {{ScriptGuid}}, type: 3}
+            """);
+        Assert.Equal(incomplete ? [] : ["ANIM_EVENT_MISSING_RECEIVER"], Audit());
+        if (!incomplete) Assert.Equal("OnFrame on Assets/Object.prefab fileID 1", Assert.Single(Findings()).Detail);
+    }
+
+    [Theory]
+    [InlineData(3, false)]
+    [InlineData(4, true)]
+    public void BindUnityEventToACompatiblePropertySetter(int mode, bool broken)
+    {
+        Write("Assets/Listener.cs", "class Listener { public int Score { get; set; } }");
+        Write("Assets/Listener.cs.meta", $"guid: {ScriptGuid}\n");
+        Write("Assets/Events.prefab", $$"""
+            --- !u!114 &1
+            MonoBehaviour:
+              m_Script: {fileID: 11500000, guid: {{ScriptGuid}}, type: 3}
+              ScoreChanged:
+                m_PersistentCalls:
+                  m_Calls:
+                  - m_Target: {fileID: 1}
+                    m_MethodName: set_Score
+                    m_Mode: {{mode}}
+                    m_Arguments:
+                      m_IntArgument: 3
+            """);
+        Assert.Equal(broken ? ["UNITY_EVENT_BROKEN_BINDING"] : [], Audit());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReportAnimationEventOnAGameObjectWithOnlyBuiltInComponents(bool complete)
+    {
+        Write("Assets/Clip.anim", "AnimationClip:\n  m_Events:\n  - functionName: OnFrame\n");
+        Write("Assets/Clip.anim.meta", $"guid: {MotionGuid}\n");
+        Write("Assets/Object.prefab", $$"""
+            --- !u!1 &1
+            GameObject:
+              m_Component:
+              - component: {fileID: 2}
+              - component: {fileID: {{(complete ? 3 : 4)}}}
+            --- !u!111 &2
+            Animation:
+              m_GameObject: {fileID: 1}
+              m_Animation: {fileID: 7400000, guid: {{MotionGuid}}, type: 2}
+            --- !u!4 &3
+            Transform:
+              m_GameObject: {fileID: 1}
+            """);
+        Assert.Equal(complete ? ["ANIM_EVENT_MISSING_RECEIVER"] : [], Audit());
+        if (complete) Assert.Equal("OnFrame on Assets/Object.prefab fileID 1", Assert.Single(Findings()).Detail);
+    }
+
+    [Theory]
+    [InlineData("return i.color * x + y * i.color;")]
+    [InlineData("half4 c; if (flag) { c = x * i.color; } else { c *= i.color; } return c;")]
+    [InlineData("half4 c; if (flag) c = x * i.color; else c *= i.color; return c;")]
+    public void DoNotCombineTintAcrossIndependentTermsOrBranches(string body)
+    {
+        Write("Assets/Tint.shader", $$"""
+            Shader "Sample/Tint" {
+                SubShader { Pass {
+                    HLSLPROGRAM
+                    #pragma fragment frag
+                    half4 frag(Varyings i) : SV_Target { {{body}} }
+                    ENDHLSL
+                } }
+            }
+            """);
+        Assert.Empty(Audit());
+    }
+
+    [Fact]
+    public void ResolveInstalledPackageShadersAndSeparateProgramPragmas()
+    {
+        Write("Assets/Settings.cs", """
+            class Settings {
+                void Apply(UnityEngine.Material material) {
+                    UnityEngine.Shader.Find("Universal Render Pipeline/Lit");
+                    UnityEngine.Shader.Find("Legacy Shaders/Diffuse");
+                    material.EnableKeyword("PER_PASS");
+                    UnityEngine.Shader.EnableKeyword("FROM_INCLUDE");
+                    UnityEngine.Shader.EnableKeyword("UNKNOWN_INCLUDE");
+                    EnableKeyword("APP_ONLY");
+                }
+                void EnableKeyword(string keyword) {}
+            }
+            """);
+        Write("Assets/Variants.hlsl", "#pragma multi_compile_local _ FROM_INCLUDE\n");
+        Write("Assets/Variants.shader", """
+            Shader "Sample/Variants" {
+                SubShader { Pass {
+                    HLSLPROGRAM
+                    #pragma multi_compile _ PER_PASS
+                    ENDHLSL
+                } Pass {
+                    HLSLPROGRAM
+                    #include_with_pragmas "Variants.hlsl"
+                    #if defined(PER_PASS) || defined(FROM_INCLUDE) || defined(APP_ONLY)
+                    #endif
+                    ENDHLSL
+                } Pass {
+                    HLSLPROGRAM
+                    #include "Unknown.hlsl"
+                    #ifdef UNKNOWN_INCLUDE
+                    #endif
+                    ENDHLSL
+                } }
+            }
+            """);
+        Assert.Equal(["SHADER_FIND_MISSING", "SHADER_RUNTIME_KEYWORD_STRIPPED"], Audit());
+        Assert.Equal("The shader tests PER_PASS without declaring a variant.", Findings()[1].Detail);
+        Write("Library/PackageCache/com.sample.pipeline@1.0.0/Lit.shader", "Shader \"Universal Render Pipeline/Lit\" {}");
+        Write("Packages/packages-lock.json", """{"dependencies":{}}""");
+        Assert.Equal(["SHADER_FIND_MISSING", "SHADER_RUNTIME_KEYWORD_STRIPPED"], Audit());
+        Write("Packages/packages-lock.json", """{"dependencies":{"com.sample.pipeline":{"version":"1.0.0"}}}""");
+        Assert.Equal(["SHADER_RUNTIME_KEYWORD_STRIPPED"], Audit());
+        Write("Packages/packages-lock.json", """{"dependencies":{}}""");
+        Write("Packages/com.sample.pipeline/Lit.shader", "Shader \"Universal Render Pipeline/Lit\" {}");
+        Assert.Equal(["SHADER_RUNTIME_KEYWORD_STRIPPED"], Audit());
+    }
+
+    [Fact]
+    public void IgnoreQuotedShaderLabelsAndYamlKeywordComments()
+    {
+        Write("Assets/Sprite.shader", """
+            Shader "Sample/Sprite" {
+                Properties { _Other ("unity_SpriteColor", Float) = 0 }
+                SubShader { Pass {
+                    Tags { "LightMode" = "Universal2D" }
+                    HLSLPROGRAM
+                    #pragma fragment frag
+                    half4 frag(Varyings i) : SV_Target { return i.color; }
+                    ENDHLSL
+                } }
+            }
+            """);
+        Write("Assets/Cutoff.mat", """
+            Material:
+              m_ShaderKeywords: OTHER # _ALPHATEST_ON
+              m_ValidKeywords: # _ALPHATEST_ON
+              - OTHER # _ALPHATEST_ON
+              m_SavedProperties:
+                m_Floats:
+                - _Cutoff: 1
+            """);
+        Assert.Equal(["SHADER_SPRITE_MISSING_RENDERER_COLOR"], Audit());
+        Write("Assets/Tint.hlsl", "float4 unity_SpriteColor;\n");
+        string sprite = Path.Combine(Project, "Assets", "Sprite.shader");
+        File.WriteAllText(sprite, File.ReadAllText(sprite)
+            .Replace("#pragma fragment frag", "#include \"Tint.hlsl\"\n#pragma fragment frag", StringComparison.Ordinal)
+            .Replace("return i.color;", "return i.color * unity_SpriteColor;", StringComparison.Ordinal));
+        Assert.Empty(Audit());
+    }
+
+    [Theory]
+    [InlineData("return i.color;", true)]
+    [InlineData("float4 unity_SpriteColor; return i.color;", true)]
+    [InlineData("return i.color * unity_SpriteColor;", false)]
+    public void RequireExecutableRendererColorUse(string body, bool missing)
+    {
+        Write("Assets/Sprite.shader", $$"""
+            Shader "Sample/Sprite" {
+                SubShader { Pass {
+                    Tags { "LightMode" = "Universal2D" }
+                    HLSLPROGRAM
+                    float4 unity_SpriteColor;
+                    half4 frag(Varyings i) : SV_Target { {{body}} }
+                    ENDHLSL
+                } }
+            }
+            """);
+        Assert.Equal(missing ? ["SHADER_SPRITE_MISSING_RENDERER_COLOR"] : [], Audit());
+    }
+
+    [Theory]
+    [InlineData("#define TINT unity_SpriteColor", "return i.color * TINT;", false)]
+    [InlineData("#define TINT unity_SpriteColor", "return i.color;", true)]
+    [InlineData("#define APPLY_TINT(c) ((c) * _RendererColor)", "return APPLY_TINT(i.color);", false)]
+    [InlineData("#define TINT(c) float4(1,1,1,1)", "return TINT(unity_SpriteColor);", true)]
+    [InlineData("#define DROP(x) float4(1,1,1,1)\n#define WRAP(c) DROP(c)", "return WRAP(unity_SpriteColor);", true)]
+    [InlineData("#define DROP(x) float4(1,1,1,1)\n#define TINT DROP(unity_SpriteColor)", "return i.color * TINT;", true)]
+    [InlineData("#define TINT unity_SpriteColor\n#undef TINT", "return i.color * TINT;", false)]
+    public void ResolveRendererColorThroughMacroAliases(string defines, string body, bool missing)
+    {
+        Write("Assets/Sprite.shader", $$"""
+            Shader "Sample/Sprite" {
+                SubShader { Pass {
+                    Tags { "LightMode" = "Universal2D" }
+                    HLSLPROGRAM
+                    float4 unity_SpriteColor;
+                    {{defines}}
+                    half4 frag(Varyings i) : SV_Target { {{body}} }
+                    ENDHLSL
+                } }
+            }
+            """);
+        Assert.Equal(missing ? ["SHADER_SPRITE_MISSING_RENDERER_COLOR"] : [], Audit());
+    }
+
+    [Theory]
+    [InlineData("ZTest [unity_GUIZTestMode]", "", true)]
+    [InlineData("ZTest [unity_GUIZTestMode]", "[PerRendererData]", false)]
+    [InlineData("// ZTest [unity_GUIZTestMode]", "", false)]
+    public void CheckCustomUiShaderIdentifiedByItsZTestProperty(string renderState, string attribute, bool finding)
+    {
+        Write("Assets/Menu.shader", $$"""
+            Shader "Sample/Menu" {
+                Properties {
+                    _Other ("ZTest [unity_GUIZTestMode]", Float) = 0
+                    {{attribute}} _MainTex ("Texture", 2D) = "white" {}
+                }
+                SubShader {
+                    {{renderState}}
+                    Pass {}
+                }
+            }
+            """);
+        Assert.Equal(finding ? ["SHADER_UI_MISSING_PER_RENDERER_DATA"] : [], Audit());
+    }
+
+    public void Dispose() => Directory.Delete(root, true);
+}

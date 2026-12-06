@@ -40,7 +40,10 @@ static class AssetPaths
         return full;
     }
 
-    public static IEnumerable<string> PackageScriptMetas(string project)
+    public static IEnumerable<string> PackageScriptMetas(string project) => PackageFiles(project)
+        .Where(entry => entry.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase) || entry.EndsWith(".dll.meta", StringComparison.OrdinalIgnoreCase));
+
+    public static IEnumerable<string> PackageFiles(string project)
     {
         string packages = Path.Combine(project, "Packages");
         string library = Path.Combine(project, "Library");
@@ -51,8 +54,7 @@ static class AssetPaths
 
         foreach (string directory in new[] { packages, cache }.Where(Directory.Exists))
             foreach (string entry in Entries(directory, package: true))
-                if (entry.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase) || entry.EndsWith(".dll.meta", StringComparison.OrdinalIgnoreCase))
-                    yield return entry;
+                yield return entry;
     }
 
     public static IEnumerable<string> Entries(string directory, bool package = false)

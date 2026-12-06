@@ -4,7 +4,10 @@ internal static class SpriteBundle
 {
     private readonly record struct Block(long Start, long End, long FileOffset, uint Stored, int Codec);
 
-    public static void Read(Stream file, Action<(string, long), float[]> add)
+    public static void Read(Stream file, Action<(string, long), float[]> add) =>
+        ReadNodes(file, (stream, _, _) => SpriteBinary.Read(stream, add));
+
+    internal static void ReadNodes(Stream file, Action<Stream, string, Func<string, byte[]?>> onSerializedFile)
     {
         void SkipString()
         {
@@ -45,32 +48,34 @@ internal static class SpriteBundle
             total += length; start += compressed;
         }
         int count = info.Count(21);
-        List<(long Offset, long End)> nodes = [];
+        List<(long Offset, long End, string Name)> nodes = [];
+        Dictionary<string, (long Offset, long End)> resourceNodes = new(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < count; i++)
         {
-            long offset = info.Long(), length = info.Long(); int nodeFlags = info.Int(); info.Terminated();
+            long offset = info.Long(), length = info.Long(); int nodeFlags = info.Int(); string nodeName = info.TerminatedString().Replace('\\', '/').TrimStart('/');
             if (offset < 0 || offset > total || length < 0 || length > total - offset) throw new InvalidDataException("Invalid bundle node range.");
-            if ((nodeFlags & 4) != 0 && length is >= 48 and <= SpriteBinary.MaxSlice) nodes.Add((offset, offset + length));
+            if ((nodeFlags & 4) != 0 && length is >= 48 and <= SpriteBinary.MaxSlice) nodes.Add((offset, offset + length, nodeName));
+            else if (length is > 0 and <= SpriteBinary.MaxSlice && nodeName.Length != 0) resourceNodes.TryAdd(nodeName, (offset, offset + length));
         }
         int cached = -1; ReadOnlyMemory<byte> decoded = default;
-        foreach (var node in nodes.OrderBy(n => n.Offset))
+        byte[]? ReadRange(long rangeStart, long rangeEnd)
         {
             int first = 0, high = blocks.Length;
             while (first < high)
             {
                 int mid = first + (high - first) / 2;
-                if (blocks[mid].End <= node.Offset) first = mid + 1; else high = mid;
+                if (blocks[mid].End <= rangeStart) first = mid + 1; else high = mid;
             }
             int last = first;
-            while (last < blocks.Length && blocks[last].Start < node.End && blocks[last].Codec is 0 or 2 or 3) last++;
-            if (last == first || blocks[last - 1].End < node.End) continue;
-            var data = new byte[(int)(node.End - node.Offset)];
+            while (last < blocks.Length && blocks[last].Start < rangeEnd && blocks[last].Codec is 0 or 2 or 3) last++;
+            if (last == first || blocks[last - 1].End < rangeEnd) return null;
+            var data = new byte[(int)(rangeEnd - rangeStart)];
             for (int i = first; i < last; i++)
             {
                 var block = blocks[i];
-                long from = Math.Max(node.Offset, block.Start), to = Math.Min(node.End, block.End);
+                long from = Math.Max(rangeStart, block.Start), to = Math.Min(rangeEnd, block.End);
                 if (from == to) continue;
-                int length = (int)(to - from), destination = (int)(from - node.Offset);
+                int length = (int)(to - from), destination = (int)(from - rangeStart);
                 if (block.Codec == 0)
                 {
                     if (block.End - block.Start != block.Stored) throw new InvalidDataException("Invalid uncompressed block size.");
@@ -86,8 +91,16 @@ internal static class SpriteBundle
                 }
                 decoded.Span.Slice((int)(from - block.Start), length).CopyTo(data.AsSpan(destination));
             }
+            return data;
+        }
+        byte[]? ReadResource(string name) =>
+            resourceNodes.TryGetValue(name, out var r) ? ReadRange(r.Offset, r.End) : null;
+        foreach (var node in nodes.OrderBy(n => n.Offset))
+        {
+            var data = ReadRange(node.Offset, node.End);
+            if (data == null) continue;
             using var stream = new MemoryStream(data, false);
-            SpriteBinary.Read(stream, add);
+            onSerializedFile(stream, node.Name, ReadResource);
         }
     }
 

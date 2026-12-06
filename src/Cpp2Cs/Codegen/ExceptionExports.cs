@@ -3,7 +3,7 @@ using Iced.Intel;
 
 namespace Cpp2Cs;
 
-sealed class ExceptionExports(PeImage pe, ulong[] entries)
+sealed class ExceptionExports(IBinaryImage pe, ulong[] entries)
 {
     readonly ulong? dedicated = RuntimeExports.Entry(pe, "il2cpp_codegen_raise_null_reference_exception");
     readonly ulong? raise = RuntimeExports.Entry(pe, "il2cpp_raise_exception");

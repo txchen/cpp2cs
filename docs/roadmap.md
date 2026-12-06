@@ -64,7 +64,7 @@ Connect an explicit `IChatClient` to the same compilations and parity gate. Add 
 - Install the local tool package from a local feed into a fresh tool directory. On each supported host RID, execute the self-contained compressed single file on Small and open the bundled SQLite database through the Repair path without a separate SDK. Include an arm64 JIT host. Record host/RID separately from the Win64 target. Installation, execution and verification all need evidence before release.
 - Cover each advertised PE/metadata layout with redistributable native pairs of known provenance or a documented local acceptance run recording only anonymous layout facts and results. Include v27.1 and v31-family Win64 end-to-end runs plus a v29-layout run. Keep missing layout coverage open on the release checklist. A v0.1 unknown method stays in review. An unexplained registration or ABI mismatch for an advertised layout blocks that support claim.
 - **Runtime budgets.** On Repair, cold local fake-client recovery with three attempts ≤ 3 s. Cached end-to-end replay ≤ 2 s with zero network calls. Total offline suite ≤ 30 s excluding restore/build and per-RID packaging. Keep the larger Scale timing and host installation checks in release validation.
-- v0.2 begins with case 21 on Linux ELF64 SysV. Follow with an Android ELF and an iOS Mach-O ARM64 smoke slice. Require the existing IR, emitter and parity suite to pass unchanged when adding platform backends.
+- Linux ELF64 SysV AMD64 support (Case 21, `.eh_frame`/LSDA landing pads, SysV ABI lowering) shipped in v0.6.0. Planned ARM64 targets (Android ELF AArch64 and iOS Mach-O arm64) follow while keeping the existing IR, emitter and parity suite unchanged.
 
 ## Synthetic case ownership
 

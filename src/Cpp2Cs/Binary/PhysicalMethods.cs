@@ -12,7 +12,7 @@ record PhysicalMethod(Instruction[] Instructions, RuntimeFunction[] Fragments, b
 
 static class PhysicalMethods
 {
-    static TableDispatch? SwitchTargets(PeImage image, Instruction jump, SortedDictionary<ulong, Instruction> decoded, out ulong first)
+    static TableDispatch? SwitchTargets(IBinaryImage image, Instruction jump, SortedDictionary<ulong, Instruction> decoded, out ulong first)
     {
         first = 0;
         if (jump.Mnemonic != Mnemonic.Jmp || jump.Op0Kind != OpKind.Register) return null;
@@ -86,7 +86,7 @@ static class PhysicalMethods
         catch (InvalidDataException) { return null; }
         return new(jump.IP,targets,low,ops[guardAt].NearBranchTarget);
     }
-    static ulong TailTarget(PeImage image, ulong entry, Instruction jump, SortedDictionary<ulong, Instruction> decoded)
+    static ulong TailTarget(IBinaryImage image, ulong entry, Instruction jump, SortedDictionary<ulong, Instruction> decoded)
     {
         if (jump.Code != Code.Jmp_rm64 || jump.SegmentPrefix != Register.None) return 0;
         ulong next = entry;
@@ -125,9 +125,9 @@ static class PhysicalMethods
         catch (InvalidDataException) { return 0; }
     }
 
-    public static PhysicalMethod Trace(PeImage image, ulong entry, ulong[] sortedEntries) => Trace(image, entry, sortedEntries, true);
+    public static PhysicalMethod Trace(IBinaryImage image, ulong entry, ulong[] sortedEntries) => Trace(image, entry, sortedEntries, true);
 
-    static PhysicalMethod Trace(PeImage image, ulong entry, ulong[] sortedEntries, bool allowSwitch)
+    static PhysicalMethod Trace(IBinaryImage image, ulong entry, ulong[] sortedEntries, bool allowSwitch)
     {
         HashSet<ulong> branchTargets = [entry];
         List<(ulong First, ulong Jump)> guards = [];

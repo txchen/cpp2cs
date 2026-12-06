@@ -26,6 +26,37 @@ public sealed class ImporterRules
     static string[] Documents(string text) => Regex.Split(text, @"(?m)(?=^--- !u!)");
     static bool IsFont(string doc) => Regex.IsMatch(doc, @"(?m)^MonoBehaviour: *\r?$") && Regex.IsMatch(doc, @"(?m)^  m_FaceInfo: *\r?$") && Regex.IsMatch(doc, @"(?m)^  m_Atlas(?:RenderMode|Textures):");
 
+    internal static HashSet<string> PremultipliedTextures(string[] files)
+    {
+        var paths = files.ToHashSet(StringComparer.Ordinal);
+        HashSet<string> textures = new(StringComparer.Ordinal);
+        foreach (string atlas in files.Where(path => path.EndsWith(".atlas.txt", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".atlas", StringComparison.OrdinalIgnoreCase)))
+            foreach (string page in Regex.Split(File.ReadAllText(atlas).Trim(), @"\r?\n[ \t]*\r?\n"))
+            {
+                var lines = page.Split('\n');
+                string name = lines[0].Trim();
+                if (Path.GetExtension(name).ToLowerInvariant() is not (".png" or ".tga") || Path.IsPathRooted(name)) continue;
+                if (!lines.Skip(1).TakeWhile(line => line.Contains(':')).Any(line => Regex.IsMatch(line, @"^\s*pma:\s*true\s*$"))) continue;
+                string meta = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(atlas)!, name + ".meta"));
+                if (paths.Contains(meta)) textures.Add(meta);
+            }
+        return textures;
+    }
+
+    internal static void Audit(string path, string text, HashSet<string> pmaTextures, Action<string, string, string> finding)
+    {
+        if (!text.Contains("TextureImporter:", StringComparison.Ordinal)) return;
+        Importer(text, "TextureImporter", root =>
+        {
+            if (pmaTextures.Contains(path) && Regex.IsMatch(root, @"(?m)^  alphaIsTransparency:[ \t]*1[ \t]*\r?$"))
+                finding(path, "SPINE_PMA_ALPHA_IS_TRANSPARENCY", "The premultiplied atlas page enables alphaIsTransparency.");
+            if (Regex.IsMatch(root, @"(?m)^  textureShape:[ \t]*[48][ \t]*\r?$") &&
+                Regex.IsMatch(root, @"(?m)^  flipbook(?:Rows|Columns):[ \t]*0[ \t]*\r?$"))
+                finding(path, "TEXTURE3D_ZERO_FLIPBOOK", "The 3D or flipbook texture has zero rows or columns.");
+            return root;
+        });
+    }
+
     public string Repair(string path, string text, Action<string, string> issue)
     {
         string ext = Path.GetExtension(path).ToLowerInvariant();
@@ -83,10 +114,18 @@ public sealed class ImporterRules
 
     static string PointTexture(string root)
     {
-        root = Regex.Replace(root, @"(?m)^( +textureCompression: *)[1-9]\d*(?=[ \t]*\r?$)", "${1}0");
-        return Regex.Replace(root, PlatformEntry, entry => Regex.Replace(entry.Value, @"(?m)^(    textureFormat: *)(-?\d+)(?=[ \t]*\r?$)", field =>
-            int.TryParse(field.Groups[2].Value, out int format) && format is (10 or 12 or >= 24 and <= 36 or >= 41 and <= 53 or >= 64 and <= 71 or -5 or -7 or >= -61 and <= -48)
-                ? field.Groups[1].Value + "4" : field.Value));
+        root = Regex.Replace(root, @"(?m)^(  textureCompression: *)[1-9]\d*(?=[ \t]*\r?$)", "${1}0");
+        return Regex.Replace(root, PlatformEntry, entry =>
+        {
+            string val = entry.Value;
+            bool isDefault = Regex.IsMatch(val, @"(?m)^(?:  - |    )buildTarget:[ \t]*DefaultTexturePlatform[ \t]*\r?$");
+            bool disabled = !isDefault && Regex.IsMatch(val, @"(?m)^    overridden:[ \t]*0[ \t]*\r?$");
+            if (disabled) return val;
+            val = Regex.Replace(val, @"(?m)^(    textureCompression: *)[1-9]\d*(?=[ \t]*\r?$)", "${1}0");
+            return Regex.Replace(val, @"(?m)^(    textureFormat: *)(-?\d+)(?=[ \t]*\r?$)", field =>
+                int.TryParse(field.Groups[2].Value, out int format) && format is (10 or 12 or >= 24 and <= 36 or >= 41 and <= 53 or >= 64 and <= 71 or -5 or -7 or >= -61 and <= -48)
+                    ? field.Groups[1].Value + "4" : field.Value);
+        });
     }
 
     static string Atlas(string root)

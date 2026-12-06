@@ -1,12 +1,13 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Reflection;
 using System.Reflection.PortableExecutable;
 using System.Text;
 using Iced.Intel;
 
 namespace Cpp2Cs;
 
-sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTypes types, IReadOnlySet<string>? vectorConsumers = null, IReadOnlySet<string>? assemblies = null)
+sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, IReadOnlySet<string>? vectorConsumers = null, IReadOnlySet<string>? assemblies = null)
 {
     readonly Dictionary<string, int> indices = Enumerable.Range(0, metadata.Methods.Length)
         .Where(m => InScope(metadata, m, assemblies)).ToDictionary(m => Key(metadata, m));
@@ -99,7 +100,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
         _ => null
     };
 
-    public static MethodContract[] Extract(PeImage image, Metadata metadata, Registration reg, RuntimeTypes types, string key) => new Slice(image, metadata, reg, types).Extract(key);
+    public static MethodContract[] Extract(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, string key) => new Slice(image, metadata, reg, types).Extract(key);
 
     public MethodContract[] Extract(string key)
     {
@@ -116,6 +117,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 return;
             }
             var physical = Trace(m);
+            var import = types.PInvoke(m, physical);
             var rawBlocks = ControlFlow.Split(physical, entry, entries);
             var blocks = rawBlocks.ToArray();
             SparseSwitch.Annotate(blocks);
@@ -128,6 +130,8 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
             BoolOperands? bitTestReturn = null;
             bool BoolParameter(FrameValue value) => value.Kind == "parameter" && value.Text.StartsWith("arg", StringComparison.Ordinal) && int.TryParse(value.Text.AsSpan(3), out int index) && (uint)index < method.Parameters.Count && types.Type(metadata.Parameters[method.Parameters.Start + index].Type) == "System.Boolean";
             List<Obligation> unknowns = [];
+            if (import?.SetLastError == null && ((MethodAttributes)method.Flags & MethodAttributes.PinvokeImpl) != 0)
+                unknowns.Add(new(entry, "P/Invoke metadata is unresolved"));
             List<Predicate> predicates = [];
             List<FieldTest> tests = [];
             Dictionary<ulong, (FrameValue Field, string? Constant, bool Reversed)> floatTests = [];
@@ -230,7 +234,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 else if (i.Op0Kind == OpKind.Memory && i.Op1Kind == OpKind.Register && frame.Value(i.Op1Register) is { Kind: "integer" or "scalar" } stored && i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd)
                     value = Immediate(types.StorageType(field.Type), stored.Bits, i.MemorySize.GetSize());
                 fields.Add(new(i.IP, receiver.Origin, field.Name, types.Type(field.Type), memory[0].Access, value) { DeclaringType = types.Name(t), StorageType = types.StorageType(field.Type) });
-            }, method.Name == ".cctor" ? staticFields.Value : null);
+            }, method.Name == ".cctor" ? staticFields.Value : null, Abi.For(image.Format));
             bool VectorResult(CallSite call)
             {
                 if (call.Result is not { Type: var result, Indirect: true, Buffer.Kind: "buffer" } || !owners.TryGetValue(result, out int vector) || types.ValueSize(vector) != 12) return false;
@@ -299,6 +303,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
             {
                 Flow = [.. projected.Select(b => new ContractBlock(b.Start, [.. b.Instructions.Select(i => i.IP)], b.Edges))],
                 Operations = [.. projected.SelectMany(b => b.Instructions).Where(i => i.Mnemonic is Mnemonic.Add or Mnemonic.Sub or Mnemonic.Mul or Mnemonic.Imul or Mnemonic.Div or Mnemonic.Idiv or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor or Mnemonic.Shl or Mnemonic.Shr or Mnemonic.Sar).Select(i => new NumericOperation(i.IP, i.Mnemonic switch { Mnemonic.Imul => "mul", Mnemonic.Idiv => "div", Mnemonic.Div => "div.un", Mnemonic.Shr => "shr.un", Mnemonic.Sar => "shr", _ => i.Mnemonic.ToString().ToLowerInvariant() }))],
+                PInvoke = import,
                 BitTestReturn = bitTestReturn,
                 ScalarOperations = [.. scalarOperations.Where(op => live.Contains(op.Site))],
                 RawBlocks = rawBlocks,
@@ -318,6 +323,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 Returns = returns.ToArray(),
                 Unknowns = unknowns.ToArray(),
                 Fragments = physical.Fragments,
+                CallSites = image.LandingPads(entry),
                 CompleteExtent = physical.Complete,
                 OpaqueHandler = physical.Handler,
                 Transitions = method.Name == "MoveNext" ? fields.Where(f => f.Field == "<>1__state" && f.Value != null && f.Receiver == "this").Select(f => new StateTransition(f.Site, f.Value!)).ToArray() : []
@@ -365,7 +371,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
         return $"if ({left} {relation} {right})";
     }
 
-    public static string Render(PeImage image, Metadata metadata, Registration reg, RuntimeTypes types, string key) => Render(image.Base, key, Extract(image, metadata, reg, types, key));
+    public static string Render(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, string key) => Render(image.Base, key, Extract(image, metadata, reg, types, key));
 
     public static string Render(ulong imageBase, string key, MethodContract[] contracts)
     {
@@ -375,6 +381,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
         {
             if (c.Key != key) output.AppendLine("generated child");
             output.AppendLine(c.Key).AppendLine(c.Signature);
+            if (c.PInvoke is { } import) output.AppendLine(import.Describe());
             var notes = new Dictionary<ulong, string>();
             void Note(ulong ip, string note) => notes[ip] = notes.TryGetValue(ip, out var prior) ? prior + "; " + note : note;
             foreach (var l in c.Literals) Note(l.Site, $"{l.Text} bits 0x{l.Bits:X}");
@@ -383,7 +390,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
             {
                 Note(call.Site, call.Candidates.Length == 1 ? $"call {call.Candidates[0]}" : "unknown call");
                 if (call.Result is { } result && result.Register != Register.None) Note(call.Site, $"{result.Type} in {result.Register}" + (result.Indirect ? $" via {result.Buffer?.Text ?? "unknown buffer"}" : ""));
-                foreach (var a in call.Arguments) Note(call.Site, $"{a.Role}@{a.Position}={a.Value?.Text ?? "unknown"}");
+                foreach (var a in call.Arguments) Note(call.Site, $"{a.Role}@{a.Position}={a.Value?.Text ?? "unknown"}" + (a.SecondValue != null ? $",{a.SecondValue.Text}" : ""));
             }
             foreach (var u in c.Usages) Note(u.Site, System.Text.Json.JsonSerializer.Serialize(u.Usage.Value));
             foreach (var v in c.ValueSwitches) Note(v.Site, $"{v.Destination} = switch {{ case {string.Join(", ", v.Cases)} => {v.CaseValue}, default => {!v.CaseValue} }}");
@@ -400,6 +407,7 @@ sealed class Slice(PeImage image, Metadata metadata, Registration reg, RuntimeTy
                 foreach (var edge in b.Edges) output.AppendLine($"  {edge.Kind} {string.Join(",", edge.Cases)} -> {Site(edge.Target)}");
             }
             foreach (var g in c.Guards) output.AppendLine($"projected {g.Reason} {Site(g.Test)} -> {Site(g.UserPath)}");
+            foreach (var eh in c.CallSites) output.AppendLine($"eh [{Site(eh.Start)}, {Site(eh.End)}) -> {(eh.LandingPad != 0 ? Site(eh.LandingPad) : "none")} action {eh.Action}");
             foreach (var map in c.Switches)
             {
                 output.AppendLine($"switch at {Site(map.Site)} {{");

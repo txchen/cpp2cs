@@ -41,7 +41,7 @@ static class Native
         return true;
     }
 
-    public static Getter? ProvenScalar(PeImage image, Metadata metadata, Registration registration, RuntimeTypes types)
+    public static Getter? ProvenScalar(IBinaryImage image, Metadata metadata, Registration registration, RuntimeTypes types)
     {
         if (!SingleScalarDeclaration(metadata, registration, types)) return null;
         var type = metadata.Types[0];
@@ -53,14 +53,14 @@ static class Native
             checked((int)(address - image.Base)), result, value);
     }
 
-    public static string Inspect(PeImage image, Metadata metadata, Registration registration, RuntimeTypes types, string? filter)
+    public static string Inspect(IBinaryImage image, Metadata metadata, Registration registration, RuntimeTypes types, string? filter)
     {
         using var writer = new StringWriter();
         WriteInspection(writer, image, metadata, registration, types, filter == null ? [] : [filter]);
         return writer.ToString();
     }
 
-    public static void WriteInspection(TextWriter output, PeImage image, Metadata metadata, Registration registration, RuntimeTypes types, SortedSet<string> filters)
+    public static void WriteInspection(TextWriter output, IBinaryImage image, Metadata metadata, Registration registration, RuntimeTypes types, SortedSet<string> filters)
     {
         var entries = registration.Entries.Concat(registration.SpecEntries).Where(a => a != 0).CountBy(a => a).ToDictionary();
         var sorted = entries.Keys.Order().ToArray();
@@ -76,7 +76,8 @@ static class Native
         Dictionary<ulong, PhysicalMethod> traces = [];
         if (filters.Except(metadata.Images.Select(i => i.Name), StringComparer.Ordinal).Any())
             throw new InvalidDataException("Unknown metadata image.");
-        output.WriteLine($"PE32+ AMD64 v{metadata.Version}; method stride {metadata.MethodStride}; registration unique; generic stride {registration.GenericStride}; pointer offset {registration.PointerOffset}");
+        string formatName = image.Format == BinaryFormat.Elf64SysV ? "ELF64 AMD64 SysV" : "PE32+ AMD64";
+        output.WriteLine($"{formatName} v{metadata.Version}; method stride {metadata.MethodStride}; registration unique; generic stride {registration.GenericStride}; pointer offset {registration.PointerOffset}");
         foreach (var img in metadata.Images.Where(i => filters.Count == 0 || filters.Contains(i.Name)).OrderBy(i => i.Name, StringComparer.Ordinal))
         {
             output.WriteLine(img.Name);
@@ -119,6 +120,8 @@ static class Native
                         output.WriteLine(signature);
                     }
                     Entry(registration.Entries[i], "", types.Method(i));
+                    if (((System.Reflection.MethodAttributes)metadata.Methods[i].Flags & System.Reflection.MethodAttributes.PinvokeImpl) != 0)
+                        output.WriteLine("  " + (types.PInvoke(i, traces.GetValueOrDefault(registration.Entries[i]))?.Describe() ?? "P/Invoke metadata unresolved"));
                     var parameters = metadata.Methods[i].Parameters;
                     for (int p = parameters.Start; p < parameters.Start + parameters.Count; p++)
                         if (parameterDefaults.TryGetValue(p, out var d))

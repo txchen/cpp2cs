@@ -11,7 +11,7 @@ namespace Cpp2Cs;
 
 static class AssemblyRecovery
 {
-    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, PeImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null)
+    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null)
     {
         string policy = parityOptions.Hash;
         string report = Path.Combine(dir, "needs-review.json"), verified = Path.Combine(dir, "verified");
@@ -39,7 +39,7 @@ static class AssemblyRecovery
                     names.Add(catalog.Assemblies[catalog.ReferencedAssemblies[i]].Name);
                 if (!files.ContainsKey(name))
                 {
-                    byte[] bytes = NativeAssembly.Emit(image, catalog, runtime);
+                    byte[] bytes = NativeAssembly.EmitDeclarationView(image, catalog, runtime);
                     if (targets.ContainsKey(name)) nativeDeclarations.Add(name, bytes);
                     files.Add(name, MetadataReference.CreateFromImage(bytes));
                     if (!targets.ContainsKey(name) && (NativeAssembly.IsCoreLibrary(image, catalog) || NativeAssembly.NeedsAttributeGetters(image, catalog, runtime)))
@@ -241,6 +241,8 @@ static class AssemblyRecovery
             List<string> paths = [];
             List<(int Index, IMethodSymbol Method)> methods = [];
             Dictionary<int, string> bodies = [], initializers = [];
+            Dictionary<int, PInvokeInfo?> imports = [];
+            Dictionary<int, string> importObligations = [];
             Dictionary<int, string> proofs = [];
             Dictionary<string, Review> failures = [];
             Dictionary<int, double> scalars = [];
@@ -266,15 +268,32 @@ static class AssemblyRecovery
             bool hasModuleType = false;
             for (int i = image.Types.Start; i < image.Types.Start + image.Types.Count; i++)
             {
-                var (symbol, paired) = DeclarationJoin.Pair(catalog, image, i, runtime, original, originalMetadata, defaults, usedDeclarations);
+                var (symbol, paired) = DeclarationJoin.Pair(catalog, image, i, runtime, original, originalMetadata, defaults, usedDeclarations,
+                    nativeDeclarations.ContainsKey(name));
                 foreach (var (j, member) in paired)
                 {
                     var method = catalog.Methods[j];
                     methods.Add((j, member));
+                    if (((MethodAttributes)method.Flags & MethodAttributes.PinvokeImpl) != 0)
+                    {
+                        var nativeImport = runtime.PInvoke(j);
+                        var declaredImport = PInvokeInfo.From(member);
+                        if (nativeImport != null && declaredImport != null && !nativeImport.Matches(declaredImport))
+                        {
+                            imports.Add(member.MetadataToken, nativeImport.SetLastError.HasValue ? nativeImport : null);
+                            importObligations.Add(j, $"Supplied import conflicts with native evidence. Native: {nativeImport.Describe()}. Supplied: {declaredImport.Describe()}.");
+                        }
+                        else if (declaredImport == null)
+                        {
+                            imports.Add(member.MetadataToken, nativeImport?.SetLastError != null ? nativeImport : null);
+                            if (nativeImport?.SetLastError == null) importObligations.Add(j, "Recover the P/Invoke import metadata.");
+                        }
+                    }
                     string key = $"{image.Name}!0x{method.Token:X8}";
                     if (slices.HasGeneratedChildren(j)) Contract(key);
                     tiers.TryAdd(key, member.IsAbstract || member.IsExtern ? "T0a declaration" : "unclassified");
-                    if (member.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.Constructor or MethodKind.StaticConstructor) || member.IsAbstract || member.IsExtern || reg.Entries[j] == 0) continue;
+                    if (((MethodAttributes)method.Flags & MethodAttributes.PinvokeImpl) != 0 ||
+                        member.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.Constructor or MethodKind.StaticConstructor) || member.IsAbstract || member.IsExtern || reg.Entries[j] == 0) continue;
                     var trace = slices.Trace(j);
                     string result = runtime.Type(method.Result);
                     if (ScalarReturn.Prove(pe, trace, result) is double value)
@@ -363,7 +382,7 @@ static class AssemblyRecovery
                 string path = Path.Combine(dir, "src", folder, leaf + ".cs");
                 SyntaxTree Source(IReadOnlyDictionary<int, string>? bodySet)
                 {
-                    var tree = Declarations.Source(symbol, bodySet, initializers);
+                    var tree = Declarations.Source(symbol, bodySet, initializers, imports);
                     if (trees.Count != 0) return tree;
                     string attributes = original.Identity.Version == new Version(0, 0, 0, 0) ? "" : $"[assembly: global::System.Reflection.AssemblyVersion(\"{original.Identity.Version}\")]\n";
                     if (declarationBytes != null && originalMetadata.GetAssemblyDefinition().HashAlgorithm != System.Reflection.AssemblyHashAlgorithm.Sha1)
@@ -580,9 +599,20 @@ static class AssemblyRecovery
                     string key = $"{image.Name}!0x{catalog.Methods[j].Token:X8}";
                     if (!Selected(key)) continue;
                     count++;
+                    if (importObligations.TryGetValue(j, out string? importObligation))
+                    {
+                        items.Add(new(key, "unknown", 0, null, [], [], [importObligation]));
+                        continue;
+                    }
                     string ownerName = runtime.Name(catalog.Methods[j].Owner);
                     var owner = candidate.GetTypeByMetadataName(aliases.GetValueOrDefault(ownerName, ownerName));
                     var actual = owner?.GetMembers(method.Name).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, method, runtime.Signature(j)));
+                    if (runtime.PInvoke(j) is { } nativeImport &&
+                        (PInvokeInfo.From(actual) is not { } actualImport || !nativeImport.Matches(actualImport)))
+                    {
+                        items.Add(new(key, "unknown", 0, null, [], [], [$"Candidate import differs from native evidence. Native: {nativeImport.Describe()}."]));
+                        continue;
+                    }
                     if (generatedMatches.TryGetValue(key, out var match)) actual = match == null ? null : candidate.GetTypeByMetadataName(match.Identity.DeclaringType)?.GetMembers().OfType<IMethodSymbol>().SingleOrDefault(m => m.MetadataToken == (int)match.Identity.Token);
                     if (actual != null && plumbing.Contains(key) && !generatedMatches.ContainsKey(key))
                         foreach (var parent in linked[key].Where(p => comparisons.TryGetValue(p, out var family) && family.Pairs.Values.Any(b => b.Identity.DeclaringType == NativeName(actual.ContainingType))))

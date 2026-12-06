@@ -6,10 +6,10 @@ record NativeTarget(int Method, int ClassInstance = -1, int MethodInstance = -1,
 
 static class CallAnalysis
 {
-    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null)
+    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null, IAbiLowering? abi = null)
     {
         if (blocks.Length == 0) return [];
-        var abi = new Win64();
+        abi ??= new Win64();
         var methodRow = metadata.Methods[method];
         int[] Members(int t) => Enumerable.Range(Math.Max(0, metadata.Types[t].Methods.Start), metadata.Types[t].Methods.Count).ToArray();
         Dictionary<string, int[]> tables = [];
@@ -71,19 +71,89 @@ static class CallAnalysis
             "System.Single" or "System.Int32" or "System.UInt32" => 4,
             _ => 8
         };
+        static bool IsPrimitiveScalar(string typeName) => typeName is
+            "System.Boolean" or "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16" or
+            "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.Char" or
+            "System.IntPtr" or "System.UIntPtr" or "System.String" or "System.Object";
+
+        void ClassifyStructEightbytes(int structType, int baseOffset, int depth, ref bool lowInt, ref bool lowSse, ref bool highInt, ref bool highSse)
+        {
+            if (depth > 8) { lowInt = highInt = true; return; }
+            var td = metadata.Types[structType];
+            for (int n = 0; n < td.Fields.Count; n++)
+            {
+                var f = metadata.Fields[td.Fields.Start + n];
+                if (types.IsStaticField(f.Type)) continue;
+                int off = baseOffset + types.FieldOffset(structType, n);
+                string ft = types.Type(f.Type);
+                if (ft is "System.Single" or "System.Double")
+                {
+                    if (off < 8) lowSse = true; else highSse = true;
+                }
+                else if (IsPrimitiveScalar(ft) || types.IsReference(f.Type))
+                {
+                    if (off < 8) lowInt = true; else highInt = true;
+                }
+                else if (typeNames.TryGetValue(ft, out int nestedIdx) &&
+                         nestedIdx != structType &&
+                         (metadata.Types[nestedIdx].Bits & 1) != 0 &&
+                         (metadata.Types[nestedIdx].Bits & 2) == 0 &&
+                         metadata.Types[nestedIdx].Fields.Count > 0)
+                {
+                    ClassifyStructEightbytes(nestedIdx, off, depth + 1, ref lowInt, ref lowSse, ref highInt, ref highSse);
+                }
+                else
+                {
+                    if (off < 8) lowInt = true; else highInt = true;
+                }
+            }
+        }
+
+        (ParamClass Kind, int StackBytes) Classify(string type)
+        {
+            if (type is "System.Single" or "System.Double") return (ParamClass.Float, 8);
+            if (!abi.PacksVector3InXmm) return (ParamClass.Integer, 8);
+            if (type == "UnityEngine.Vector3") return (ParamClass.PackedVector3, 12);
+            if (!typeNames.TryGetValue(type, out int structType)) return (ParamClass.Integer, 8);
+            var td = metadata.Types[structType];
+            if ((td.Bits & 1) == 0 || (td.Bits & 2) != 0 || types.ValueSize(structType) is not int sz)
+                return (ParamClass.Integer, 8);
+            if (sz > 16) return (ParamClass.Memory, sz);
+            bool lowInt = false, lowSse = false, highInt = false, highSse = false;
+            ClassifyStructEightbytes(structType, 0, 0, ref lowInt, ref lowSse, ref highInt, ref highSse);
+            bool loIsSse = lowSse && !lowInt;
+            if (sz <= 8) return (loIsSse ? ParamClass.Float : ParamClass.Integer, 8);
+            bool hiIsSse = highSse && !highInt;
+            return (loIsSse, hiIsSse) switch
+            {
+                (true, true) => (ParamClass.PackedVector3, sz),
+                (false, true) => (ParamClass.IntThenFloat, sz),
+                (true, false) => (ParamClass.FloatThenInt, sz),
+                _ => (ParamClass.TwoIntegers, sz)
+            };
+        }
+
         var seed = new CallFrame();
         if (types.NeedsBuffer(methodRow.Result) is bool hasBuffer)
         {
-            int pos = hasBuffer ? 1 : 0;
-            if (hasBuffer) seed.Assign(Register.RCX, new("buffer", "result"));
-            if ((methodRow.Flags & 16) == 0) seed.Assign(abi.Argument(pos++, false).Register, new("receiver", types.Name(methodRow.Owner), Origin: "this"));
-            for (int n = 0; n < methodRow.Parameters.Count; n++, pos++)
+            var cursor = new AbiCursor(abi);
+            if (hasBuffer) seed.EntryLocation(cursor.Next(ParamClass.Integer).Location, new("buffer", "result"), 8);
+            if ((methodRow.Flags & 16) == 0)
+                seed.EntryLocation(cursor.Next(ParamClass.Integer).Location, new("receiver", types.Name(methodRow.Owner), Origin: "this"), 8);
+            for (int n = 0; n < methodRow.Parameters.Count; n++)
             {
                 string type = types.Type(metadata.Parameters[methodRow.Parameters.Start + n].Type);
-                bool scalar = type is "System.Single" or "System.Double";
+                var (kind, stackBytes) = Classify(type);
+                var slot = cursor.Next(kind, stackBytes);
+                if (slot.Location.Register != Register.None && slot.SecondRegister != Register.None)
+                {
+                    seed.Assign(slot.Location.Register, new("parameter", kind == ParamClass.PackedVector3 ? $"arg{n}.xy" : $"arg{n}.lo"));
+                    seed.Assign(slot.SecondRegister, new("parameter", kind == ParamClass.PackedVector3 ? $"arg{n}.z" : $"arg{n}.hi"));
+                    continue;
+                }
                 bool reference = types.IsReference(metadata.Parameters[methodRow.Parameters.Start + n].Type);
                 var value = reference ? new FrameValue("receiver", type, Origin: $"arg{n}") : new FrameValue("parameter", $"arg{n}");
-                seed.EntryArgument(abi, pos, scalar, value, Width(type));
+                seed.EntryLocation(slot.Location, value, slot.StackBytes > 8 ? slot.StackBytes : Width(type));
             }
         }
         void Step(CallFrame frame, Instruction op)
@@ -98,13 +168,13 @@ static class CallAnalysis
                 {
                     var row = metadata.Methods[id];
                     string result = types.Type(row.Result);
-                    if (types.NeedsBuffer(row.Result) == true) returned = frame.Value(Register.RCX);
+                    if (types.NeedsBuffer(row.Result) == true) returned = frame.Value(abi.HiddenBufferRegister);
                     else if (typeNames.TryGetValue(result, out int t) && (metadata.Types[t].Bits & 1) == 0) returned = new("receiver", result, Origin: $"result:{op.IP:X}");
                     var owner = metadata.Types[row.Owner];
-                    if (row.Name == ".ctor" && row.Parameters.Count == 2 && owner.Parent >= 0 && types.Type(owner.Parent) == "System.MulticastDelegate" && frame.Value(Register.R8) is { Kind: "method pointer" } pointer)
+                    if (row.Name == ".ctor" && row.Parameters.Count == 2 && owner.Parent >= 0 && types.Type(owner.Parent) == "System.MulticastDelegate" && frame.Value(abi.Argument(2, false).Register) is { Kind: "method pointer" } pointer)
                     {
-                        instance = frame.Value(Register.RCX);
-                        callback = new("delegate", pointer.Text, Origin: frame.Value(Register.RDX)?.Origin ?? "unknown");
+                        instance = frame.Value(abi.Argument(0, false).Register);
+                        callback = new("delegate", pointer.Text, Origin: frame.Value(abi.Argument(1, false).Register)?.Origin ?? "unknown");
                     }
                 }
             }
@@ -119,7 +189,7 @@ static class CallAnalysis
                 }
             }
             if (op.Code == Code.Mov_r64_rm64 && op.Op1Kind == OpKind.Memory && op.SegmentPrefix == Register.None && op.MemoryIndex == Register.None && op.MemoryDisplacement64 == staticFieldsOffset && frame.Value(op.MemoryBase) is { Kind: "type" } klass) fieldReceiver = new("static fields", klass.Text, Origin: "static");
-            frame.Step(op, types.Slot, literals.GetValueOrDefault(op.IP), MethodAt);
+            frame.Step(op, types.Slot, literals.GetValueOrDefault(op.IP), MethodAt, abi);
             if (op.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && op.Op0Register == op.Op1Register) frame.Assign(op.Op0Register, new("zero vector", "0"));
             if (fieldReceiver != null) frame.Assign(op.Op0Register, fieldReceiver);
             if (instance is { Kind: "receiver" or "native result" } && callback != null) frame.Replace(instance, callback);
@@ -172,10 +242,17 @@ static class CallAnalysis
         FrameValue? MethodInfo(CallFrame frame, FrameValue member, int m)
         {
             var row = metadata.Methods[m];
-            if (types.NeedsBuffer(row.Result) is not bool hidden || hidden && frame.Value(Register.RCX)?.Kind != "buffer") return null;
-            int pos = hidden ? 1 : 0;
-            if (frame.Argument(abi, pos, false) is not { Kind: "receiver" } receiver || receiver.Text != member.Text || receiver.Origin != member.Origin) return null;
-            return frame.Argument(abi, pos + 1 + row.Parameters.Count, false);
+            if (types.NeedsBuffer(row.Result) is not bool hidden || hidden && frame.Value(abi.HiddenBufferRegister)?.Kind != "buffer") return null;
+            var cursor = new AbiCursor(abi);
+            if (hidden) cursor.Next(ParamClass.Integer);
+            var recvSlot = cursor.Next(ParamClass.Integer);
+            if (frame.LocationValue(recvSlot.Location) is not { Kind: "receiver" } receiver || receiver.Text != member.Text || receiver.Origin != member.Origin) return null;
+            for (int n = 0; n < row.Parameters.Count; n++)
+            {
+                var (k, sb) = Classify(types.Type(metadata.Parameters[row.Parameters.Start + n].Type));
+                cursor.Next(k, sb);
+            }
+            return frame.LocationValue(cursor.Next(ParamClass.Integer).Location);
         }
         var tails = blocks.Where(b => b.Edges is [{ Kind: "tail call" }]).ToDictionary(b => b.Instructions[^1].IP, b => b.Edges[0].Target);
         HashSet<ulong> bases = [];
@@ -198,7 +275,7 @@ static class CallAnalysis
             int? slot = null;
             ResultBinding? result = null;
             DispatchWitness? witness = null;
-            ResultBinding Result(string type, bool hidden) => new(type, type switch { "System.Void" => Register.None, "System.Single" or "System.Double" => Register.XMM0, _ => Register.RAX }, hidden, hidden ? frame.Value(Register.RCX) : null);
+            ResultBinding Result(string type, bool hidden) => new(type, type switch { "System.Void" => Register.None, "System.Single" or "System.Double" => Register.XMM0, _ => Register.RAX }, hidden, hidden ? frame.Value(abi.HiddenBufferRegister) : null);
             List<BoundArgument> arguments = [];
             string[] genericArguments = [];
             if (candidates.Length != 0)
@@ -210,8 +287,15 @@ static class CallAnalysis
                     {
                         var row = metadata.Methods[s.Id];
                         if (Buffer(s.Id, s.Sig) is not bool hidden) return false;
-                        int pos = row.Parameters.Count + (hidden ? 1 : 0) + ((row.Flags & 16) == 0 ? 1 : 0);
-                        var evidence = frame.Argument(abi, pos, false);
+                        var cursor = new AbiCursor(abi);
+                        if (hidden) cursor.Next(ParamClass.Integer);
+                        if ((row.Flags & 16) == 0) cursor.Next(ParamClass.Integer);
+                        for (int n = 0; n < row.Parameters.Count; n++)
+                        {
+                            var (k, sb) = Classify(s.Sig.Parameters[n]);
+                            cursor.Next(k, sb);
+                        }
+                        var evidence = frame.LocationValue(cursor.Next(ParamClass.Integer).Location);
                         return s.Spec >= 0 ? evidence is { Kind: "spec" } && evidence.Bits == (uint)s.Spec
                             : evidence is { Kind: "method" } && evidence.Bits == (uint)s.Id;
                     }).ToArray();
@@ -224,14 +308,22 @@ static class CallAnalysis
                     if (Buffer(selected.Id, selected.Sig) is bool hidden)
                     {
                         result = Result(selected.Sig.Result, hidden);
+                        var cursor = new AbiCursor(abi);
                         int pos = 0;
-                        void Bind(string role, string type, bool scalar = false, int width = 8) { arguments.Add(new(pos, role, type, frame.Argument(abi, pos, scalar, width))); pos++; }
-                        if (hidden) Bind("result", selected.Sig.Result);
-                        if ((row.Flags & 16) == 0) Bind("receiver", types.Name(row.Owner));
+                        void Bind(string role, string type, ParamClass kind, int width = 8, int stackBytes = 8)
+                        {
+                            var slot = cursor.Next(kind, stackBytes);
+                            var val = frame.LocationValue(slot.Location, width);
+                            var second = slot.SecondRegister != Register.None ? frame.Value(slot.SecondRegister) : null;
+                            arguments.Add(new(pos++, role, type, val) { SecondValue = second });
+                        }
+                        if (hidden) Bind("result", selected.Sig.Result, ParamClass.Integer);
+                        if ((row.Flags & 16) == 0) Bind("receiver", types.Name(row.Owner), ParamClass.Integer);
                         for (int n = 0; n < row.Parameters.Count; n++)
                         {
                             string type = selected.Sig.Parameters[n];
-                            Bind(metadata.Parameters[row.Parameters.Start + n].Name, type, type is "System.Double" or "System.Single", Width(type));
+                            var (kind, sb) = Classify(type);
+                            Bind(metadata.Parameters[row.Parameters.Start + n].Name, type, kind, sb > 8 ? sb : Width(type), sb);
                         }
                     }
                 }
@@ -254,11 +346,18 @@ static class CallAnalysis
                     result = Result(signature.Result, hidden);
                     candidates = [$"{signature} slot {slot} receiver {binding.Receiver.Text}" + (binding.Buffer == null ? "" : $" result {binding.Buffer.Text}")];
                     if (hidden) arguments.Add(new(0, "result", signature.Result, binding.Buffer));
+                    var ifaceCursor = new AbiCursor(abi);
+                    if (hidden) ifaceCursor.Next(ParamClass.Integer);
+                    ifaceCursor.Next(ParamClass.Integer);
+                    ifaceCursor.Next(ParamClass.Integer);
+                    ifaceCursor.Next(ParamClass.Integer);
                     arguments.Add(new(shift + 2, "receiver", iface.Text, binding.Receiver));
                     for (int n = 0; n < row.Parameters.Count; n++)
                     {
                         string type = signature.Parameters[n];
-                        arguments.Add(new(shift + 3 + n, metadata.Parameters[row.Parameters.Start + n].Name, type, frame.Argument(abi, shift + 3 + n, type is "System.Double" or "System.Single", Width(type))));
+                        var (kind, sb) = Classify(type);
+                        var argSlot = ifaceCursor.Next(kind, sb);
+                        arguments.Add(new(shift + 3 + n, metadata.Parameters[row.Parameters.Start + n].Name, type, frame.LocationValue(argSlot.Location, sb > 8 ? sb : Width(type))));
                     }
                     break;
                 }
@@ -278,17 +377,21 @@ static class CallAnalysis
                     slot = row.Slot;
                     if (types.NeedsBuffer(row.Result) is bool hidden)
                     {
-                        int pos = hidden ? 1 : 0;
-                        var receiver = frame.Argument(abi, pos, false)!;
+                        var vCursor = new AbiCursor(abi);
+                        int pos = 0;
+                        if (hidden) vCursor.Next(ParamClass.Integer);
+                        var receiver = frame.LocationValue(vCursor.Next(ParamClass.Integer).Location)!;
                         result = Result(types.Type(row.Result), hidden);
                         witness = new(member.Text, row.Slot, receiver, tableBase, member, MethodInfo(frame, member, id));
-                        if (hidden) arguments.Add(new(0, "result", result.Type, result.Buffer));
+                        if (hidden) arguments.Add(new(pos++, "result", result.Type, result.Buffer));
                         arguments.Add(new(pos++, "receiver", member.Text, receiver));
                         for (int n = 0; n < row.Parameters.Count; n++, pos++)
                         {
                             var parameter = metadata.Parameters[row.Parameters.Start + n];
                             string type = types.Type(parameter.Type);
-                            arguments.Add(new(pos, parameter.Name, type, frame.Argument(abi, pos, type is "System.Double" or "System.Single", Width(type))));
+                            var (kind, sb) = Classify(type);
+                            var argSlot = vCursor.Next(kind, sb);
+                            arguments.Add(new(pos, parameter.Name, type, frame.LocationValue(argSlot.Location, sb > 8 ? sb : Width(type))));
                         }
                     }
                     candidates = [$"{types.Method(id)} slot {slot}"];

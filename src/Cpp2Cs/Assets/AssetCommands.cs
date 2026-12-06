@@ -9,18 +9,37 @@ sealed record AssetReport(int SchemaVersion, string Command, AssetCount[] Counts
 
 static class AssetCommands
 {
-    public static int Run(string project, string? output, string? original, string? identityMap, string? code, string? report)
+    public static int Run(string project, string? output, string? original, string? identityMap, string? code, string? report, string? addressablesSpec = null, string? builtData = null, string? shimDir = null, string? guidRemapPath = null, string? writeManifest = null, string? verifyManifest = null)
     {
+        if (writeManifest != null && verifyManifest != null)
+            throw new InvalidDataException("Use either --write-manifest or --verify-manifest, not both.");
         project = AssetPaths.DirectoryInput(project);
         if (!Directory.Exists(Path.Combine(project, "Assets"))) throw new InvalidDataException("Select a Unity project that contains Assets.");
         if (original != null) original = AssetPaths.DirectoryInput(original);
+        if (builtData != null) builtData = AssetPaths.DirectoryInput(builtData);
+        if (shimDir != null) shimDir = AssetPaths.DirectoryInput(shimDir);
         if (code != null) code = AssetPaths.DirectoryInput(code);
         if (identityMap != null)
         {
             identityMap = AssetPaths.Resolve(identityMap);
             if (!File.Exists(identityMap)) throw new InvalidDataException("The script identity map does not exist.");
         }
-        var inputs = new[] { project, original, code, identityMap }.OfType<string>().ToArray();
+        if (addressablesSpec != null)
+        {
+            addressablesSpec = AssetPaths.Resolve(addressablesSpec);
+            if (!File.Exists(addressablesSpec)) throw new InvalidDataException("The Addressables specification does not exist.");
+        }
+        if (guidRemapPath != null)
+        {
+            guidRemapPath = AssetPaths.Resolve(guidRemapPath);
+            if (!File.Exists(guidRemapPath)) throw new InvalidDataException("The GUID remap file does not exist.");
+        }
+        if (verifyManifest != null)
+        {
+            verifyManifest = AssetPaths.Resolve(verifyManifest);
+            if (!File.Exists(verifyManifest)) throw new InvalidDataException("The asset manifest file does not exist.");
+        }
+        var inputs = new[] { project, original, builtData, shimDir, code, identityMap, addressablesSpec, guidRemapPath, verifyManifest }.OfType<string>().ToArray();
         if (output != null)
         {
             output = AssetPaths.Resolve(output);
@@ -29,20 +48,34 @@ static class AssetCommands
             if (File.Exists(output) || Directory.Exists(output) && Directory.EnumerateFileSystemEntries(output).Any())
                 throw new InvalidDataException("Use a new or empty output directory.");
         }
+        if (writeManifest != null)
+        {
+            writeManifest = AssetPaths.Resolve(writeManifest);
+            if (inputs.Any(p => AssetPaths.Contains(p, writeManifest) || AssetPaths.Contains(writeManifest, p)) || Directory.Exists(writeManifest))
+                throw new InvalidDataException("Write the manifest outside the input trees.");
+            if (!Directory.Exists(Path.GetDirectoryName(writeManifest)))
+                throw new InvalidDataException("Create the manifest directory first.");
+        }
         if (report != null)
         {
             report = AssetPaths.Resolve(report);
             if (inputs.Any(p => AssetPaths.Contains(p, report) || AssetPaths.Contains(report, p)) || Directory.Exists(report) || output != null && AssetPaths.Contains(report, output))
                 throw new InvalidDataException("Write the report outside the input trees.");
+            if (writeManifest != null && (AssetPaths.Contains(writeManifest, report) || AssetPaths.Contains(report, writeManifest)))
+                throw new InvalidDataException("Keep the manifest and report paths separate.");
             if ((output == null || !AssetPaths.Contains(output, report)) && !Directory.Exists(Path.GetDirectoryName(report)))
                 throw new InvalidDataException("Create the report directory first.");
         }
+
+        var guidRemap = guidRemapPath == null ? null : GuidRemap.Load(guidRemapPath);
 
         string? stage = null;
         try
         {
             string[] rawFiles = AssetPaths.ProjectFiles(project);
             var sprites = original == null ? null : SpriteIndex.Load(AssetPaths.Entries(original).Where(p => (p.EndsWith(".assets", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) && File.Exists(p)).ToArray());
+            var playerOriginal = original == null ? null : PlayerData.Load(original);
+            var playerBuilt = builtData == null ? null : PlayerData.Load(builtData);
             if (output != null)
             {
                 string parent = Directory.CreateDirectory(Path.GetDirectoryName(output)!).FullName;
@@ -54,24 +87,51 @@ static class AssetCommands
             var files = stage == null ? rawFiles : AssetPaths.ProjectFiles(stage);
             var importers = ImporterRules.Load(files);
             ConcurrentBag<AssetItem> items = [];
-            void Add(string path, string id, string detail) => items.Add(new(Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/'), id, detail));
+            ConcurrentDictionary<string, byte> reportedPixelArtMetas = new(StringComparer.Ordinal);
+            void Add(string path, string id, string detail)
+            {
+                if (id == "PIXEL_ART_LOSSY_COMPRESSION") reportedPixelArtMetas.TryAdd(path, 0);
+                items.Add(new(Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/'), id, detail));
+            }
             bool repair = stage != null;
-            if (!repair) ShaderAudit.Check(files, Add);
+            var audit = repair ? null : new UnityAssetAudit(root, files, addressablesSpec);
+            if (audit != null) ShaderAudit.Check(files, Add, audit.Sources, root);
+            var pmaTextures = repair ? null : ImporterRules.PremultipliedTextures(files);
             Parallel.ForEach(files, path =>
             {
                 string ext = Path.GetExtension(path).ToLowerInvariant();
                 if (ext == ".ogg")
                 {
-                    if (OggHeader.Check(path, repair)) Add(path, repair ? "OGG_HEADER_CRC" : "AUDIO_OGG_CHANNEL_OR_CRC", "Vorbis identification page");
+                    if (repair && OggHeader.Check(path, true)) Add(path, "OGG_HEADER_CRC", "Vorbis identification page");
+                    if (!repair && AudioAudit.Ogg(path) is { } issue) Add(path, "AUDIO_OGG_CHANNEL_OR_CRC", issue);
                     return;
                 }
-                if (ext is not (".meta" or ".unity" or ".prefab" or ".controller" or ".asset" or ".anim")) return;
+                if (!repair && ext == ".wav" && AudioAudit.Wav(path) is { } waveIssue) Add(path, "WAV_INVALID_HEADER", waveIssue);
+                if (ext is not (".meta" or ".unity" or ".prefab" or ".controller" or ".asset" or ".anim" or ".mat")) return;
                 using var reader = new StreamReader(path, new UTF8Encoding(false), true);
                 if (reader.Peek() is < 0 or 0) return;
                 string before = reader.ReadToEnd();
                 var encoding = reader.CurrentEncoding;
                 reader.Close();
                 if (before.Contains('\0') || before.Contains('\uFFFD')) return;
+                if (ext == ".mat")
+                {
+                    if (repair && guidRemap != null)
+                    {
+                        string remapped = guidRemap.Apply(before, out int count);
+                        if (count > 0)
+                        {
+                            File.WriteAllText(path, remapped, encoding);
+                            Add(path, "GUID_REMAP", $"Remapped {count} reference(s).");
+                        }
+                    }
+                    return;
+                }
+                if (audit != null)
+                {
+                    if (ext == ".meta") ImporterRules.Audit(path, before, pmaTextures!, Add);
+                    else audit.Check(path, ext, before, Add);
+                }
                 string after = importers.Repair(path, before, (fix, audit) => Add(path, repair ? fix : audit, ""));
                 if (ext == ".asset" && sprites != null)
                 {
@@ -89,8 +149,32 @@ static class AssetCommands
                         after = remapped;
                     }
                 }
+                if (repair && guidRemap != null && ext != ".meta")
+                {
+                    string remapped = guidRemap.Apply(after, out int count);
+                    if (count > 0)
+                    {
+                        Add(path, "GUID_REMAP", $"Remapped {count} reference(s).");
+                        after = remapped;
+                    }
+                }
                 if (repair && before != after) File.WriteAllText(path, after, encoding);
             });
+            if (!repair)
+            {
+                if (playerOriginal != null)
+                    PlayerAssetChecks.Audit(root, files, playerOriginal, playerBuilt, reportedPixelArtMetas.Keys.ToHashSet(StringComparer.Ordinal), Add);
+                if (shimDir != null)
+                    ShimAudit.Check(root, files, shimDir, Add);
+                if (verifyManifest != null)
+                    AssetManifest.Verify(verifyManifest, root, files, Add);
+                if (writeManifest != null)
+                    AssetManifest.Write(writeManifest, root, files);
+            }
+            else if (playerOriginal != null)
+            {
+                PlayerAssetChecks.Repair(root, files, playerOriginal, Add);
+            }
             var ordered = items.OrderBy(i => i.Code, StringComparer.Ordinal).ThenBy(i => i.Path, StringComparer.Ordinal).ThenBy(i => i.Detail, StringComparer.Ordinal).ToArray();
             var counts = ordered.GroupBy(i => i.Code).Select(g => new AssetCount(g.Key, g.Count())).ToArray();
             var result = new AssetReport(1, repair ? "repair-assets" : "audit-assets", counts, ordered);

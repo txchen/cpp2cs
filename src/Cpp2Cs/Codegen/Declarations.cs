@@ -71,10 +71,11 @@ static class Declarations
         return parts.Count == 0 ? "" : " where " + Id(p.Name) + " : " + string.Join(", ", parts);
     }));
 
-    public static SyntaxTree Source(INamedTypeSymbol type, IReadOnlyDictionary<int, string>? bodies = null, IReadOnlyDictionary<int, string>? initializers = null)
+    public static SyntaxTree Source(INamedTypeSymbol type, IReadOnlyDictionary<int, string>? bodies = null,
+        IReadOnlyDictionary<int, string>? initializers = null, IReadOnlyDictionary<int, PInvokeInfo?>? imports = null)
     {
         string space = type.ContainingNamespace.IsGlobalNamespace ? "" : "namespace " + type.ContainingNamespace.ToDisplayString() + ";\n";
-        var tree = CSharpSyntaxTree.ParseText(space + Declaration(type, bodies, initializers));
+        var tree = CSharpSyntaxTree.ParseText(space + Declaration(type, bodies, initializers, imports));
         return tree.WithRootAndOptions(tree.GetRoot().NormalizeWhitespace(eol: "\n"), tree.Options);
     }
 
@@ -98,7 +99,8 @@ static class Declarations
         return target == null ? "" : " : base(" + string.Join(", ", target.Parameters.Select((p, n) => (n == 0 ? "false ? " : "") + "default(" + Type(p.Type) + ")" + (n == 0 ? " : throw new global::System.NotImplementedException()" : ""))) + ")";
     }
 
-    static string Declaration(INamedTypeSymbol t, IReadOnlyDictionary<int, string>? bodies, IReadOnlyDictionary<int, string>? initializers)
+    static string Declaration(INamedTypeSymbol t, IReadOnlyDictionary<int, string>? bodies,
+        IReadOnlyDictionary<int, string>? initializers, IReadOnlyDictionary<int, PInvokeInfo?>? imports)
     {
         string name = Id(t.Name) + Generics(t.TypeParameters);
         string prefix = LayoutAttributes.Type(t) + Attributes(t) + (t.IsSerializable && t.TypeKind is TypeKind.Class or TypeKind.Struct ? "[global::System.Serializable] " : "") + Access(t);
@@ -122,18 +124,19 @@ static class Declarations
         List<string> bases = [];
         if (t.TypeKind == TypeKind.Class && t.BaseType is { SpecialType: not SpecialType.System_Object } parent) bases.Add(Type(parent));
         bases.AddRange(t.Interfaces.Select(Type));
-        string body = string.Join("\n", members.Select(m => Member(m, bodies, initializers)));
+        string body = string.Join("\n", members.Select(m => Member(m, bodies, initializers, imports)));
         return prefix + kind + " " + name + (bases.Count == 0 ? "" : " : " + string.Join(", ", bases)) + Constraints(t.TypeParameters) + " {\n" + body + "\n}";
     }
 
     static IFieldSymbol? Backing(IPropertySymbol property) => property.ContainingType.GetMembers("<" + property.Name + ">k__BackingField").OfType<IFieldSymbol>().SingleOrDefault(f => f.IsStatic == property.IsStatic && SymbolEqualityComparer.Default.Equals(f.Type, property.Type) && f.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.CompilerGeneratedAttribute"));
 
-    static string Member(ISymbol member, IReadOnlyDictionary<int, string>? bodies, IReadOnlyDictionary<int, string>? initializers)
+    static string Member(ISymbol member, IReadOnlyDictionary<int, string>? bodies,
+        IReadOnlyDictionary<int, string>? initializers, IReadOnlyDictionary<int, PInvokeInfo?>? imports)
     {
         switch (member)
         {
             case INamedTypeSymbol nested when nested.ContainingType.GetMembers().OfType<IFieldSymbol>().Any(f => f.IsFixedSizeBuffer && nested.MetadataName == "<" + f.MetadataName + ">e__FixedBuffer"): return "";
-            case INamedTypeSymbol nested: return Declaration(nested, bodies, initializers);
+            case INamedTypeSymbol nested: return Declaration(nested, bodies, initializers, imports);
             case IFieldSymbol f:
                 if (f.ContainingType.GetMembers().OfType<IPropertySymbol>().Any(p => SymbolEqualityComparer.Default.Equals(Backing(p), f))) return "";
                 if (f.IsFixedSizeBuffer && f.Type is IPointerTypeSymbol buffer) return LayoutAttributes.Field(f) + Attributes(f) + Access(f) + "fixed " + Type(buffer.PointedAtType) + " " + Id(f.Name) + "[" + f.FixedSize + "];";
@@ -160,15 +163,33 @@ static class Declarations
                 return Attributes(m) + Access(m) + Flags(m) + m.ToDisplayString(format) + (m.IsAbstract ? ";" : bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
             case IMethodSymbol m when m.MethodKind is MethodKind.Ordinary or MethodKind.ExplicitInterfaceImplementation or MethodKind.DelegateInvoke:
                 string import = "";
-                if (m.GetDllImportData() is { } dll)
+                PInvokeInfo? recovered = null;
+                bool overrideImport = imports?.TryGetValue(m.MetadataToken, out recovered) == true;
+                bool preserveSig = m.MethodImplementationFlags.HasFlag(System.Reflection.MethodImplAttributes.PreserveSig);
+                if (recovered != null) import = ImportAttribute(recovered, preserveSig);
+                else if (!overrideImport && m.GetDllImportData() is { ModuleName: not null } dll)
                 {
-                    const string interop = "global::System.Runtime.InteropServices.";
-                    string Bool(bool flag) => flag ? "true" : "false";
-                    import = "[" + interop + "DllImport(" + SymbolDisplay.FormatLiteral(dll.ModuleName!, true) + ", EntryPoint = " + SymbolDisplay.FormatLiteral(dll.EntryPointName ?? m.Name, true) + ", CharSet = (" + interop + "CharSet)" + (int)dll.CharacterSet + ", CallingConvention = (" + interop + "CallingConvention)" + (int)dll.CallingConvention + ", ExactSpelling = " + Bool(dll.ExactSpelling) + ", SetLastError = " + Bool(dll.SetLastError) + ", PreserveSig = " + Bool(m.MethodImplementationFlags.HasFlag(System.Reflection.MethodImplAttributes.PreserveSig)) + (dll.BestFitMapping is bool fit ? ", BestFitMapping = " + Bool(fit) : "") + (dll.ThrowOnUnmappableCharacter is bool reject ? ", ThrowOnUnmappableChar = " + Bool(reject) : "") + ")] ";
+                    var declared = new PInvokeInfo(dll.ModuleName, dll.EntryPointName ?? m.Name, dll.CallingConvention, dll.CharacterSet, dll.SetLastError)
+                    { ExactSpelling = dll.ExactSpelling };
+                    import = ImportAttribute(declared, preserveSig, dll.BestFitMapping, dll.ThrowOnUnmappableCharacter);
                 }
+                bool external = overrideImport ? recovered != null : m.IsExtern;
                 var explicitMethod = m.ExplicitInterfaceImplementations.SingleOrDefault();
-                return AttributeList(m.GetReturnTypeAttributes(), "return: ", m) + Attributes(m) + import + (explicitMethod == null ? Access(m) + Flags(m) : m.IsStatic ? "static " : "") + (m.IsExtern ? "extern " : "") + ByRef(m.RefKind) + Type(m.ReturnType) + " " + (explicitMethod == null ? Id(m.Name) : Type(explicitMethod.ContainingType) + "." + Id(explicitMethod.Name)) + Generics(m.TypeParameters) + "(" + Parameters(m.Parameters) + ")" + (m.IsOverride || explicitMethod != null ? "" : Constraints(m.TypeParameters)) + (m.IsAbstract || m.IsExtern ? ";" : bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
+                return AttributeList(m.GetReturnTypeAttributes(), "return: ", m) + Attributes(m) + import + (explicitMethod == null ? Access(m) + Flags(m) : m.IsStatic ? "static " : "") + (external ? "extern " : "") + ByRef(m.RefKind) + Type(m.ReturnType) + " " + (explicitMethod == null ? Id(m.Name) : Type(explicitMethod.ContainingType) + "." + Id(explicitMethod.Name)) + Generics(m.TypeParameters) + "(" + Parameters(m.Parameters) + ")" + (m.IsOverride || explicitMethod != null ? "" : Constraints(m.TypeParameters)) + (m.IsAbstract || external ? ";" : bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
             default: throw new InvalidDataException($"Unsupported declaration: {member.MetadataName}.");
         }
+    }
+
+    static string ImportAttribute(PInvokeInfo import, bool preserveSig, bool? bestFit = null, bool? reject = null)
+    {
+        const string interop = "global::System.Runtime.InteropServices.";
+        static string Bool(bool flag) => flag ? "true" : "false";
+        return "[" + interop + "DllImport(" + SymbolDisplay.FormatLiteral(import.Module, true) +
+            ", EntryPoint = " + SymbolDisplay.FormatLiteral(import.EntryPoint, true) +
+            ", CharSet = (" + interop + "CharSet)" + (int)import.CharSet +
+            ", CallingConvention = (" + interop + "CallingConvention)" + (int)import.CallingConvention +
+            ", ExactSpelling = " + Bool(import.ExactSpelling) + ", SetLastError = " + Bool(import.SetLastError!.Value) +
+            ", PreserveSig = " + Bool(preserveSig) + (bestFit is bool fit ? ", BestFitMapping = " + Bool(fit) : "") +
+            (reject is bool unmappable ? ", ThrowOnUnmappableChar = " + Bool(unmappable) : "") + ")] ";
     }
 }

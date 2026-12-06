@@ -85,7 +85,7 @@ public static class OggHeader
     private static bool Read(Stream stream, Span<byte> data) => stream.ReadAtLeast(data, data.Length, false) == data.Length;
     private static uint UInt32(ReadOnlySpan<byte> bytes) => BinaryPrimitives.ReadUInt32LittleEndian(bytes);
 
-    private static uint Checksum(ReadOnlySpan<byte> page)
+    internal static uint Checksum(ReadOnlySpan<byte> page)
     {
         uint crc = 0;
         foreach (byte value in page)

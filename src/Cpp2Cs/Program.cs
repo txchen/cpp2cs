@@ -15,9 +15,9 @@ public static class Program
 {
     static readonly Dictionary<string, string> Options = new()
     {
-        ["repair-assets"] = "--raw --out --original --identity-map --code --report",
-        ["audit-assets"] = "--project --original --report",
-        ["inspect"] = "--assembly",
+        ["repair-assets"] = "--raw --out --original --identity-map --code --guid-remap --report",
+        ["audit-assets"] = "--project --original --built-data --shim-dir --addressables-spec --write-manifest --verify-manifest --report",
+        ["inspect"] = "--assembly --project --out --coupling",
         ["dummy"] = "--assembly --out",
         ["scaffold"] = "--assembly --out --script-identity-map",
         ["slice"] = "--method",
@@ -95,13 +95,13 @@ public static class Program
             if (verb is "repair-assets" or "audit-assets")
             {
                 Console.WriteLine(verb == "repair-assets"
-                    ? "cpp2cs repair-assets --raw DIR --out DIR [--original DIR] [--identity-map FILE] [--code DIR] [--report FILE]"
-                    : "cpp2cs audit-assets --project DIR [--original DIR] [--report FILE]");
+                    ? "cpp2cs repair-assets --raw DIR --out DIR [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--report FILE]"
+                    : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--shim-dir DIR] [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--report FILE]");
                 return 0;
             }
             string usage = verb switch
             {
-                "inspect" => "",
+                "inspect" => "[--project DIR [--out DIR]] [--coupling PREFIX]...",
                 "dummy" => "--out DIR",
                 "scaffold" => "--out DIR [--script-identity-map]",
                 "slice" => "--method KEY",
@@ -117,6 +117,7 @@ public static class Program
         }
         Dictionary<string, string> values = [];
         SortedSet<string> assemblies = new(StringComparer.Ordinal);
+        List<string> couplings = [];
         List<string> references = [],
             dummies = [];
         for (int n = 1; n < args.Length; n++)
@@ -136,15 +137,22 @@ public static class Program
                     Directory.GetFiles(value, "*.dll")
                 );
             else if (key == "--assembly") assemblies.Add(value);
+            else if (key == "--coupling")
+            {
+                if (string.IsNullOrWhiteSpace(value)) throw new InvalidDataException("Supply a non-empty --coupling prefix.");
+                couplings.Add(value);
+            }
             else if (!values.TryAdd(key, value))
                 throw new InvalidDataException($"Duplicate option {key}.");
         }
         string? Arg(string key) => values.GetValueOrDefault(key);
         string Need(string key) => Arg(key) ?? throw new InvalidDataException($"Missing {key}.");
         if (verb == "repair-assets")
-            return Assets.AssetCommands.Run(Need("--raw"), Need("--out"), Arg("--original"), Arg("--identity-map"), Arg("--code"), Arg("--report"));
+            return Assets.AssetCommands.Run(Need("--raw"), Need("--out"), Arg("--original"), Arg("--identity-map"), Arg("--code"), Arg("--report"), guidRemapPath: Arg("--guid-remap"));
         if (verb == "audit-assets")
-            return Assets.AssetCommands.Run(Need("--project"), null, Arg("--original"), null, null, Arg("--report"));
+            return Assets.AssetCommands.Run(Need("--project"), null, Arg("--original"), null, null, Arg("--report"), Arg("--addressables-spec"), Arg("--built-data"), Arg("--shim-dir"), writeManifest: Arg("--write-manifest"), verifyManifest: Arg("--verify-manifest"));
+        if (verb == "inspect" && Arg("--out") != null && Arg("--project") == null)
+            throw new InvalidDataException("Use --out with --project on inspect.");
         string tier = Arg("--tier") ?? "0";
         if (tier is not ("0" or "1" or "2") || Arg("--attempts") is not (null or "2" or "3")) throw new InvalidDataException("Select tier 0, 1 or 2 and two or three attempts.");
         if (tier == "0" && new[] { "--attempts", "--chat-client", "--model", "--cache" }.Any(values.ContainsKey)) throw new InvalidDataException("Chat options require tier 1 or 2.");
@@ -172,7 +180,7 @@ public static class Program
         if (submission != null) submissions = new() { [Need("--method")] = submission };
         using var binary = new MappedFile(Need("--binary"));
         using var metadata = new MappedFile(Need("--metadata"));
-        var imageFile = new PeImage(binary);
+        var imageFile = BinaryImages.Open(binary);
         var catalog = new Metadata(metadata);
         if (assemblies.Except(catalog.Images.Select(i => i.Name), StringComparer.Ordinal).Any()) throw new InvalidDataException("Unknown metadata image.");
         bool OutsideSelection(string key) => !assemblies.Any(name => key.LastIndexOf('!') == name.Length && key.StartsWith(name, StringComparison.Ordinal));
@@ -261,6 +269,17 @@ public static class Program
         if (g == null)
         {
             Native.WriteInspection(Console.Out, imageFile, catalog, registration, runtime, assemblies);
+            if (Arg("--project") is string inspectProject)
+            {
+                var frontier = SceneFrontier.Compute(imageFile, catalog, registration, runtime, assemblies, inspectProject, Arg("--out"),
+                    Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes));
+                SceneFrontier.Write(Console.Out, frontier);
+            }
+            if (couplings.Count != 0)
+            {
+                var coupling = CouplingQuery.Compute(imageFile, catalog, registration, runtime, assemblies, couplings);
+                CouplingQuery.Write(Console.Out, coupling);
+            }
             return 0;
         }
         bool unknownCandidate = false;

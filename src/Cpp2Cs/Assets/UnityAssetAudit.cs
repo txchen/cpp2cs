@@ -1,0 +1,446 @@
+using System.Reflection.Metadata;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+namespace Cpp2Cs.Assets;
+
+sealed class UnityAssetAudit
+{
+    const string GuidPattern = @"[0-9a-fA-F]{32}";
+    static readonly Regex MetaGuid = new($@"(?m)^guid:[ \t]*({GuidPattern})[ \t]*\r?$");
+    static readonly Regex Document = new(@"(?m)^--- !u!(\d+) &(-?\d+)(?: stripped)?[ \t]*\r?$");
+    static readonly Regex Motion = new(@"(?m)^[ \t]*(?:- )?m_Motion:[ \t]*(\{[^}]*\})");
+    readonly ILookup<string, string> assets;
+    readonly HashSet<string> specGuids = new(StringComparer.OrdinalIgnoreCase);
+    readonly bool addressables;
+    readonly string qualityPath;
+    readonly bool completeSources;
+    readonly ILookup<string, IMethodSymbol> receivers;
+    readonly ILookup<string, (INamedTypeSymbol Type, string Assembly)> namedTypes;
+    readonly Dictionary<string, INamedTypeSymbol> scriptTypes = new(StringComparer.Ordinal);
+    readonly ILookup<string, AnimationTarget> animationTargets;
+    internal static readonly MetadataReference? CoreRef = CreateCoreReference();
+
+    static unsafe MetadataReference? CreateCoreReference() =>
+        typeof(object).Assembly.TryGetRawMetadata(out byte* blob, out int length)
+            ? AssemblyMetadata.Create(ModuleMetadata.CreateFromMetadata((nint)blob, length)).GetReference()
+            : null;
+
+    public CSharpCompilation Sources { get; }
+
+    sealed record SceneObject(string Kind, string Body);
+    sealed record AnimationTarget(string Site, INamedTypeSymbol?[] Components);
+
+    public UnityAssetAudit(string root, string[] files, string? spec)
+    {
+        assets = files.Where(path => path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) &&
+            (File.Exists(path[..^5]) || Directory.Exists(path[..^5])))
+            .Select(path => (Guid: MetaGuid.Match(File.ReadAllText(path)).Groups[1].Value, Path: path[..^5]))
+            .Where(entry => entry.Guid.Length != 0)
+            .ToLookup(entry => entry.Guid, entry => entry.Path, StringComparer.OrdinalIgnoreCase);
+        addressables = spec != null || files.Any(path =>
+            Path.GetFileName(Path.GetDirectoryName(path)) == "AssetGroups" &&
+            Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(path))) is "AddressableAssetsData" or "AddressableAssetData" &&
+            path.EndsWith(".asset", StringComparison.OrdinalIgnoreCase));
+        if (spec != null) LoadSpec(spec, specGuids);
+        qualityPath = Path.Combine(root, "ProjectSettings", "QualitySettings.asset");
+        var trees = files.Where(path => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+            .Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), path: path)).ToArray();
+        Sources = CSharpCompilation.Create("ProjectScripts", trees,
+            references: CoreRef == null ? [] : [CoreRef]);
+        var assemblies = files.Where(path => path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase))
+            .Select(path => (Directory: Path.GetDirectoryName(path)!, Name: AssemblyName(path))).ToArray();
+        List<(INamedTypeSymbol Type, string Assembly)> types = [];
+        List<IMethodSymbol> methods = [];
+        foreach (var tree in trees)
+        {
+            var model = Sources.GetSemanticModel(tree);
+            var nodes = tree.GetRoot().DescendantNodes().ToArray();
+            var declarations = nodes.OfType<ClassDeclarationSyntax>()
+                .Where(type => type.Parent is BaseNamespaceDeclarationSyntax or CompilationUnitSyntax).ToArray();
+            string name = Path.GetFileNameWithoutExtension(tree.FilePath);
+            var named = declarations.Where(type => type.Identifier.ValueText == name).ToArray();
+            var candidates = named.Length == 0 ? declarations : named;
+            if (candidates is [var type] && model.GetDeclaredSymbol(type) is INamedTypeSymbol symbol)
+                scriptTypes.Add(tree.FilePath, symbol);
+            string assembly = assemblies.Where(entry => AssetPaths.Contains(entry.Directory, tree.FilePath))
+                .OrderByDescending(entry => entry.Directory.Length).Select(entry => entry.Name).FirstOrDefault() ?? "Assembly-CSharp";
+            foreach (var node in nodes.OfType<BaseTypeDeclarationSyntax>())
+                if (model.GetDeclaredSymbol(node) is INamedTypeSymbol declared) types.Add((declared, assembly));
+            foreach (var node in nodes.OfType<MethodDeclarationSyntax>())
+                if (model.GetDeclaredSymbol(node) is IMethodSymbol method) methods.Add(method);
+        }
+        receivers = methods.ToLookup(method => method.Name, StringComparer.Ordinal);
+        namedTypes = types.Distinct().ToLookup(entry => TypeName(entry.Type), StringComparer.Ordinal);
+        completeSources = trees.Length > 0 && !trees.Any(tree => tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error)) &&
+            !files.Any(path => path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                path.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase) && !File.Exists(path[..^5])) &&
+            !types.Any(entry => MissingBase(entry.Type.BaseType));
+        animationTargets = FindAnimationTargets(root, files).ToLookup(entry => entry.Clip, entry => entry.Target, StringComparer.Ordinal);
+    }
+
+    static string AssemblyName(string path)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(File.ReadAllBytes(path));
+            if (json.RootElement.ValueKind == JsonValueKind.Object && json.RootElement.TryGetProperty("name", out var name) &&
+                name.ValueKind == JsonValueKind.String) return name.GetString() ?? "";
+        }
+        catch (JsonException) { }
+        return "";
+    }
+
+    public void Check(string path, string extension, string text, Action<string, string, string> finding)
+    {
+        void Add(string code, string detail) => finding(path, code, detail);
+        if (extension == ".anim")
+            foreach (string events in Blocks(text, "m_Events"))
+                foreach (Match match in Regex.Matches(events, @"(?m)^[ \t]*(?:- )?functionName:[ \t]*([^\r\n]*)"))
+                {
+                    string method = Scalar(match.Groups[1].Value);
+                    if (method.Length == 0) continue;
+                    if (animationTargets.Contains(path))
+                    {
+                        foreach (var target in animationTargets[path])
+                            if (target.Components.All(type => type != null &&
+                                HasMethod(type, method, AnimationReceiver) == false))
+                                Add("ANIM_EVENT_MISSING_RECEIVER", $"{method} on {target.Site}");
+                    }
+                    else if (completeSources && receivers[method].All(candidate => AnimationReceiver(candidate) == false))
+                        Add("ANIM_EVENT_MISSING_RECEIVER", method);
+                }
+
+        if (extension == ".controller")
+        {
+            var objects = Objects(text);
+            foreach (Match match in Motion.Matches(text))
+            {
+                string motion = match.Groups[1].Value, guid = ReferenceGuid(motion), id = ReferenceId(motion);
+                if (!EmptyGuid(guid))
+                {
+                    if (!assets.Contains(guid)) Add("CONTROLLER_BROKEN_REF", guid);
+                }
+                else if (id.Length != 0 && id != "0" && !objects.ContainsKey(id))
+                    Add("CONTROLLER_BROKEN_REF", $"Local motion fileID {id} is missing.");
+            }
+        }
+
+        if (addressables)
+            foreach (Match match in Regex.Matches(text, $@"(?m)^[ \t]*(?:- )?m_AssetGUID:[ \t]*['""]?({GuidPattern})\b"))
+            {
+                string guid = match.Groups[1].Value;
+                if (!EmptyGuid(guid) && !assets.Contains(guid) && !specGuids.Contains(guid)) Add("ADDRESSABLE_GUID_MISSING", guid);
+            }
+
+        if (path == qualityPath) CheckQuality(text, Add);
+        if (text.Contains("m_PersistentCalls:", StringComparison.Ordinal)) CheckEvents(text, Add);
+    }
+
+    IEnumerable<(string Clip, AnimationTarget Target)> FindAnimationTargets(string root, string[] files)
+    {
+        if (!files.Any(path => Ends(path, ".anim"))) yield break;
+        Dictionary<string, string[]> controllers = new(StringComparer.Ordinal);
+        foreach (var path in files.Where(path => Ends(path, ".controller")))
+            controllers.Add(path, Motion.Matches(File.ReadAllText(path))
+                .Select(match => AssetPath(ReferenceGuid(match.Groups[1].Value))).OfType<string>()
+                .Where(clip => Ends(clip, ".anim")).Distinct().ToArray());
+        foreach (var path in files.Where(path => Ends(path, ".unity") || Ends(path, ".prefab")))
+        {
+            var objects = Objects(File.ReadAllText(path));
+            foreach (var (componentId, entry) in objects.Where(item => item.Value.Kind is "95" or "111"))
+            {
+                string gameObject = ReferenceId(Field(entry.Body, "m_GameObject"));
+                if (gameObject.Length == 0 || gameObject == "0") continue;
+                IEnumerable<string> clips = [];
+                if (entry.Kind == "95" && AssetPath(ReferenceGuid(Field(entry.Body, "m_Controller"))) is { } controller)
+                    clips = controllers.GetValueOrDefault(controller) ?? [];
+                if (entry.Kind == "111")
+                    clips = BlockAndField(entry.Body, "m_Animations").Append(Field(entry.Body, "m_Animation"))
+                        .SelectMany(value => Regex.Matches(value, $@"\bguid:[ \t]*({GuidPattern})\b"))
+                        .Select(match => AssetPath(match.Groups[1].Value)).OfType<string>().Where(clip => Ends(clip, ".anim"));
+                var boundClips = clips.Distinct().ToArray();
+                if (boundClips.Length == 0) continue;
+                string[] ids = objects.GetValueOrDefault(gameObject) is { Kind: "1" } owner ? [.. ComponentIds(owner.Body)] : [];
+                var components = ids.Select(id => objects.GetValueOrDefault(id)).ToArray();
+                INamedTypeSymbol?[] targets = ids.Contains(componentId) && components.All(component => component != null)
+                    ? [.. components.OfType<SceneObject>().Where(component => component.Kind == "114").Select(ScriptType)]
+                    : [null];
+                foreach (string clip in boundClips)
+                    yield return (clip, new($"{Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/')} fileID {gameObject}", targets));
+            }
+        }
+    }
+
+    static IEnumerable<string> ComponentIds(string owner) =>
+        Blocks(owner, "m_Component").SelectMany(ListItems).Select(ReferenceId);
+
+    void CheckEvents(string text, Action<string, string> add)
+    {
+        var local = Objects(text);
+        var owners = local.Count == 0 ? new[] { new SceneObject("", text) } : local.Values.ToArray();
+        foreach (var owner in owners)
+            foreach (var persistent in Sections(owner.Body, "m_PersistentCalls"))
+                foreach (string calls in Blocks(persistent.Body, "m_Calls"))
+                    foreach (string entry in ListItems(calls))
+                    {
+                        string method = Scalar(Field(entry, "m_MethodName"));
+                        if (method.Length == 0) continue;
+                        string target = Field(entry, "m_Target"), id = ReferenceId(target), guid = ReferenceGuid(target);
+                        if (id.Length == 0) continue;
+                        bool staticOnly = id == "0";
+                        INamedTypeSymbol? type = null;
+                        if (staticOnly)
+                        {
+                            string serializedType = Scalar(Field(entry, "m_TargetAssemblyTypeName"));
+                            if (serializedType.Length == 0) { add("UNITY_EVENT_BROKEN_BINDING", $"{method} has no target."); continue; }
+                            type = NamedType(serializedType);
+                        }
+                        else if (EmptyGuid(guid))
+                        {
+                            if (!local.TryGetValue(id, out var obj))
+                            {
+                                add("UNITY_EVENT_BROKEN_BINDING", $"{method} targets missing local fileID {id}.");
+                                continue;
+                            }
+                            type = ScriptType(obj);
+                        }
+                        else if (AssetPath(guid) is { } external)
+                        {
+                            type = scriptTypes.GetValueOrDefault(external);
+                            if (type == null && (Ends(external, ".prefab") || Ends(external, ".unity") || Ends(external, ".asset")) &&
+                                Objects(File.ReadAllText(external)).TryGetValue(id, out var obj)) type = ScriptType(obj);
+                        }
+                        if (type == null) continue;
+                        string mode = Scalar(Field(entry, "m_Mode"));
+                        string[]? arguments = mode switch
+                        {
+                            "0" => EventArguments(ScriptType(owner), ParentKey(owner.Body, persistent.Start)),
+                            "1" => [],
+                            "2" => [ObjectArgument(Field(entry, "m_ObjectArgumentAssemblyTypeName"))],
+                            "3" => ["System.Int32"],
+                            "4" => ["System.Single"],
+                            "5" => ["System.String"],
+                            "6" => ["System.Boolean"],
+                            _ => null
+                        };
+                        if (HasMethod(type, method, candidate => Listener(candidate, staticOnly, mode, arguments)) == false)
+                            add("UNITY_EVENT_BROKEN_BINDING", $"The target script does not declare a compatible {method} method.");
+                    }
+    }
+
+    string ObjectArgument(string value)
+    {
+        string type = Scalar(value);
+        if (NamedType(type) is { } declared) return TypeName(declared);
+        return type.Length == 0 ? "UnityEngine.Object" : type.Split(',', 2)[0].Trim();
+    }
+
+    INamedTypeSymbol? NamedType(string serialized)
+    {
+        string[] parts = serialized.Split(',', 3, StringSplitOptions.TrimEntries);
+        var matches = namedTypes[parts[0].Replace('+', '.')].Where(entry => parts.Length < 2 || entry.Assembly == parts[1])
+            .Select(entry => entry.Type).Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default).Take(2).ToArray();
+        return matches is [var type] ? type : null;
+    }
+
+    static string[]? EventArguments(INamedTypeSymbol? owner, string field)
+    {
+        for (var current = owner; current != null; current = current.BaseType)
+            foreach (var member in current.GetMembers(field).OfType<IFieldSymbol>())
+                for (var type = member.Type as INamedTypeSymbol; type != null; type = type.BaseType)
+                    if (type.Name == "UnityEvent" && type.ContainingNamespace?.ToDisplayString() is "UnityEngine.Events" or "" or "<global namespace>")
+                        return type.TypeArguments.Select(TypeName).ToArray();
+        return null;
+    }
+
+    static string ParentKey(string text, int start)
+    {
+        int indent = 0;
+        while (start + indent < text.Length && text[start + indent] == ' ') indent++;
+        return Regex.Matches(text[..start], @"(?m)^( *)-?[ \t]*([A-Za-z_]\w*):[ \t]*(?:#[^\r\n]*)?\r?$")
+            .LastOrDefault(match => match.Groups[1].Length < indent)?.Groups[2].Value ?? "";
+    }
+
+    static bool IsCallable(IMethodSymbol method) => !method.IsGenericMethod && method.ReturnsVoid &&
+        method.Parameters.All(parameter => parameter.RefKind == RefKind.None);
+
+    static bool? AnimationReceiver(IMethodSymbol method)
+    {
+        if (method.MethodKind != MethodKind.Ordinary || !IsCallable(method) || method.IsStatic || method.Parameters.Length > 1) return false;
+        if (method.Parameters.Length == 0) return true;
+        var type = method.Parameters[0].Type;
+        if (type.TypeKind == TypeKind.Enum || TypeName(type) is "System.Single" or "System.Int32" or "System.String" or "UnityEngine.AnimationEvent")
+            return true;
+        for (var current = type as INamedTypeSymbol; current != null; current = current.BaseType)
+        {
+            if (TypeName(current) == "UnityEngine.Object") return true;
+            if (MissingBase(current)) return null;
+        }
+        return false;
+    }
+
+    bool? Listener(IMethodSymbol method, bool staticOnly, string mode, string[]? arguments)
+    {
+        if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertySet) || !IsCallable(method) || staticOnly && !method.IsStatic) return false;
+        if (arguments == null) return mode.Length == 0 || mode == "0";
+        if (method.Parameters.Length != arguments.Length) return false;
+        bool unknown = false;
+        for (int i = 0; i < arguments.Length; i++)
+        {
+            string expected = arguments[i];
+            var actual = method.Parameters[i].Type;
+            if (TypeName(actual) == expected) continue;
+            if (mode == "2" && (actual.IsValueType || actual.SpecialType == SpecialType.System_String)) return false;
+            var source = NamedType(expected);
+            if (source != null && !source.IsValueType && !actual.IsValueType &&
+                Sources.ClassifyConversion(source, actual) is { IsImplicit: true, IsReference: true }) continue;
+            if (TypeName(actual) == "System.Object" && mode is "2" or "5") continue;
+            if (MissingBase(actual) || mode == "2" && source == null && expected != "UnityEngine.Object")
+                unknown = true;
+            else return false;
+        }
+        return unknown ? null : true;
+    }
+
+    static bool? HasMethod(INamedTypeSymbol type, string name, Func<IMethodSymbol, bool?> accepts)
+    {
+        bool unknown = false;
+        for (INamedTypeSymbol? current = type; current != null; current = current.BaseType)
+        {
+            if (MissingBase(current)) return null;
+            foreach (var method in current.GetMembers(name).OfType<IMethodSymbol>())
+            {
+                var matches = accepts(method);
+                if (matches == true) return true;
+                unknown |= matches == null;
+            }
+        }
+        return unknown ? null : false;
+    }
+
+    static bool MissingBase(ITypeSymbol? type) => type?.TypeKind == TypeKind.Error && type.SpecialType == SpecialType.None;
+    static string TypeName(ITypeSymbol type) => type.SpecialType switch
+    {
+        SpecialType.System_Int32 => "System.Int32",
+        SpecialType.System_Single => "System.Single",
+        SpecialType.System_String => "System.String",
+        SpecialType.System_Boolean => "System.Boolean",
+        SpecialType.System_Object => "System.Object",
+        _ => type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat).Replace("global::", "", StringComparison.Ordinal)
+    };
+
+    string? AssetPath(string guid) => assets[guid].Take(2).ToArray() is [var path] ? path : null;
+    INamedTypeSymbol? ScriptType(SceneObject obj) =>
+        AssetPath(ReferenceGuid(Field(obj.Body, "m_Script"))) is { } path ? scriptTypes.GetValueOrDefault(path) : null;
+
+    static Dictionary<string, SceneObject> Objects(string text)
+    {
+        Dictionary<string, SceneObject> objects = new(StringComparer.Ordinal);
+        var documents = Document.Matches(text);
+        for (int i = 0; i < documents.Count; i++)
+        {
+            var header = documents[i];
+            int end = i + 1 < documents.Count ? documents[i + 1].Index : text.Length;
+            objects.TryAdd(header.Groups[2].Value, new(header.Groups[1].Value, text[(header.Index + header.Length)..end]));
+        }
+        return objects;
+    }
+
+    static void CheckQuality(string text, Action<string, string> add)
+    {
+        var levels = ListItems(Blocks(text, "m_QualitySettings").FirstOrDefault() ?? "").ToArray();
+        var defaults = Blocks(text, "m_PerPlatformDefaultQuality").FirstOrDefault() ?? "";
+        bool ValidIndex(string value, out int index) => int.TryParse(Scalar(value), out index) && index >= 0 && index < levels.Length;
+        if (!ValidIndex(Field(text, "m_CurrentQuality"), out _))
+            add("QUALITY_STANDALONE_MISMATCH", "The current quality index is outside the quality levels.");
+        string standalone = Field(defaults, "Standalone");
+        if (standalone.Length == 0) add("QUALITY_STANDALONE_MISMATCH", "The Standalone default quality is missing.");
+        else if (!ValidIndex(standalone, out int index)) add("QUALITY_STANDALONE_MISMATCH", "The Standalone default quality index is outside the quality levels.");
+        else if (BlockAndField(levels[index], "excludedTargetPlatforms").Any(value =>
+            Regex.IsMatch(WithoutComments(value), """(?:^|[-,\[])\s*['"]?Standalone['"]?\s*(?:$|[,\]])""", RegexOptions.Multiline)))
+            add("QUALITY_STANDALONE_MISMATCH", "The Standalone default quality level excludes Standalone.");
+    }
+
+    static IEnumerable<string> BlockAndField(string text, string key) => Blocks(text, key).Append(Field(text, key));
+
+    static IEnumerable<string> ListItems(string text)
+    {
+        var entries = Regex.Matches(text, @"(?m)^( *)- ");
+        if (entries.Count == 0) yield break;
+        int indent = entries[0].Groups[1].Length;
+        var starts = entries.Where(entry => entry.Groups[1].Length == indent).Select(entry => entry.Index).Append(text.Length).ToArray();
+        foreach (var (start, end) in starts.Zip(starts.Skip(1))) yield return text[start..end];
+    }
+
+    static IEnumerable<string> Blocks(string text, string key) => Sections(text, key).Select(section => section.Body);
+
+    static IEnumerable<(int Start, string Body)> Sections(string text, string key)
+    {
+        foreach (Match header in Regex.Matches(text, $@"(?m)^( *){key}:[ \t]*(?:#[^\r\n]*)?\r?\n"))
+        {
+            int indent = header.Groups[1].Length;
+            int start = header.Index + header.Length, end = start;
+            while (end < text.Length)
+            {
+                int newline = text.IndexOf('\n', end);
+                if (newline < 0) newline = text.Length;
+                var line = text.AsSpan(end, newline - end).TrimEnd();
+                var content = line.TrimStart(' ');
+                int depth = line.Length - content.Length;
+                if (!content.IsEmpty && content[0] != '#' &&
+                    (depth < indent || depth == indent && !content.StartsWith("- "))) break;
+                end = Math.Min(newline + 1, text.Length);
+            }
+            yield return (header.Index, text[start..end]);
+        }
+    }
+
+    internal static string WithoutComments(string value) =>
+        Regex.Replace(value, """(?:"(?:\\.|[^"\r\n])*"|'(?:''|[^'\r\n])*')|(?<!\S)#[^\r\n]*""",
+            match => match.Value[0] == '#' ? "" : match.Value);
+    static string Field(string text, string key) => Regex.Match(text, $@"(?m)^[ \t]*(?:- )?{key}:[ \t]*([^\r\n]*)").Groups[1].Value.Trim();
+    static string Scalar(string value) => WithoutComments(value).Trim().Trim('\'', '"');
+    static string ReferenceGuid(string value) => Regex.Match(WithoutComments(value), $@"\bguid:[ \t]*({GuidPattern})\b").Groups[1].Value;
+    static string ReferenceId(string value) => Regex.Match(WithoutComments(value), @"\bfileID:[ \t]*(-?\d+)\b").Groups[1].Value;
+    static bool EmptyGuid(string value) => value.All(c => c == '0');
+    static bool Ends(string path, string suffix) => path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
+
+    static void LoadSpec(string path, HashSet<string> guids)
+    {
+        using var document = JsonDocument.Parse(File.ReadAllBytes(path), new JsonDocumentOptions { AllowDuplicateProperties = false });
+        var root = document.RootElement;
+        static InvalidDataException Invalid(string field) => new($"Invalid Addressables specification field {field}.");
+        void Guid(JsonElement value, string field)
+        {
+            if (value.ValueKind != JsonValueKind.String || value.GetString() is not { Length: 32 } guid || !guid.All(char.IsAsciiHexDigit))
+                throw Invalid(field);
+            guids.Add(guid);
+        }
+        static IEnumerable<JsonElement> Items(JsonElement value, string field) =>
+            value.ValueKind == JsonValueKind.Array ? value.EnumerateArray() : throw Invalid(field);
+        static IEnumerable<JsonElement> ArrayField(JsonElement value, string name) =>
+            value.TryGetProperty(name, out var property) ? Items(property, name) : [];
+        if (root.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var value in Items(root, "root")) Guid(value, "root");
+            return;
+        }
+        if (root.ValueKind != JsonValueKind.Object) throw Invalid("root");
+        foreach (var value in ArrayField(root, "guids")) Guid(value, "guids");
+        foreach (var group in ArrayField(root, "groups"))
+        {
+            if (group.ValueKind != JsonValueKind.Object) throw Invalid("groups");
+            foreach (var entry in ArrayField(group, "entries"))
+            {
+                if (entry.ValueKind != JsonValueKind.Object) throw Invalid("entries");
+                if (entry.TryGetProperty("guid", out var guid)) Guid(guid, "guid");
+                if (entry.TryGetProperty("disk_guid", out var diskGuid)) Guid(diskGuid, "disk_guid");
+                foreach (var value in ArrayField(entry, "orig_guids")) Guid(value, "orig_guids");
+            }
+        }
+    }
+}
