@@ -1,5 +1,24 @@
 # cpp2cs reference
 
+## Asset repair and audit
+
+1. Run `cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src --identity-map work/script-identity-map.json --original player-data --report repairs.json`. Select a new or empty output directory. Use source from the same recovery as the map. Omit the code options to keep existing scripts. Omit the original directory to skip Sprite padding restoration.
+2. Run `cpp2cs audit-assets --project repaired-project --original player-data --report audit.json`. Keep the audit report outside the project. On exit 2, use each item's project-relative path to locate the finding.
+3. Triage the remaining items. For missing scripts, check source, DLL and installed package metadata. For dummy shaders, prioritize by material reference count. Reconstruct the shader from authorized source or known material requirements. Preserve its metadata GUID and property names. Test the result in the target renderer and repeat the audit.
+
+| Repair code or action | Audit code |
+|---|---|
+| `SCRIPT_REMAP` | `UNRESOLVED_SCRIPT_GUID` |
+| `SPRITE_PADDING` | `SPRITE_ATLAS_PADDING_LOST` |
+| `OGG_HEADER_CRC` | `AUDIO_OGG_CHANNEL_OR_CRC` |
+| `AUDIO_QUALITY_META` | `AUDIO_META_QUALITY_ZERO` |
+| `TMP_SDF_META` | `TMP_ATLAS_NOT_ALPHA8`, `TMP_ZERO_UNITS_PER_EM` |
+| `PIXEL_ART_META` | `PIXEL_ART_LOSSY_COMPRESSION` |
+| `ALPHA_CUTOFF` | `SPRITE_MASK_CUTOFF_ONE` |
+| Manual or agent triage: reconstruct the shader | `DUMMY_SHADER_PRESENT` |
+| Manual or agent triage: check the assigned shader's Properties block | `MATERIAL_SHADER_PROP_MISSING` |
+| Manual or agent triage: restore the Tile's sprite reference | `TILE_EMPTY_SPRITE` |
+
 ## Model repair
 
 A host agent can run `apply --method KEY --out DIR --candidate FILE` with the same inputs and policy as `verify`. Submit one block, a matching method declaration, or its matching enclosing type with only the selected method. A single C# fence is allowed. Exit 2 leaves source and assemblies unchanged. Read `needs-review.json` before another attempt. Run full `verify` after success.
@@ -22,10 +41,13 @@ Use `--attempts 2` (default) or `--attempts 3` for the total calls per body. Kee
 
 ## Version 1 data contracts
 
-Each root requires integer `schemaVersion: 1`. Use only the listed fields. Keys must be unique. `T[]` means an ordered array. `?` permits null. A hash has 64 lowercase SHA-256 hex digits. A method KEY combines the exact image name and MethodDef token, for example `Sample.dll!0x06000001`. A native site is an RVA such as `0x00001234`. Report paths are relative to the workspace.
+Each root requires integer `schemaVersion: 1`. Use only the listed fields. Keys must be unique. `T[]` means an ordered array. `?` permits null. A hash has 64 lowercase SHA-256 hex digits. A method KEY combines the exact image name and MethodDef token, for example `Sample.dll!0x06000001`. A native site is an RVA such as `0x00001234`. Recovery report paths are relative to the workspace.
 
 | File and record | Required fields and constraints |
 |---|---|
+| AssetReport (asset verb `--report FILE`) | `schemaVersion`, `command: string` (exact verb), `counts: AssetCount[]`, `items: AssetItem[]`. Empty arrays indicate no repairs or findings. |
+| AssetCount | `code: string`, `count: integer` (number of items with this code). Sort by code. |
+| AssetItem | `path: string` (project-relative with slash separators), `code: string`, `detail: string`. Sort by code, path and detail in ordinal order. |
 | `script-identity-map.json` root | `schemaVersion`, `scripts: Script[]`. One entry per source-declared script type with proven script base ancestry. No generated closures. |
 | Script | `assembly: string` (image name), `namespace: string` (empty for global), `typeName: string` (metadata name, nested names joined by `+`), `deterministicGuid: string` (32 lowercase hex digits), `fileId11500000: integer` (exactly 11500000). |
 | `parity-config.json` root | `schemaVersion`. Optional fields `includeDebug: bool` and `checkFloatMultiplicity: bool` default false. `stringCalls`, `criticalCalls`, `logCalls`, `debugMethods`, `vectorConsumers` and `shimAssemblies` are optional string arrays defaulting to empty. |

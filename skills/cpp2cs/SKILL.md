@@ -1,20 +1,23 @@
 ---
 name: cpp2cs
-description: Recover C# source and assemblies from IL2CPP GameAssembly.dll and global-metadata.dat. Generate scaffolds and script-identity-map.json, slice native methods, lift offline with --tier 0, repair with --tier 1 or 2, or verify and triage CIL-vs-native parity.
+description: Recover C# source and assemblies from IL2CPP GameAssembly.dll and global-metadata.dat. Generate scaffolds and script-identity-map.json, slice native methods, lift offline with --tier 0, repair with --tier 1 or 2, verify CIL-vs-native parity, repair AssetRipper exports, or audit Unity assets and shader references.
 ---
 
-Read [REFERENCE.md](REFERENCE.md) to classify a parity code, read or write a v1 JSON record, select a CLI or local server, or load a trusted IChatClient adapter.
+Read [REFERENCE.md](REFERENCE.md) to triage an asset repair, asset audit or parity code, read or write a v1 JSON record, select a CLI or local server, or load a trusted IChatClient adapter.
 
 After the version check, route by request:
+
+- **Complete project recovery:** Generate dummy DLLs. Export a raw project with AssetRipper outside the checkout. Follow steps 2–6. Add `--script-identity-map` to scaffold. Then follow [Asset repair and audit](REFERENCE.md#asset-repair-and-audit).
+- **Assets only:** Go directly to [Asset repair and audit](REFERENCE.md#asset-repair-and-audit). For audit only, skip staging and run `audit-assets` on the supplied project.
 
 - **Verify existing source or DLLs:** Go directly to step 6. Preserve the candidate. Skip scaffold and lift.
 - **Inspect only:** Stop after step 2.
 - **Slice only:** Go to step 5. Use step 2 first if you need the method key. Stop after printing the draft.
 - **Recover:** Follow steps 2–6. For a scaffold-only request, stop after step 3.
 
-For each verb, pass `--binary GameAssembly.dll --metadata global-metadata.dat`. Select `--assembly NAME` for each recovery target. Use `dummy --out DIR` for declaration DLLs only. Supply `--reference DIR` or `--dummy DIR` to override native reference or declaration synthesis. Supply dummy evidence for pre-v29 custom attributes.
+For each native recovery verb, pass `--binary GameAssembly.dll --metadata global-metadata.dat`. Select `--assembly NAME` for each recovery target. Use `dummy --out DIR` for declaration DLLs only. Supply `--reference DIR` or `--dummy DIR` to override native reference or declaration synthesis. Supply dummy evidence for pre-v29 custom attributes.
 
-1. Run `cpp2cs --version`. Use the v0.4.0 release binary or .NET tool. Check for `0.4.0` and exit 0.
+1. Run `cpp2cs --version`. Use the v0.5.0 release binary or .NET tool. Check for `0.5.0` and exit 0.
 2. Run `cpp2cs inspect` with the input options. Check for a supported Windows AMD64 PE, matching metadata (27–31) and the requested image. Copy exact method keys from stdout.
 3. Run `scaffold` with those inputs and `--out DIR` outside the checkout. Add `--script-identity-map` for script identities. Check for source in `DIR/src` and the requested map. Reuse DIR only for the same binary and metadata. Keep edits: if lift reports a conflict, verify the edited source or lift into a fresh directory.
 4. Run `lift --tier 0 --out DIR` with the same inputs. Inspect `needs-review.json` for open bodies. A throwing placeholder can compile. It is not a recovered body.

@@ -15,6 +15,8 @@ public static class Program
 {
     static readonly Dictionary<string, string> Options = new()
     {
+        ["repair-assets"] = "--raw --out --original --identity-map --code --report",
+        ["audit-assets"] = "--project --original --report",
         ["inspect"] = "--assembly",
         ["dummy"] = "--assembly --out",
         ["scaffold"] = "--assembly --out --script-identity-map",
@@ -86,16 +88,23 @@ public static class Program
         if (args is ["--help"])
         {
             Console.WriteLine(
-                "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify\nUse VERB --help for options."
+                "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | repair-assets | audit-assets\nUse VERB --help for options."
             );
             return 0;
         }
         if (args.Length == 0 || !Options.TryGetValue(args[0], out var options))
             throw new InvalidDataException("Select a supported verb. Use --help.");
         string verb = args[0],
-            grammar = (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
+            grammar = verb is "repair-assets" or "audit-assets" ? options : (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
         if (args is [_, "--help"])
         {
+            if (verb is "repair-assets" or "audit-assets")
+            {
+                Console.WriteLine(verb == "repair-assets"
+                    ? "cpp2cs repair-assets --raw DIR --out DIR [--original DIR] [--identity-map FILE] [--code DIR] [--report FILE]"
+                    : "cpp2cs audit-assets --project DIR [--original DIR] [--report FILE]");
+                return 0;
+            }
             string usage = verb switch
             {
                 "inspect" => "",
@@ -138,6 +147,10 @@ public static class Program
         }
         string? Arg(string key) => values.GetValueOrDefault(key);
         string Need(string key) => Arg(key) ?? throw new InvalidDataException($"Missing {key}.");
+        if (verb == "repair-assets")
+            return Assets.AssetCommands.Run(Need("--raw"), Need("--out"), Arg("--original"), Arg("--identity-map"), Arg("--code"), Arg("--report"));
+        if (verb == "audit-assets")
+            return Assets.AssetCommands.Run(Need("--project"), null, Arg("--original"), null, null, Arg("--report"));
         string tier = Arg("--tier") ?? "0";
         if (tier is not ("0" or "1" or "2") || Arg("--attempts") is not (null or "2" or "3")) throw new InvalidDataException("Select tier 0, 1 or 2 and two or three attempts.");
         if (tier == "0" && new[] { "--attempts", "--chat-client", "--model", "--cache" }.Any(values.ContainsKey)) throw new InvalidDataException("Chat options require tier 1 or 2.");

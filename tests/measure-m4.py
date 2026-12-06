@@ -57,7 +57,7 @@ def measure(work, published=None):
         config_file = work / "NuGet.Config"
         xml.ElementTree(config).write(config_file)
         tool = work / "tool"
-        run(["dotnet", "tool", "install", "Cpp2Cs", "--version", "0.4.0", "--tool-path", tool, "--configfile", config_file], dict(os.environ, NUGET_PACKAGES=str(work / "tool-cache")))
+        run(["dotnet", "tool", "install", "Cpp2Cs", "--version", "0.5.0", "--tool-path", tool, "--configfile", config_file], dict(os.environ, NUGET_PACKAGES=str(work / "tool-cache")))
         print(run([tool / ("cpp2cs" + suffix), "--help"]).strip())
         config_file.unlink()
         for rid in ("osx-arm64", "linux-x64", "win-x64"):
@@ -92,7 +92,7 @@ public sealed class Adapter : IChatClient
         run([binary, verb, "--binary", small / "small.dll", "--metadata", small / "global-metadata.dat", "--reference", small / "refs", "--dummy", small / "dummy", "--out", work / "small-work"], env)
     args = [binary, "lift", "--binary", fixture / "repair.dll", "--metadata", fixture / "global-metadata.dat", "--reference", small / "refs", "--dummy", fixture / "family" / "dummy", "--tier", "2", "--attempts", "3", "--model", "script", "--chat-client", selector]
     if published:
-        assert run([binary, "--version"], env).strip() == "0.4.0"
+        assert run([binary, "--version"], env).strip() == "0.5.0"
         workspace = work / "repair-work"
         assert run([*args, "--out", workspace], env).count("provider call") == 6
         assert (workspace / "verified" / "Sample.dll").is_file()

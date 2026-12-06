@@ -1,0 +1,115 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+
+namespace Cpp2Cs.Assets;
+
+public sealed class ImporterRules
+{
+    readonly HashSet<string> atlases = new(StringComparer.OrdinalIgnoreCase);
+
+    public static ImporterRules Load(string[] projectFiles)
+    {
+        var rules = new ImporterRules();
+        foreach (var path in projectFiles.Where(p => Path.GetExtension(p).Equals(".asset", StringComparison.OrdinalIgnoreCase)))
+        {
+            using var reader = File.OpenText(path);
+            if (reader.Peek() is not ('%' or '-' or 'M')) continue;
+            string text = reader.ReadToEnd();
+            if (!text.Contains("m_FaceInfo:", StringComparison.Ordinal)) continue;
+            foreach (var doc in Documents(text).Where(IsFont))
+                foreach (Match field in Regex.Matches(doc, @"(?m)^  (?:atlas: *\{[^\n]+|m_AtlasTextures:[^\n]*(?:\n  (?:- |  )[^\n]*)*)"))
+                    foreach (Match guid in Regex.Matches(field.Value, @"\bguid: *([a-fA-F0-9]{32})\b")) rules.atlases.Add(guid.Groups[1].Value);
+        }
+        return rules;
+    }
+
+    static string[] Documents(string text) => Regex.Split(text, @"(?m)(?=^--- !u!)");
+    static bool IsFont(string doc) => Regex.IsMatch(doc, @"(?m)^MonoBehaviour: *\r?$") && Regex.IsMatch(doc, @"(?m)^  m_FaceInfo: *\r?$") && Regex.IsMatch(doc, @"(?m)^  m_Atlas(?:RenderMode|Textures):");
+
+    public string Repair(string path, string text, Action<string, string> issue)
+    {
+        string ext = Path.GetExtension(path).ToLowerInvariant();
+        string result, repair, audit;
+        if (ext == ".asset" && text.Contains("m_UnitsPerEM:", StringComparison.Ordinal))
+        {
+            result = string.Concat(Documents(text).Select(doc => !IsFont(doc) ? doc : Regex.Replace(doc, @"(?m)(^  m_FaceInfo:[ \t]*\r?\n(?:    [^\n]*\n)*?    m_UnitsPerEM: *)0(?=[ \t]*\r?$)", "${1}1000")));
+            (repair, audit) = ("TMP_SDF_META", "TMP_ZERO_UNITS_PER_EM");
+        }
+        else if (ext is ".prefab" or ".unity" && text.Contains("SpriteMask:", StringComparison.Ordinal))
+        {
+            result = Regex.Replace(text, @"(?m)^SpriteMask:[ \t]*\r?\n(?:  [^\n]*\n)*?  m_MaskAlphaCutoff: *(\S+?)(?=[ \t]*\r?$)", m =>
+            {
+                var number = m.Groups[1];
+                return double.TryParse(number.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var cutoff) && cutoff >= 0.99
+                    ? m.Value[..(number.Index - m.Index)] + "0.9" : m.Value;
+            });
+            (repair, audit) = ("ALPHA_CUTOFF", "SPRITE_MASK_CUTOFF_ONE");
+        }
+        else if (ext == ".meta")
+        {
+            string asset = Path.GetFileNameWithoutExtension(path);
+            string type = Path.GetExtension(asset).ToLowerInvariant();
+            if (type == ".ogg" && text.Contains("AudioImporter:", StringComparison.Ordinal))
+            {
+                result = Importer(text, "AudioImporter", root => Regex.Replace(root, @"(?m)(^  quality: *|^  defaultSettings:[ \t]*\r?\n(?:    [^\n]*\n)*?    quality: *)0(?:\.0+)?(?=[ \t]*\r?$)", "${1}1"));
+                (repair, audit) = ("AUDIO_QUALITY_META", "AUDIO_META_QUALITY_ZERO");
+            }
+            else if (text.Contains("TextureImporter:", StringComparison.Ordinal))
+            {
+                var guid = Regex.Match(text, @"(?m)^guid: *([a-fA-F0-9]{32})[ \t]*\r?$");
+                bool sdf = type is ".png" or ".tga" && (atlases.Contains(guid.Groups[1].Value) || Path.GetFileNameWithoutExtension(asset).Contains(" SDF Atlas", StringComparison.OrdinalIgnoreCase));
+                if (sdf)
+                {
+                    result = Importer(text, "TextureImporter", Atlas);
+                    (repair, audit) = ("TMP_SDF_META", "TMP_ATLAS_NOT_ALPHA8");
+                }
+                else
+                {
+                    result = Importer(text, "TextureImporter", root => Regex.IsMatch(root, @"(?m)^(?:  filterMode: *|  textureSettings:[ \t]*\r?\n(?:    [^\n]*\n)*?    filterMode: *)0(?=[ \t]*\r?$)")
+                        ? PointTexture(root) : root);
+                    (repair, audit) = ("PIXEL_ART_META", "PIXEL_ART_LOSSY_COMPRESSION");
+                }
+            }
+            else return text;
+        }
+        else return text;
+        if (result != text) issue(repair, audit);
+        return result;
+    }
+
+    static string Importer(string text, string name, Func<string, string> apply) => Regex.Replace(text, $@"(?m)^{name}:[ \t]*\r?$(?:\n(?: +[^\n]*|\r?$))*", m => apply(m.Value));
+
+    const string PlatformEntry = @"(?m)^  - (?:serializedVersion|buildTarget):[^\n]*(?:\n    [^\n]*)*";
+
+    static string PointTexture(string root)
+    {
+        root = Regex.Replace(root, @"(?m)^( +textureCompression: *)[1-9]\d*(?=[ \t]*\r?$)", "${1}0");
+        return Regex.Replace(root, PlatformEntry, entry => Regex.Replace(entry.Value, @"(?m)^(    textureFormat: *)(-?\d+)(?=[ \t]*\r?$)", field =>
+            int.TryParse(field.Groups[2].Value, out int format) && format is (10 or 12 or >= 24 and <= 36 or >= 41 and <= 53 or >= 64 and <= 71 or -5 or -7 or >= -61 and <= -48)
+                ? field.Groups[1].Value + "4" : field.Value));
+    }
+
+    static string Atlas(string root)
+    {
+        string newline = root.Contains("\r\n", StringComparison.Ordinal) || root.EndsWith('\r') ? "\r\n" : "\n";
+        string Set(string block, string key, int value, string indent, string fallback)
+        {
+            string field = $@"(?m)^({indent}{key}: *)-?\d+(?=[ \t]*\r?$)";
+            if (Regex.IsMatch(block, field)) return Regex.Replace(block, field, "${1}" + value);
+            int end = block.IndexOf('\n');
+            end = end < 0 ? block.Length : end;
+            if (end > 0 && block[end - 1] == '\r') end--;
+            return block.Insert(end, newline + fallback + key + ": " + value);
+        }
+        root = Set(root, "alphaSource", 1, "  ", "  ");
+        const string mipmaps = @"(?m)^  mipmaps:[ \t]*\r?$(?:\n    [^\n]*)*";
+        if (Regex.IsMatch(root, mipmaps)) root = Regex.Replace(root, mipmaps, m => Set(m.Value, "sRGBTexture", 0, "    ", "    "));
+        else root = Set(root, "sRGBTexture", 0, "  ", "  ");
+        root = Regex.Replace(root, @"(?m)^(  textureCompression: *)-?\d+(?=[ \t]*\r?$)", "${1}0");
+        if (Regex.IsMatch(root, PlatformEntry)) return Regex.Replace(root, PlatformEntry, m =>
+            Set(Set(m.Value, "textureFormat", 1, "    ", "    "), "textureCompression", 0, "    ", "    "));
+        if (Regex.IsMatch(root, @"(?m)^  platformSettings:(?: *\[\])? *\r?$"))
+            return Regex.Replace(root, @"(?m)^  platformSettings:(?: *\[\])? *(?=\r?$)", "  platformSettings:" + newline + "  - buildTarget: DefaultTexturePlatform" + newline + "    textureFormat: 1" + newline + "    textureCompression: 0");
+        return root.Insert("TextureImporter:".Length, newline + "  platformSettings:" + newline + "  - buildTarget: DefaultTexturePlatform" + newline + "    textureFormat: 1" + newline + "    textureCompression: 0");
+    }
+}

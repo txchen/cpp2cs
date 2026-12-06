@@ -10,7 +10,8 @@ Plan one `Cpp2Cs.slnx`, one executable `src/Cpp2Cs` and one test project `tests/
 
 | Directory | Responsibility and reason |
 |---|---|
-| `Cli` | Parse the seven verbs, resolve inputs, scope and result codes. One invocation owns one workspace operation. |
+| `Cli` | Parse the nine verbs, resolve inputs, scope and result codes. One invocation owns one workspace operation. |
+| `Assets` | Stage an exported Unity project, repair supported export defects and audit asset references. This module does not require the native pair or Unity Editor. |
 | `Binary` | Read mapped image sections, registrations, metadata and physical method extents. An RVA alone cannot name a managed overload. |
 | `Lift` | Decode instructions, construct the control-flow graph (CFG), bind ABI arguments and derive typed evidence. Retain evidence for drafts and verification. |
 | `Codegen` | Build declarations and deterministic bodies, render drafts and manage Roslyn snapshots. Compilable signatures and proven bodies have different lifecycles. |
@@ -29,7 +30,7 @@ Plan one `Cpp2Cs.slnx`, one executable `src/Cpp2Cs` and one test project `tests/
 
 Target `net11.0` and RyuJIT. Publish each supported host RID with `dotnet publish src/Cpp2Cs -c Release -r <rid> --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true`. The last setting bundles native SQLite for runtime extraction. Leave trimming and `PublishAot` disabled so in-memory Roslyn and Iced on arm64 run under the JIT. For the SDK-based local tool, pack with `PackAsTool=true`, command `cpp2cs` and a framework-dependent `net11.0` target. The recovery target's reference set determines the emitted assemblies' API surface independently of the CLI runtime.
 
-`dummy` writes ECMA-335 declarations without running native code. Recovery uses the same emitter for missing references and declarations. Each image refers to its peers by assembly identity. This permits cycles without compiling C# reference stubs. When the linker stripped a C# compiler contract, the compiler can use a separate reference view. For example, that view supplies the layout attribute constructor and the getter of a writable attribute property. Do not add those members to dummy output or treat them as native evidence. The tool does not require Cpp2IL, a Unity installation, assets or YAML.
+`dummy` writes ECMA-335 declarations without running native code. Recovery uses the same emitter for missing references and declarations. Each image refers to its peers by assembly identity. This permits cycles without compiling C# reference stubs. When the linker stripped a C# compiler contract, the compiler can use a separate reference view. For example, that view supplies the layout attribute constructor and the getter of a writable attribute property. Do not add those members to dummy output or treat them as native evidence. Native recovery does not require Cpp2IL, a Unity installation, assets or YAML.
 
 ## CLI contract
 
@@ -44,6 +45,29 @@ Target `net11.0` and RyuJIT. Publish each supported host RID with `dotnet publis
 | `apply B R [--assembly NAME]... --out DIR (--method KEY [--candidate FILE] or --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity]` | Read one replacement from a file or standard input, or read the version 1 candidate list. Check each method family on the current assembly snapshot. Retain passing edits and record rejected edits in the review report. Run full source verification to publish. |
 | `lift B R [--assembly NAME]... --out DIR [--method KEY] [--tier 0\|1\|2] [--config FILE] [--chat-client SPEC] [--model ID] [--cache FILE] [--attempts 2\|3] [--script-identity-map]` | Scaffold on first use, run deterministic emitters, then optionally attempt harder methods. Emit compilable source, drafts, working assemblies and `needs-review.json`. A method selection includes its generated children. |
 | `verify B R [--assembly NAME]... --out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity]` | Compile `DIR/src` or read candidate DLLs from `--assemblies`, then compare emitted metadata and CIL to B and original declarations. Write `needs-review.json` and print coverage/finding counts. Baseline creation is explicit. |
+| `repair-assets --raw DIR --out DIR [--original DIR] [--identity-map FILE] [--code DIR] [--report FILE]` | Copy the export to a separate, new or empty directory. Use APFS clones when available. Read the optional original player data for Sprite padding. Use recovered source and its identity map for script references. |
+| `audit-assets --project DIR [--original DIR] [--report FILE]` | Check Assets and ProjectSettings without changing them. Exit 2 for findings, 0 for none, 1 for invalid input and 3 for I/O failure. |
+
+### Asset reports
+
+Both asset verbs write a closed v1 JSON object with four required members. `schemaVersion` is the integer 1. `command` is the exact verb. `counts` is an array of objects with `code` (string) and `count` (positive integer). `items` is an array of objects with `path` (project-relative, slash-separated string), `code` (string) and `detail` (string). Each count is the number of items with that code. Sort by code, then path, then detail in ordinal order. An empty result has two empty arrays. Write the report outside all input trees. A repair report inside the output cannot replace a project file. Keep inputs still while the command runs. The asset verbs reject links inside scanned trees.
+
+| Repair code | Audit code |
+|---|---|
+| SCRIPT_REMAP | UNRESOLVED_SCRIPT_GUID |
+| SPRITE_PADDING | SPRITE_ATLAS_PADDING_LOST |
+| OGG_HEADER_CRC | AUDIO_OGG_CHANNEL_OR_CRC |
+| AUDIO_QUALITY_META | AUDIO_META_QUALITY_ZERO |
+| TMP_SDF_META | TMP_ATLAS_NOT_ALPHA8, TMP_ZERO_UNITS_PER_EM |
+| PIXEL_ART_META | PIXEL_ART_LOSSY_COMPRESSION |
+| ALPHA_CUTOFF | SPRITE_MASK_CUTOFF_ONE |
+| No automatic repair | DUMMY_SHADER_PRESENT, MATERIAL_SHADER_PROP_MISSING, TILE_EMPTY_SPRITE |
+
+The Sprite reader supports the v22 SerializedFile Sprite layout and uncompressed or LZ4 UnityFS blocks. It reads standalone metadata and Sprite objects by file offset. It skips resource nodes in bundles and decompresses only blocks needed by serialized nodes. Individual metadata and object slices, serialized bundle nodes and decoded blocks have a 512 MiB limit. A repair requires a matching render data key. The Ogg reader checks the CRC on the Vorbis identification page. It changes a mono channel byte only when the setup packet and available CRC evidence establish a replacement count. If the setup excludes mono but permits several counts, the audit reports the file and repair leaves it unchanged. The tool does not transcode audio.
+
+The script audit resolves external type 3 references against project metadata and installed scripts in `Packages` and `Library/PackageCache`. Package lookup skips directories whose names start with `.` or end with `~`. Package files are not audit targets.
+
+The asset audit is static. It does not compile shaders, run scripts or prove rendering or audio parity. It has no effect on the source verification report.
 
 `KEY` is the exact image name followed by `!` and the native metadata MethodDef token written as `0x` plus eight uppercase hex digits, e.g. `Sample.dll!0x06000001`. A token is scoped to its image and original build. Generic instantiations and generated children retain subsidiary identities internally. Scope selection never merges overloads by simple name. Repeat `--assembly NAME` on dummy, inspect, scaffold, lift, apply or verify to select exact metadata image names. Omit it to select all images. Keep supplied compiler references. For each target, follow its assembly references and their dependencies. Include the core library. Use supplied DLLs before synthesizing missing metadata. Do not synthesize unrelated images. Use the same image selection throughout a workspace. Omit `--method` to cover every method in those images. References alone are outside that scope. `--help` works globally and per verb, with no input requirements. Unknown options and conflicting selectors are errors. Diagnostics go to stderr.
 

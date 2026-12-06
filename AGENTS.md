@@ -5,7 +5,7 @@ Use [the roadmap](docs/roadmap.md) to check milestone scope and acceptance crite
 
 Recover C# source and managed assemblies from an IL2CPP native image and its matching global metadata.
 Accept user-supplied dummy and reference assemblies. Use the optional script identity map to share type identities with asset tools.
-Keep Unity Editor, AssetRipper, Unity YAML and asset repair outside the project.
+Repair and audit exported Unity YAML and asset files in the orthogonal Assets module. Keep Unity Editor and AssetRipper outside the project.
 Target Windows AMD64 PE images with IL2CPP metadata versions 27–31 in v0.1. Run the CLI on .NET 11 with RyuJIT.
 
 ## Build and test
