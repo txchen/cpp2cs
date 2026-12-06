@@ -106,6 +106,20 @@ public class MetadataTableTests
     }
 
     [Fact]
+    public void ByRefBooleanDefaultUsesTheBooleanBlob()
+    {
+        var sample = new BinarySample(31, 36);
+        sample.Tables[8].Add(1);
+        sample.Data(272, (1 << 29) | (2 << 16));
+        sample.Read((pe, metadata) =>
+        {
+            var types = new RuntimeTypes(pe, metadata, new(0, 0, pe.Base + 8192 + 336, 3, 0, 0, [], [], [], [], 29, 0, 0));
+            Assert.True(Assert.IsType<bool>(types.Default(new(0, 0, 0))));
+            return 0;
+        });
+    }
+
+    [Fact]
     public void InspectReportsStaticInitialDataWithoutReadingAConstant()
     {
         var sample = new BinarySample();

@@ -51,6 +51,47 @@ public class DeclarationTests
     }
 
     [Fact]
+    public void VerifySuppliedIndexerOverloadsAndReportOnlyTheExtraProperty()
+    {
+        var sample = new BinarySample();
+        sample.Set(19, 0, sample.Name("Shelf"));
+        sample.Set(19, 28, 1);
+        sample.Set(19, 64, 2 | 2 << 16);
+        sample.Tables[5].AddRange(sample.Tables[5].ToArray());
+        for (int i = 0; i < 2; i++)
+        {
+            int row = i * 32;
+            sample.Set(5, row, sample.Name("get_Item"));
+            sample.Set(5, row + 12, i);
+            sample.Set(5, row + 20, 0x06000001 + i);
+            sample.Set(5, row + 24, 0x886);
+            sample.Set(5, row + 28, 0x1ffff);
+            sample.Tables[10].AddRange(BinarySample.Words(sample.Name("index"), 0x08000001 + i, i == 0 ? 0 : 2));
+            sample.Tables[4].AddRange(BinarySample.Words(sample.Name("Item"), i, -1, 0, 0x17000001 + i));
+        }
+        sample.Word(48, 2);
+        sample.Pointer(56, 640);
+        sample.Word(640, BinarySample.Base + 4096);
+        sample.Word(648, BinarySample.Base + 4096);
+        sample.Files((binary, metadata) =>
+        {
+            string root = Path.GetDirectoryName(binary)!;
+            string refs = Path.Combine(AppContext.BaseDirectory, "reference");
+            string supplied = Directory.CreateDirectory(Path.Combine(root, "supplied")).FullName;
+            var source = CSharpCompilation.Create("Sample", [CSharpSyntaxTree.ParseText(
+                "public class Shelf { public double this[object index] => 1; public double this[double index] => 2; public double Extra => 3; }")],
+                [MetadataReference.CreateFromFile(Path.Combine(refs, "System.Runtime.dll"))], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            Assert.True(source.Emit(Path.Combine(supplied, "Sample.dll")).Success);
+            string work = Path.Combine(root, "work");
+            Assert.Equal(2, Program.Main(["verify", "--binary", binary, "--metadata", metadata, "--out", work, "--reference", refs, "--assemblies", supplied]));
+            var report = Reports.Load<Report>(Path.Combine(work, "needs-review.json"));
+            var issues = report.Items.SelectMany(item => item.Unresolved).Where(s => s.Contains("candidate property", StringComparison.Ordinal));
+            Assert.Equal("Unexpected candidate property: Shelf.Extra.", Assert.Single(issues));
+            return 0;
+        });
+    }
+
+    [Fact]
     public void RequireManagedEvidenceWhenNativeAttributesArePresent()
     {
         var sample = new BinarySample();
@@ -115,6 +156,90 @@ public class DeclarationTests
         Assert.True(emitted.Success, string.Join('\n', emitted.Diagnostics));
         Assert.True(recovered.GetTypeByMetadataName("Readers")!.GetMembers("Read").OfType<IMethodSymbol>().Single().IsExtensionMethod);
         Assert.Equal("Entry", recovered.GetTypeByMetadataName("Table")!.GetMembers().OfType<IPropertySymbol>().Single().MetadataName);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ResolveGeneratedCodeConstructorForTheScaffold(bool available)
+    {
+        var tree = CSharpSyntaxTree.ParseText("""
+            namespace System.CodeDom.Compiler { public class GeneratedCodeAttribute : System.Attribute { } }
+            [System.CodeDom.Compiler.GeneratedCode] public class Owner { ~Owner() { } }
+            """);
+        var source = CSharpCompilation.Create("Sample", [tree], [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        using var bytes = new MemoryStream();
+        Assert.True(source.Emit(bytes).Success);
+        var reference = MetadataReference.CreateFromImage(bytes.ToArray());
+        var reader = source.RemoveAllSyntaxTrees().WithAssemblyName("Reader").AddReferences(reference);
+        var assembly = (IAssemblySymbol)reader.GetAssemblyOrModuleSymbol(reference)!;
+        var target = source.RemoveAllSyntaxTrees();
+        if (available)
+        {
+            var markers = target.WithOptions(target.Options.WithOutputKind(OutputKind.NetModule)).AddSyntaxTrees(CSharpSyntaxTree.ParseText("namespace System.CodeDom.Compiler { public class GeneratedCodeAttribute : System.Attribute { } }"));
+            using var module = new MemoryStream();
+            Assert.True(markers.Emit(module).Success);
+            target = target.AddReferences(MetadataReference.CreateFromImage(module.ToArray(), MetadataReferenceProperties.Module));
+        }
+        List<string> omissions = [];
+        var owner = assembly.GetTypeByMetadataName("Owner")!;
+        var template = Declarations.Source(owner);
+        var scaffold = Declarations.BindGeneratedCode(target.AddSyntaxTrees(template), template, template, owner, omissions.Add);
+        var recovered = target.AddSyntaxTrees(scaffold);
+        Assert.Equal(available, recovered.GetTypeByMetadataName("Owner")!.GetAttributes().Any());
+        Assert.Equal(available ? 0 : 1, omissions.Count);
+        using var output = new MemoryStream();
+        var emit = recovered.Emit(output);
+        Assert.True(emit.Success, string.Join('\n', emit.Diagnostics));
+        Assert.Equal(MethodKind.Destructor, Assert.Single(recovered.GetTypeByMetadataName("Owner")!.GetMembers().OfType<IMethodSymbol>(), m => m.MetadataName == "Finalize").MethodKind);
+    }
+
+    [Fact]
+    public void BindMarkerConstructorWithAnEnumInAnotherScaffoldTree()
+    {
+        var inputs = new[]
+        {
+            "namespace System.CodeDom.Compiler { public class GeneratedCodeAttribute : System.Attribute { public GeneratedCodeAttribute(Grade value) { } } }",
+            "public enum Grade { Ready = 1 }",
+            "[System.CodeDom.Compiler.GeneratedCode(Grade.Ready)] public class Owner { }"
+        };
+        var source = CSharpCompilation.Create("Sample", inputs.Select(s => CSharpSyntaxTree.ParseText(s)),
+            [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        using var bytes = new MemoryStream();
+        Assert.True(source.Emit(bytes).Success);
+        var target = source.RemoveAllSyntaxTrees();
+        var reference = MetadataReference.CreateFromImage(bytes.ToArray());
+        var reader = target.WithAssemblyName("Reader").AddReferences(reference);
+        var assembly = (IAssemblySymbol)reader.GetAssemblyOrModuleSymbol(reference)!;
+        var owner = assembly.GetTypeByMetadataName("Owner")!;
+        var template = Declarations.Source(owner);
+        var declarations = target.AddSyntaxTrees(template, Declarations.Source(assembly.GetTypeByMetadataName("Grade")!),
+            Declarations.Source(assembly.GetTypeByMetadataName(Declarations.GeneratedCode)!));
+        var bound = Declarations.BindGeneratedCode(declarations, template, Declarations.Source(owner), owner, Assert.Fail);
+        var recovered = declarations.ReplaceSyntaxTree(template, bound);
+        var marker = Assert.Single(recovered.GetTypeByMetadataName("Owner")!.GetAttributes());
+        Assert.Equal(TypedConstantKind.Enum, Assert.Single(marker.ConstructorArguments).Kind);
+        Assert.True(recovered.Emit(Stream.Null).Success);
+    }
+
+    [Fact]
+    public void PreserveExternalFinalizerImplementation()
+    {
+        var tree = CSharpSyntaxTree.ParseText("class Owner { [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.InternalCall)] extern ~Owner(); }");
+        var source = CSharpCompilation.Create("Sample", [tree], [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        using var bytes = new MemoryStream();
+        Assert.True(source.Emit(bytes).Success);
+        var reference = MetadataReference.CreateFromImage(bytes.ToArray());
+        var reader = source.RemoveAllSyntaxTrees().WithAssemblyName("Reader").AddReferences(reference);
+        var assembly = (IAssemblySymbol)reader.GetAssemblyOrModuleSymbol(reference)!;
+        var owner = assembly.GetTypeByMetadataName("Owner")!;
+        using var recovered = Compile(Declarations.Source(owner).ToString());
+        var metadata = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(recovered);
+        var method = Assert.Single(metadata.MethodDefinitions.Select(metadata.GetMethodDefinition), m => metadata.StringComparer.Equals(m.Name, "Finalize"));
+        Assert.Equal(System.Reflection.MethodImplAttributes.InternalCall, method.ImplAttributes);
+        Assert.Equal(0, method.RelativeVirtualAddress);
     }
 
     [Fact]

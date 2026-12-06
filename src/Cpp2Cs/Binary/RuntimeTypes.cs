@@ -232,16 +232,16 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
     public object? Default(DefaultRow row)
     {
         ulong descriptor = Descriptor(row.Type);
-        int type = row.Type;
-        if (((Integer(descriptor + 8) >> 16) & 255) == 0x11)
+        int code = (Integer(descriptor + 8) >> 16) & 255;
+        if (code == 0x11)
         {
             int index = Integer(descriptor);
             if ((uint)index >= metadata.Types.Length)
                 throw Invalid("types");
             if ((metadata.Types[index].Bits & 2) != 0)
-                type = metadata.Types[index].Element;
+                code = (Integer(Descriptor(metadata.Types[index].Element) + 8) >> 16) & 255;
         }
-        return DefaultValues.Read(metadata, row, Type(type));
+        return DefaultValues.Read(metadata, row, code);
     }
 
     string Decode(ulong p, HashSet<ulong> path, Dictionary<int, string> arguments)

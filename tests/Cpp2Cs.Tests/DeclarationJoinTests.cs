@@ -227,6 +227,23 @@ public class DeclarationJoinTests
     }
 
     [Fact]
+    public void ReportAnUnpairedShimPropertyWithoutLosingOtherMatches()
+    {
+        var sample = new BinarySample();
+        sample.Tables[4].AddRange(BinarySample.Words(sample.Name("Value"), 0, -1, 0, 0x17000001));
+        sample.Tables[19][66] = 1;
+        var tree = CSharpSyntaxTree.ParseText("class Shim { public double Value => 0; public int Extra => 0; }");
+        var source = CSharpCompilation.Create("Sample", [tree], [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]);
+        sample.Read((_, catalog) =>
+        {
+            var issues = DeclarationJoin.PropertyIssues(catalog, 0, source.GetTypeByMetadataName("Shim")!, "candidate",
+                (method, index) => index < 0 ? method == null : method?.ReturnType.SpecialType == SpecialType.System_Double);
+            Assert.Equal("Unexpected candidate property: Shim.Extra.", Assert.Single(issues));
+            return 0;
+        });
+    }
+
+    [Fact]
     public void MatchEventStorageHiddenFromTheSymbolList()
     {
         var sample = new BinarySample();

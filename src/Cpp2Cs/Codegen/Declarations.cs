@@ -5,6 +5,7 @@ namespace Cpp2Cs;
 
 static class Declarations
 {
+    internal const string GeneratedCode = "System.CodeDom.Compiler.GeneratedCodeAttribute";
     const string Throw = " { throw new global::System.NotImplementedException(); }";
     public static string Id(string name) => SyntaxFacts.IsValidIdentifier(name) || SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None ? "@" + name : "@__metadata_" + Convert.ToHexStringLower(System.Text.Encoding.UTF8.GetBytes(name));
     static string AttributeValue(TypedConstant value) => value switch
@@ -23,7 +24,8 @@ static class Declarations
     {
         if (member is not IMethodSymbol method) return "";
         const System.Reflection.MethodImplAttributes mask = System.Reflection.MethodImplAttributes.AggressiveInlining | System.Reflection.MethodImplAttributes.NoInlining | System.Reflection.MethodImplAttributes.NoOptimization | System.Reflection.MethodImplAttributes.Synchronized;
-        int flags = (int)(method.MethodImplementationFlags & mask);
+        var flagsToKeep = method.MethodKind == MethodKind.Destructor ? mask | System.Reflection.MethodImplAttributes.InternalCall : mask;
+        int flags = (int)(method.MethodImplementationFlags & flagsToKeep);
         return flags == 0 ? "" : $"[global::System.Runtime.CompilerServices.MethodImpl((global::System.Runtime.CompilerServices.MethodImplOptions){flags})] ";
     }
 
@@ -77,6 +79,21 @@ static class Declarations
         string space = type.ContainingNamespace.IsGlobalNamespace ? "" : "namespace " + type.ContainingNamespace.ToDisplayString() + ";\n";
         var tree = CSharpSyntaxTree.ParseText(space + Declaration(type, bodies, initializers, imports));
         return tree.WithRootAndOptions(tree.GetRoot().NormalizeWhitespace(eol: "\n"), tree.Options);
+    }
+
+    internal static SyntaxTree BindGeneratedCode(CSharpCompilation declarations, SyntaxTree scaffold, SyntaxTree tree, INamedTypeSymbol type, Action<string> report)
+    {
+        if (!tree.GetText().ToString().Contains("global::" + GeneratedCode, StringComparison.Ordinal)) return tree;
+        var compilation = tree == scaffold ? declarations : declarations.ReplaceSyntaxTree(scaffold, tree);
+        var model = compilation.GetSemanticModel(tree);
+        var root = tree.GetRoot();
+        var missing = root.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.AttributeSyntax>()
+            .Where(a => a.Name.ToString() == "global::" + GeneratedCode && model.GetSymbolInfo(a).Symbol is not IMethodSymbol)
+            .ToArray();
+        if (missing.Length == 0) return tree;
+        foreach (var attribute in missing)
+            report($"Omitted {attribute} in {type} at line {attribute.GetLocation().GetLineSpan().StartLinePosition.Line + 1}. The target constructor does not resolve.");
+        return tree.WithRootAndOptions(root.RemoveNodes(missing.Select(a => a.Parent!), SyntaxRemoveOptions.KeepNoTrivia)!, tree.Options);
     }
 
     static bool Pointer(ITypeSymbol type) => type is IPointerTypeSymbol or IFunctionPointerTypeSymbol || type is IArrayTypeSymbol array && Pointer(array.ElementType);
@@ -156,6 +173,9 @@ static class Declarations
                 var storage = e.ContainingType.GetMembers(e.Name).OfType<IFieldSymbol>().SingleOrDefault(f => f.IsStatic == e.IsStatic && SymbolEqualityComparer.Default.Equals(f.Type, e.Type));
                 return (storage == null ? "" : LayoutAttributes.Field(storage, "field: ") + Attributes(storage, "field: ")) + Attributes(e) + (explicitEvent == null ? Access(e) + Flags(e) : e.IsStatic ? "static " : "") + "event " + Type(e.Type) + " " + (explicitEvent == null ? Id(e.Name) : Type(explicitEvent.ContainingType) + "." + Id(explicitEvent.Name)) + (e.IsAbstract || storage != null ? ";" : " {add" + (bodies?.GetValueOrDefault(e.AddMethod!.MetadataToken) ?? Throw) + " remove" + (bodies?.GetValueOrDefault(e.RemoveMethod!.MetadataToken) ?? Throw) + "}");
             case IMethodSymbol m when m.AssociatedSymbol != null || m.ContainingType.GetMembers().OfType<IPropertySymbol>().Any(p => p.GetMethod?.MetadataToken == m.MetadataToken || p.SetMethod?.MetadataToken == m.MetadataToken): return "";
+            case IMethodSymbol { MethodKind: MethodKind.Destructor } m:
+                bool externalFinalizer = m.IsExtern || m.MethodImplementationFlags.HasFlag(System.Reflection.MethodImplAttributes.InternalCall);
+                return Attributes(m) + (externalFinalizer ? "extern ~" : "~") + Id(m.ContainingType.Name) + "()" + (externalFinalizer ? ";" : bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
             case IMethodSymbol m when m.MethodKind is MethodKind.Constructor or MethodKind.StaticConstructor:
                 return Attributes(m) + (m.IsStatic ? "static " : Access(m)) + Id(m.ContainingType.Name) + "(" + Parameters(m.Parameters) + ")" + (initializers?.GetValueOrDefault(m.MetadataToken) ?? StubInitializer(m)) + (bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
             case IMethodSymbol m when m.MethodKind is MethodKind.UserDefinedOperator or MethodKind.Conversion:

@@ -27,7 +27,7 @@ static class ShimAudit
             [System.AttributeUsage(System.AttributeTargets.Field)] public sealed class SerializeField : System.Attribute { }
             [System.AttributeUsage(System.AttributeTargets.Field)] public sealed class SerializeReference : System.Attribute { }
             public class Object { }
-            public class Component : Object { }
+            public class Component : Object { public T[] GetComponentsInChildren<T>(bool includeInactive = false) => null; }
             public class Behaviour : Component { }
             public class MonoBehaviour : Behaviour { }
             public class ScriptableObject : Object { }
@@ -52,15 +52,12 @@ static class ShimAudit
         }
         """;
 
-    sealed record ShimField(IFieldSymbol Symbol, string Name, string TypeName, string? DefaultLiteral);
+    sealed record ShimField(IFieldSymbol Symbol, string? DefaultLiteral);
     sealed record ShimType(string ClassName, Dictionary<string, ShimField> Fields);
 
-    public static void Check(string projectRoot, string[] projectFiles, string shimDir, Action<string, string, string> add) =>
-        Check(projectRoot, projectFiles, shimDir, add, includeCoreReference: true);
-
-    internal static void Check(string projectRoot, string[] projectFiles, string shimDir, Action<string, string, string> add, bool includeCoreReference)
+    internal static void Check(string projectRoot, string[] projectFiles, string[] shimDirs, Action<string, string, string> add, bool includeCoreReference = true)
     {
-        var (byGuid, readFields) = AnalyzeShims(projectFiles, shimDir, includeCoreReference);
+        var (byGuid, readFields) = AnalyzeShims(projectFiles, shimDirs, includeCoreReference, detail => add(projectRoot, "SHIM_SCRIPT_AMBIGUOUS", detail));
 
         foreach (string path in projectFiles)
         {
@@ -88,19 +85,55 @@ static class ShimAudit
         }
     }
 
-    static (Dictionary<string, ShimType> ByGuid, HashSet<IFieldSymbol> ReadFields) AnalyzeShims(string[] projectFiles, string shimDir, bool includeCoreReference)
+    static (Dictionary<string, ShimType> ByGuid, HashSet<IFieldSymbol> ReadFields) AnalyzeShims(string[] projectFiles, string[] shimDirs, bool includeCoreReference, Action<string> ambiguity)
     {
-        var csFiles = AssetPaths.Entries(shimDir)
+        var csFiles = shimDirs.SelectMany(dir => AssetPaths.Entries(dir)).Distinct()
             .Where(f => File.Exists(f) && f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
             .ToArray();
 
-        var projectScriptGuids = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        List<(string Path, string Guid)> projectScripts = [];
         foreach (string meta in projectFiles.Where(f => f.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase)))
         {
             var m = MetaGuid.Match(File.ReadAllText(meta));
             if (m.Success)
-                projectScriptGuids.TryAdd(Path.GetFileNameWithoutExtension(meta[..^5]), m.Groups[1].Value.ToLowerInvariant());
+                projectScripts.Add((meta[..^5], m.Groups[1].Value.ToLowerInvariant()));
         }
+
+        static int MatchingPathParts(string left, string right) => left.Split(Path.DirectorySeparatorChar).Reverse()
+            .Zip(right.Split(Path.DirectorySeparatorChar).Reverse())
+            .TakeWhile(pair => string.Equals(pair.First, pair.Second, StringComparison.OrdinalIgnoreCase)).Count();
+
+        var projectByName = projectScripts.ToLookup(s => Path.GetFileName(s.Path), StringComparer.OrdinalIgnoreCase);
+        var shimByName = csFiles.ToLookup(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> claims = [];
+        foreach (string path in csFiles)
+        {
+            string meta = path + ".meta";
+            if (File.Exists(meta) && MetaGuid.Match(File.ReadAllText(meta)) is { Success: true } match)
+                claims.Add(path, match.Groups[1].Value.ToLowerInvariant());
+        }
+        var reserved = claims.Values.ToHashSet(StringComparer.Ordinal);
+        foreach (string csPath in csFiles.Where(p => !claims.ContainsKey(p)))
+        {
+            string? guid = null;
+            string name = Path.GetFileName(csPath);
+            var candidates = projectByName[name].ToArray();
+            if (candidates.Length == 0) continue;
+            if (candidates.Length == 1 && shimByName[name].Count() == 1) guid = candidates[0].Guid;
+            else
+            {
+                var best = candidates.GroupBy(s => MatchingPathParts(csPath, s.Path)).MaxBy(group => group.Key)!;
+                if (best.Key > 1 && best.ToArray() is [var match] &&
+                    !shimByName[name].Any(other => other != csPath && MatchingPathParts(other, match.Path) >= best.Key))
+                    guid = match.Guid;
+                else ambiguity($"Cannot pair {name} with a unique project script. Supply a sibling .meta file.");
+            }
+            if (guid == null) continue;
+            if (reserved.Contains(guid)) ambiguity($"Cannot pair {name}. A sibling .meta file already claims GUID {guid}.");
+            else claims.Add(csPath, guid);
+        }
+        var conflicts = claims.Values.GroupBy(g => g).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
+        foreach (string guid in conflicts) ambiguity($"Multiple shim scripts claim GUID {guid}.");
 
         var trees = csFiles.Select(p => CSharpSyntaxTree.ParseText(File.ReadAllText(p), path: p)).ToArray();
         var stubTree = CSharpSyntaxTree.ParseText(UnityStubs, path: "<unity-stubs>");
@@ -111,6 +144,7 @@ static class ShimAudit
             allTrees.Add(CSharpSyntaxTree.ParseText(CoreFallbackStubs, path: "<core-stubs>"));
         var compilation = CSharpCompilation.Create("ShimAudit", allTrees, references);
 
+        var listType = compilation.GetTypeByMetadataName("System.Collections.Generic.List`1");
         var byGuid = new Dictionary<string, ShimType>(StringComparer.OrdinalIgnoreCase);
         var readFields = new HashSet<IFieldSymbol>(SymbolEqualityComparer.Default);
 
@@ -127,14 +161,7 @@ static class ShimAudit
             }
 
             string csPath = tree.FilePath;
-            string? guid = null;
-            string siblingMeta = csPath + ".meta";
-            if (File.Exists(siblingMeta) && MetaGuid.Match(File.ReadAllText(siblingMeta)) is { Success: true } sm)
-                guid = sm.Groups[1].Value.ToLowerInvariant();
-            else if (projectScriptGuids.TryGetValue(Path.GetFileNameWithoutExtension(csPath), out string? pg))
-                guid = pg;
-
-            if (guid == null) continue;
+            if (!claims.TryGetValue(csPath, out string? guid) || conflicts.Contains(guid)) continue;
 
             string stem = Path.GetFileNameWithoutExtension(csPath);
             var classes = root.DescendantNodes().OfType<ClassDeclarationSyntax>().ToArray();
@@ -144,13 +171,14 @@ static class ShimAudit
             var fields = new Dictionary<string, ShimField>(StringComparer.Ordinal);
             foreach (var member in primary.Members.OfType<FieldDeclarationSyntax>())
             {
-                string typeName = member.Declaration.Type.ToString();
                 foreach (var variable in member.Declaration.Variables)
                 {
                     if (model.GetDeclaredSymbol(variable) is not IFieldSymbol fieldSym) continue;
                     if (!IsSerializedField(fieldSym)) continue;
                     string? defLit = variable.Initializer?.Value.ToString().Trim();
-                    fields[fieldSym.Name] = new(fieldSym.OriginalDefinition, fieldSym.Name, typeName, defLit);
+                    if (variable.Initializer?.Value is BaseObjectCreationExpressionSyntax { ArgumentList.Arguments.Count: 0, Initializer: null } creation &&
+                        listType != null && SymbolEqualityComparer.Default.Equals(model.GetTypeInfo(creation).Type?.OriginalDefinition, listType)) defLit = "[]";
+                    fields[fieldSym.Name] = new(fieldSym.OriginalDefinition, defLit);
                 }
             }
             byGuid[guid] = new(primary.Identifier.ValueText, fields);
@@ -270,6 +298,7 @@ static class ShimAudit
     static bool IsDefaultValue(string yamlVal, ShimField field)
     {
         string def = field.DefaultLiteral?.Trim() ?? "";
+        if (yamlVal.Length == 0 && field.Symbol.Type.SpecialType == SpecialType.System_String && def is "" or "string.Empty") return true;
         if (def.Length == 0)
         {
             // Implicit C# type default

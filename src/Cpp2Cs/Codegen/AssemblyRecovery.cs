@@ -265,11 +265,16 @@ static class AssemblyRecovery
                 return group[0];
             }
             HashSet<int> usedDeclarations = [];
+            Dictionary<int, List<string>> propertyIssues = [];
             bool hasModuleType = false;
             for (int i = image.Types.Start; i < image.Types.Start + image.Types.Count; i++)
             {
                 var (symbol, paired) = DeclarationJoin.Pair(catalog, image, i, runtime, original, originalMetadata, defaults, usedDeclarations,
-                    nativeDeclarations.ContainsKey(name));
+                    nativeDeclarations.ContainsKey(name), verb != "verify" ? null : detail =>
+                    {
+                        if (!propertyIssues.TryGetValue(i, out var issues)) propertyIssues[i] = issues = [];
+                        issues.Add(detail);
+                    });
                 foreach (var (j, member) in paired)
                 {
                     var method = catalog.Methods[j];
@@ -376,13 +381,21 @@ static class AssemblyRecovery
             Dictionary<string, BodyScope> bodyScopes = [];
             var markers = (scope == null && submission == null) || !editSource ? null : methods.Where(m => candidateMethods?.Contains($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}") ?? Selected($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).ToDictionary(m => m.Method.MetadataToken, _ => BodyEdits.ScopeMarker);
             var replacement = submission == null ? null : methods.Where(m => submission.ContainsKey($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).ToDictionary(m => m.Method.MetadataToken, _ => BodyEdits.ScopeMarker);
-            foreach (var (nativeToken, symbol) in top)
+            var compilerContext = CSharpCompilation.Create(name, references: deps.Select(r => compilerContracts.GetValueOrDefault(r, r)), options: options);
+            var scaffoldTrees = top.Select(t => Declarations.Source(t.Symbol, initializers: initializers, imports: imports)).ToArray();
+            var attributeContext = compilerContext.AddSyntaxTrees(scaffoldTrees);
+            HashSet<string> omissions = [];
+            foreach (var ((nativeToken, symbol), template) in top.Zip(scaffoldTrees))
             {
                 string leaf = SourcePaths.TypeStem(used, symbol.MetadataName, nativeToken);
                 string path = Path.Combine(dir, "src", folder, leaf + ".cs");
                 SyntaxTree Source(IReadOnlyDictionary<int, string>? bodySet)
                 {
-                    var tree = Declarations.Source(symbol, bodySet, initializers, imports);
+                    var source = bodySet == null ? template : Declarations.Source(symbol, bodySet, initializers, imports);
+                    var tree = Declarations.BindGeneratedCode(attributeContext, template, source, symbol, detail =>
+                    {
+                        if (omissions.Add(detail)) Console.Error.WriteLine(detail);
+                    });
                     if (trees.Count != 0) return tree;
                     string attributes = original.Identity.Version == new Version(0, 0, 0, 0) ? "" : $"[assembly: global::System.Reflection.AssemblyVersion(\"{original.Identity.Version}\")]\n";
                     if (declarationBytes != null && originalMetadata.GetAssemblyDefinition().HashAlgorithm != System.Reflection.AssemblyHashAlgorithm.Sha1)
@@ -418,7 +431,7 @@ static class AssemblyRecovery
                 trees.Add(tree);
                 paths.Add(path);
             }
-            var baselineCompilation = CSharpCompilation.Create(name, originals, deps.Select(r => compilerContracts.GetValueOrDefault(r, r)), options.WithAllowUnsafe(original.Modules.Any(m => m.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Security.UnverifiableCodeAttribute")) || trees.Any(t => t.GetRoot().DescendantTokens().Any(n => n.IsKind(SyntaxKind.UnsafeKeyword)))));
+            var baselineCompilation = compilerContext.AddSyntaxTrees(originals).WithOptions(options.WithAllowUnsafe(original.Modules.Any(m => m.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Security.UnverifiableCodeAttribute")) || trees.Any(t => t.GetRoot().DescendantTokens().Any(n => n.IsKind(SyntaxKind.UnsafeKeyword)))));
             var edits = supplied == null ? AssemblyEdits.Emit(baselineCompilation, trees) : new AssemblyEditResult(baselineCompilation, [], []);
             if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
             using var expressionBytes = new MemoryStream();
@@ -589,7 +602,20 @@ static class AssemblyRecovery
                     else
                     {
                         var findings = TypeParity.Compare(key, original.GetTypeByMetadataName(typeName)!, actualType, code => completedChecks.Add((key, code)), aliases);
-                        if (findings.Length != 0) items.Add(new(key, "parity", 0, null, [], findings, []));
+                        List<string> issues = [.. propertyIssues.GetValueOrDefault(i) ?? []];
+                        if (verb == "verify" || shimMethods != null)
+                        {
+                            bool Accessor(IMethodSymbol? member, int offset)
+                            {
+                                if (offset < 0 || member == null) return offset < 0 && member == null;
+                                int j = catalog.Types[i].Methods.Start + offset;
+                                var method = catalog.Methods[j];
+                                return member.MetadataName == method.Name && member.IsStatic == ((method.Flags & 16) != 0) &&
+                                    DeclarationJoin.Matches(member, runtime.Signature(j)) && DeclarationJoin.RefModes(member, method, catalog, runtime);
+                            }
+                            issues.AddRange(DeclarationJoin.PropertyIssues(catalog, i, actualType, "candidate", Accessor));
+                        }
+                        if (findings.Length != 0 || issues.Count != 0) items.Add(new(key, findings.Length == 0 ? "unpaired" : "parity", 0, null, [], findings, [.. issues]));
                         else if (scope == null && !simple && !declarations && catalog.Types[i].Methods.Count == 0) items.Add(new(key, "unknown", 0, null, [], [], ["Check the complete declaration and layout of this type."]));
                     }
                 }

@@ -96,7 +96,7 @@ public static class Program
             {
                 Console.WriteLine(verb == "repair-assets"
                     ? "cpp2cs repair-assets --raw DIR --out DIR [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--report FILE]"
-                    : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--shim-dir DIR] [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--report FILE]");
+                    : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--report FILE]");
                 return 0;
             }
             string usage = verb switch
@@ -117,7 +117,7 @@ public static class Program
         }
         Dictionary<string, string> values = [];
         SortedSet<string> assemblies = new(StringComparer.Ordinal);
-        List<string> couplings = [];
+        List<string> couplings = [], shimDirs = [];
         List<string> references = [],
             dummies = [];
         for (int n = 1; n < args.Length; n++)
@@ -136,6 +136,7 @@ public static class Program
                 (key == "--dummy" ? dummies : references).AddRange(
                     Directory.GetFiles(value, "*.dll")
                 );
+            else if (key == "--shim-dir") shimDirs.Add(value);
             else if (key == "--assembly") assemblies.Add(value);
             else if (key == "--coupling")
             {
@@ -150,7 +151,7 @@ public static class Program
         if (verb == "repair-assets")
             return Assets.AssetCommands.Run(Need("--raw"), Need("--out"), Arg("--original"), Arg("--identity-map"), Arg("--code"), Arg("--report"), guidRemapPath: Arg("--guid-remap"));
         if (verb == "audit-assets")
-            return Assets.AssetCommands.Run(Need("--project"), null, Arg("--original"), null, null, Arg("--report"), Arg("--addressables-spec"), Arg("--built-data"), Arg("--shim-dir"), writeManifest: Arg("--write-manifest"), verifyManifest: Arg("--verify-manifest"));
+            return Assets.AssetCommands.Run(Need("--project"), null, Arg("--original"), null, null, Arg("--report"), Arg("--addressables-spec"), Arg("--built-data"), shimDirs.ToArray(), writeManifest: Arg("--write-manifest"), verifyManifest: Arg("--verify-manifest"));
         if (verb == "inspect" && Arg("--out") != null && Arg("--project") == null)
             throw new InvalidDataException("Use --out with --project on inspect.");
         string tier = Arg("--tier") ?? "0";

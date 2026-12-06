@@ -69,9 +69,10 @@ public sealed class SpriteIndex
         if (!key.Success || !long.TryParse(key.Groups[2].Value, CultureInfo.InvariantCulture, out long id) || !originals.TryGetValue((key.Groups[1].Value.ToLowerInvariant(), id), out var values) || values == null) return yaml;
         var fields = new[] { Bounds.Match(head), Offset.Match(head), Border.Match(head), Pivot.Match(head), Trim.Match(tail) };
         if (fields.Any(f => !f.Success)) return yaml;
-        if (fields.SelectMany(Values).Select(v => (float)v).SequenceEqual(values)) return yaml;
-        int i = 0;
-        foreach (var field in fields)
+        if (fields.SelectMany(Values).Skip(2).Select(v => (float)v).SequenceEqual(values.Skip(2))) return yaml;
+        bool sameSize = Values(fields[0]).Skip(2).Select(v => (float)v).SequenceEqual(values.Skip(2).Take(2));
+        int i = sameSize ? 4 : 0;
+        foreach (var field in fields.Skip(sameSize ? 1 : 0))
             foreach (Capture capture in field.Groups["v"].Captures)
                 changes.Add(((field == fields[^1] ? split : 0) + capture.Index, capture.Length, values[i++].ToString("R", CultureInfo.InvariantCulture)));
         var result = new System.Text.StringBuilder(yaml);

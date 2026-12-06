@@ -89,9 +89,10 @@ public class SpriteIndexTests
             File.WriteAllBytes(path, bytes);
             var index = SpriteIndex.Load([path]);
             string correct = index.Repair(Yaml).Replace("      x: 1.25", "      x: 1").Replace("      y: 0", "      y: 2").Replace("      width: 7", "      width: 3").Replace("      height: 8", "      height: 4");
-            string broken = correct.Replace("m_Offset: {x: 5", "m_Offset: {x: 0");
-            Assert.NotEqual(correct, broken);
-            Assert.Equal(correct, index.Repair(broken));
+            string standalone = correct.Replace("    x: 1\n", "    x: 0\n").Replace("    y: 2\n", "    y: 0\n");
+            Assert.Equal(standalone, index.Repair(standalone));
+            string broken = standalone.Replace("m_Offset: {x: 5", "m_Offset: {x: 0");
+            Assert.Equal(standalone, index.Repair(broken));
         }
         finally { File.Delete(path); }
     }

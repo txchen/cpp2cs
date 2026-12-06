@@ -46,7 +46,7 @@ static class DeclarationJoin
         return member;
     }
 
-    public static (INamedTypeSymbol Type, List<(int Index, IMethodSymbol Member)> Methods) Pair(Metadata catalog, ImageRow image, int i, RuntimeTypes runtime, IAssemblySymbol original, MetadataReader originalMetadata, Dictionary<int, DefaultRow> defaults, HashSet<int> used, bool nativeView = false)
+    public static (INamedTypeSymbol Type, List<(int Index, IMethodSymbol Member)> Methods) Pair(Metadata catalog, ImageRow image, int i, RuntimeTypes runtime, IAssemblySymbol original, MetadataReader originalMetadata, Dictionary<int, DefaultRow> defaults, HashSet<int> used, bool nativeView = false, Action<string>? propertyIssue = null)
     {
         List<(int, IMethodSymbol)> methods = [];
         var row = catalog.Types[i];
@@ -100,12 +100,11 @@ static class DeclarationJoin
             methods.Add((j, member));
         }
         int Accessor(int index) => index < 0 ? 0 : methods[index].Item2.MetadataToken;
-        var properties = symbol.GetMembers().OfType<IPropertySymbol>().ToArray();
-        if (properties.Length != row.Properties.Count) throw new InvalidDataException($"Property count differs for {runtime.Name(i)}.");
-        for (int n = 0; n < row.Properties.Count; n++)
+        foreach (var issue in PropertyIssues(catalog, i, symbol, "declaration",
+            (member, index) => (member?.MetadataToken ?? 0) == Accessor(index)))
         {
-            var p = catalog.Properties[row.Properties.Start + n];
-            Match(properties.Where(s => s.MetadataName == p.Name && (s.GetMethod?.MetadataToken ?? 0) == Accessor(p.Get) && (s.SetMethod?.MetadataToken ?? 0) == Accessor(p.Set)), p.Token, used, image.Name);
+            if (propertyIssue == null) throw new InvalidDataException(issue);
+            propertyIssue(issue);
         }
         var events = symbol.GetMembers().OfType<IEventSymbol>().ToArray();
         if (events.Length != row.Events.Count) throw new InvalidDataException($"Event count differs for {runtime.Name(i)}.");
@@ -115,6 +114,22 @@ static class DeclarationJoin
             Match(events.Where(s => s.MetadataName == e.Name && NativeName(s.Type) == runtime.Type(e.Type) && (s.AddMethod?.MetadataToken ?? 0) == Accessor(e.Add) && (s.RemoveMethod?.MetadataToken ?? 0) == Accessor(e.Remove)), e.Token, used, image.Name);
         }
         return (symbol, methods);
+    }
+
+    internal static IEnumerable<string> PropertyIssues(Metadata catalog, int index, INamedTypeSymbol type, string role, Func<IMethodSymbol?, int, bool> matchesAccessor)
+    {
+        var remaining = type.GetMembers().OfType<IPropertySymbol>().ToList();
+        var range = catalog.Types[index].Properties;
+        for (int n = range.Start; n < range.Start + range.Count; n++)
+        {
+            var property = catalog.Properties[n];
+            var matches = remaining.Where(p => p.MetadataName == property.Name &&
+                matchesAccessor(p.GetMethod, property.Get) && matchesAccessor(p.SetMethod, property.Set) &&
+                (OriginalToken(p) is not uint token || token == property.Token)).Take(2).ToArray();
+            if (matches is [var match]) remaining.Remove(match);
+            else yield return $"Pair {role} property {type}.{property.Name} (0x{property.Token:X8}) by its accessor signatures.";
+        }
+        foreach (var extra in remaining) yield return $"Unexpected {role} property: {extra.ToDisplayString()}.";
     }
 
     internal static bool RefModes(IMethodSymbol member, MethodRow method, Metadata catalog, RuntimeTypes runtime)

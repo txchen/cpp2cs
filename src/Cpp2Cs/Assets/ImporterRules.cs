@@ -112,15 +112,20 @@ public sealed class ImporterRules
 
     const string PlatformEntry = @"(?m)^  - (?:serializedVersion|buildTarget):[^\n]*(?:\n    [^\n]*)*";
 
+    static bool DefaultPlatform(string entry) =>
+        Regex.IsMatch(entry, @"(?m)^(?:  - |    )buildTarget:[ \t]*DefaultTexturePlatform[ \t]*\r?$");
+
+    static bool DisabledPlatform(string entry) =>
+        !DefaultPlatform(entry) &&
+        Regex.IsMatch(entry, @"(?m)^    overridden:[ \t]*0[ \t]*\r?$");
+
     static string PointTexture(string root)
     {
         root = Regex.Replace(root, @"(?m)^(  textureCompression: *)[1-9]\d*(?=[ \t]*\r?$)", "${1}0");
         return Regex.Replace(root, PlatformEntry, entry =>
         {
             string val = entry.Value;
-            bool isDefault = Regex.IsMatch(val, @"(?m)^(?:  - |    )buildTarget:[ \t]*DefaultTexturePlatform[ \t]*\r?$");
-            bool disabled = !isDefault && Regex.IsMatch(val, @"(?m)^    overridden:[ \t]*0[ \t]*\r?$");
-            if (disabled) return val;
+            if (DisabledPlatform(val)) return val;
             val = Regex.Replace(val, @"(?m)^(    textureCompression: *)[1-9]\d*(?=[ \t]*\r?$)", "${1}0");
             return Regex.Replace(val, @"(?m)^(    textureFormat: *)(-?\d+)(?=[ \t]*\r?$)", field =>
                 int.TryParse(field.Groups[2].Value, out int format) && format is (10 or 12 or >= 24 and <= 36 or >= 41 and <= 53 or >= 64 and <= 71 or -5 or -7 or >= -61 and <= -48)
@@ -140,13 +145,20 @@ public sealed class ImporterRules
             if (end > 0 && block[end - 1] == '\r') end--;
             return block.Insert(end, newline + fallback + key + ": " + value);
         }
-        root = Set(root, "alphaSource", 1, "  ", "  ");
+        root = Regex.Replace(root, @"(?m)^(  (?:alphaUsage|alphaSource): *)-?\d+(?=[ \t]*\r?$)", "${1}1");
         const string mipmaps = @"(?m)^  mipmaps:[ \t]*\r?$(?:\n    [^\n]*)*";
         if (Regex.IsMatch(root, mipmaps)) root = Regex.Replace(root, mipmaps, m => Set(m.Value, "sRGBTexture", 0, "    ", "    "));
         else root = Set(root, "sRGBTexture", 0, "  ", "  ");
         root = Regex.Replace(root, @"(?m)^(  textureCompression: *)-?\d+(?=[ \t]*\r?$)", "${1}0");
-        if (Regex.IsMatch(root, PlatformEntry)) return Regex.Replace(root, PlatformEntry, m =>
-            Set(Set(m.Value, "textureFormat", 1, "    ", "    "), "textureCompression", 0, "    ", "    "));
+        bool hasDefault = false;
+        root = Regex.Replace(root, PlatformEntry, m =>
+        {
+            hasDefault |= DefaultPlatform(m.Value);
+            return DisabledPlatform(m.Value) ? m.Value : Set(Set(m.Value, "textureFormat", 1, "    ", "    "), "textureCompression", 0, "    ", "    ");
+        });
+        if (hasDefault) return root;
+        if (Regex.IsMatch(root, @"(?m)^  textureFormat: *-?\d+[ \t]*\r?$"))
+            return Set(Set(root, "textureFormat", 1, "  ", "  "), "textureCompression", 0, "  ", "  ");
         if (Regex.IsMatch(root, @"(?m)^  platformSettings:(?: *\[\])? *\r?$"))
             return Regex.Replace(root, @"(?m)^  platformSettings:(?: *\[\])? *(?=\r?$)", "  platformSettings:" + newline + "  - buildTarget: DefaultTexturePlatform" + newline + "    textureFormat: 1" + newline + "    textureCompression: 0");
         return root.Insert("TextureImporter:".Length, newline + "  platformSettings:" + newline + "  - buildTarget: DefaultTexturePlatform" + newline + "    textureFormat: 1" + newline + "    textureCompression: 0");

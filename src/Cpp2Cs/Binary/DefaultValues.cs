@@ -5,7 +5,7 @@ namespace Cpp2Cs;
 
 static class DefaultValues
 {
-    public static object? Read(Metadata metadata, DefaultRow row, string type)
+    public static object? Read(Metadata metadata, DefaultRow row, int type)
     {
         if (row.Data == -1)
             return null;
@@ -56,20 +56,20 @@ static class DefaultValues
         }
         return type switch
         {
-            "System.Boolean" => Take(1)[0] != 0,
-            "System.Byte" => Take(1)[0],
-            "System.SByte" => (sbyte)Take(1)[0],
-            "System.Char" => (char)BinaryPrimitives.ReadUInt16LittleEndian(Take(2)),
-            "System.UInt16" => BinaryPrimitives.ReadUInt16LittleEndian(Take(2)),
-            "System.Int16" => BinaryPrimitives.ReadInt16LittleEndian(Take(2)),
-            "System.Int32" => Integer(),
-            "System.UInt32" => metadata.Version < 29 ? BinaryPrimitives.ReadUInt32LittleEndian(Take(4)) : Compressed(),
-            "System.Int64" => BinaryPrimitives.ReadInt64LittleEndian(Take(8)),
-            "System.UInt64" => BinaryPrimitives.ReadUInt64LittleEndian(Take(8)),
-            "System.Single" => BinaryPrimitives.ReadSingleLittleEndian(Take(4)),
-            "System.Double" => BinaryPrimitives.ReadDoubleLittleEndian(Take(8)),
-            "System.String" => String(),
-            _ => throw new InvalidDataException("Unsupported default data type.")
+            0x02 => Take(1)[0] != 0,
+            0x05 => Take(1)[0],
+            0x04 => (sbyte)Take(1)[0],
+            0x03 => (char)BinaryPrimitives.ReadUInt16LittleEndian(Take(2)),
+            0x07 => BinaryPrimitives.ReadUInt16LittleEndian(Take(2)),
+            0x06 => BinaryPrimitives.ReadInt16LittleEndian(Take(2)),
+            0x08 => Integer(),
+            0x09 => metadata.Version < 29 ? BinaryPrimitives.ReadUInt32LittleEndian(Take(4)) : Compressed(),
+            0x0a => BinaryPrimitives.ReadInt64LittleEndian(Take(8)),
+            0x0b => BinaryPrimitives.ReadUInt64LittleEndian(Take(8)),
+            0x0c => BinaryPrimitives.ReadSingleLittleEndian(Take(4)),
+            0x0d => BinaryPrimitives.ReadDoubleLittleEndian(Take(8)),
+            0x0e => String(),
+            _ => throw new InvalidDataException($"Unsupported default data type: 0x{type:X2}.")
         };
     }
 }

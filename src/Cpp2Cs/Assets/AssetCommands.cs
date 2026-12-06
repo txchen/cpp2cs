@@ -9,7 +9,7 @@ sealed record AssetReport(int SchemaVersion, string Command, AssetCount[] Counts
 
 static class AssetCommands
 {
-    public static int Run(string project, string? output, string? original, string? identityMap, string? code, string? report, string? addressablesSpec = null, string? builtData = null, string? shimDir = null, string? guidRemapPath = null, string? writeManifest = null, string? verifyManifest = null)
+    public static int Run(string project, string? output, string? original, string? identityMap, string? code, string? report, string? addressablesSpec = null, string? builtData = null, string[]? shimDirs = null, string? guidRemapPath = null, string? writeManifest = null, string? verifyManifest = null)
     {
         if (writeManifest != null && verifyManifest != null)
             throw new InvalidDataException("Use either --write-manifest or --verify-manifest, not both.");
@@ -17,7 +17,7 @@ static class AssetCommands
         if (!Directory.Exists(Path.Combine(project, "Assets"))) throw new InvalidDataException("Select a Unity project that contains Assets.");
         if (original != null) original = AssetPaths.DirectoryInput(original);
         if (builtData != null) builtData = AssetPaths.DirectoryInput(builtData);
-        if (shimDir != null) shimDir = AssetPaths.DirectoryInput(shimDir);
+        shimDirs = (shimDirs ?? []).Select(AssetPaths.DirectoryInput).Distinct().ToArray();
         if (code != null) code = AssetPaths.DirectoryInput(code);
         if (identityMap != null)
         {
@@ -39,7 +39,7 @@ static class AssetCommands
             verifyManifest = AssetPaths.Resolve(verifyManifest);
             if (!File.Exists(verifyManifest)) throw new InvalidDataException("The asset manifest file does not exist.");
         }
-        var inputs = new[] { project, original, builtData, shimDir, code, identityMap, addressablesSpec, guidRemapPath, verifyManifest }.OfType<string>().ToArray();
+        var inputs = new[] { project, original, builtData, code, identityMap, addressablesSpec, guidRemapPath, verifyManifest }.OfType<string>().Concat(shimDirs).ToArray();
         if (output != null)
         {
             output = AssetPaths.Resolve(output);
@@ -164,8 +164,8 @@ static class AssetCommands
             {
                 if (playerOriginal != null)
                     PlayerAssetChecks.Audit(root, files, playerOriginal, playerBuilt, reportedPixelArtMetas.Keys.ToHashSet(StringComparer.Ordinal), Add);
-                if (shimDir != null)
-                    ShimAudit.Check(root, files, shimDir, Add);
+                if (shimDirs.Length != 0)
+                    ShimAudit.Check(root, files, shimDirs, Add);
                 if (verifyManifest != null)
                     AssetManifest.Verify(verifyManifest, root, files, Add);
                 if (writeManifest != null)

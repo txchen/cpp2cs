@@ -418,6 +418,65 @@ public sealed class WaveTwoAssetTests : IDisposable
     }
 
     [Fact]
+    public void EmptyListDependsOnTheConstructedType()
+    {
+        const string guid = "112233445566778899aabbccddeeff00";
+        string dir = Path.Combine(Project, "Assets");
+        WriteText(dir, "Samples.cs", """
+            using System.Collections.Generic;
+            public class Samples {
+                public List<int> empty = new();
+                public List<int> seeded = new SeededList();
+            }
+            public class SeededList : List<int> { public SeededList() { Add(2); } }
+            """);
+        WriteText(dir, "Samples.cs.meta", $"guid: {guid}");
+        WriteText(dir, "Scene.unity", $"--- !u!114 &1\nMonoBehaviour:\n  m_Script: {{fileID: 11500000, guid: {guid}}}\n  empty: []\n  seeded: []\n");
+        List<string> details = [];
+        ShimAudit.Check(Project, AssetPaths.ProjectFiles(Project), [dir], (_, _, detail) => details.Add(detail));
+        Assert.Contains("Samples.seeded", Assert.Single(details));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExplicitShimGuidTakesPrecedenceOverPathMatch(bool reverse)
+    {
+        string guid = new string('1', 32);
+        WriteText(Project, "Assets/North/Settings.cs.meta", $"guid: {guid}");
+        WriteText(Project, "Assets/South/Settings.cs.meta", $"guid: {new string('2', 32)}");
+        WriteText(Project, "Assets/Scene.unity", $"--- !u!114 &1\nMonoBehaviour:\n  m_Script: {{fileID: 11500000, guid: {guid}}}\n  keep: 1\n  other: 1\n");
+        string fallback = Path.Combine(root, "North"), owner = Path.Combine(root, "Owner");
+        WriteText(fallback, "Settings.cs", "namespace North { public class Settings { public int other; } }");
+        WriteText(owner, "Settings.cs", "namespace Owner { public class Settings { public int keep; } }");
+        WriteText(owner, "Settings.cs.meta", $"guid: {guid}");
+
+        List<(string Code, string Detail)> findings = [];
+        ShimAudit.Check(Project, AssetPaths.ProjectFiles(Project), reverse ? [owner, fallback] : [fallback, owner],
+            (_, code, detail) => findings.Add((code, detail)));
+        Assert.Contains("Settings.keep", Assert.Single(findings, f => f.Code == "SHIM_FIELD_UNREAD").Detail);
+        Assert.Contains(guid, Assert.Single(findings, f => f.Code == "SHIM_SCRIPT_AMBIGUOUS").Detail);
+    }
+
+    [Fact]
+    public void DuplicateScriptNamesNeedAPathMatchOrMetaFile()
+    {
+        var shims = new List<string>();
+        foreach (var (folder, guid) in new[] { ("North", new string('1', 32)), ("South", new string('2', 32)) })
+        {
+            WriteText(Project, $"Assets/{folder}/Settings.cs.meta", $"guid: {guid}");
+            WriteText(Project, $"Assets/{folder}/Scene.unity", $"--- !u!114 &1\nMonoBehaviour:\n  m_Script: {{fileID: 11500000, guid: {guid}}}\n  number: 3\n");
+            string dir = Path.Combine(root, "shims", folder == "North" ? folder : "Other");
+            WriteText(dir, "Settings.cs", $"namespace {folder} {{ public class Settings {{ public int number; }} }}");
+            shims.Add(dir);
+        }
+        List<(string Path, string Code)> findings = [];
+        ShimAudit.Check(Project, AssetPaths.ProjectFiles(Project), [.. shims], (path, code, _) => findings.Add((path, code)));
+        Assert.Equal(Path.Combine(Project, "Assets", "North", "Scene.unity"), Assert.Single(findings, f => f.Code == "SHIM_FIELD_UNREAD").Path);
+        Assert.Single(findings, f => f.Code == "SHIM_SCRIPT_AMBIGUOUS");
+    }
+
+    [Fact]
     public void AuditShimUnreadFieldsShadowingAttributesAndClipTransitions()
     {
         const string shimGuid = "1234567890abcdef1234567890abcdef";
@@ -429,6 +488,8 @@ public sealed class WaveTwoAssetTests : IDisposable
                 public float speed = 1.0f;
                 [SerializeField] private bool loop = false;
                 public int unusedCount = 0;
+                public int sample;
+                public string notes;
                 public int assignedOnly = 0;
                 public int outOnly = 0;
                 public float shadowed = 0f;
@@ -460,6 +521,8 @@ public sealed class WaveTwoAssetTests : IDisposable
               speed: 2.5
               loop: 1
               unusedCount: 0
+              sample: 4
+              notes:
               assignedOnly: 7
               outOnly: 9
               shadowed: 3.0
@@ -481,7 +544,9 @@ public sealed class WaveTwoAssetTests : IDisposable
                   _NormalizedTimes: [0.2]
             """);
 
-        var codes = RunAudit("--shim-dir", shimDir);
+        string helperDir = Path.Combine(Project, "Assets", "Helpers");
+        WriteText(helperDir, "Sampler.cs", "class Sampler : UnityEngine.MonoBehaviour { int Read() { foreach (var item in GetComponentsInChildren<MotionShim>(true)) return item.sample; return 0; } }");
+        var codes = RunAudit("--shim-dir", shimDir, "--shim-dir", helperDir);
         // Unread: loop, assignedOnly, outOnly (out arg is write-only), shadowed (parameter shadows field), refData ([SerializeReference]) -> 5 SHIM_FIELD_UNREAD
         // transientVal ([System.NonSerializedAttribute]) -> ignored
         // _Intro indented sequence with comment -> 1 CLIP_TRANSITION_EARLY_END
@@ -492,7 +557,7 @@ public sealed class WaveTwoAssetTests : IDisposable
 
         // Also verify empty-location single-file compilation (includeCoreReference: false) produces identical results!
         List<string> singleFileCodes = [];
-        ShimAudit.Check(Project, AssetPaths.ProjectFiles(Project), shimDir, (_, code, _) => singleFileCodes.Add(code), includeCoreReference: false);
+        ShimAudit.Check(Project, AssetPaths.ProjectFiles(Project), [shimDir, helperDir], (_, code, _) => singleFileCodes.Add(code), includeCoreReference: false);
         singleFileCodes.Sort(StringComparer.Ordinal);
         Assert.Equal(codes, singleFileCodes);
     }
