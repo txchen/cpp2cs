@@ -21,6 +21,112 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
     readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, bool?> lastErrorHelpers = [];
     readonly System.Collections.Concurrent.ConcurrentDictionary<int, PInvokeInfo?> imports = [];
 
+    Dictionary<(string Image, string Type), int>? typeIndexByKey;
+    Dictionary<(string Image, string Type), int> TypeIndexByKey() => typeIndexByKey ??=
+        Enumerable.Range(0, metadata.Types.Length)
+            .GroupBy(t => (metadata.Images[metadata.TypeImages[t]].Name, Name(t)))
+            .Where(g => g.Count() == 1)
+            .ToDictionary(g => g.Key, g => g.Single());
+
+    public bool SameVirtualSlot(string expectedCall, string candidateCall)
+    {
+        if (!SplitCall(expectedCall, out string expImg, out string expType, out string expSig) ||
+            !SplitCall(candidateCall, out string candImg, out string candType, out string candSig) ||
+            expSig != candSig)
+            return false;
+        if (expImg == candImg && expType == candType) return true;
+        var map = TypeIndexByKey();
+        if (!map.TryGetValue((expImg, expType), out int expIdx) || !map.TryGetValue((candImg, candType), out int candIdx))
+            return false;
+        if (!InheritsType(expIdx, candIdx) && !InheritsType(candIdx, expIdx))
+            return false;
+        int? expSlot = VirtualSlotOf(expIdx, expSig);
+        int? candSlot = VirtualSlotOf(candIdx, candSig);
+        return expSlot is int s1 && candSlot is int s2 && s1 == s2;
+    }
+
+    static bool SplitCall(string call, out string image, out string type, out string sig)
+    {
+        int bang = call.IndexOf('!');
+        int sep = call.IndexOf("::", StringComparison.Ordinal);
+        if (bang < 0 || sep <= bang) { image = type = sig = ""; return false; }
+        image = call[..bang];
+        type = call[(bang + 1)..sep];
+        sig = call[sep..];
+        return true;
+    }
+
+    bool InheritsType(int derived, int ancestor)
+    {
+        if (derived == ancestor) return true;
+        int current = derived;
+        for (int depth = 0; depth < 32; depth++)
+        {
+            int parent = metadata.Types[current].Parent;
+            if (parent < 0) return false;
+            ulong desc = Descriptor(parent);
+            byte code = (byte)((Integer(desc + 8) >> 16) & 255);
+            if (code == 0x15) return false;
+            int next = Definition(desc);
+            if (next == ancestor) return true;
+            if (next == current) return false;
+            current = next;
+        }
+        return false;
+    }
+
+    int? VirtualSlotOf(int typeIdx, string sig)
+    {
+        var row = metadata.Types[typeIdx];
+        if (row.Vtable.Count > 0)
+        {
+            int? found = null;
+            for (int s = 0; s < row.Vtable.Count; s++)
+            {
+                uint raw = metadata.Vtable[row.Vtable.Start + s];
+                if ((raw >> 29) != 3) continue;
+                int m = (int)((raw & 0x1ffffffe) >> 1);
+                if ((uint)m >= (uint)metadata.Methods.Length) continue;
+                string full = Method(m);
+                int sep = full.IndexOf("::", StringComparison.Ordinal);
+                if (sep >= 0 && full[sep..] == sig)
+                {
+                    if (found.HasValue && found.Value != s) return null;
+                    found = s;
+                }
+            }
+            if (found.HasValue) return found;
+        }
+        int current = typeIdx;
+        for (int depth = 0; depth < 32; depth++)
+        {
+            var members = metadata.Types[current].Methods;
+            int? found = null;
+            for (int m = members.Start; m < members.Start + members.Count; m++)
+            {
+                var mr = metadata.Methods[m];
+                if ((mr.Flags & 0x50) != 0x40 || mr.Slot == ushort.MaxValue) continue;
+                string full = Method(m);
+                int sep = full.IndexOf("::", StringComparison.Ordinal);
+                if (sep >= 0 && full[sep..] == sig)
+                {
+                    if (found.HasValue && found.Value != mr.Slot) return null;
+                    found = mr.Slot;
+                }
+            }
+            if (found.HasValue) return found;
+            int parent = metadata.Types[current].Parent;
+            if (parent < 0) break;
+            ulong desc = Descriptor(parent);
+            byte code = (byte)((Integer(desc + 8) >> 16) & 255);
+            if (code == 0x15) break;
+            int next = Definition(desc);
+            if (next == current) break;
+            current = next;
+        }
+        return null;
+    }
+
     public PInvokeInfo? PInvoke(int index, PhysicalMethod? physical = null)
     {
         if (((System.Reflection.MethodAttributes)metadata.Methods[index].Flags & System.Reflection.MethodAttributes.PinvokeImpl) == 0 ||

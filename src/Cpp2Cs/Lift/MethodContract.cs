@@ -40,6 +40,7 @@ record NullBranch(ulong Site, string Origin, ulong NullTarget, ulong NonNullTarg
 record ElementWrite(ulong Site, string? Receiver);
 record BoolOperands(string Left, string Right);
 record FieldTest(ulong Site, ulong Read, string Field, string Type, string? Constant, int Outcomes);
+record FloatThresholdCompare(ulong Site, ulong Read, string Field, string Type, int Width, ulong Bits, string Text);
 record StringSink(ulong Store, ulong Call, string Target, int Parameter, FrameValue? Value = null);
 record SlotUse(ulong Site, Usage Usage);
 record Obligation(ulong Site, string Reason);
@@ -76,6 +77,7 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public CallSite[] Calls { get; init; } = [];
     public DelegateBinding[] Delegates { get; init; } = [];
     public FieldTest[] FieldTests { get; init; } = [];
+    public FloatThresholdCompare[] FloatThresholdCompares { get; init; } = [];
     public Predicate[] Predicates { get; init; } = [];
     public NullTrapCheck[] NullTraps { get; init; } = [];
     public NullBranch[] NullBranches { get; init; } = [];

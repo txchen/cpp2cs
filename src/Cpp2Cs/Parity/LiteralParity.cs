@@ -84,7 +84,7 @@ static class LiteralParity
         };
 
         public FrameValue? Bind(FrameValue? expression, BoundArgument[] args, bool includeLiterals = true) =>
-            Merge(Alternatives(expression).Select(v => v.Kind == "formal" ? args[(int)v.Bits].Value : includeLiterals ? v : null));
+            Merge(Alternatives(expression).Select(v => v.Kind == "formal" ? ((uint)v.Bits < (uint)args.Length ? args[(int)v.Bits].Value : Unknown) : includeLiterals ? v : null));
 
         public FrameValue? Merge(IEnumerable<FrameValue?> values)
         {

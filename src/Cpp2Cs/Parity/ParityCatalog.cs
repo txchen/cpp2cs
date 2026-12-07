@@ -24,6 +24,7 @@ static class ParityCatalog
         new("FLOAT_FIELD_WRITE_MISMATCH", "HIGH", "A determined float store differs by more than 0.001 or a required nonzero initializer disappears."),
         new("INLINED_FOREIGN_FIELD_READ_MISSING", "HIGH", "A field chain used as the receiver of a getter is replaced by another receiver."),
         new("FLOAT_ZERO_GUARD_MISSING", "HIGH/MEDIUM", "A proven field-versus-zero float guard is absent. H when it controls an observable effect, M for other proven guards."),
+        new("FLOAT_THRESHOLD_COMPARE_MISSING", "HIGH", "A pre-write non-trivial float or double threshold comparison on a mutated field disappears or moves after the write."),
         new("FIELD_ID_COMPARE_MISSING", "HIGH", "A typed enum or ID field comparison against 2 through 0x0FFFFFFF loses its field/value pair."),
         new("CONST_STRING_MISSING", "HIGH", "A functional literal is missing after classifying all proven sinks."),
         new("LOG_STRING_MISSING", "LOW", "A diagnostic-only literal, exception message or caller-path literal is missing."),

@@ -485,7 +485,7 @@ static class AssemblyRecovery
                     var locals = methods.Where(m => children.Contains(m.Index) && m.Method.Name.Contains(">g__", StringComparison.Ordinal)).Select(m => (m.Method, runtime.Signature(m.Index))).ToArray();
                     (Review? Review, object? Sites) Check(string response)
                     {
-                        var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe), CompareScope, family || submission != null, locals);
+                        var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe, runtime.SameVirtualSlot), CompareScope, family || submission != null, locals);
                         edits = proposed.Result;
                         return (proposed.Review, proposed.Sites);
                     }
@@ -684,7 +684,7 @@ static class AssemblyRecovery
                         contract = Contract(key);
                         var comparison = comparisons.GetValueOrDefault(key);
                         if (comparison != null) contract = comparison.AlignCalls(contract);
-                        if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe)];
+                        if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe, runtime.SameVirtualSlot)];
                     }
                     if ((probe || !failures.ContainsKey(key)) && declarations && actual != null && findings.Length == 0 && (method.IsAbstract || method.IsExtern)) { passed++; continue; }
                     string? draft = null;

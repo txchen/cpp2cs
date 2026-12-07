@@ -9,14 +9,17 @@ sealed class CallFrame
 {
     readonly Dictionary<Register, FrameValue> registers = [];
     readonly Dictionary<long, (FrameValue Value, int Width)> stack = [];
+    readonly HashSet<long> escapedStack = [];
     readonly InstructionInfoFactory info = new();
     long? depth = 0;
+    long? frameOffset;
     public Instruction? Flags { get; private set; }
     public CallFrame Copy()
     {
-        var copy = new CallFrame { depth = depth, Flags = Flags };
+        var copy = new CallFrame { depth = depth, frameOffset = frameOffset, Flags = Flags };
         foreach (var pair in registers) copy.registers.Add(pair.Key, pair.Value);
         foreach (var pair in stack) copy.stack.Add(pair.Key, pair.Value);
+        foreach (var addr in escapedStack) copy.escapedStack.Add(addr);
         return copy;
     }
 
@@ -24,7 +27,11 @@ sealed class CallFrame
     {
         bool changed = false;
         if (Flags.HasValue && Flags != incoming.Flags) { Flags = null; changed = true; }
-        if (depth != incoming.depth && depth.HasValue) { depth = null; stack.Clear(); changed = true; }
+        if (depth != incoming.depth && depth.HasValue) { depth = null; stack.Clear(); escapedStack.Clear(); changed = true; }
+        if (frameOffset != incoming.frameOffset && frameOffset.HasValue) { frameOffset = null; changed = true; }
+        int priorEscaped = escapedStack.Count;
+        escapedStack.UnionWith(incoming.escapedStack);
+        if (escapedStack.Count != priorEscaped) changed = true;
         static FrameValue? Join(FrameValue left, FrameValue? right) =>
             left == right ? left : right != null && left with { LiteralSite = right.LiteralSite } == right ? left with { LiteralSite = null } : null;
         foreach (var key in registers.Keys.ToArray())
@@ -87,20 +94,65 @@ sealed class CallFrame
     public FrameValue? LocationValue(ArgumentLocation location, int width = 8) =>
         location.Register != Register.None ? Value(location.Register) : depth is long offset && stack.TryGetValue(offset + location.StackOffset, out var saved) && saved.Width >= width ? saved.Value : null;
 
-    public void Step(Instruction i, Func<ulong, Usage?> usage, LiteralUse? literal, Func<ulong, string?>? methodAt = null, IAbiLowering? abi = null)
+    public void AssignBuffer(string bufferText, FrameValue value, int width = 8)
     {
+        if (!depth.HasValue || !bufferText.StartsWith("stack[", StringComparison.Ordinal) || !bufferText.EndsWith(']') ||
+            !long.TryParse(bufferText.AsSpan(6, bufferText.Length - 7), System.Globalization.CultureInfo.InvariantCulture, out long address))
+            return;
+        foreach (var k in stack.Keys.Where(k => k < address + width && k + stack[k].Width > address).ToArray()) stack.Remove(k);
+        stack[address] = (value, width);
+    }
+
+    bool IsEscaped(long slot) => escapedStack.Any(e => e <= slot && slot - e < 32);
+
+    void PruneEscaped()
+    {
+        if (escapedStack.Count == 0) return;
+        HashSet<long> live = [];
+        static void Collect(FrameValue v, HashSet<long> set)
+        {
+            if (v.Kind == "buffer" && v.Text.StartsWith("stack[", StringComparison.Ordinal) && v.Text.EndsWith(']') &&
+                long.TryParse(v.Text.AsSpan(6, v.Text.Length - 7), System.Globalization.CultureInfo.InvariantCulture, out long addr))
+                set.Add(addr);
+        }
+        foreach (var v in registers.Values) Collect(v, live);
+        foreach (var (v, _) in stack.Values) Collect(v, live);
+        escapedStack.IntersectWith(live);
+    }
+
+    public void Step(Instruction i, Func<ulong, Usage?> usage, LiteralUse? literal, Func<ulong, string?>? methodAt = null, IAbiLowering? abi = null, int? outgoingStackBytes = null)
+    {
+        var activeAbi = abi ?? new Win64();
         if (i.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
         {
-            foreach (var r in (abi ?? new Win64()).VolatileRegisters) registers.Remove(r.GetFullRegister());
+            foreach (var r in activeAbi.VolatileRegisters) registers.Remove(r.GetFullRegister());
             Flags = null;
-            stack.Clear();
+            if (outgoingStackBytes is int knownOutgoing && depth is long d)
+            {
+                foreach (var k in stack.Keys.Where(k => k >= 0 || k < d + knownOutgoing || IsEscaped(k)).ToArray()) stack.Remove(k);
+                PruneEscaped();
+            }
+            else
+            {
+                stack.Clear();
+                escapedStack.Clear();
+            }
             return;
         }
         if (i.RflagsModified != 0) Flags = i;
         bool push = i.Code is Code.Push_r64 or Code.Pushq_imm8 or Code.Pushq_imm32;
         FrameValue? pushed = push && i.Op0Kind == OpKind.Register ? Value(i.Op0Register) : null;
-        bool stackOperand = depth.HasValue && i.MemoryBase == Register.RSP && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None;
-        long address = depth.GetValueOrDefault() + (long)i.MemoryDisplacement64;
+        bool rspOperand = depth.HasValue && i.MemoryBase == Register.RSP && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None;
+        bool rbpOperand = frameOffset.HasValue && i.MemoryBase == Register.RBP && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None;
+        bool stackOperand = rspOperand || rbpOperand;
+        long address = (rspOperand ? depth.GetValueOrDefault() : frameOffset.GetValueOrDefault()) + (long)i.MemoryDisplacement64;
+        long? nextFrameOffset = frameOffset;
+        if (i.Op0Kind == OpKind.Register && i.Op0Register.GetFullRegister() == Register.RBP)
+        {
+            if (i.Mnemonic == Mnemonic.Mov && i.Op1Kind == OpKind.Register && i.Op1Register == Register.RSP) nextFrameOffset = depth;
+            else if (i.Mnemonic == Mnemonic.Lea && rspOperand) nextFrameOffset = address;
+            else nextFrameOffset = null;
+        }
         FrameValue? value = null;
         if (i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Movaps)
         {
@@ -113,18 +165,19 @@ sealed class CallFrame
         }
         else if (i.Mnemonic == Mnemonic.Pop && depth is long top && stack.TryGetValue(top, out var popped) && popped.Width == 8) value = popped.Value;
         else if (i.Mnemonic == Mnemonic.Lea && i.IsIPRelativeMemoryOperand && methodAt?.Invoke(i.IPRelativeMemoryAddress) is string method) value = new("method pointer", method);
-        else if (i.Mnemonic == Mnemonic.Lea && stackOperand) value = new("buffer", $"stack[{address}]");
+        else if (i.Mnemonic == Mnemonic.Lea && stackOperand && i.Op0Register.GetFullRegister() != Register.RBP) { value = new("buffer", $"stack[{address}]"); escapedStack.Add(address); }
         else if (i.Mnemonic == Mnemonic.Xor && i.Op0Register == i.Op1Register && i.Op0Register.GetSize() >= 4) value = new("integer", "0");
         foreach (var r in info.GetInfo(i).GetUsedRegisters())
         {
             if (r.Access is OpAccess.Read or OpAccess.CondRead) continue;
             registers.Remove(r.Register.GetFullRegister());
+            if (r.Register.GetFullRegister() == Register.RBP) frameOffset = nextFrameOffset;
             if (r.Register.GetFullRegister() == Register.RSP)
             {
                 if (i.Op0Register == Register.RSP && i.Mnemonic is Mnemonic.Sub or Mnemonic.Add && i.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64) depth += (i.Mnemonic == Mnemonic.Sub ? -1 : 1) * (long)i.GetImmediate(1);
                 else if (push) depth -= 8;
                 else if (i.Code == Code.Pop_r64 && i.Op0Register != Register.RSP) depth += 8;
-                else { depth = null; stack.Clear(); }
+                else { depth = null; stack.Clear(); escapedStack.Clear(); }
             }
         }
         if (info.GetInfo(i).GetUsedMemory().Any(m => m.Access is not (OpAccess.Read or OpAccess.CondRead)))
@@ -134,7 +187,18 @@ sealed class CallFrame
                 foreach (var k in stack.Keys.Where(k => k < topSlot + 8 && k + stack[k].Width > topSlot).ToArray()) stack.Remove(k);
                 if (pushed != null) stack[topSlot] = (pushed, 8);
             }
-            else if (!stackOperand) stack.Clear();
+            else if (!stackOperand)
+            {
+                if (!depth.HasValue || i.MemoryBase is Register.RSP or Register.RBP || i.MemoryIndex is Register.RSP or Register.RBP)
+                {
+                    stack.Clear();
+                    escapedStack.Clear();
+                }
+                else
+                {
+                    foreach (var k in stack.Keys.Where(IsEscaped).ToArray()) stack.Remove(k);
+                }
+            }
             else
             {
                 int width = i.MemorySize.GetSize();

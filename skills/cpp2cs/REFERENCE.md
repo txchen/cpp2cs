@@ -87,7 +87,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 58 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 59 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -107,6 +107,7 @@ The tables list 58 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `FLOAT_FIELD_WRITE_MISMATCH` | H | A determined float store differs by more than 0.001 or a required nonzero initializer disappears. |
 | `INLINED_FOREIGN_FIELD_READ_MISSING` | H | A field chain used as the receiver of a getter is replaced by another receiver. |
 | `FLOAT_ZERO_GUARD_MISSING` | H/M | A proven field-versus-zero float guard is absent. H when it controls an observable effect, M for other proven guards. |
+| `FLOAT_THRESHOLD_COMPARE_MISSING` | H | A pre-write non-trivial float or double threshold comparison on a mutated field disappears or moves after the write. |
 | `FIELD_ID_COMPARE_MISSING` | H | A typed enum or ID field comparison against 2 through 0x0FFFFFFF loses its field/value pair. |
 
 | Literals and math | Severity | Report when |

@@ -15,7 +15,7 @@ static class CilClosure
 {
     public static bool ExplainsRead(IEnumerable<ExpandedBody> bodies, FieldAccess field) => bodies.Any(b => b.Contract.Fields.Any(f => f.Access == Iced.Intel.OpAccess.Read && f.Receiver == field.Receiver && f.Field == field.Field && (field.DeclaringType == null || f.DeclaringType == field.DeclaringType)) || b.CopiedFields.Any(f => f.Field == field.Field && f.StructType == field.DeclaringType && f.Parameter == field.Receiver && f.Parameter != "?"));
 
-    public static IEnumerable<ExpandedBody> Read(PEReader pe, MethodDefinitionHandle root, IReadOnlySet<string> nativeCalls, int initialDepth = 0, string[]? methodArguments = null)
+    public static IEnumerable<ExpandedBody> Read(PEReader pe, MethodDefinitionHandle root, IReadOnlySet<string> nativeCalls, int initialDepth = 0, string[]? methodArguments = null, string[]? typeArguments = null)
     {
         var metadata = pe.GetMetadataReader();
         if (metadata.GetMethodDefinition(root).RelativeVirtualAddress == 0) return [];
@@ -44,7 +44,7 @@ static class CilClosure
                 if (!field.Attributes.HasFlag(System.Reflection.FieldAttributes.Static)) yield return new(parameter, type, metadata.GetString(field.Name));
             }
         }
-        return Visit(root, [], null, methodArguments ?? [], []);
+        return Visit(root, [], null, methodArguments ?? [], typeArguments ?? []);
 
         IEnumerable<ExpandedBody> Visit(MethodDefinitionHandle method, ExpansionSite[] path, BoundArgument[]? arguments, string[] genericArguments, string[] classArguments)
         {

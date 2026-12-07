@@ -105,5 +105,77 @@ static class RuntimeExports
         return false;
     }
 
+    public static ulong ResolveThunk(IBinaryImage pe, ulong entry, ulong[] entries)
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            if (Array.BinarySearch(entries, entry) >= 0 || Tail(pe, entry, [], entries) is not ulong next) break;
+            entry = next;
+        }
+        return entry;
+    }
+
+    public static bool UsesNoCallerStackArgs(IBinaryImage pe, ulong entry, ulong[] entries)
+    {
+        ulong resolved = ResolveThunk(pe, entry, entries);
+        if (Array.BinarySearch(entries, resolved) >= 0) return false;
+        PhysicalMethod trace;
+        try { trace = PhysicalMethods.Trace(pe, resolved, entries.Append(resolved).Order().ToArray()); }
+        catch (InvalidDataException) { return false; }
+        if (!trace.Complete || trace.Handler || trace.Instructions.Length is 0 or > 256) return false;
+        var blocks = ControlFlow.Split(trace, resolved, entries.ToHashSet()).ToDictionary(b => b.Start);
+        long callerArgStart = Abi.For(pe.Format) is Win64 ? 0x28 : 0x08;
+        var info = new InstructionInfoFactory();
+        Dictionary<ulong, long> depths = new() { [resolved] = 0 };
+        Queue<ulong> work = new([resolved]);
+        while (work.TryDequeue(out ulong start))
+        {
+            if (!blocks.TryGetValue(start, out var block)) continue;
+            long depth = depths[start];
+            foreach (var op in block.Instructions)
+            {
+                if (op.FlowControl is FlowControl.IndirectBranch or FlowControl.IndirectCall) return false;
+                if (op.MemoryBase == Register.RBP || op.MemoryIndex == Register.RBP || op.MemoryIndex == Register.RSP) return false;
+                if (op.Mnemonic == Mnemonic.Lea && op.MemoryBase == Register.RSP) return false;
+                if (op.MemoryBase == Register.RSP)
+                {
+                    if (op.MemoryIndex != Register.None) return false;
+                    int accessSize = op.MemorySize.GetSize();
+                    if (accessSize <= 0 || depth + (long)op.MemoryDisplacement64 + accessSize > callerArgStart) return false;
+                }
+                bool rspAdjust = op.Op0Register == Register.RSP && op.Mnemonic is Mnemonic.Sub or Mnemonic.Add && op.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64;
+                bool stackOp = (op.Code == Code.Push_r64 && op.Op0Register != Register.RSP) || op.Code is Code.Pushq_imm8 or Code.Pushq_imm32 || (op.Code == Code.Pop_r64 && op.Op0Register != Register.RSP);
+                if (op.FlowControl == FlowControl.Next && !rspAdjust && !stackOp)
+                {
+                    for (int k = 0; k < op.OpCount; k++)
+                        if (op.GetOpKind(k) == OpKind.Register && op.GetOpRegister(k).GetFullRegister() == Register.RSP)
+                            return false;
+                    foreach (var r in info.GetInfo(op).GetUsedRegisters())
+                    {
+                        if (r.Register.GetFullRegister() != Register.RSP) continue;
+                        if (r.Access != OpAccess.Read || op.MemoryBase != Register.RSP) return false;
+                    }
+                }
+                if (op.FlowControl == FlowControl.Next)
+                {
+                    if (rspAdjust) depth += (op.Mnemonic == Mnemonic.Sub ? -1 : 1) * (long)op.GetImmediate(1);
+                    else if (op.Code is Code.Push_r64 or Code.Pushq_imm8 or Code.Pushq_imm32) depth -= 8;
+                    else if (op.Code == Code.Pop_r64 && op.Op0Register != Register.RSP) depth += 8;
+                }
+            }
+            foreach (var edge in block.Edges)
+            {
+                if (edge.Kind == "tail call" || !blocks.ContainsKey(edge.Target)) return false;
+                if (!depths.TryGetValue(edge.Target, out long prev))
+                {
+                    depths[edge.Target] = depth;
+                    work.Enqueue(edge.Target);
+                }
+                else if (prev != depth) return false;
+            }
+        }
+        return true;
+    }
+
     public static ulong? Entry(IBinaryImage pe, string exportName) => pe.TryResolveSymbol(exportName);
 }

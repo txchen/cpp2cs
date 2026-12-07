@@ -6,7 +6,7 @@ record NativeTarget(int Method, int ClassInstance = -1, int MethodInstance = -1,
 
 static class CallAnalysis
 {
-    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null, IAbiLowering? abi = null)
+    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null, IAbiLowering? abi = null, ulong? vtableBase = null, Func<ulong, bool>? isRegisterOnlyHelper = null)
     {
         if (blocks.Length == 0) return [];
         abi ??= new Win64();
@@ -156,26 +156,147 @@ static class CallAnalysis
                 seed.EntryLocation(slot.Location, value, slot.StackBytes > 8 ? slot.StackBytes : Width(type));
             }
         }
+        FrameValue? TrailingEvidence(CallFrame frame, int methodId, MethodSignature sig, bool hidden)
+        {
+            var row = metadata.Methods[methodId];
+            var cursor = new AbiCursor(abi);
+            if (hidden) cursor.Next(ParamClass.Integer);
+            if ((row.Flags & 16) == 0) cursor.Next(ParamClass.Integer);
+            for (int n = 0; n < row.Parameters.Count; n++)
+            {
+                var (k, sb) = Classify(sig.Parameters[n]);
+                cursor.Next(k, sb);
+            }
+            return frame.LocationValue(cursor.Next(ParamClass.Integer).Location);
+        }
+
+        (int Id, MethodSignature Sig, int Spec)[] ResolveTargets(CallFrame frame, NativeTarget[] directTargets)
+        {
+            var sigs = directTargets.Select(t => (Id: t.Method, Sig: Signature(t), t.Spec)).ToArray();
+            if (sigs.Length == 0) return [];
+            bool needsEvidence = sigs.Length > 1 || sigs[0].Spec >= 0 ||
+                metadata.Methods[sigs[0].Id].Container >= 0 || metadata.Types[metadata.Methods[sigs[0].Id].Owner].Container >= 0;
+            if (!needsEvidence) return sigs;
+            var exact = sigs.Where(s =>
+            {
+                if (Buffer(s.Id, s.Sig) is not bool hidden) return false;
+                var evidence = TrailingEvidence(frame, s.Id, s.Sig, hidden);
+                return s.Spec >= 0 ? evidence is { Kind: "spec" } && evidence.Bits == (uint)s.Spec
+                    : evidence is { Kind: "method" } && evidence.Bits == (uint)s.Id;
+            }).ToArray();
+            if (exact.Length != 0) return exact;
+            List<(int Id, MethodSignature Sig, int Spec)> shared = [];
+            HashSet<int> checkedMethods = [];
+            foreach (var s in sigs)
+            {
+                if (!checkedMethods.Add(s.Id)) continue;
+                var row = metadata.Methods[s.Id];
+                if (row.Container < 0 && metadata.Types[row.Owner].Container < 0) continue;
+                bool? knownHidden = Buffer(s.Id, s.Sig);
+                foreach (bool probeHidden in knownHidden is bool h ? new[] { h } : new[] { false, true })
+                {
+                    var probe = TrailingEvidence(frame, s.Id, s.Sig, probeHidden);
+                    if (probe is not { Kind: "spec" } || (uint)probe.Bits >= (uint)reg.Specs.Length) continue;
+                    var spec = reg.Specs[probe.Bits];
+                    if (spec.Method != s.Id) continue;
+                    var closed = types.Signature(spec.Method, spec.ClassInst, spec.MethodInst);
+                    if (Buffer(spec.Method, closed) is not bool actualHidden) continue;
+                    var verified = TrailingEvidence(frame, spec.Method, closed, actualHidden);
+                    if (verified is { Kind: "spec" } && verified.Bits == probe.Bits)
+                    {
+                        shared.Add((spec.Method, closed, (int)probe.Bits));
+                        break;
+                    }
+                }
+            }
+            return shared.Count != 0 ? [.. shared] : [];
+        }
+
+        int OutgoingStackExtent(int methodId, MethodSignature sig, bool hidden)
+        {
+            var row = metadata.Methods[methodId];
+            var cursor = new AbiCursor(abi);
+            int maxEnd = abi is Win64 ? 0x20 : 0;
+            void Track(ClassifiedSlot s)
+            {
+                if (s.Location.Register == Register.None)
+                    maxEnd = Math.Max(maxEnd, s.Location.StackOffset + Math.Max(8, s.StackBytes));
+            }
+            if (hidden) Track(cursor.Next(ParamClass.Integer));
+            if ((row.Flags & 16) == 0) Track(cursor.Next(ParamClass.Integer));
+            for (int n = 0; n < row.Parameters.Count; n++)
+            {
+                var (k, sb) = Classify(sig.Parameters[n]);
+                Track(cursor.Next(k, sb));
+            }
+            Track(cursor.Next(ParamClass.Integer)); // trailing MethodInfo*
+            return maxEnd;
+        }
+
         void Step(CallFrame frame, Instruction op)
         {
             FrameValue? returned = null;
             FrameValue? instance = null;
             FrameValue? callback = null;
+            int? outgoingStackBytes = null;
+            List<(string Buffer, FrameValue Value)>? outReceivers = null;
             if (op.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {
                 returned = new("native result", "unknown", Origin: $"result:{op.IP:X}");
-                if (op.FlowControl == FlowControl.Call && targets[op.NearBranchTarget].ToArray() is [{ Method: int id, ClassInstance: -1, MethodInstance: -1 }])
+                var directTargets = op.FlowControl == FlowControl.Call ? targets[op.NearBranchTarget].ToArray() : [];
+                if (directTargets.Length != 0)
                 {
-                    var row = metadata.Methods[id];
-                    string result = types.Type(row.Result);
-                    if (types.NeedsBuffer(row.Result) == true) returned = frame.Value(abi.HiddenBufferRegister);
-                    else if (typeNames.TryGetValue(result, out int t) && (metadata.Types[t].Bits & 1) == 0) returned = new("receiver", result, Origin: $"result:{op.IP:X}");
-                    var owner = metadata.Types[row.Owner];
-                    if (row.Name == ".ctor" && row.Parameters.Count == 2 && owner.Parent >= 0 && types.Type(owner.Parent) == "System.MulticastDelegate" && frame.Value(abi.Argument(2, false).Register) is { Kind: "method pointer" } pointer)
+                    var resolved = ResolveTargets(frame, directTargets);
+                    if (resolved is [var sel])
                     {
-                        instance = frame.Value(abi.Argument(0, false).Register);
-                        callback = new("delegate", pointer.Text, Origin: frame.Value(abi.Argument(1, false).Register)?.Origin ?? "unknown");
+                        var row = metadata.Methods[sel.Id];
+                        if (Buffer(sel.Id, sel.Sig) is bool hidden)
+                        {
+                            outgoingStackBytes = OutgoingStackExtent(sel.Id, sel.Sig, hidden);
+                            if (hidden) returned = frame.Value(abi.HiddenBufferRegister);
+                            else if (typeNames.TryGetValue(sel.Sig.Result, out int rt) && (metadata.Types[rt].Bits & 1) == 0)
+                                returned = new("receiver", sel.Sig.Result, Origin: $"result:{op.IP:X}");
+                            var outCursor = new AbiCursor(abi);
+                            if (hidden) outCursor.Next(ParamClass.Integer);
+                            if ((row.Flags & 16) == 0) outCursor.Next(ParamClass.Integer);
+                            for (int n = 0; n < row.Parameters.Count; n++)
+                            {
+                                string pType = sel.Sig.Parameters[n];
+                                var (k, sb) = Classify(pType);
+                                var argLoc = outCursor.Next(k, sb);
+                                if (pType.EndsWith('&') && typeNames.TryGetValue(pType[..^1], out int elemT) && (metadata.Types[elemT].Bits & 1) == 0 &&
+                                    frame.LocationValue(argLoc.Location) is { Kind: "buffer" } buf && buf.Text.StartsWith("stack[", StringComparison.Ordinal))
+                                {
+                                    outReceivers ??= [];
+                                    outReceivers.Add((buf.Text, new("receiver", pType[..^1], Origin: $"out:{op.IP:X}:{n}")));
+                                }
+                            }
+                        }
+                        var owner = metadata.Types[row.Owner];
+                        if (sel.Spec < 0 && row.Name == ".ctor" && row.Parameters.Count == 2 && owner.Parent >= 0 && types.Type(owner.Parent) == "System.MulticastDelegate" && frame.Value(abi.Argument(2, false).Register) is { Kind: "method pointer" } pointer)
+                        {
+                            instance = frame.Value(abi.Argument(0, false).Register);
+                            callback = new("delegate", pointer.Text, Origin: frame.Value(abi.Argument(1, false).Register)?.Origin ?? "unknown");
+                        }
                     }
+                    if (!outgoingStackBytes.HasValue)
+                    {
+                        int maxExtent = abi is Win64 ? 0x20 : 0;
+                        foreach (var t in directTargets)
+                        {
+                            var sig = Signature(t);
+                            bool? knownHidden = Buffer(t.Method, sig);
+                            if (knownHidden is bool h)
+                                maxExtent = Math.Max(maxExtent, OutgoingStackExtent(t.Method, sig, h));
+                            else
+                                maxExtent = Math.Max(maxExtent, Math.Max(OutgoingStackExtent(t.Method, sig, false), OutgoingStackExtent(t.Method, sig, true)));
+                        }
+                        outgoingStackBytes = maxExtent;
+                    }
+                }
+                else if (op.FlowControl == FlowControl.Call && isRegisterOnlyHelper?.Invoke(op.NearBranchTarget) == true)
+                {
+                    outgoingStackBytes = abi is Win64 ? 0x20 : 0;
                 }
             }
             FrameValue? fieldReceiver = null;
@@ -189,11 +310,13 @@ static class CallAnalysis
                 }
             }
             if (op.Code == Code.Mov_r64_rm64 && op.Op1Kind == OpKind.Memory && op.SegmentPrefix == Register.None && op.MemoryIndex == Register.None && op.MemoryDisplacement64 == staticFieldsOffset && frame.Value(op.MemoryBase) is { Kind: "type" } klass) fieldReceiver = new("static fields", klass.Text, Origin: "static");
-            frame.Step(op, types.Slot, literals.GetValueOrDefault(op.IP), MethodAt, abi);
+            frame.Step(op, types.Slot, literals.GetValueOrDefault(op.IP), MethodAt, abi, outgoingStackBytes);
             if (op.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && op.Op0Register == op.Op1Register) frame.Assign(op.Op0Register, new("zero vector", "0"));
             if (fieldReceiver != null) frame.Assign(op.Op0Register, fieldReceiver);
             if (instance is { Kind: "receiver" or "native result" } && callback != null) frame.Replace(instance, callback);
             if (returned != null) frame.Assign(Register.RAX, returned);
+            if (outReceivers != null)
+                foreach (var (buf, val) in outReceivers) frame.AssignBuffer(buf, val);
         }
         var byStart = blocks.ToDictionary(b => b.Start);
         var entry = reg.Entries[method];
@@ -226,8 +349,24 @@ static class CallAnalysis
             }
         }
         FrameValue? Function(Instruction op, CallFrame frame) => op.Op0Kind == OpKind.Register ? frame.Value(op.Op0Register) : frame.Memory(op);
-        int[] VirtualMembers(string owner)
+        (int Slot, int Method)[] VirtualMembers(string owner)
         {
+            if (typeNames.TryGetValue(owner, out int ownerType) && metadata.Types[ownerType].Vtable.Count > 0)
+            {
+                var vtable = metadata.Types[ownerType].Vtable;
+                List<(int Slot, int Method)> entries = [];
+                for (int s = 0; s < vtable.Count; s++)
+                {
+                    uint raw = metadata.Vtable[vtable.Start + s];
+                    if ((raw >> 29) != 3) continue;
+                    int target = (int)((raw & 0x1ffffffe) >> 1);
+                    if ((uint)target >= (uint)metadata.Methods.Length) continue;
+                    var row = metadata.Methods[target];
+                    if (row.Container < 0 && metadata.Types[row.Owner].Container < 0)
+                        entries.Add((s, target));
+                }
+                return [.. entries];
+            }
             Dictionary<int, int> slots = [];
             foreach (string name in Bases(owner))
             {
@@ -237,7 +376,7 @@ static class CallAnalysis
                 foreach (var group in declared.GroupBy(m => metadata.Methods[m].Slot)) slots.TryAdd(group.Key, group.Count() == 1 ? group.Single() : -1);
                 if (metadata.Types[t].Interfaces.Count > 0) break;
             }
-            return slots.Values.Where(m => m >= 0).ToArray();
+            return slots.Where(p => p.Value >= 0).Select(p => (p.Key, p.Value)).ToArray();
         }
         FrameValue? MethodInfo(CallFrame frame, FrameValue member, int m)
         {
@@ -259,18 +398,19 @@ static class CallAnalysis
         foreach (var (op, frame) in sites.Values)
         {
             if (op.FlowControl != FlowControl.IndirectCall || Function(op, frame) is not { Kind: "member" } member) continue;
-            foreach (int m in VirtualMembers(member.Text))
+            foreach (var (vslot, m) in VirtualMembers(member.Text))
             {
                 if (MethodInfo(frame, member, m) is not { Kind: "method" } known || known.Bits != (uint)m) continue;
-                ulong relative = 16UL * metadata.Methods[m].Slot;
+                ulong relative = 16UL * (uint)vslot;
                 bases.Add(member.Bits >= relative ? member.Bits - relative : ulong.MaxValue);
             }
         }
-        ulong? calibrated = bases.Count == 1 && (bases.Single() & 7) == 0 ? bases.Single() : null;
+        ulong? calibrated = bases.Count == 1 && (bases.Single() & 7) == 0 ? bases.Single() : bases.Count == 0 ? vtableBase : null;
         List<CallSite> calls = [];
         foreach (var (op, frame) in sites.Values.OrderBy(s => s.Op.IP))
         {
-            var signatures = op.FlowControl == FlowControl.IndirectCall ? [] : targets[tails.GetValueOrDefault(op.IP, op.NearBranchTarget)].Select(t => (Id: t.Method, Sig: Signature(t), t.Spec)).ToArray();
+            var directTargets = op.FlowControl == FlowControl.IndirectCall ? [] : targets[tails.GetValueOrDefault(op.IP, op.NearBranchTarget)].ToArray();
+            var signatures = directTargets.Select(t => (Id: t.Method, Sig: Signature(t), t.Spec)).ToArray();
             var candidates = signatures.Select(s => s.Sig.ToString()).ToArray();
             int? slot = null;
             ResultBinding? result = null;
@@ -280,25 +420,11 @@ static class CallAnalysis
             string[] genericArguments = [];
             if (candidates.Length != 0)
             {
-                if (signatures.Length > 1 || signatures[0].Spec >= 0)
+                if (signatures.Length > 1 || signatures[0].Spec >= 0 ||
+                    metadata.Methods[signatures[0].Id].Container >= 0 || metadata.Types[metadata.Methods[signatures[0].Id].Owner].Container >= 0)
                 {
                     candidates = signatures.Select(s => types.Method(s.Id)).Distinct().ToArray();
-                    signatures = signatures.Where(s =>
-                    {
-                        var row = metadata.Methods[s.Id];
-                        if (Buffer(s.Id, s.Sig) is not bool hidden) return false;
-                        var cursor = new AbiCursor(abi);
-                        if (hidden) cursor.Next(ParamClass.Integer);
-                        if ((row.Flags & 16) == 0) cursor.Next(ParamClass.Integer);
-                        for (int n = 0; n < row.Parameters.Count; n++)
-                        {
-                            var (k, sb) = Classify(s.Sig.Parameters[n]);
-                            cursor.Next(k, sb);
-                        }
-                        var evidence = frame.LocationValue(cursor.Next(ParamClass.Integer).Location);
-                        return s.Spec >= 0 ? evidence is { Kind: "spec" } && evidence.Bits == (uint)s.Spec
-                            : evidence is { Kind: "method" } && evidence.Bits == (uint)s.Id;
-                    }).ToArray();
+                    signatures = ResolveTargets(frame, directTargets);
                 }
                 if (signatures is [var selected])
                 {
@@ -364,17 +490,16 @@ static class CallAnalysis
             }
             if (calibrated is ulong tableBase && op.FlowControl == FlowControl.IndirectCall && Function(op, frame) is { Kind: "member" } member && member.Bits >= tableBase)
             {
-                var matches = VirtualMembers(member.Text).Where(m =>
+                var matches = VirtualMembers(member.Text).Where(entry =>
                 {
-                    var row = metadata.Methods[m];
-                    if (member.Bits - tableBase != 16UL * row.Slot) return false;
-                    var info = MethodInfo(frame, member, m);
-                    return info == new FrameValue("member", member.Text, member.Bits + 8, member.Origin) || info is { Kind: "method" } && info.Bits == (uint)m;
+                    if (member.Bits - tableBase != 16UL * (uint)entry.Slot) return false;
+                    var info = MethodInfo(frame, member, entry.Method);
+                    return info == new FrameValue("member", member.Text, member.Bits + 8, member.Origin) || info is { Kind: "method" } && info.Bits == (uint)entry.Method;
                 }).ToArray();
-                if (matches is [int id])
+                if (matches is [(int vslot, int id)])
                 {
                     var row = metadata.Methods[id];
-                    slot = row.Slot;
+                    slot = vslot;
                     if (types.NeedsBuffer(row.Result) is bool hidden)
                     {
                         var vCursor = new AbiCursor(abi);
@@ -382,7 +507,7 @@ static class CallAnalysis
                         if (hidden) vCursor.Next(ParamClass.Integer);
                         var receiver = frame.LocationValue(vCursor.Next(ParamClass.Integer).Location)!;
                         result = Result(types.Type(row.Result), hidden);
-                        witness = new(member.Text, row.Slot, receiver, tableBase, member, MethodInfo(frame, member, id));
+                        witness = new(member.Text, vslot, receiver, tableBase, member, MethodInfo(frame, member, id));
                         if (hidden) arguments.Add(new(pos++, "result", result.Type, result.Buffer));
                         arguments.Add(new(pos++, "receiver", member.Text, receiver));
                         for (int n = 0; n < row.Parameters.Count; n++, pos++)

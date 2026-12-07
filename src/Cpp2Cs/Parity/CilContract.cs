@@ -44,6 +44,7 @@ static class CilContract
         Dictionary<int, NullBranch> nullBranches = [];
         Dictionary<int, ElementWrite> elementWrites = [];
         Dictionary<int, FieldTest> fieldTests = [];
+        Dictionary<int, FloatThresholdCompare> floatThresholdCompares = [];
         Dictionary<int, SwitchMap> switches = [];
         Dictionary<int, DelegateBinding> delegates = [];
         Dictionary<int, StringSink> stringSinks = [];
@@ -119,6 +120,7 @@ static class CilContract
                 else
                 {
                     fieldTests.Remove(at);
+                    floatThresholdCompares.Remove(at);
                     int outcome = name.Replace(".s", "", StringComparison.Ordinal) switch { "blt" => 1, "ble" => 3, "beq" => 2, "bge" => 6, "bgt" => 4, "blt.un" => 9, "ble.un" => 11, "bne.un" => 13, "bge.un" => 14, "bgt.un" => 12, _ => 0 };
                     if (outcome != 0 && stack.Count >= 2)
                     {
@@ -136,6 +138,8 @@ static class CilContract
                             var other = reversed ? lhs : rhs;
                             string? constant = other is { Kind: "scalar", Bits: 0 } ? "0" : other is { Kind: "integer" } ? other.Text : null;
                             fieldTests[at] = new(site, field.Bits, field.Origin, field.Text, constant, reversed ? FieldGuardParity.Reverse(outcome) : outcome);
+                            if (field.Text is "System.Single" or "System.Double" && other is { Kind: "scalar" } sc)
+                                RecordFloatThresholdCompare(floatThresholdCompares, at, site, field, sc);
                         }
                     }
                     var condition = name.Replace(".s", "", StringComparison.Ordinal) switch
@@ -259,6 +263,14 @@ static class CilContract
                 bool unary = op == OpCodes.Neg || op == OpCodes.Not;
                 var lhs = unary ? null : Pop();
                 scalarOperations.Remove(at);
+                floatThresholdCompares.Remove(at);
+                if (name is "clt" or "clt.un" or "cgt" or "cgt.un" or "ceq")
+                {
+                    var (fld, sc) = lhs is { Kind: "scalar field", Text: "System.Single" or "System.Double" } && rhs is { Kind: "scalar" } ? (lhs, rhs)
+                        : rhs is { Kind: "scalar field", Text: "System.Single" or "System.Double" } && lhs is { Kind: "scalar" } ? (rhs, lhs) : (null, null);
+                    if (fld != null && sc != null)
+                        RecordFloatThresholdCompare(floatThresholdCompares, at, site, fld, sc);
+                }
                 if (name is "add" or "sub" or "mul" or "div" && lhs is { Kind: "parameter" or "scalar field" } && rhs != null)
                 {
                     string operand = Text(lhs)!;
@@ -279,6 +291,34 @@ static class CilContract
                 string function = names.Method(i.Member)!;
                 usages[at] = new(site, new(i.Member.Kind == HandleKind.MethodSpecification ? 6 : 3, MetadataTokens.GetRowNumber(i.Member), function));
                 stack.Add(new("method pointer", function, Origin: instance?.Origin ?? ""));
+            }
+            else if (op == OpCodes.Conv_R8)
+            {
+                var val = Pop();
+                if (val is { Kind: "scalar" })
+                {
+                    double d = val.Text.EndsWith('f') ? BitConverter.UInt32BitsToSingle((uint)val.Bits) : BitConverter.UInt64BitsToDouble(val.Bits);
+                    ulong bits = BitConverter.DoubleToUInt64Bits(d);
+                    stack.Add(new("scalar", Slice.Immediate("System.Double", bits, 8)!, bits));
+                }
+                else if (val is { Kind: "scalar field", Text: "System.Single" or "System.Double" })
+                {
+                    stack.Add(val);
+                }
+                else
+                {
+                    stack.Add(null);
+                }
+            }
+            else if (op == OpCodes.Conv_R4)
+            {
+                var val = Pop();
+                if (val is { Kind: "scalar" } && val.Text.EndsWith('f'))
+                    stack.Add(val);
+                else if (val is { Kind: "scalar field", Text: "System.Single" })
+                    stack.Add(val);
+                else
+                    stack.Add(null);
             }
             else if (op == OpCodes.Ret)
             {
@@ -339,7 +379,15 @@ static class CilContract
             foreach (var value in state.Stack.TakeLast(count))
                 if (value?.Kind is "usage" or "formal" or "string choice" or "call term" or "result") stringReads.Add(value);
         }
-        return contract with { Flow = body.Blocks(), StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], FieldTests = [.. fieldTests.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = [.. calls.OrderBy(p => p.Key).Select(p => p.Value)], Fields = [.. fields.OrderBy(p => p.Key).Select(p => p.Value)], Returns = [.. returns.Values], Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = body.Blocks(), StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = [.. calls.OrderBy(p => p.Key).Select(p => p.Value)], Fields = [.. fields.OrderBy(p => p.Key).Select(p => p.Value)], Returns = [.. returns.Values], Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+    }
+
+    static void RecordFloatThresholdCompare(Dictionary<int, FloatThresholdCompare> map, int at, ulong site, FrameValue field, FrameValue constant)
+    {
+        int width = constant.Text.EndsWith('f') ? 4 : 8;
+        double value = width == 4 ? BitConverter.UInt32BitsToSingle((uint)constant.Bits) : BitConverter.UInt64BitsToDouble(constant.Bits);
+        if (double.IsFinite(value) && value is not (0 or 1 or -1))
+            map[at] = new(site, field.Bits, field.Origin, field.Text, width, constant.Bits, constant.Text);
     }
 
     sealed class ReferenceKind : ISignatureTypeProvider<bool, object?>

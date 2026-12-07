@@ -482,7 +482,7 @@ public static class Program
             if (member != null)
             {
                 var contract = new Slice(imageFile, catalog, registration, runtime, parityOptions.VectorConsumers.ToHashSet(StringComparer.Ordinal)).Extract(g.Key)[0];
-                bodyFindings = MethodParity.Compare(contract, imageFile.Base, candidatePe, member, null, parityOptions, null, (_, _) => false, code => compared.Add(code), signature => signature == runtime.Method(0));
+                bodyFindings = MethodParity.Compare(contract, imageFile.Base, candidatePe, member, null, parityOptions, null, (_, _) => false, code => compared.Add(code), signature => signature == runtime.Method(0), sameVirtualSlot: runtime.SameVirtualSlot);
                 if (parityOptions.Downgrade(runtime.Method(0), g.Name, false))
                     bodyFindings = [.. bodyFindings.Select(f => f with { Severity = "LOW" })];
             }

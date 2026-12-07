@@ -22,9 +22,8 @@ static class IlCalls
         return result;
     }
 
-    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, RegistrationTable? table = null, ParityOptions? options = null, CilBody? decoded = null, MethodContract? direct = null, Func<string, int, bool>? diagnosticSlot = null, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null)
+    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, RegistrationTable? table = null, ParityOptions? options = null, CilBody? decoded = null, MethodContract? direct = null, Func<string, int, bool>? diagnosticSlot = null, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null)
     {
-        if (contract.OpaqueHandler) return [];
         var reader = pe.GetMetadataReader();
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
         var method = reader.GetMethodDefinition(handle);
@@ -32,10 +31,11 @@ static class IlCalls
         var body = pe.GetMethodBody(method.RelativeVirtualAddress);
         decoded ??= CilBody.Read(body, reader);
         direct ??= CilContract.Read(pe, handle, decoded: decoded);
-        if (!direct.CompleteExtent || direct.Calls.Any(c => c.Candidates.Length != 1)) return [];
-        var calls = direct.Calls.SelectMany(c => c.Candidates).Select(ParentingCall.Normalize).ToHashSet();
         bool Owned(CallSite c) => contract.CompleteExtent || c.Site >= imageBase && contract.Fragments.Any(f => c.Site - imageBase >= f.Begin && c.Site - imageBase < f.End);
         var required = contract.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null && Owned(c)).GroupBy(c => ParentingCall.Normalize(c.Candidates[0].Split(" slot ", StringSplitOptions.None)[0])).ToArray();
+        if (contract.OpaqueHandler || !direct.CompleteExtent || direct.Calls.Any(c => c.Candidates.Length != 1))
+            return CompareOpaqueVirtualCalls(contract, imageBase, pe, handle, decoded, required, options, sameVirtualSlot);
+        var calls = direct.Calls.SelectMany(c => c.Candidates).Select(ParentingCall.Normalize).ToHashSet();
         var aligned = direct;
         var effects = direct.Calls.Select(c => c.Candidates[0]).ToHashSet();
         bool completeEffects = true;
@@ -77,14 +77,18 @@ static class IlCalls
         var il = StraightLine(decoded);
         List<Finding> findings = [.. completeCoverage ? ComponentParity.Compare(contract, direct, calls, imageBase) : [], .. AlignedCallParity.Compare(contract, aligned, imageBase, options), .. stringFindings];
         void Add(string code, string severity, ulong ip, string expected, string actual) => findings.Add(new(code, severity, $"0x{ip - imageBase:X8}", expected, actual, Reports.Fingerprint(new[] { contract.Key, code, expected, actual }), false));
+        var names = new CallNames(reader);
+        var bclCalls = calls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
+        bool Matches(IGrouping<string, CallSite> group) =>
+            calls.Contains(group.Key) || bclCalls.Contains(NormalizeBcl(group.Key)) ||
+            group.Any(c => c.Slot.HasValue) && MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot);
         if (!contract.CompleteExtent)
         {
             if (completeCoverage && required.Length != 0) compared?.Invoke("TRUNCATED_CALLEE_MISSING");
-            foreach (var group in required.Where(g => completeCoverage && !calls.Contains(g.Key)))
+            foreach (var group in required.Where(g => completeCoverage && !Matches(g)))
                 Add("TRUNCATED_CALLEE_MISSING", "HIGH", group.First().Site, group.Key, "absent");
             return [.. findings];
         }
-        var names = new CallNames(reader);
         var baseCalls = new HashSet<string>(StringComparer.Ordinal);
         var parent = reader.GetTypeDefinition(method.GetDeclaringType()).BaseType;
         if (!parent.IsNil && !reader.StringComparer.Equals(method.Name, ".ctor") && !method.Attributes.HasFlag(System.Reflection.MethodAttributes.Static))
@@ -98,7 +102,7 @@ static class IlCalls
         bool stub = il is [{ Op: var ret }] && ret == OpCodes.Ret || il is [_, { Op: var throws }] && throws == OpCodes.Throw;
         if (completeCoverage && required.Length != 0 && contract.Calls.All(c => c.Result != null && c.Candidates.Length == 1)) compared?.Invoke("CALLEE_MISSING");
         foreach (var group in required)
-            if (completeCoverage && !calls.Contains(group.Key)) Add("CALLEE_MISSING", stub || Critical(group.Key) ? "HIGH" : "MEDIUM", group.First().Site, group.Key, "absent");
+            if (completeCoverage && !Matches(group)) Add("CALLEE_MISSING", stub || Critical(group.Key) ? "HIGH" : "MEDIUM", group.First().Site, group.Key, "absent");
         bool KnownEffect(Obligation open)
         {
             if (open.Reason == "return value") return true;
@@ -124,5 +128,194 @@ static class IlCalls
         if ((table?.Entries ?? RegistrationOrder.Native(contract)) is { } native && RegistrationOrder.Managed(il, names, native) is { } managed && !native.SequenceEqual(managed))
             Add(native.Length == managed.Length ? "DELEGATE_ORDER_MISMATCH" : "DELEGATE_MISSING", "HIGH", contract.Entry, System.Text.Json.JsonSerializer.Serialize(native), System.Text.Json.JsonSerializer.Serialize(managed));
         return findings.ToArray();
+    }
+
+    static string NormalizeBcl(string name)
+    {
+        if (name.StartsWith("netstandard.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[16..];
+        if (name.StartsWith("System.Core.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[16..];
+        if (name.StartsWith("System.Private.CoreLib.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[27..];
+        if (name.StartsWith("System.Runtime.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[19..];
+        return name;
+    }
+
+    static Finding[] CompareOpaqueVirtualCalls(MethodContract contract, ulong imageBase, PEReader pe, MethodDefinitionHandle root, CilBody decoded, IGrouping<string, CallSite>[] required, ParityOptions? options, Func<string, string, bool>? sameVirtualSlot)
+    {
+        var virtualRequired = required.Where(g => g.Any(c => c.Slot.HasValue && c.Dispatch != null)).ToArray();
+        if (virtualRequired.Length == 0) return [];
+        var reader = pe.GetMetadataReader();
+        var names = new CallNames(reader);
+        string image = reader.GetString(reader.GetModuleDefinition().Name);
+        var nativeTargets = required.Select(g => g.Key).ToHashSet(StringComparer.Ordinal);
+        HashSet<string> calls = new(StringComparer.Ordinal);
+        List<(MethodDefinitionHandle Target, string[] MethodArgs, string[] TypeArgs)> localHelpers = [];
+        bool completeCoverage = true;
+
+        foreach (var ins in decoded.Instructions)
+        {
+            if (ins.Op == OpCodes.Calli) return [];
+            if (ins.Op != OpCodes.Call && ins.Op != OpCodes.Callvirt && ins.Op != OpCodes.Newobj) continue;
+            if (names.Method(ins.Member) is not { } target) return [];
+            string normalized = ParentingCall.Normalize(target);
+            calls.Add(normalized);
+            if (!normalized.StartsWith(image + "!", StringComparison.Ordinal) || nativeTargets.Contains(normalized)) continue;
+            var member = ins.Member;
+            string[] methodArgs = [];
+            string[] typeArgs = [];
+            if (member.Kind == HandleKind.MethodSpecification)
+            {
+                var spec = reader.GetMethodSpecification((MethodSpecificationHandle)member);
+                methodArgs = [.. spec.DecodeSignature(names, default)];
+                member = spec.Method;
+            }
+            if (member.Kind == HandleKind.MemberReference)
+            {
+                var reference = reader.GetMemberReference((MemberReferenceHandle)member);
+                var instance = names.TypeInstance(reference.Parent);
+                if (instance.Type.Kind == HandleKind.TypeDefinition && names.Signature(ins.Member) is { } wanted)
+                {
+                    var matches = reader.GetTypeDefinition((TypeDefinitionHandle)instance.Type).GetMethods().Where(h =>
+                    {
+                        var def = reader.GetMethodDefinition(h);
+                        if (!reader.StringComparer.Equals(def.Name, reader.GetString(reference.Name))) return false;
+                        var sig = def.DecodeSignature(names, (instance.Arguments, [.. methodArgs]));
+                        return sig.Header == wanted.Header && sig.GenericParameterCount == wanted.GenericParameterCount &&
+                            sig.ReturnType == wanted.ReturnType && sig.ParameterTypes.SequenceEqual(wanted.ParameterTypes);
+                    }).ToArray();
+                    if (matches is [var resolved])
+                    {
+                        member = resolved;
+                        typeArgs = [.. instance.Arguments];
+                    }
+                }
+            }
+            if (member.Kind != HandleKind.MethodDefinition) { completeCoverage = false; continue; }
+            var defHandle = (MethodDefinitionHandle)member;
+            if (defHandle == root) continue;
+            var def = reader.GetMethodDefinition(defHandle);
+            if (def.RelativeVirtualAddress == 0) { completeCoverage = false; continue; }
+            var declaring = reader.GetTypeDefinition(def.GetDeclaringType());
+            if (declaring.GetGenericParameters().Count != typeArgs.Length || def.GetGenericParameters().Count != methodArgs.Length)
+            {
+                completeCoverage = false;
+                continue;
+            }
+            if (ins.Op == OpCodes.Callvirt &&
+                def.Attributes.HasFlag(System.Reflection.MethodAttributes.Virtual) &&
+                !def.Attributes.HasFlag(System.Reflection.MethodAttributes.Final) &&
+                !declaring.Attributes.HasFlag(System.Reflection.TypeAttributes.Sealed))
+            {
+                continue;
+            }
+            localHelpers.Add((defHandle, methodArgs, typeArgs));
+        }
+
+        bool OpaqueMatches(IGrouping<string, CallSite> group, HashSet<string> bclSet) =>
+            calls.Contains(group.Key) || bclSet.Contains(NormalizeBcl(group.Key)) ||
+            MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot);
+
+        var initialBcl = calls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
+        if (virtualRequired.All(g => OpaqueMatches(g, initialBcl)))
+            return [];
+
+        foreach (var (helper, methodArgs, typeArgs) in localHelpers)
+        {
+            var expanded = CilClosure.Read(pe, helper, nativeTargets, initialDepth: 1, methodArguments: methodArgs, typeArguments: typeArgs).ToArray();
+            if (expanded.Length == 0) { completeCoverage = false; continue; }
+            var edges = expanded.Where(b => b.Path.Length != 0).Select(b => (b.Path[^1].Caller, (ulong)b.Path[^1].Offset)).ToHashSet();
+            foreach (var part in expanded)
+            {
+                if (!part.Contract.CompleteExtent || part.Contract.Calls.Any(c => c.Candidates.Length != 1))
+                {
+                    completeCoverage = false;
+                    continue;
+                }
+                foreach (var c in part.Contract.Calls)
+                {
+                    string name = ParentingCall.Normalize(c.Candidates[0]);
+                    calls.Add(name);
+                    if (name.StartsWith(image + "!", StringComparison.Ordinal) && !nativeTargets.Contains(name) && !edges.Contains((part.Contract, c.Site)))
+                        completeCoverage = false;
+                }
+            }
+        }
+
+        if (!completeCoverage) return [];
+        var finalBcl = calls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
+        List<Finding> findings = [];
+        string code = contract.CompleteExtent ? "CALLEE_MISSING" : "TRUNCATED_CALLEE_MISSING";
+        foreach (var group in virtualRequired)
+        {
+            if (OpaqueMatches(group, finalBcl)) continue;
+            string severity = !contract.CompleteExtent || EngineEffects.Observable(group.Key) || options?.CriticalCalls.Contains(group.Key) == true ? "HIGH" : "MEDIUM";
+            findings.Add(new(code, severity, $"0x{group.First().Site - imageBase:X8}", group.Key, "absent",
+                Reports.Fingerprint(new[] { contract.Key, code, group.Key, "absent" }), false));
+        }
+        return [.. findings];
+    }
+
+    static bool MatchesVirtualOverride(string expected, IReadOnlySet<string> calls, MetadataReader reader, CallNames names, Func<string, string, bool>? sameVirtualSlot)
+    {
+        int bang = expected.IndexOf('!');
+        int sep = expected.IndexOf("::", StringComparison.Ordinal);
+        if (bang < 0 || sep <= bang) return false;
+        string expectedImage = expected[..bang];
+        string expectedType = expected[(bang + 1)..sep];
+        string suffix = expected[sep..];
+        string localImage = reader.GetString(reader.GetModuleDefinition().Name);
+        Dictionary<string, TypeDefinitionHandle>? localTypes = null;
+
+        bool LocalSameSlot(string derivedType, string ancestorType)
+        {
+            if (expectedImage != localImage) return false;
+            localTypes ??= BuildLocalTypeMap(reader, names);
+            if (!localTypes.TryGetValue(derivedType, out var derivedHandle)) return false;
+            string? current = derivedType;
+            for (int depth = 0; depth < 32 && current != null; depth++)
+            {
+                if (!localTypes.TryGetValue(current, out var curHandle)) return false;
+                var td = reader.GetTypeDefinition(curHandle);
+                foreach (var mh in td.GetMethods())
+                {
+                    if (names.Method(mh) is not { } full || !full.EndsWith(suffix, StringComparison.Ordinal)) continue;
+                    var md = reader.GetMethodDefinition(mh);
+                    if (!md.Attributes.HasFlag(System.Reflection.MethodAttributes.Virtual)) return false;
+                    if (current != ancestorType && md.Attributes.HasFlag(System.Reflection.MethodAttributes.NewSlot))
+                        return false;
+                    break;
+                }
+                if (current == ancestorType) return true;
+                if (td.BaseType.IsNil) return false;
+                current = names.Owner(td.BaseType);
+                if (current == ancestorType) return true;
+            }
+            return false;
+        }
+
+        foreach (string cand in calls)
+        {
+            if (!cand.EndsWith(suffix, StringComparison.Ordinal)) continue;
+            if (sameVirtualSlot != null)
+            {
+                if (sameVirtualSlot(expected, cand)) return true;
+                continue;
+            }
+            int cb = cand.IndexOf('!');
+            int cs = cand.IndexOf("::", StringComparison.Ordinal);
+            if (cb < 0 || cs <= cb) continue;
+            string candImage = cand[..cb];
+            string candType = cand[(cb + 1)..cs];
+            if (candImage == expectedImage && (LocalSameSlot(expectedType, candType) || LocalSameSlot(candType, expectedType)))
+                return true;
+        }
+        return false;
+    }
+
+    static Dictionary<string, TypeDefinitionHandle> BuildLocalTypeMap(MetadataReader reader, CallNames names)
+    {
+        Dictionary<string, TypeDefinitionHandle> map = new(StringComparer.Ordinal);
+        foreach (var handle in reader.TypeDefinitions)
+            map[names.GetTypeFromDefinition(reader, handle, 0)] = handle;
+        return map;
     }
 }

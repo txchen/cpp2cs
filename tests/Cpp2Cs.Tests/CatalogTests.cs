@@ -276,4 +276,339 @@ public partial class ParityTests
         Assert.Empty(Check(pe, nativeUserNullCheck, "FallthroughCall"));
         Assert.Empty(Check(pe, nativeArgTrap, "PostIfContinuation"));
     }
+
+    [Fact]
+    public void SuppressNullElseFallthroughOnCallvirtDerefCalleeFaultAndNativeMemoryNullCheck()
+    {
+        const string source = """
+            using System.Collections.Generic;
+            class ChildNode { public bool Flag; static int _detached; public void Detach() { _detached++; } }
+            class Sample
+            {
+                List<int> _items;
+                ChildNode _child;
+                int _state;
+                void ClearFirst()
+                {
+                    _items.Clear();
+                    if (_items == null || _items.Count == 0)
+                        _items = new List<int>();
+                }
+                void DetachThenCheck()
+                {
+                    _child.Detach();
+                    if (_child != null && _child.Flag)
+                        _state = 1;
+                    else
+                        _state = 2;
+                }
+                void RefreshViaHelper()
+                {
+                    if (_items == null || _items.Count == 0)
+                        ResetItems();
+                }
+                void RefreshViaVirtualHelper()
+                {
+                    if (_items == null || _items.Count == 0)
+                        VirtualResetItems();
+                }
+                void ResetItems()
+                {
+                    _items.Clear();
+                    _items.Add(1);
+                }
+                public virtual void VirtualResetItems()
+                {
+                    _items.Clear();
+                    _items.Add(1);
+                }
+            }
+            """;
+        using var pe = Compile(source);
+        Finding[] Check(string name, string origin)
+        {
+            var reader = pe.GetMetadataReader();
+            var handle = MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff);
+            var decoded = CilBody.Read(pe.GetMethodBody(reader.GetMethodDefinition(handle).RelativeVirtualAddress), reader);
+            var candidate = CilContract.Read(pe, handle, decoded: decoded);
+            var native = Body(1) with { CompleteExtent = true, NullTraps = [new(0x1000, origin)] };
+            return NullFallthroughParity.Compare(native, candidate, decoded, 0, pe);
+        }
+
+        Assert.Empty(Check("ClearFirst", "this._items"));
+        Assert.Empty(Check("RefreshViaHelper", "this._items"));
+        Assert.Equal("NULL_ELSE_FALLTHROUGH", Assert.Single(Check("DetachThenCheck", "this._child")).Code);
+        Assert.Equal("NULL_ELSE_FALLTHROUGH", Assert.Single(Check("RefreshViaVirtualHelper", "this._items")).Code);
+
+        static BinarySample BuildNativeNullSample(byte[] code, int nullThrowRva)
+        {
+            var s = new BinarySample();
+            s.Set(19, 0, s.Name("Holder")); s.Set(19, 28, 1); s.Tables[19][68] = 1;
+            s.Set(5, 0, s.Name("Check")); s.Set(5, 24, 0x86); s.Data(272, 1 << 16);
+            s.Tables[11].AddRange(BinarySample.Words(s.Name("Config"), 1, 0x04000001));
+            s.Pointer(280, 1000); s.Data(1000, 16);
+            code.CopyTo(s.Image, 512);
+            BinarySample.Put(s.Image, 264, 0x2300);
+            BinarySample.Put(s.Image, 268, 64);
+            s.Data(768 + 20, 1, 1, 0x2340, 0x2350, 0x2360);
+            s.Data(832, nullThrowRva);
+            s.Data(848, 0x2380);
+            s.Data(864, 0);
+            System.Text.Encoding.ASCII.GetBytes("il2cpp_codegen_raise_null_reference_exception\0").CopyTo(s.Image, 1024 + 896);
+            return s;
+        }
+
+        // Without leading memory null check:
+        // 00: 48 8b 41 10    mov rax, [rcx+10h]
+        // 04: 48 85 c0       test rax, rax
+        // 07: 74 01          je +1 (-> 0a)
+        // 09: c3             ret
+        // 0a: e8 21 00 00 00 call +0x21 (RVA 0x1030)
+        // 0f: cc             int3
+        var withoutCheck = BuildNativeNullSample(Convert.FromHexString("488b41104885c07401c3e821000000cc"), 0x1030).Root();
+        Assert.Equal("this.Config", Assert.Single(withoutCheck.NullTraps).Origin);
+
+        // With dominating memory-operand user null check (cmp qword ptr [rcx+10h], 0; je ret):
+        // 00: 48 83 79 10 00 cmp qword ptr [rcx+10h], 0
+        // 05: 74 09          je +9 (-> 10: ret)
+        // 07: 48 8b 41 10    mov rax, [rcx+10h]
+        // 0b: 48 85 c0       test rax, rax
+        // 0e: 74 01          je +1 (-> 11: trap)
+        // 10: c3             ret
+        // 11: e8 1a 00 00 00 call +0x1a (RVA 0x1030)
+        // 16: cc             int3
+        var withDominatingCheck = BuildNativeNullSample(Convert.FromHexString("48837910007409488b41104885c07401c3e81a000000cc"), 0x1030).Root();
+        Assert.Empty(withDominatingCheck.NullTraps);
+
+        // With memory-operand null check on an unrelated branch (does NOT dominate the trap):
+        // 00: 85 d2          test edx, edx
+        // 02: 74 08          je +8 (-> 0c: unchecked arm)
+        // 04: 48 83 79 10 00 cmp qword ptr [rcx+10h], 0
+        // 09: 74 0b          je +11 (-> 16: ret)
+        // 0b: c3             ret
+        // 0c: 48 8b 41 10    mov rax, [rcx+10h]
+        // 10: 48 85 c0       test rax, rax
+        // 13: 74 02          je +2 (-> 17: trap)
+        // 15: c3             ret
+        // 16: c3             ret
+        // 17: e8 14 00 00 00 call +0x14 (RVA 0x1030)
+        // 1c: cc             int3
+        var withUnrelatedCheck = BuildNativeNullSample(Convert.FromHexString("85d274084883791000740bc3488b41104885c07402c3c3e814000000cc"), 0x1030).Root();
+        Assert.Equal("this.Config", Assert.Single(withUnrelatedCheck.NullTraps).Origin);
+
+        // Shared continuation: if (optional && this.Config == null) return; this.Config.Use();
+        // The unchecked !optional path enters the same continuation 0x0b, so the guard's non-null edge does NOT protect the trap.
+        // 00: 85 d2          test edx, edx
+        // 02: 74 07          je +7 (-> 0b: shared continuation)
+        // 04: 48 83 79 10 00 cmp qword ptr [rcx+10h], 0
+        // 09: 74 0a          je +10 (-> 15: ret)
+        // 0b: 48 8b 41 10    mov rax, [rcx+10h]
+        // 0f: 48 85 c0       test rax, rax
+        // 12: 74 02          je +2 (-> 16: trap)
+        // 14: c3             ret
+        // 15: c3             ret
+        // 16: e8 15 00 00 00 call +0x15 (RVA 0x1030)
+        // 1b: cc             int3
+        var withSharedContinuation = BuildNativeNullSample(Convert.FromHexString("85d274074883791000740a488b41104885c07402c3c3e815000000cc"), 0x1030).Root();
+        Assert.Equal("this.Config", Assert.Single(withSharedContinuation.NullTraps).Origin);
+    }
+
+    [CatalogTheory]
+    [InlineData("FLOAT_THRESHOLD_COMPARE_MISSING")]
+    public void DetectMissingPreWriteFloatThresholdCompare(string code)
+    {
+        const string source = """
+            class Meter
+            {
+                double _level;
+                void OnEmpty() {}
+                public void EdgeTrigger(double next)
+                {
+                    double prev = _level;
+                    bool wasLow = prev < 1e-5;
+                    _level = next;
+                    if (!wasLow && _level < 1e-5) OnEmpty();
+                }
+                public void PostWriteOnly(double next)
+                {
+                    _level = next;
+                    if (_level < 1e-5) OnEmpty();
+                }
+                public void SiblingWriteBeforeRead(bool flag, double next)
+                {
+                    if (flag) _level = next;
+                    if (_level < 1e-5) OnEmpty();
+                }
+                public void DisjointReturn(bool flag, double next)
+                {
+                    if (flag)
+                    {
+                        if (_level < 1e-5) OnEmpty();
+                        return;
+                    }
+                    _level = next;
+                }
+                public void DoubleBoundary(double next)
+                {
+                    bool high = _level > 16777216.0;
+                    _level = next;
+                    if (high) OnEmpty();
+                }
+                public void NarrowedBoundary(double next)
+                {
+                    bool high = (float)_level > 16777216f;
+                    _level = next;
+                    if (high) OnEmpty();
+                }
+                public void TrivialThreshold(double next)
+                {
+                    double prev = _level;
+                    bool wasZero = prev < 0.0;
+                    bool wasOne = prev < 1.0;
+                    _level = next;
+                    if (!wasZero && !wasOne && _level < 0.0) OnEmpty();
+                }
+                public void TrivialPostOnly(double next)
+                {
+                    _level = next;
+                    if (_level < 0.0) OnEmpty();
+                }
+            }
+            """;
+        using var pe = Compile(source);
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        var expected = Read("EdgeTrigger");
+        var postOnly = Read("PostWriteOnly");
+        var finding = Assert.Single(FieldGuardParity.Compare(expected, postOnly, 0));
+        Assert.Equal(code, finding.Code);
+        Assert.Equal("HIGH", finding.Severity);
+        Assert.Empty(FieldGuardParity.Compare(expected, expected, 0));
+        Assert.Equal(code, Assert.Single(FieldGuardParity.Compare(expected, Read("SiblingWriteBeforeRead"), 0)).Code);
+        Assert.Empty(FieldGuardParity.Compare(Read("DisjointReturn"), postOnly, 0));
+        Assert.Equal(code, Assert.Single(FieldGuardParity.Compare(Read("DoubleBoundary"), Read("NarrowedBoundary"), 0)).Code);
+        Assert.Empty(FieldGuardParity.Compare(Read("TrivialThreshold"), Read("TrivialPostOnly"), 0));
+    }
+
+    [Fact]
+    public void ResolveAndVerifyIndirectVirtualVtableCalls()
+    {
+        // Build a synthetic binary with System.Object::Equals(object, object) for vtable base calibration (0x138)
+        // and a derived actor hierarchy calling a virtual slot via [klass + 0x178] without any static MethodInfo*.
+        var s = new BinarySample();
+        var typeRow = s.Tables[19].ToArray();
+        var methodRow = s.Tables[5].ToArray();
+        s.Tables[19].Clear();
+        s.Tables[5].Clear();
+        s.Set(20, 12, 3);
+        s.Word(176, 7); s.Pointer(184, 1840);
+        s.Pointer(1840, 264); s.Pointer(1848, 368); s.Pointer(1856, 384);
+        s.Pointer(1864, 1904); s.Pointer(1872, 1920); s.Pointer(1880, 1936); s.Pointer(1888, 1952);
+        s.Data(1904, 0, 0, 0x1c0000); // type 3: System.Object
+        s.Data(1920, 1, 0, 0x120000); // type 4: BaseActor
+        s.Data(1936, 2, 0, 0x120000); // type 5: Runner
+        s.Data(1952, 0, 0, 0x010000); // type 6: System.Void
+        s.Word(48, 5); s.Pointer(56, 1600);
+        s.Word(208, 3); s.Pointer(216, 2000); s.Word(224, 3); s.Pointer(232, 2040);
+        s.Pointer(2040, 304); s.Pointer(2048, 304); s.Pointer(2056, 304);
+
+        void AddType(int idx, string ns, string name, int parent, int firstMethod, int methodCount, int token)
+        {
+            int off = idx * 88;
+            s.Tables[19].AddRange(typeRow);
+            s.Set(19, off, s.Name(name));
+            s.Set(19, off + 4, s.Name(ns));
+            s.Set(19, off + 8, 3 + idx);
+            s.Set(19, off + 16, parent);
+            s.Set(19, off + 28, 1);
+            s.Set(19, off + 36, firstMethod);
+            s.Tables[19][off + 64] = (byte)methodCount;
+            s.Set(19, off + 84, token);
+        }
+        void AddMethod(int idx, string name, int owner, int retType, int paramStart, int paramCount, int token, int flags, int slot, ulong entry)
+        {
+            int p = idx * 32;
+            s.Tables[5].AddRange(methodRow);
+            s.Set(5, p, s.Name(name));
+            s.Set(5, p + 4, owner);
+            s.Set(5, p + 8, retType);
+            s.Set(5, p + 12, paramStart);
+            s.Set(5, p + 20, token);
+            s.Set(5, p + 24, flags);
+            s.Set(5, p + 28, (slot & 0xffff) | (paramCount << 16));
+            if (entry != 0) s.Word(1600 + idx * 8, entry);
+        }
+
+        // Parameters for Object.Equals(object) and Object.Equals(object, object) and Run(BaseActor)
+        s.Tables[10].AddRange(BinarySample.Words(s.Name("a"), 0x08000001, 3));
+        s.Tables[10].AddRange(BinarySample.Words(s.Name("a"), 0x08000002, 3));
+        s.Tables[10].AddRange(BinarySample.Words(s.Name("b"), 0x08000003, 3));
+        s.Tables[10].AddRange(BinarySample.Words(s.Name("actor"), 0x08000004, 4));
+
+        // Type 0: System.Object (methods 0: virtual Equals(object) slot 0, 1: static Equals(object, object))
+        AddType(0, "System", "Object", -1, 0, 2, 0x02000001);
+        AddMethod(0, "Equals", 0, 2, 0, 1, 0x06000001, 0x0046, 0, BinarySample.Base + 0x1000);
+        AddMethod(1, "Equals", 0, 2, 1, 2, 0x06000002, 0x0016, 0xffff, BinarySample.Base + 0x1020);
+        // Type 1: BaseActor (method 2: virtual AdvanceSample() slot 4)
+        AddType(1, "", "BaseActor", 3, 2, 1, 0x02000002);
+        AddMethod(2, "AdvanceSample", 1, 6, 0, 0, 0x06000003, 0x0046, 4, BinarySample.Base + 0x1040);
+        // Type 2: Runner (method 3: Run(BaseActor), method 4: RunUnknown())
+        AddType(2, "", "Runner", 3, 3, 2, 0x02000003);
+        AddMethod(3, "Run", 2, 6, 3, 1, 0x06000004, 0x0016, 0xffff, BinarySample.Base + 0x1060);
+        AddMethod(4, "RunUnknown", 2, 6, 0, 0, 0x06000005, 0x0016, 0xffff, BinarySample.Base + 0x10A0);
+
+        // Method 0: ret
+        s.Image[512] = 0xc3;
+        // Method 1 (Object.Equals(a, b)): mov r8, [rcx]; mov rax, [r8+138h]; mov r8, [r8+140h]; jmp rax
+        Convert.FromHexString("4c8b01498b80380100004d8b8040010000ffe0").CopyTo(s.Image, 512 + 0x20);
+        // Method 2 (BaseActor.AdvanceSample): ret
+        s.Image[512 + 0x40] = 0xc3;
+        // Method 3 (Runner.Run(BaseActor actor)): sub rsp, 28h; mov rdx, [rcx]; mov rax, [rdx+178h]; mov rdx, [rdx+180h]; call rax; add rsp, 28h; ret
+        Convert.FromHexString("4883ec28488b11488b8278010000488b9280010000ffd04883c428c3").CopyTo(s.Image, 512 + 0x60);
+        // Method 4 (Runner.RunUnknown()): sub rsp, 28h; mov rdx, [r8]; mov rax, [rdx+178h]; mov rdx, [rdx+180h]; mov rcx, r8; call rax; add rsp, 28h; ret
+        Convert.FromHexString("4883ec28498b10488b8278010000488b92800100004c89c1ffd04883c428c3").CopyTo(s.Image, 512 + 0xA0);
+
+        MethodContract Extract(string key) => s.Read((image, meta) =>
+        {
+            var reg = Registrations.Find(image, meta);
+            return Slice.Extract(image, meta, reg, new(image, meta, reg), key)[0];
+        });
+        var runContract = Extract("Sample.dll!0x06000004");
+        var resolvedCall = Assert.Single(runContract.Calls);
+        Assert.Equal("Sample.dll!BaseActor::AdvanceSample()->System.Void slot 4", Assert.Single(resolvedCall.Candidates));
+        Assert.Equal(4, resolvedCall.Slot);
+
+        var unknownContract = Extract("Sample.dll!0x06000005");
+        var unresolvedCall = Assert.Single(unknownContract.Calls);
+        Assert.Empty(unresolvedCall.Candidates);
+
+        const string source = """
+            public class BaseActor { public virtual void AdvanceSample() {} }
+            public class DerivedActor : BaseActor { public override void AdvanceSample() {} }
+            public class ShadowActor : BaseActor { public new virtual void AdvanceSample() {} }
+            public class Runner
+            {
+                public static void Omitted(BaseActor actor) {}
+                public static void OmittedWithTry(BaseActor actor) { try { } finally { } }
+                public static void PresentBase(BaseActor actor) { actor.AdvanceSample(); }
+                public static void PresentDerived(DerivedActor actor) { actor.AdvanceSample(); }
+                public static void PresentShadow(ShadowActor actor) { actor.AdvanceSample(); }
+                public static void PresentWithTry(BaseActor actor) { try { actor.AdvanceSample(); } finally { } }
+            }
+            """;
+        using var pe = Compile(source, "Sample");
+
+        // Omitted virtual call and derived new-slot shadowing are flagged.
+        Assert.Equal("CALLEE_MISSING", Assert.Single(IlCalls.Compare(runContract, BinarySample.Base, pe, Token(pe, "Omitted"))).Code);
+        Assert.Equal("CALLEE_MISSING", Assert.Single(IlCalls.Compare(runContract with { OpaqueHandler = true }, BinarySample.Base, pe, Token(pe, "OmittedWithTry"))).Code);
+        Assert.Equal("CALLEE_MISSING", Assert.Single(IlCalls.Compare(runContract, BinarySample.Base, pe, Token(pe, "PresentShadow"), originalMethod: _ => true)).Code);
+
+        // Present virtual call (exact base, derived override, and inside try/finally) passes.
+        Assert.Empty(IlCalls.Compare(runContract, BinarySample.Base, pe, Token(pe, "PresentBase")));
+        Assert.Empty(IlCalls.Compare(runContract, BinarySample.Base, pe, Token(pe, "PresentDerived")));
+        Assert.Empty(IlCalls.Compare(runContract with { OpaqueHandler = true }, BinarySample.Base, pe, Token(pe, "PresentWithTry")));
+
+        // Unknown receiver abstains cleanly.
+        Assert.Empty(IlCalls.Compare(unknownContract, BinarySample.Base, pe, Token(pe, "Omitted")));
+    }
 }

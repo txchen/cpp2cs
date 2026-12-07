@@ -59,5 +59,81 @@ static class FieldGuardParity
             int outcomes = yes == taken && no == other ? peer.Outcomes : yes == other && no == taken ? peer.Outcomes ^ 15 : -1;
             if (outcomes >= 0 && outcomes != test.Outcomes) yield return Difference("NUMERIC_CMP_OP_MISMATCH", "HIGH", $"outcome mask {test.Outcomes}", $"outcome mask {outcomes}");
         }
+        foreach (var finding in CompareThresholdCompares(original, candidate, imageBase))
+            yield return finding;
+    }
+
+    static bool IsPreWrite(MethodContract body, string fieldName, ulong readSite)
+    {
+        if (body.Flow.Length == 0) return false;
+        var writeSites = body.Fields.Where(f => f.Access == OpAccess.Write && f.Receiver + "." + f.Field == fieldName).Select(f => f.Site).ToHashSet();
+        if (writeSites.Count == 0) return false;
+        var blocks = body.Flow.ToDictionary(b => b.Start);
+        var readBlock = body.Flow.FirstOrDefault(b => b.Sites.Contains(readSite));
+        if (readBlock == null) return false;
+
+        // 1. Reject if any write of fieldName can reach readSite (including via sibling branches or loop back edges).
+        HashSet<ulong> afterWriteBlocks = [];
+        Queue<ulong> writeQueue = new();
+        foreach (var block in body.Flow)
+        {
+            bool sawWrite = false;
+            foreach (ulong site in block.Sites)
+            {
+                if (sawWrite && site == readSite) return false;
+                if (writeSites.Contains(site)) sawWrite = true;
+            }
+            if (sawWrite)
+                foreach (var edge in block.Edges)
+                    if (blocks.ContainsKey(edge.Target)) writeQueue.Enqueue(edge.Target);
+        }
+        while (writeQueue.TryDequeue(out ulong start))
+        {
+            if (!blocks.TryGetValue(start, out var block) || !afterWriteBlocks.Add(start)) continue;
+            if (block.Sites.Contains(readSite)) return false;
+            foreach (var edge in block.Edges)
+                if (blocks.ContainsKey(edge.Target)) writeQueue.Enqueue(edge.Target);
+        }
+
+        // 2. Require that at least one write of fieldName is reachable from readSite (not on a disjoint return path).
+        bool pastRead = false;
+        foreach (ulong site in readBlock.Sites)
+        {
+            if (pastRead && writeSites.Contains(site)) return true;
+            if (site == readSite) pastRead = true;
+        }
+        HashSet<ulong> fromRead = [];
+        Queue<ulong> readQueue = new();
+        foreach (var edge in readBlock.Edges)
+            if (blocks.ContainsKey(edge.Target)) readQueue.Enqueue(edge.Target);
+        while (readQueue.TryDequeue(out ulong start))
+        {
+            if (!blocks.TryGetValue(start, out var block) || !fromRead.Add(start)) continue;
+            if (block.Sites.Any(writeSites.Contains)) return true;
+            foreach (var edge in block.Edges)
+                if (blocks.ContainsKey(edge.Target)) readQueue.Enqueue(edge.Target);
+        }
+        return false;
+    }
+
+    static IEnumerable<Finding> CompareThresholdCompares(MethodContract original, MethodContract candidate, ulong imageBase)
+    {
+        if (original.FloatThresholdCompares.Length == 0) yield break;
+        static double ScalarValue(FloatThresholdCompare c) => c.Width == 4 ? BitConverter.UInt32BitsToSingle((uint)c.Bits) : BitConverter.UInt64BitsToDouble(c.Bits);
+        static bool Near(double a, double b) => Math.Abs(a - b) <= Math.Abs(a) * 0.0001;
+        var candWritten = candidate.Fields.Where(f => f.Access == OpAccess.Write).Select(f => f.Receiver + "." + f.Field).ToHashSet(StringComparer.Ordinal);
+        foreach (var group in original.FloatThresholdCompares.Where(c => c.Field.StartsWith("this.", StringComparison.Ordinal) && candWritten.Contains(c.Field)).GroupBy(c => (c.Field, c.Width, c.Bits)))
+        {
+            var preWrites = group.Where(c => IsPreWrite(original, c.Field, c.Read)).ToArray();
+            if (preWrites.Length == 0) continue;
+            var first = preWrites[0];
+            double expected = ScalarValue(first);
+            var matching = candidate.FloatThresholdCompares.Where(c => c.Field == first.Field && (first.Width == 4 || c.Width == 8) && Near(expected, ScalarValue(c))).ToArray();
+            if (matching.Any(c => IsPreWrite(candidate, c.Field, c.Read))) continue;
+            string expectedText = $"{first.Field}: pre-write compare with {first.Text}";
+            string actualText = matching.Length == 0 ? "no threshold compare" : "only post-write compare";
+            yield return new("FLOAT_THRESHOLD_COMPARE_MISSING", "HIGH", $"0x{first.Site - imageBase:X8}", expectedText, actualText,
+                Reports.Fingerprint(new[] { original.Key, "FLOAT_THRESHOLD_COMPARE_MISSING", first.Field, first.Text }), false);
+        }
     }
 }
