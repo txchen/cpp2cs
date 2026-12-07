@@ -4,6 +4,8 @@ namespace Cpp2Cs;
 
 static class TypeParity
 {
+    const string OdinSerializeAttribute = "Sirenix.Serialization.OdinSerializeAttribute";
+
     public static Finding[] Compare(string key, INamedTypeSymbol expected, INamedTypeSymbol actual, Action<string>? compared = null, IReadOnlyDictionary<string, string>? aliases = null)
     {
         List<Finding> findings = [];
@@ -21,39 +23,81 @@ static class TypeParity
             Check("META_FIELD_TYPE", field.Name, Signature(field, aliases), found == null ? "absent" : Signature(found));
             if (expected.TypeKind == TypeKind.Enum && field.HasConstantValue)
                 Check("META_ENUM_VALUE", field.Name, Constant(field), found == null ? "absent" : Constant(found));
-            foreach (var (attribute, code) in new[] { ("UnityEngine.SerializeField", "META_SERIALIZE_FIELD"), ("UnityEngine.SerializeReference", "META_SERIALIZE_FIELD"), ("UnityEngine.Serialization.FormerlySerializedAsAttribute", "META_FORMERLY_SERIALIZED") })
+            foreach (var (attribute, code) in new[] { ("UnityEngine.SerializeField", "META_SERIALIZE_FIELD"), ("UnityEngine.SerializeReference", "META_SERIALIZE_FIELD"), (OdinSerializeAttribute, "META_ODIN_SERIALIZE"), ("UnityEngine.Serialization.FormerlySerializedAsAttribute", "META_FORMERLY_SERIALIZED") })
             {
-                string[] Values(IFieldSymbol? f) => f?.GetAttributes().Where(a => a.AttributeClass?.ToDisplayString() == attribute).Select(a => a.ToString() ?? attribute).Order(StringComparer.Ordinal).ToArray() ?? [];
-                var before = Values(field);
-                var after = Values(found);
+                bool includeAssembly = code == "META_ODIN_SERIALIZE";
+                var before = AttributeValues(field, attribute, includeAssembly);
+                var after = AttributeValues(found, attribute, includeAssembly);
                 if (before.Length != 0) compared?.Invoke(code);
-                if (before.Except(after, StringComparer.Ordinal).Any()) Check(code, field.Name, string.Join(";", before), string.Join(";", after));
+                if (before.Except(after, StringComparer.Ordinal).Any())
+                    Check(code, field.Name, includeAssembly ? $"{field.Name}: {string.Join(";", before)}" : string.Join(";", before), string.Join(";", after));
             }
+        }
+        var properties = actual.GetMembers().OfType<IPropertySymbol>().ToLookup(p => PropertyKey(p));
+        foreach (var property in expected.GetMembers().OfType<IPropertySymbol>())
+        {
+            var before = AttributeValues(property, OdinSerializeAttribute, includeAssembly: true);
+            if (before.Length == 0) continue;
+            string propertyKey = PropertyKey(property, aliases);
+            var found = properties[propertyKey].FirstOrDefault();
+            var after = AttributeValues(found, OdinSerializeAttribute, includeAssembly: true);
+            compared?.Invoke("META_ODIN_SERIALIZE");
+            if (before.Except(after, StringComparer.Ordinal).Any())
+                Check("META_ODIN_SERIALIZE", propertyKey, $"{propertyKey}: {string.Join(";", before)}", string.Join(";", after));
         }
         return findings.ToArray();
     }
 
-    static string Signature(IFieldSymbol field, IReadOnlyDictionary<string, string>? aliases = null)
+    static string[] AttributeValues(ISymbol? symbol, string attribute, bool includeAssembly = false) =>
+        symbol?.GetAttributes()
+            .Where(a => a.AttributeClass?.ToDisplayString() == attribute)
+            .Select(a =>
+            {
+                string value = a.ToString() ?? attribute;
+                return includeAssembly && a.AttributeClass?.ContainingAssembly?.Identity is { } identity ? $"{identity}!{value}" : value;
+            })
+            .Order(StringComparer.Ordinal)
+            .ToArray() ?? [];
+
+    static string TypeParameter(ITypeParameterSymbol p)
+    {
+        if (p.TypeParameterKind == TypeParameterKind.Method) return "!!" + p.Ordinal;
+        int offset = 0;
+        for (var outer = p.DeclaringType?.ContainingType; outer != null; outer = outer.ContainingType)
+            offset += outer.Arity;
+        return "!" + (offset + p.Ordinal);
+    }
+
+    static string TypeSignature(ITypeSymbol type, IAssemblySymbol containingAssembly, IReadOnlyDictionary<string, string>? aliases = null)
     {
         string Name(INamedTypeSymbol n)
         {
-            if (aliases == null || !SymbolEqualityComparer.Default.Equals(n.ContainingAssembly, field.ContainingAssembly)) return n.MetadataName;
+            if (aliases == null || !SymbolEqualityComparer.Default.Equals(n.ContainingAssembly, containingAssembly)) return n.MetadataName;
             static string MetadataName(INamedTypeSymbol type) => type.ContainingType is { } parent ? MetadataName(parent) + "+" + type.MetadataName :
                 type.ContainingNamespace.IsGlobalNamespace ? type.MetadataName : type.ContainingNamespace.ToDisplayString() + "." + type.MetadataName;
             string name = MetadataName(n);
             return aliases.TryGetValue(name, out string? alias) ? alias[(alias.LastIndexOf('+') + 1)..] : n.MetadataName;
         }
-        string Type(ITypeSymbol type) => type switch
+        string Type(ITypeSymbol t) => t switch
         {
-            IArrayTypeSymbol a => Type(a.ElementType) + (a.IsSZArray ? "[]" : "[" + (a.Rank == 1 ? "*" : new string(',',a.Rank - 1)) + "]"),
+            IArrayTypeSymbol a => Type(a.ElementType) + (a.IsSZArray ? "[]" : "[" + (a.Rank == 1 ? "*" : new string(',', a.Rank - 1)) + "]"),
             IPointerTypeSymbol p => Type(p.PointedAtType) + "*",
-            INamedTypeSymbol n => (n.ContainingType == null ? n.ContainingAssembly.Identity + "!" + n.ContainingNamespace.ToDisplayString() : Type(n.ContainingType)) + "." + Name(n) + (n.TypeArguments.Length == 0 ? "" : "<" + string.Join(',',n.TypeArguments.Select(Type)) + ">"),
-            ITypeParameterSymbol p => "!" + p.Ordinal,
-            _ => type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
+            INamedTypeSymbol n => (n.ContainingType == null ? n.ContainingAssembly.Identity + "!" + n.ContainingNamespace.ToDisplayString() : Type(n.ContainingType)) + "." + Name(n) + (n.TypeArguments.Length == 0 ? "" : "<" + string.Join(',', n.TypeArguments.Select(Type)) + ">"),
+            ITypeParameterSymbol p => TypeParameter(p),
+            _ => t.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
         };
+        return Type(type);
+    }
+
+    static string Signature(IFieldSymbol field, IReadOnlyDictionary<string, string>? aliases = null)
+    {
+        string Type(ITypeSymbol type) => TypeSignature(type, field.ContainingAssembly, aliases);
         string Modifiers(IEnumerable<CustomModifier> modifiers) => string.Concat(modifiers.Select(m => (m.IsOptional ? " modopt(" : " modreq(") + Type(m.Modifier) + ")"));
         return Type(field.Type) + Modifiers(field.CustomModifiers) + (field.RefKind == RefKind.None ? "" : " &" + Modifiers(field.RefCustomModifiers));
     }
+
+    static string PropertyKey(IPropertySymbol property, IReadOnlyDictionary<string, string>? aliases = null) =>
+        property.MetadataName + "(" + string.Join(',', property.Parameters.Select(p => TypeSignature(p.Type, property.ContainingAssembly, aliases) + (p.RefKind == RefKind.None ? "" : "&"))) + ")";
 
     static string Constant(IFieldSymbol field) => Convert.ToString(field.ConstantValue, System.Globalization.CultureInfo.InvariantCulture) ?? "absent";
 }

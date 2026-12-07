@@ -15,6 +15,7 @@ static class ParityCatalog
         new("META_FIELD_TYPE", "HIGH", "A declared field is absent or its CLR signature differs."),
         new("META_SERIALIZABLE", "HIGH", "A non-enum type loses Serializable."),
         new("META_SERIALIZE_FIELD", "HIGH", "A field loses SerializeField or SerializeReference."),
+        new("META_ODIN_SERIALIZE", "HIGH", "A field or property loses Sirenix.Serialization.OdinSerializeAttribute."),
         new("META_FORMERLY_SERIALIZED", "LOW", "A former serialized name is missing from the field's attributes."),
         new("META_METHOD_OVERRIDE_MISMATCH", "HIGH/MEDIUM", "A reused base slot becomes a new slot (H), or an open virtual becomes sealed/nonvirtual (M)."),
         new("FIELD_MISSING", "HIGH/MEDIUM", "A proven user field access vanishes. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field."),

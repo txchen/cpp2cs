@@ -87,7 +87,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 59 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 60 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -95,6 +95,7 @@ The tables list 59 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `META_FIELD_TYPE` | H | A declared field is absent or its CLR signature differs. |
 | `META_SERIALIZABLE` | H | A non-enum type loses Serializable. |
 | `META_SERIALIZE_FIELD` | H | A field loses SerializeField or SerializeReference. |
+| `META_ODIN_SERIALIZE` | H | A field or property loses Sirenix.Serialization.OdinSerializeAttribute. |
 | `META_FORMERLY_SERIALIZED` | L | A former serialized name is missing from the field's attributes. |
 | `META_METHOD_OVERRIDE_MISMATCH` | H/M | A reused base slot becomes a new slot (H), or an open virtual becomes sealed/nonvirtual (M). |
 
@@ -180,3 +181,12 @@ Static code parity and static asset audits do not prove runtime equivalence. Run
 6. **Target-GPU visual verification and DXBC-vs-ShaderLab fidelity**: Render scenes on the target GPU backend. Compare reconstructed ShaderLab passes, blend states, stencil ops, render queues and keywords against the original compiled shader bytecode.
 7. **Save round-trip diffing**: Capture a serialized save payload before deserialization, load it in the recovered build, re-save it and diff the raw payloads to catch silent field drops or defaults.
 8. **OSS-first middleware and platform porting**: Prefer upstream open-source packages over custom shims when binary-compatible. For mobile or WebGL IL2CPP targets, audit `link.xml` preservation rules, AOT generic instantiations and platform plugin boundaries.
+
+### Runtime mechanism and asset verification
+
+Run these runtime checks in a built player to catch serialization, prefab and gameplay regressions that static checks and random playthroughs miss:
+
+1. **Full prefab instantiation and activation sweep**: Iterate all authored room, prop, modal and enemy prefabs from the project's config databases. Instantiate and activate each prefab for one frame and assert zero `Awake` or `OnEnable` exceptions. This catches broken serialized references and null reveal lists.
+2. **Database-driven mechanism and effect sweep**: Enumerate all authored passive events, destructible events, modals and concrete effect subclasses from the project's config databases. Execute each entry through real gameplay or UI flows rather than relying only on random playthroughs.
+3. **Built-player binary serialization round-trip**: Verify Odin or custom binary `SerializedBytes` round-trips under `DataFormat.Binary` in built players, not only in Editor YAML loads. Missing attributes such as `[OdinSerialize]` can load in Editor YAML yet strip fields to `null` during player builds.
+4. **Strict `Player.log` zero-exception gate**: Fail runtime suites on unhandled Unity exceptions and swallowed tween or callback warning summaries (such as positive callback-error summaries), not only on process exit codes.

@@ -22,6 +22,70 @@ public class DeclarationTests
         Assert.Equal(codes[0], Assert.Single(values).Code);
     }
 
+    [CatalogTheory]
+    [InlineData("META_ODIN_SERIALIZE")]
+    public void ReportLostOdinSerializeAttributeOnFieldsAndProperties(string code)
+    {
+        string attributes = "namespace Sirenix.Serialization { [System.AttributeUsage(System.AttributeTargets.Field | System.AttributeTargets.Property)] public class OdinSerializeAttribute : System.Attribute {} }";
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        IAssemblySymbol Build(string declarations) => CSharpCompilation.Create("Types", [CSharpSyntaxTree.ParseText(attributes + declarations)], [core], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Assembly;
+        var native = Build("public class Config { [Sirenix.Serialization.OdinSerialize] private object payload; [Sirenix.Serialization.OdinSerialize] public object Table { get; set; } [field: Sirenix.Serialization.OdinSerialize] public object Entry { get; set; } private int plain; public int Count { get; set; } }");
+        var missing = Build("public class Config { private object payload; public object Table { get; set; } public object Entry { get; set; } private int plain; public int Count { get; set; } }");
+        var present = Build("public class Config { [Sirenix.Serialization.OdinSerialize] private object payload; [Sirenix.Serialization.OdinSerialize] public object Table { get; set; } [field: Sirenix.Serialization.OdinSerialize] public object Entry { get; set; } private int plain; public int Count { get; set; } }");
+        var plainNative = Build("public class Plain { private object payload; public object Table { get; set; } }");
+        var plainCandidate = Build("public class Plain { private object payload; public object Table { get; set; } }");
+
+        var findings = TypeParity.Compare("Types.dll!0x02000003", native.GetTypeByMetadataName("Config")!, missing.GetTypeByMetadataName("Config")!);
+        Assert.Equal(3, findings.Length);
+        Assert.All(findings, f => { Assert.Equal(code, f.Code); Assert.Equal("HIGH", f.Severity); });
+        Assert.Contains(findings, f => f.Expected == "payload: Types, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null!Sirenix.Serialization.OdinSerializeAttribute");
+        Assert.Contains(findings, f => f.Expected == "<Entry>k__BackingField: Types, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null!Sirenix.Serialization.OdinSerializeAttribute");
+        Assert.Contains(findings, f => f.Expected == "Table(): Types, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null!Sirenix.Serialization.OdinSerializeAttribute");
+
+        Assert.Empty(TypeParity.Compare("Types.dll!0x02000003", native.GetTypeByMetadataName("Config")!, present.GetTypeByMetadataName("Config")!));
+        Assert.Empty(TypeParity.Compare("Types.dll!0x02000004", plainNative.GetTypeByMetadataName("Plain")!, plainCandidate.GetTypeByMetadataName("Plain")!));
+    }
+
+    [Fact]
+    public void DistinguishOverloadedAndNestedGenericOdinSerializeIndexersAndAttributeAssembly()
+    {
+        string attributeSource = "namespace Sirenix.Serialization { [System.AttributeUsage(System.AttributeTargets.Field | System.AttributeTargets.Property)] public class OdinSerializeAttribute : System.Attribute {} }";
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var odinCompilation = CSharpCompilation.Create("Sirenix.Serialization", [CSharpSyntaxTree.ParseText(attributeSource)], [core], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        using var odinStream = new MemoryStream();
+        Assert.True(odinCompilation.Emit(odinStream).Success);
+        var odinRef = MetadataReference.CreateFromImage(odinStream.ToArray());
+
+        IAssemblySymbol Build(string source, bool useExternalOdin) =>
+            CSharpCompilation.Create("Types", [CSharpSyntaxTree.ParseText((useExternalOdin ? "" : attributeSource) + source)],
+                useExternalOdin ? [core, odinRef] : [core], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Assembly;
+
+        var overloadedNative = Build("public class Shelf { [Sirenix.Serialization.OdinSerialize] public object this[int i] { get => null; set {} } [Sirenix.Serialization.OdinSerialize] public object this[string s] { get => null; set {} } }", true);
+        var overloadedMissing = Build("public class Shelf { public object this[int i] { get => null; set {} } public object this[string s] { get => null; set {} } }", true);
+        var overloadedFindings = TypeParity.Compare("Types.dll!0x02000002", overloadedNative.GetTypeByMetadataName("Shelf")!, overloadedMissing.GetTypeByMetadataName("Shelf")!);
+        Assert.Equal(2, overloadedFindings.Length);
+        Assert.Equal(2, overloadedFindings.Select(f => f.Fingerprint).Distinct(StringComparer.Ordinal).Count());
+        Assert.Contains(overloadedFindings, f => f.Expected.Contains("System.Int32)", StringComparison.Ordinal));
+        Assert.Contains(overloadedFindings, f => f.Expected.Contains("System.String)", StringComparison.Ordinal));
+
+        string nestedSource = "public class Outer<T> { public class Inner<U> { public object this[T key] { get => null; set {} } [Sirenix.Serialization.OdinSerialize] public object this[U key] { get => null; set {} } } }";
+        var nestedNative = Build(nestedSource, true);
+        var nestedUnchanged = Build(nestedSource, true);
+        var nestedSwapped = Build("public class Outer<T> { public class Inner<U> { [Sirenix.Serialization.OdinSerialize] public object this[T key] { get => null; set {} } public object this[U key] { get => null; set {} } } }", true);
+        Assert.Empty(TypeParity.Compare("Types.dll!0x02000003", nestedNative.GetTypeByMetadataName("Outer`1+Inner`1")!, nestedUnchanged.GetTypeByMetadataName("Outer`1+Inner`1")!));
+        var nestedFinding = Assert.Single(TypeParity.Compare("Types.dll!0x02000003", nestedNative.GetTypeByMetadataName("Outer`1+Inner`1")!, nestedSwapped.GetTypeByMetadataName("Outer`1+Inner`1")!));
+        Assert.Equal("META_ODIN_SERIALIZE", nestedFinding.Code);
+        Assert.StartsWith("Item(!1):", nestedFinding.Expected, StringComparison.Ordinal);
+
+        string fieldSource = "public class Record { [Sirenix.Serialization.OdinSerialize] private object payload; }";
+        var externalNative = Build(fieldSource, true);
+        var localShimCandidate = Build(fieldSource, false);
+        var shimFinding = Assert.Single(TypeParity.Compare("Types.dll!0x02000004", externalNative.GetTypeByMetadataName("Record")!, localShimCandidate.GetTypeByMetadataName("Record")!));
+        Assert.Equal("META_ODIN_SERIALIZE", shimFinding.Code);
+        Assert.Contains("Sirenix.Serialization,", shimFinding.Expected, StringComparison.Ordinal);
+        Assert.Contains("Types,", shimFinding.Actual, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ScaffoldNativePropertyAndLiteralFieldWithoutADummy()
     {
