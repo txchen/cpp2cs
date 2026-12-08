@@ -320,6 +320,46 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
         return match;
     }
 
+    public (string? FieldName, string Axis)? VectorComponentAt(int owner, ulong offset, bool isStatic)
+    {
+        if (offset > int.MaxValue) return null;
+        int off = (int)offset;
+        string ownerName = Name(owner);
+        if (!isStatic && ownerName is "UnityEngine.Vector2" or "UnityEngine.Vector3")
+        {
+            return off switch
+            {
+                0 => (null, "x"),
+                4 => (null, "y"),
+                8 when ownerName == "UnityEngine.Vector3" => (null, "z"),
+                _ => null
+            };
+        }
+        var type = metadata.Types[owner];
+        if (off == 0 && (type.Container >= 0 || !isStatic && (type.Bits & 1) == 0)) return null;
+        (string? FieldName, string Axis)? match = null;
+        for (int i = 0; i < type.Fields.Count; i++)
+        {
+            var field = metadata.Fields[type.Fields.Start + i];
+            if (IsStaticField(field.Type) != isStatic) continue;
+            string fieldType = Type(field.Type);
+            if (fieldType is not ("UnityEngine.Vector2" or "UnityEngine.Vector3")) continue;
+            int fieldOff = FieldOffset(owner, i);
+            int delta = off - fieldOff;
+            string? axis = delta switch
+            {
+                0 => "x",
+                4 => "y",
+                8 when fieldType == "UnityEngine.Vector3" => "z",
+                _ => null
+            };
+            if (axis == null) continue;
+            if (match != null) return null;
+            match = (field.Name, axis);
+        }
+        return match;
+    }
+
     public bool IsStaticField(int type) => (Integer(Descriptor(type) + 8) & 16) != 0;
 
     public string StorageType(int type)

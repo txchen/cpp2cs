@@ -747,4 +747,554 @@ public partial class ParityTests
         // Unknown receiver abstains cleanly.
         Assert.Empty(IlCalls.Compare(unknownContract, BinarySample.Base, pe, Token(pe, "Omitted")));
     }
+
+    [CatalogTheory]
+    [InlineData("SWITCH_FIELD_WRITE_MISMATCH")]
+    public void DetectSwappedSwitchCaseFieldWrites(string code)
+    {
+        const string source = """
+            using System;
+            public class StateRouter
+            {
+                Action _onEnter;
+                Action _onExit;
+                Action _onPause;
+                bool _dirty;
+
+                void ApplyEnter(Action callback) { _onEnter = callback; }
+
+                public void Expected(int state, Action callback)
+                {
+                    switch (state)
+                    {
+                        case 1: _onEnter = callback; break;
+                        case 2: _onExit = callback; break;
+                        case 3: _onPause = callback; break;
+                    }
+                }
+
+                public void Swapped(int state, Action callback)
+                {
+                    switch (state)
+                    {
+                        case 1: _onExit = callback; break;
+                        case 2: _onEnter = callback; break;
+                        case 3: _onPause = callback; break;
+                    }
+                }
+
+                public void MergedCases(int state, Action callback)
+                {
+                    switch (state)
+                    {
+                        case 1:
+                        case 2:
+                            _onExit = callback;
+                            break;
+                        case 3:
+                            _onPause = callback;
+                            break;
+                    }
+                }
+
+                public void HelperDelegated(int state, Action callback)
+                {
+                    switch (state)
+                    {
+                        case 1: ApplyEnter(callback); break;
+                        case 2: _onExit = callback; break;
+                        case 3: _onPause = callback; break;
+                    }
+                }
+
+                public void DuplicatedCommonWrite(int state, Action callback)
+                {
+                    switch (state)
+                    {
+                        case 1: _onEnter = callback; _dirty = true; break;
+                        case 2: _onExit = callback; _dirty = true; break;
+                        case 3: _onPause = callback; _dirty = true; break;
+                    }
+                }
+
+                public void HoistedCommonWrite(int state, Action callback)
+                {
+                    switch (state)
+                    {
+                        case 1: _onEnter = callback; break;
+                        case 2: _onExit = callback; break;
+                        case 3: _onPause = callback; break;
+                    }
+                    _dirty = true;
+                }
+
+                public void ChainExpected(int state, Action callback)
+                {
+                    if (state == 100) _onEnter = callback;
+                    else if (state == 200) _onExit = callback;
+                }
+
+                public void ChainSwapped(int state, Action callback)
+                {
+                    if (state == 100) _onExit = callback;
+                    else if (state == 200) _onEnter = callback;
+                }
+
+                bool _walk;
+                bool _run;
+
+                public void PerCaseBoolFlags(int mode)
+                {
+                    switch (mode)
+                    {
+                        case 1: _walk = true; _run = false; break;
+                        case 2: _walk = false; _run = true; break;
+                    }
+                }
+
+                public void PreSwitchClearBoolFlags(int mode)
+                {
+                    _walk = false;
+                    _run = false;
+                    switch (mode)
+                    {
+                        case 1: _walk = true; break;
+                        case 2: _run = true; break;
+                    }
+                }
+
+                public enum StepKind { Zero = 0, One = 1 }
+
+                public void TwoCaseEnumExpected(StepKind kind, Action callback)
+                {
+                    switch (kind)
+                    {
+                        case StepKind.Zero: _onEnter = callback; break;
+                        case StepKind.One: _onExit = callback; break;
+                    }
+                }
+
+                public void TwoCaseEnumSwapped(StepKind kind, Action callback)
+                {
+                    switch (kind)
+                    {
+                        case StepKind.Zero: _onExit = callback; break;
+                        case StepKind.One: _onEnter = callback; break;
+                    }
+                }
+            }
+            """;
+        using var pe = Compile(source);
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        var expected = Read("Expected");
+        var swapped = Read("Swapped");
+
+        // Method-wide FIELD_MISSING is 0 because both fields are written somewhere in the method.
+        Assert.Empty(FieldParity.Compare(expected, 0, pe, Token(pe, "Swapped")));
+
+        // Swapped cases 1 and 2 are caught.
+        var findings = SwitchFieldWriteParity.Compare(expected, swapped, 0);
+        Assert.Equal(2, findings.Length);
+        Assert.All(findings, f => { Assert.Equal(code, f.Code); Assert.Equal("HIGH", f.Severity); });
+
+        // Constant-equality dispatch chain swap is also caught.
+        var chainFindings = SwitchFieldWriteParity.Compare(Read("ChainExpected"), Read("ChainSwapped"), 0);
+        Assert.Equal(2, chainFindings.Length);
+        Assert.All(chainFindings, f => Assert.Equal(code, f.Code));
+
+        // 2-case enum switch starting at 0 catches swaps and passes when matching.
+        var enumFindings = SwitchFieldWriteParity.Compare(Read("TwoCaseEnumExpected"), Read("TwoCaseEnumSwapped"), 0);
+        Assert.Equal(2, enumFindings.Length);
+        Assert.All(enumFindings, f => Assert.Equal(code, f.Code));
+        Assert.Empty(SwitchFieldWriteParity.Compare(Read("TwoCaseEnumExpected"), Read("TwoCaseEnumExpected"), 0));
+
+        // Negative non-FP tests: matching switch, merged/fallthrough cases, helper-delegated case, hoisted common write, and pre-switch clearing.
+        Assert.Empty(SwitchFieldWriteParity.Compare(expected, expected, 0));
+        Assert.Empty(SwitchFieldWriteParity.Compare(expected, Read("MergedCases"), 0));
+        Assert.Empty(SwitchFieldWriteParity.Compare(expected, Read("HelperDelegated"), 0));
+        Assert.Empty(SwitchFieldWriteParity.Compare(Read("DuplicatedCommonWrite"), Read("HoistedCommonWrite"), 0));
+        Assert.Empty(SwitchFieldWriteParity.Compare(Read("PerCaseBoolFlags"), Read("PreSwitchClearBoolFlags"), 0));
+    }
+
+    [CatalogTheory]
+    [InlineData("VECTOR_AXIS_COMPARE_MISMATCH")]
+    public void DetectVectorAxisAndPolarityCompareMismatches(string code)
+    {
+        const string source = """
+            namespace UnityEngine
+            {
+                public struct Vector2 { public float x, y; }
+                public struct Vector3 { public float x, y, z; }
+            }
+            public class SpatialBounds
+            {
+                UnityEngine.Vector3 _origin;
+                UnityEngine.Vector3 _limit;
+                int _hits;
+
+                public bool CompareX(UnityEngine.Vector3 a, UnityEngine.Vector3 b) => a.x < b.x;
+                public bool CompareZ(UnityEngine.Vector3 a, UnityEngine.Vector3 b) => a.z < b.z;
+                public bool CompareXSwappedOperands(UnityEngine.Vector3 a, UnityEngine.Vector3 b) => b.x > a.x;
+                public bool CompareXNegated(UnityEngine.Vector3 a, UnityEngine.Vector3 b) => !(a.x >= b.x);
+                public bool CompareLe(UnityEngine.Vector3 a, UnityEngine.Vector3 b) => a.x <= b.x;
+                public bool CompareGe(UnityEngine.Vector3 a, UnityEngine.Vector3 b) => a.x >= b.x;
+
+                public void GuardLe()
+                {
+                    if (_origin.x <= _limit.x) return;
+                    _hits++;
+                }
+
+                public void GuardGe()
+                {
+                    if (_origin.x >= _limit.x) return;
+                    _hits++;
+                }
+
+                public void GuardEquivalent()
+                {
+                    if (_origin.x > _limit.x)
+                    {
+                        _hits++;
+                    }
+                }
+
+                public void GuardZ()
+                {
+                    if (_origin.z <= _limit.z) return;
+                    _hits++;
+                }
+
+                public bool ComputedBoolArmA(bool fallback)
+                {
+                    if (_origin.x <= _limit.x) return fallback;
+                    _hits++;
+                    return true;
+                }
+
+                public bool ComputedBoolArmB(bool fallback)
+                {
+                    if (_origin.x > _limit.x)
+                    {
+                        _hits++;
+                        return true;
+                    }
+                    return fallback;
+                }
+            }
+            """;
+        using var pe = Compile(source);
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        // (a) Axis swap (.x vs .z) is caught on parameters and on fields.
+        var axisFinding = Assert.Single(VectorAxisCompareParity.Compare(Read("CompareX"), Read("CompareZ"), 0));
+        Assert.Equal(code, axisFinding.Code);
+        Assert.Equal("HIGH", axisFinding.Severity);
+        var fieldAxisFinding = Assert.Single(VectorAxisCompareParity.Compare(Read("GuardLe"), Read("GuardZ"), 0));
+        Assert.Equal(code, fieldAxisFinding.Code);
+
+        // (b) Strict polarity inversion (<= vs >=) is caught on returns and on guards.
+        var retPolarity = Assert.Single(VectorAxisCompareParity.Compare(Read("CompareLe"), Read("CompareGe"), 0));
+        Assert.Equal(code, retPolarity.Code);
+        var guardPolarity = Assert.Single(VectorAxisCompareParity.Compare(Read("GuardLe"), Read("GuardGe"), 0));
+        Assert.Equal(code, guardPolarity.Code);
+
+        // (c) Mathematically equivalent comparisons and computed-bool return arms do not false-positive.
+        Assert.Empty(VectorAxisCompareParity.Compare(Read("CompareX"), Read("CompareX"), 0));
+        Assert.Empty(VectorAxisCompareParity.Compare(Read("CompareX"), Read("CompareXSwappedOperands"), 0));
+        Assert.Empty(VectorAxisCompareParity.Compare(Read("CompareX"), Read("CompareXNegated"), 0));
+        Assert.Empty(VectorAxisCompareParity.Compare(Read("GuardLe"), Read("GuardEquivalent"), 0));
+        Assert.Empty(VectorAxisCompareParity.Compare(Read("ComputedBoolArmA"), Read("ComputedBoolArmB"), 0));
+    }
+
+    [Fact]
+    public void VerifyNativeSwitchFieldWriteAndVectorAxisCompare()
+    {
+        // 1. Native x86-64 switch dispatch chain writing sibling fields First (0x10) and Second (0x14).
+        var sw = new BinarySample();
+        sw.Set(19, 0, sw.Name("Router")); sw.Set(19, 28, 1); sw.Tables[19][68] = 2;
+        sw.Set(5, 0, sw.Name("Route")); sw.Set(5, 12, 0); sw.Set(5, 24, 0x86); sw.Tables[5][30] = 2;
+        sw.Tables[10].AddRange(BinarySample.Words(sw.Name("state"), 0x08000001, 3, sw.Name("value"), 0x08000002, 3));
+        sw.Tables[11].AddRange(BinarySample.Words(sw.Name("First"), 3, 0x04000001, sw.Name("Second"), 3, 0x04000002));
+        sw.Word(176, 4); sw.Pointer(184, 800);
+        foreach (var (n, offset) in new[] { 264, 368, 384, 900 }.Index()) sw.Pointer(800 + 8 * n, offset);
+        sw.Data(900, 0, 0, 8 << 16); // System.Int32
+        sw.Pointer(216, 920); sw.Pointer(920, 936); sw.Data(936, 0x10, 0x14);
+        // cmp edx, 1; je +6; cmp edx, 2; je +6; ret; mov [rcx+10h], r8d; ret; mov [rcx+14h], r8d; ret
+        Convert.FromHexString("83fa01740683fa027406c344894110c344894114c3").CopyTo(sw.Image, 512);
+        var nativeSwitch = sw.Root();
+
+        const string swSource = """
+            public class Router
+            {
+                int First;
+                int Second;
+                public void Route(int state, int value)
+                {
+                    switch (state)
+                    {
+                        case 1: First = value; break;
+                        case 2: Second = value; break;
+                    }
+                }
+                public void RouteSwapped(int state, int value)
+                {
+                    switch (state)
+                    {
+                        case 1: Second = value; break;
+                        case 2: First = value; break;
+                    }
+                }
+            }
+            """;
+        using var swPe = Compile(swSource);
+        MethodContract ReadSw(string name) => CilContract.Read(swPe, MetadataTokens.MethodDefinitionHandle(Token(swPe, name) & 0xffffff));
+        Assert.Empty(SwitchFieldWriteParity.Compare(nativeSwitch, ReadSw("Route"), BinarySample.Base));
+        var swFindings = SwitchFieldWriteParity.Compare(nativeSwitch, ReadSw("RouteSwapped"), BinarySample.Base);
+        Assert.Equal(2, swFindings.Length);
+        Assert.All(swFindings, f => Assert.Equal("SWITCH_FIELD_WRITE_MISMATCH", f.Code));
+
+        // 2. Native x86-64 Vector3 field component comparison: Origin.x (0x10) <= Limit.x (0x1C).
+        var vec = new BinarySample();
+        var typeRow = vec.Tables[19].ToArray();
+        vec.Tables[19].Clear();
+        vec.Set(20, 12, 2);
+        // Type 0: Bounds (class) with Origin (0x10) and Limit (0x1C) of type UnityEngine.Vector3 (type descriptor 4)
+        vec.Tables[19].AddRange(typeRow);
+        vec.Set(19, 0, vec.Name("Bounds")); vec.Set(19, 28, 1); vec.Tables[19][68] = 2;
+        // Type 1: UnityEngine.Vector3 (valuetype, Bits=1) with x, y, z
+        vec.Tables[19].AddRange(typeRow);
+        vec.Set(19, 88, vec.Name("Vector3")); vec.Set(19, 88 + 4, vec.Name("UnityEngine"));
+        vec.Set(19, 88 + 8, 4); vec.Set(19, 88 + 28, 1); vec.Set(19, 88 + 32, 2);
+        vec.Tables[19][88 + 64] = 0; vec.Tables[19][88 + 68] = 3; vec.Set(19, 88 + 80, 1); vec.Set(19, 88 + 84, 0x02000002);
+        vec.Set(5, 0, vec.Name("Check")); vec.Set(5, 8, 5); vec.Set(5, 24, 0x86); // bool Check()
+        vec.Tables[11].AddRange(BinarySample.Words(
+            vec.Name("Origin"), 4, 0x04000001,
+            vec.Name("Limit"), 4, 0x04000002,
+            vec.Name("x"), 3, 0x04000003,
+            vec.Name("y"), 3, 0x04000004,
+            vec.Name("z"), 3, 0x04000005));
+        vec.Word(176, 6); vec.Pointer(184, 800);
+        foreach (var (n, offset) in new[] { 264, 368, 384, 900, 916, 932 }.Index()) vec.Pointer(800 + 8 * n, offset);
+        vec.Data(900, 0, 0, 12 << 16); // type 3: System.Single
+        vec.Data(916, 1, 0, 0x110000); // type 4: VALUETYPE -> type 1 (UnityEngine.Vector3)
+        vec.Data(932, 0, 0, 2 << 16);  // type 5: System.Boolean
+        vec.Word(208, 2); vec.Pointer(216, 960);
+        vec.Pointer(960, 980); vec.Pointer(968, 996);
+        vec.Data(980, 0x10, 0x1C);
+        vec.Data(996, 0, 4, 8);
+        vec.Word(224, 2); vec.Pointer(232, 1012);
+        vec.Pointer(1012, 304); vec.Pointer(1020, 304);
+        // movss xmm0, [rcx+10h]; ucomiss xmm0, [rcx+1Ch]; setbe al; ret
+        Convert.FromHexString("f30f1041100f2e411c0f96c0c3").CopyTo(vec.Image, 512);
+        var nativeVec = vec.Root();
+
+        const string vecSource = """
+            namespace UnityEngine { public struct Vector3 { public float x, y, z; } }
+            public class Bounds
+            {
+                UnityEngine.Vector3 Origin;
+                UnityEngine.Vector3 Limit;
+                public bool CheckLe() => Origin.x <= Limit.x;
+                public bool CheckGe() => Origin.x >= Limit.x;
+                public bool CheckZ() => Origin.z <= Limit.z;
+                public bool CheckSwapped() => Limit.x >= Origin.x;
+            }
+            """;
+        using var vecPe = Compile(vecSource);
+        MethodContract ReadVec(string name) => CilContract.Read(vecPe, MetadataTokens.MethodDefinitionHandle(Token(vecPe, name) & 0xffffff));
+        Assert.Empty(VectorAxisCompareParity.Compare(nativeVec, ReadVec("CheckLe"), BinarySample.Base));
+        Assert.Empty(VectorAxisCompareParity.Compare(nativeVec, ReadVec("CheckSwapped"), BinarySample.Base));
+        Assert.Equal("VECTOR_AXIS_COMPARE_MISMATCH", Assert.Single(VectorAxisCompareParity.Compare(nativeVec, ReadVec("CheckGe"), BinarySample.Base)).Code);
+        Assert.Equal("VECTOR_AXIS_COMPARE_MISMATCH", Assert.Single(VectorAxisCompareParity.Compare(nativeVec, ReadVec("CheckZ"), BinarySample.Base)).Code);
+
+        // 3. Native x86-64 sub-rooted switch chain (sub edx, 1; je case1; cmp edx, 1; je case2; ret).
+        var subSw = new BinarySample();
+        subSw.Set(19, 0, subSw.Name("Router")); subSw.Set(19, 28, 1); subSw.Tables[19][68] = 2;
+        subSw.Set(5, 0, subSw.Name("Route")); subSw.Set(5, 12, 0); subSw.Set(5, 24, 0x86); subSw.Tables[5][30] = 2;
+        subSw.Tables[10].AddRange(BinarySample.Words(subSw.Name("state"), 0x08000001, 3, subSw.Name("value"), 0x08000002, 3));
+        subSw.Tables[11].AddRange(BinarySample.Words(subSw.Name("First"), 3, 0x04000001, subSw.Name("Second"), 3, 0x04000002));
+        subSw.Word(176, 4); subSw.Pointer(184, 800);
+        foreach (var (n, offset) in new[] { 264, 368, 384, 900 }.Index()) subSw.Pointer(800 + 8 * n, offset);
+        subSw.Data(900, 0, 0, 8 << 16);
+        subSw.Pointer(216, 920); subSw.Pointer(920, 936); subSw.Data(936, 0x10, 0x14);
+        // sub edx, 1; je +6; cmp edx, 1; je +6; ret; mov [rcx+10h], r8d; ret; mov [rcx+14h], r8d; ret
+        Convert.FromHexString("83ea01740683fa017406c344894110c344894114c3").CopyTo(subSw.Image, 512);
+        var nativeSubSwitch = subSw.Root();
+        Assert.Empty(SwitchFieldWriteParity.Compare(nativeSubSwitch, ReadSw("Route"), BinarySample.Base));
+        Assert.Equal(2, SwitchFieldWriteParity.Compare(nativeSubSwitch, ReadSw("RouteSwapped"), BinarySample.Base).Length);
+
+        // 4. Native Win64 adjacent 16-byte Vector3 hidden-buffer calls via [rax+disp] and chained getter origins.
+        var pos = new BinarySample();
+        var posTypeRow = pos.Tables[19].ToArray();
+        var posMethodRow = pos.Tables[5].ToArray();
+        pos.Tables[19].Clear();
+        pos.Tables[5].Clear();
+        pos.Set(20, 12, 3);
+        pos.Word(48, 3); pos.Pointer(56, 1600);
+        pos.Word(176, 7); pos.Pointer(184, 1840);
+        pos.Pointer(1840, 264); pos.Pointer(1848, 368); pos.Pointer(1856, 384);
+        pos.Pointer(1864, 1904); pos.Pointer(1872, 1920); pos.Pointer(1880, 1936); pos.Pointer(1888, 1952);
+        pos.Data(1904, 0, 0, 12 << 16); // type 3: System.Single
+        pos.Data(1920, 1, 0, 0x110000); // type 4: UnityEngine.Vector3 (type 1)
+        pos.Data(1936, 2, 0, 0x120000); // type 5: UnityEngine.Transform (type 2)
+        pos.Data(1952, 0, 0, 2 << 16);  // type 6: System.Boolean
+        pos.Word(208, 3); pos.Pointer(216, 2000);
+        pos.Pointer(2000, 2032); pos.Pointer(2008, 2048); pos.Pointer(2016, 2064);
+        pos.Data(2032, 0x10); // Target at 0x10
+        pos.Data(2048, 0, 4, 8); // Vector3 x,y,z
+        pos.Data(2064, 0);
+        pos.Word(224, 3); pos.Pointer(232, 2080);
+        pos.Pointer(2080, 304); pos.Pointer(2088, 2112); pos.Pointer(2096, 304);
+        pos.Data(2112, 28, 12, 0, 0); // Vector3 Il2CppTypeDefinitionSizes (instance_size = 16 + 12 = 28)
+
+        // Type 0: Sensor (field Target: Transform at 0x10; method 0: bool ComparePos(), method 1: Transform get_transform())
+        pos.Tables[19].AddRange(posTypeRow);
+        pos.Set(19, 0, pos.Name("Sensor")); pos.Set(19, 8, 1); pos.Set(19, 28, 1); pos.Set(19, 32, 0); pos.Set(19, 36, 0);
+        pos.Tables[19][64] = 2; pos.Tables[19][68] = 1; pos.Set(19, 84, 0x02000001);
+        // Type 1: UnityEngine.Vector3 (fields x, y, z)
+        pos.Tables[19].AddRange(posTypeRow);
+        pos.Set(19, 88, pos.Name("Vector3")); pos.Set(19, 88 + 4, pos.Name("UnityEngine")); pos.Set(19, 88 + 8, 4);
+        pos.Set(19, 88 + 28, 1); pos.Set(19, 88 + 32, 1); pos.Tables[19][88 + 64] = 0; pos.Tables[19][88 + 68] = 3;
+        pos.Set(19, 88 + 80, 1); pos.Set(19, 88 + 84, 0x02000002);
+        // Type 2: UnityEngine.Transform (method 2: Vector3 get_position())
+        pos.Tables[19].AddRange(posTypeRow);
+        pos.Set(19, 176, pos.Name("Transform")); pos.Set(19, 176 + 4, pos.Name("UnityEngine")); pos.Set(19, 176 + 8, 5);
+        pos.Set(19, 176 + 28, 1); pos.Set(19, 176 + 36, 2); pos.Tables[19][176 + 64] = 1; pos.Tables[19][176 + 68] = 0;
+        pos.Set(19, 176 + 84, 0x02000003);
+
+        pos.Tables[11].AddRange(BinarySample.Words(
+            pos.Name("Target"), 5, 0x04000001,
+            pos.Name("x"), 3, 0x04000002,
+            pos.Name("y"), 3, 0x04000003,
+            pos.Name("z"), 3, 0x04000004));
+
+        void AddPosMethod(int idx, string name, int owner, int retType, int token, ulong entry)
+        {
+            int p = idx * 32;
+            pos.Tables[5].AddRange(posMethodRow);
+            pos.Set(5, p, pos.Name(name)); pos.Set(5, p + 4, owner); pos.Set(5, p + 8, retType);
+            pos.Set(5, p + 12, -1); pos.Set(5, p + 20, token); pos.Set(5, p + 24, 0x86); pos.Set(5, p + 28, 0xffff);
+            pos.Word(1600 + idx * 8, entry);
+        }
+        AddPosMethod(0, "ComparePos", 0, 6, 0x06000001, BinarySample.Base + 0x1000);
+        AddPosMethod(1, "get_transform", 0, 5, 0x06000002, BinarySample.Base + 0x1060);
+        AddPosMethod(2, "get_position", 2, 4, 0x06000003, BinarySample.Base + 0x1070);
+
+        // Method 0 (0x1000):
+        //   push rbx                 ; 53
+        //   sub rsp, 40h             ; 48 83 ec 40
+        //   mov rbx, rcx             ; 48 89 cb
+        //   call 0x1060 (get_transform) ; e8 54 00 00 00 (nextIP=0x100d, rel=0x53 -> wait: 0x1008+5=0x100d, 0x1060-0x100d=0x53)
+        //   lea rcx, [rsp+30h]       ; 48 8d 4c 24 30
+        //   mov rdx, rax             ; 48 89 c2
+        //   call 0x1070 (get_position) ; e8 56 00 00 00 (0x1015+5=0x101a, 0x1070-0x101a=0x56)
+        //   mov rdx, [rbx+10h]       ; 48 8b 53 10
+        //   lea rcx, [rsp+20h]       ; 48 8d 4c 24 20
+        //   call 0x1070 (get_position) ; e8 48 00 00 00 (0x1023+5=0x1028, 0x1070-0x1028=0x48)
+        //   movss xmm0, [rsp+30h]    ; f3 0f 10 44 24 30 (this.get_transform.get_position.x, survived adjacent 16B buffer [rsp+20h]!)
+        //   ucomiss xmm0, [rax]      ; 0f 2e 00          (this.Target.get_position.x via [rax]!)
+        //   setbe al                 ; 0f 96 c0
+        //   add rsp, 40h             ; 48 83 c4 40
+        //   pop rbx                  ; 5b
+        //   ret                      ; c3
+        Convert.FromHexString("534883ec404889cbe853000000488d4c24304889c2e856000000488b5310488d4c2420e848000000f30f104424300f2e000f96c04883c4405bc3").CopyTo(pos.Image, 512);
+        pos.Image[512 + 0x60] = 0xc3;
+        pos.Image[512 + 0x70] = 0xc3;
+        var nativePos = pos.Root();
+
+        const string posSource = """
+            namespace UnityEngine
+            {
+                public struct Vector3 { public float x, y, z; }
+                public class Transform { public Vector3 position => default; }
+            }
+            public class Sensor
+            {
+                UnityEngine.Transform Target;
+                public UnityEngine.Transform transform => null;
+                public bool CompareMatch() => transform.position.x <= Target.position.x;
+                public bool CompareSwapAxis() => transform.position.z <= Target.position.z;
+                public bool CompareInvert() => transform.position.x >= Target.position.x;
+            }
+            """;
+        using var posPe = Compile(posSource);
+        MethodContract ReadPos(string name) => CilContract.Read(posPe, MetadataTokens.MethodDefinitionHandle(Token(posPe, name) & 0xffffff));
+        Assert.Empty(VectorAxisCompareParity.Compare(nativePos, ReadPos("CompareMatch"), BinarySample.Base));
+        Assert.Equal("VECTOR_AXIS_COMPARE_MISMATCH", Assert.Single(VectorAxisCompareParity.Compare(nativePos, ReadPos("CompareSwapAxis"), BinarySample.Base)).Code);
+        Assert.Equal("VECTOR_AXIS_COMPARE_MISMATCH", Assert.Single(VectorAxisCompareParity.Compare(nativePos, ReadPos("CompareInvert"), BinarySample.Base)).Code);
+
+        // 5. Native x86-64 switch using il2cpp_gc_wbarrier_set_field (lea rdx, [rcx+disp]; call writeBarrier) for reference fields.
+        var wb = new BinarySample();
+        wb.Set(19, 0, wb.Name("RefRouter")); wb.Set(19, 28, 1); wb.Tables[19][68] = 2;
+        wb.Set(5, 0, wb.Name("RouteRef")); wb.Set(5, 12, 0); wb.Set(5, 24, 0x86); wb.Tables[5][30] = 2;
+        wb.Tables[10].AddRange(BinarySample.Words(wb.Name("state"), 0x08000001, 3, wb.Name("item"), 0x08000002, 2));
+        wb.Tables[11].AddRange(BinarySample.Words(wb.Name("First"), 2, 0x04000001, wb.Name("Second"), 2, 0x04000002));
+        wb.Word(176, 4); wb.Pointer(184, 800);
+        foreach (var (n, offset) in new[] { 264, 368, 384, 900 }.Index()) wb.Pointer(800 + 8 * n, offset);
+        wb.Data(900, 0, 0, 8 << 16);
+        wb.Pointer(216, 920); wb.Pointer(920, 936); wb.Data(936, 0x10, 0x18);
+        // Export il2cpp_gc_wbarrier_set_field at RVA 0x1040 (offset 512 + 0x40), directory at RVA 0x2400 (data offset 1024)
+        BinarySample.Put(wb.Image, 264, 0x2400); BinarySample.Put(wb.Image, 268, 64);
+        wb.Data(1024 + 20, 1, 1, 0x2440, 0x2450, 0x2460);
+        wb.Data(1088, 0x1040); wb.Data(1104, 0x2480); wb.Data(1120, 0);
+        System.Text.Encoding.ASCII.GetBytes("il2cpp_gc_wbarrier_set_field\0").CopyTo(wb.Image, 1024 + 1152);
+        // Method (0x1000):
+        //   00: cmp edx, 1            ; 83 fa 01
+        //   03: je +06                ; 74 06 -> 0x100b
+        //   05: cmp edx, 2            ; 83 fa 02
+        //   08: je +10                ; 74 10 -> 0x101a
+        //   0a: ret                   ; c3
+        //   0b: sub rsp, 28h          ; 48 83 ec 28
+        //   0f: lea rdx, [rcx+10h]    ; 48 8d 51 10
+        //   13: call 0x1040           ; e8 28 00 00 00 (next=0x1018, rel=0x28)
+        //   18: add rsp, 28h; ret     ; 48 83 c4 28 c3 -> ends at 0x101d (wait: je +13 = 0x13 -> 0x100a+0x13=0x101d)
+        // Let's use exact offsets:
+        //   00: 83 fa 01              (next 03)
+        //   03: 74 06                 (next 05, target 0b)
+        //   05: 83 fa 02              (next 08)
+        //   08: 74 13                 (next 0a, target 1d)
+        //   0a: c3                    (next 0b)
+        //   0b: 48 83 ec 28           (next 0f)
+        //   0f: 48 8d 51 10           (next 13)
+        //   13: e8 28 00 00 00        (next 18, target 40)
+        //   18: 48 83 c4 28           (next 1c)
+        //   1c: c3                    (next 1d)
+        //   1d: 48 83 ec 28           (next 21)
+        //   21: 48 8d 51 18           (next 25)
+        //   25: e8 16 00 00 00        (next 2a, target 40)
+        //   2a: 48 83 c4 28           (next 2e)
+        //   2e: c3                    (next 2f)
+        Convert.FromHexString("83fa01740683fa027413c34883ec28488d5110e8280000004883c428c34883ec28488d5118e8160000004883c428c3").CopyTo(wb.Image, 512);
+        wb.Image[512 + 0x40] = 0xc3;
+        var nativeWb = wb.Root();
+        const string wbSource = """
+            public class RefRouter
+            {
+                object First;
+                object Second;
+                public void RouteRef(int state, object item)
+                {
+                    switch (state)
+                    {
+                        case 1: First = item; break;
+                        case 2: Second = item; break;
+                    }
+                }
+                public void RouteRefSwapped(int state, object item)
+                {
+                    switch (state)
+                    {
+                        case 1: Second = item; break;
+                        case 2: First = item; break;
+                    }
+                }
+            }
+            """;
+        using var wbPe = Compile(wbSource);
+        MethodContract ReadWb(string name) => CilContract.Read(wbPe, MetadataTokens.MethodDefinitionHandle(Token(wbPe, name) & 0xffffff));
+        Assert.Empty(SwitchFieldWriteParity.Compare(nativeWb, ReadWb("RouteRef"), BinarySample.Base));
+        Assert.Equal(2, SwitchFieldWriteParity.Compare(nativeWb, ReadWb("RouteRefSwapped"), BinarySample.Base).Length);
+    }
 }

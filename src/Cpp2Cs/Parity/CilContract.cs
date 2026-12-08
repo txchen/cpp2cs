@@ -47,6 +47,13 @@ static class CilContract
         Dictionary<int, FieldTest> fieldTests = [];
         Dictionary<int, FloatThresholdCompare> floatThresholdCompares = [];
         Dictionary<int, SwitchMap> switches = [];
+        Dictionary<int, long> switchBaseOffsets = [];
+        Dictionary<int, (string ExprKey, long CaseValue, ulong EqualTarget, ulong ElseTarget, ulong Site)> eqBranches = [];
+        Dictionary<ulong, (string Source, string Axis)> vectorReads = [];
+        Dictionary<ulong, (string LeftSource, string LeftAxis, string RightSource, string RightAxis, string Relation)> vectorExprCompares = [];
+        HashSet<ulong> consumedVectorExprs = [];
+        Dictionary<int, (ulong Site, string LeftSource, string LeftAxis, string RightSource, string RightAxis, string Relation, ulong Taken, ulong Fallthrough)> vectorBranches = [];
+        Dictionary<int, (ulong Site, string LeftSource, string LeftAxis, string RightSource, string RightAxis, string Relation)> vectorReturns = [];
         Dictionary<int, DelegateBinding> delegates = [];
         Dictionary<int, StringSink> stringSinks = [];
         HashSet<FrameValue> ambiguousArrays = [];
@@ -117,12 +124,16 @@ static class CilContract
                 {
                     var arms = i.Targets.Select((target, index) => (target, index)).GroupBy(p => p.target).Select(g => new FlowEdge("case", (ulong)g.Key, [.. g.Select(p => (long)p.index)])).ToArray();
                     switches[at] = new(site, arms, next);
+                    switchBaseOffsets[at] = ParseSwitchBaseOffset(stack.Count > 0 ? stack[^1] : null);
                 }
                 else
                 {
                     fieldTests.Remove(at);
                     floatThresholdCompares.Remove(at);
-                    int outcome = name.Replace(".s", "", StringComparison.Ordinal) switch { "blt" => 1, "ble" => 3, "beq" => 2, "bge" => 6, "bgt" => 4, "blt.un" => 9, "ble.un" => 11, "bne.un" => 13, "bge.un" => 14, "bgt.un" => 12, _ => 0 };
+                    eqBranches.Remove(at);
+                    vectorBranches.Remove(at);
+                    string shortOp = name.Replace(".s", "", StringComparison.Ordinal);
+                    int outcome = shortOp switch { "blt" => 1, "ble" => 3, "beq" => 2, "bge" => 6, "bgt" => 4, "blt.un" => 9, "ble.un" => 11, "bne.un" => 13, "bge.un" => 14, "bgt.un" => 12, _ => 0 };
                     if (outcome != 0 && stack.Count >= 2)
                     {
                         var lhs = stack[^2]; var rhs = stack[^1];
@@ -142,8 +153,67 @@ static class CilContract
                             if (field.Text is "System.Single" or "System.Double" && other is { Kind: "scalar" } sc)
                                 RecordFloatThresholdCompare(floatThresholdCompares, at, site, field, sc);
                         }
+                        if (shortOp is "beq" or "bne.un")
+                        {
+                            var (valOp, constOp) = lhs is { Kind: "integer" } && rhs != null && rhs.Kind != "integer" ? (rhs, lhs)
+                                : rhs is { Kind: "integer" } && lhs != null && lhs.Kind != "integer" ? (lhs, rhs) : (null, null);
+                            string? exprKey = valOp is { Origin.Length: > 0 } ? valOp.Origin : valOp?.Text;
+                            if (exprKey != null && constOp != null && long.TryParse(constOp.Text, CultureInfo.InvariantCulture, out long caseVal))
+                            {
+                                ulong eqTarget = shortOp == "beq" ? (ulong)i.Targets[0] : next;
+                                ulong neTarget = shortOp == "beq" ? next : (ulong)i.Targets[0];
+                                eqBranches[at] = (exprKey, caseVal, eqTarget, neTarget, site);
+                            }
+                        }
+                        string? vecBranchRel = shortOp switch
+                        {
+                            "blt" or "blt.un" => "<",
+                            "ble" or "ble.un" => "<=",
+                            "bgt" or "bgt.un" => ">",
+                            "bge" or "bge.un" => ">=",
+                            _ => null
+                        };
+                        if (vecBranchRel != null && TryReadVectorOperand(lhs, vectorReads, out var vl) && TryReadVectorOperand(rhs, vectorReads, out var vr) && (vl.Axis.Length != 0 || vr.Axis.Length != 0))
+                            vectorBranches[at] = (site, vl.Source, vl.Axis, vr.Source, vr.Axis, vecBranchRel, (ulong)i.Targets[0], next);
                     }
-                    var condition = name.Replace(".s", "", StringComparison.Ordinal) switch
+                    else if (shortOp is "brfalse" or "brtrue" && stack.Count >= 1)
+                    {
+                        var top = stack[^1];
+                        bool isZeroSwitchOperand = top is { Kind: "parameter" or "scalar field" } && (top.Kind == "parameter" || top.Text == "System.Int32");
+                        if (!isZeroSwitchOperand && top is { Kind: "receiver", Origin.Length: > 0 })
+                        {
+                            if (top.Origin.StartsWith("arg", StringComparison.Ordinal) &&
+                                int.TryParse(top.Origin.AsSpan(3), CultureInfo.InvariantCulture, out int pIdx) &&
+                                (uint)pIdx < referenceParameters.Length && !referenceParameters[pIdx])
+                            {
+                                isZeroSwitchOperand = true;
+                            }
+                            else if (TrackedNullOrigin(top.Origin) && !referenceOrigins.Contains(top.Origin))
+                            {
+                                isZeroSwitchOperand = true;
+                            }
+                        }
+                        if (isZeroSwitchOperand && top != null)
+                        {
+                            string exprKey = top.Origin.Length != 0 ? top.Origin : top.Text;
+                            ulong eqTarget = shortOp == "brfalse" ? (ulong)i.Targets[0] : next;
+                            ulong neTarget = shortOp == "brfalse" ? next : (ulong)i.Targets[0];
+                            eqBranches[at] = (exprKey, 0, eqTarget, neTarget, site);
+                        }
+                        else if (top is { Kind: "expression", Text: var ceqExpr } && TryParseCeqConst(ceqExpr, out string ceqKey, out long ceqVal))
+                        {
+                            ulong eqTarget = shortOp == "brtrue" ? (ulong)i.Targets[0] : next;
+                            ulong neTarget = shortOp == "brtrue" ? next : (ulong)i.Targets[0];
+                            eqBranches[at] = (ceqKey, ceqVal, eqTarget, neTarget, site);
+                        }
+                        if (top is { Kind: "expression" } && vectorExprCompares.TryGetValue(top.Bits, out var vecExpr))
+                        {
+                            consumedVectorExprs.Add(top.Bits);
+                            string rel = shortOp == "brtrue" ? vecExpr.Relation : VectorAxisCompareParity.Negate(vecExpr.Relation);
+                            vectorBranches[at] = (site, vecExpr.LeftSource, vecExpr.LeftAxis, vecExpr.RightSource, vecExpr.RightAxis, rel, (ulong)i.Targets[0], next);
+                        }
+                    }
+                    var condition = shortOp switch
                     {
                         "beq" or "brfalse" => Iced.Intel.Mnemonic.Je, "bne.un" or "brtrue" => Iced.Intel.Mnemonic.Jne,
                         "bgt" => Iced.Intel.Mnemonic.Jg, "bge" => Iced.Intel.Mnemonic.Jge, "blt" => Iced.Intel.Mnemonic.Jl, "ble" => Iced.Intel.Mnemonic.Jle,
@@ -151,7 +221,7 @@ static class CilContract
                     };
                     predicates[at] = new(site, null, condition, (ulong)i.Targets[0], next, [new("taken", (ulong)i.Targets[0], []), new("otherwise", next, [])]) { BoolCall = (name is "brfalse" or "brfalse.s" or "brtrue" or "brtrue.s") && stack.LastOrDefault() is { Kind: "result" } source && source.Text.EndsWith("->System.Boolean", StringComparison.Ordinal) ? source.Text : null };
                     nullBranches.Remove(at);
-                    if (DetectNullBranch(name.Replace(".s", "", StringComparison.Ordinal), stack, calls, referenceOrigins, site, (ulong)i.Targets[0], next) is { } nb)
+                    if (DetectNullBranch(shortOp, stack, calls, referenceOrigins, site, (ulong)i.Targets[0], next) is { } nb)
                         nullBranches[at] = nb;
                 }
             }
@@ -254,6 +324,11 @@ static class CilContract
                 {
                     if (!name.EndsWith('a') && fieldIsReference && receiver != null && TrackedNullOrigin(origin + "." + field))
                         referenceOrigins.Add(origin + "." + field);
+                    if (!name.EndsWith('a') && fieldType == "System.Single" && declaringType is "UnityEngine.Vector2" or "UnityEngine.Vector3" && field is "x" or "y" or "z")
+                    {
+                        string vecSource = ResolveCilVectorSource(receiver, origin, locals, calls);
+                        if (vecSource.Length != 0 && vecSource != "?") vectorReads[site] = (vecSource, field);
+                    }
                     stack.Add(receiver == null ? null : !name.EndsWith('a') && fieldType is "System.Single" or "System.Double" or "System.Int32" ? new("scalar field", fieldType, site, origin + "." + field) : new("receiver", fieldType, Origin: origin + "." + field));
                 }
             }
@@ -265,12 +340,33 @@ static class CilContract
                 var lhs = unary ? null : Pop();
                 scalarOperations.Remove(at);
                 floatThresholdCompares.Remove(at);
+                vectorExprCompares.Remove(site);
+                ulong exprBits = 0;
                 if (name is "clt" or "clt.un" or "cgt" or "cgt.un" or "ceq")
                 {
                     var (fld, sc) = lhs is { Kind: "scalar field", Text: "System.Single" or "System.Double" } && rhs is { Kind: "scalar" } ? (lhs, rhs)
                         : rhs is { Kind: "scalar field", Text: "System.Single" or "System.Double" } && lhs is { Kind: "scalar" } ? (rhs, lhs) : (null, null);
                     if (fld != null && sc != null)
                         RecordFloatThresholdCompare(floatThresholdCompares, at, site, fld, sc);
+                    if (name is "clt" or "clt.un" or "cgt" or "cgt.un" &&
+                        TryReadVectorOperand(lhs, vectorReads, out var vl) && TryReadVectorOperand(rhs, vectorReads, out var vr) &&
+                        (vl.Axis.Length != 0 || vr.Axis.Length != 0))
+                    {
+                        string rel = name is "clt" or "clt.un" ? "<" : ">";
+                        vectorExprCompares[site] = (vl.Source, vl.Axis, vr.Source, vr.Axis, rel);
+                        exprBits = site;
+                    }
+                    else if (name == "ceq")
+                    {
+                        var negated = lhs is { Kind: "expression" } && rhs is { Kind: "integer", Bits: 0 } ? lhs
+                            : rhs is { Kind: "expression" } && lhs is { Kind: "integer", Bits: 0 } ? rhs : null;
+                        if (negated != null && vectorExprCompares.TryGetValue(negated.Bits, out var inner))
+                        {
+                            consumedVectorExprs.Add(negated.Bits);
+                            vectorExprCompares[site] = (inner.LeftSource, inner.LeftAxis, inner.RightSource, inner.RightAxis, VectorAxisCompareParity.Negate(inner.Relation));
+                            exprBits = site;
+                        }
+                    }
                 }
                 if (name is "add" or "sub" or "mul" or "div" && lhs is { Kind: "parameter" or "scalar field" } && rhs != null)
                 {
@@ -284,7 +380,7 @@ static class CilContract
                 }
                 string? right = Text(rhs);
                 string? left = unary ? "" : Text(lhs);
-                stack.Add(left == null || right == null || left.Length + right.Length > 256 ? null : new("expression", unary ? $"{name}({right})" : $"{name}({left},{right})"));
+                stack.Add(left == null || right == null || left.Length + right.Length > 256 ? null : new("expression", unary ? $"{name}({right})" : $"{name}({left},{right})", exprBits));
             }
             else if (op == OpCodes.Ldftn || op == OpCodes.Ldvirtftn)
             {
@@ -324,6 +420,12 @@ static class CilContract
             else if (op == OpCodes.Ret)
             {
                 var value = signature.ReturnType == "System.Void" ? null : Pop();
+                vectorReturns.Remove(at);
+                if (signature.ReturnType == "System.Boolean" && value is { Kind: "expression" } && vectorExprCompares.TryGetValue(value.Bits, out var retVec))
+                {
+                    consumedVectorExprs.Add(value.Bits);
+                    vectorReturns[at] = (site, retVec.LeftSource, retVec.LeftAxis, retVec.RightSource, retVec.RightAxis, retVec.Relation);
+                }
                 returns[at] = new(site, signature.ReturnType, signature.ReturnType == "System.Void" ? "" : value is { Origin.Length: > 0 } ? value.Origin : value?.Text) { StringValue = value, SourceCall = value is { Kind: "result" } && value.Origin.StartsWith("call:", StringComparison.Ordinal) && ulong.TryParse(value.Origin.AsSpan(5), out ulong source) ? source : null };
             }
             else if (op == OpCodes.Leave || op == OpCodes.Leave_S) stack.Clear();
@@ -394,7 +496,116 @@ static class CilContract
             foreach (var value in state.Stack.TakeLast(count))
                 if (value?.Kind is "usage" or "formal" or "string choice" or "call term" or "result") stringReads.Add(value);
         }
-        return contract with { Flow = body.Blocks(), StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = [.. calls.OrderBy(p => p.Key).Select(p => p.Value)], Fields = [.. fields.OrderBy(p => p.Key).Select(p => p.Value)], Returns = [.. returns.Values], Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        var contractFlow = body.Blocks();
+        var contractFields = fields.OrderBy(p => p.Key).Select(p => p.Value).ToArray();
+        var contractCalls = calls.OrderBy(p => p.Key).Select(p => p.Value).ToArray();
+        var contractReturns = returns.Values.ToArray();
+
+        List<(long CaseValue, ulong Target, ulong DispatchSite)> cilSwitchCases = [];
+        HashSet<ulong> cilSwitchDefaults = [];
+        foreach (var (swAt, swMap) in switches)
+        {
+            long baseOffset = switchBaseOffsets.GetValueOrDefault(swAt);
+            cilSwitchDefaults.Add(swMap.Default);
+            foreach (var arm in swMap.Arms)
+                if (arm.Kind == "case" && arm.Cases is [long idx])
+                    cilSwitchCases.Add((baseOffset + idx, arm.Target, swMap.Site));
+        }
+        foreach (var group in eqBranches.Values.GroupBy(b => b.ExprKey, StringComparer.Ordinal))
+        {
+            var items = group.ToArray();
+            if (items.Select(x => x.CaseValue).Distinct().Count() < 2) continue;
+            var dispatchBlockStarts = items.Select(x => contractFlow.FirstOrDefault(b => b.Sites.Contains(x.Site))?.Start ?? ulong.MaxValue).ToHashSet();
+            foreach (var item in items)
+            {
+                cilSwitchCases.Add((item.CaseValue, item.EqualTarget, item.Site));
+                if (!dispatchBlockStarts.Contains(item.ElseTarget))
+                    cilSwitchDefaults.Add(item.ElseTarget);
+            }
+        }
+        var switchCaseWrites = SwitchFieldWriteParity.ExtractIsolatedCaseWrites(contractFlow, contractFields, contractCalls, type, cilSwitchCases, cilSwitchDefaults);
+
+        List<VectorAxisCompare> vectorAxisCompares = [];
+        foreach (var br in vectorBranches.Values)
+        {
+            var (resolvedRel, isReturnOrGuard) = VectorAxisCompareParity.ResolveBranchPolarity(contractFlow, contractFields, contractCalls, contractReturns, br.Taken, br.Fallthrough, br.Relation);
+            vectorAxisCompares.Add(VectorAxisCompareParity.Canonicalize(br.Site, br.LeftSource, br.LeftAxis, br.RightSource, br.RightAxis, resolvedRel, isReturnOrGuard));
+        }
+        foreach (var ret in vectorReturns.Values)
+            vectorAxisCompares.Add(VectorAxisCompareParity.Canonicalize(ret.Site, ret.LeftSource, ret.LeftAxis, ret.RightSource, ret.RightAxis, ret.Relation, true));
+        foreach (var (exprSite, expr) in vectorExprCompares)
+        {
+            if (consumedVectorExprs.Contains(exprSite)) continue;
+            vectorAxisCompares.Add(VectorAxisCompareParity.Canonicalize(exprSite, expr.LeftSource, expr.LeftAxis, expr.RightSource, expr.RightAxis, null, false));
+        }
+
+        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+    }
+
+    static long ParseSwitchBaseOffset(FrameValue? value)
+    {
+        if (value is not { Kind: "expression", Text: var expr } || !expr.EndsWith(')')) return 0;
+        bool isSub = expr.StartsWith("sub(", StringComparison.Ordinal);
+        bool isAdd = !isSub && expr.StartsWith("add(", StringComparison.Ordinal);
+        if (!isSub && !isAdd) return 0;
+        string inner = expr[4..^1];
+        int comma = inner.LastIndexOf(',');
+        if (comma <= 0 || !long.TryParse(inner.AsSpan(comma + 1), CultureInfo.InvariantCulture, out long k)) return 0;
+        return isSub ? k : -k;
+    }
+
+    static bool TryParseCeqConst(string expr, out string key, out long value)
+    {
+        key = "";
+        value = 0;
+        if (!expr.StartsWith("ceq(", StringComparison.Ordinal) || !expr.EndsWith(')')) return false;
+        string inner = expr[4..^1];
+        int comma = inner.IndexOf(',');
+        if (comma <= 0 || inner.IndexOf(',', comma + 1) >= 0) return false;
+        string lhs = inner[..comma], rhs = inner[(comma + 1)..];
+        if (long.TryParse(rhs, CultureInfo.InvariantCulture, out value) && !long.TryParse(lhs, CultureInfo.InvariantCulture, out _)) { key = lhs; return true; }
+        if (long.TryParse(lhs, CultureInfo.InvariantCulture, out value) && !long.TryParse(rhs, CultureInfo.InvariantCulture, out _)) { key = rhs; return true; }
+        return false;
+    }
+
+    static string ResolveCilVectorSource(FrameValue? receiver, string origin, FrameValue?[] locals, Dictionary<int, CallSite> calls, int depth = 0)
+    {
+        if (depth >= 4) return origin;
+        FrameValue? source = receiver;
+        if (origin.StartsWith("local", StringComparison.Ordinal) && int.TryParse(origin.AsSpan(5), CultureInfo.InvariantCulture, out int locIdx) && (uint)locIdx < (uint)locals.Length)
+            source = locals[locIdx];
+        if (source is { Kind: "result" } && source.Origin.StartsWith("call:", StringComparison.Ordinal) &&
+            int.TryParse(source.Origin.AsSpan(5), CultureInfo.InvariantCulture, out int callAt) &&
+            calls.TryGetValue(callAt, out var call) && call.Candidates is [var callee])
+        {
+            int sep = callee.IndexOf("::", StringComparison.Ordinal);
+            int paren = sep >= 0 ? callee.IndexOf('(', sep + 2) : -1;
+            string methodName = paren > sep + 2 ? callee[(sep + 2)..paren] : "";
+            if (methodName.Length != 0)
+            {
+                var recvArg = call.Arguments.FirstOrDefault(a => a.Role == "receiver")?.Value;
+                if (recvArg != null)
+                {
+                    string rawRecv = recvArg.Origin.Length != 0 ? recvArg.Origin : recvArg.Text;
+                    string resolvedRecv = ResolveCilVectorSource(recvArg, rawRecv, locals, calls, depth + 1);
+                    if (resolvedRecv.Length != 0 && resolvedRecv != "?")
+                        return resolvedRecv + "." + methodName;
+                }
+                return methodName;
+            }
+        }
+        return source is { Origin.Length: > 0 } ? source.Origin : origin;
+    }
+
+    static bool TryReadVectorOperand(FrameValue? value, Dictionary<ulong, (string Source, string Axis)> vectorReads, out (string Source, string Axis) operand)
+    {
+        operand = default;
+        if (value == null) return false;
+        if (value.Kind == "scalar field" && vectorReads.TryGetValue(value.Bits, out operand)) return true;
+        if (value is { Kind: "scalar field", Origin.Length: > 0 }) { operand = (value.Origin, ""); return true; }
+        if (value is { Kind: "parameter", Text.Length: > 0 }) { operand = (value.Text, ""); return true; }
+        if (value is { Kind: "scalar", Text.Length: > 0 }) { operand = (value.Text, ""); return true; }
+        return false;
     }
 
     static void RecordFloatThresholdCompare(Dictionary<int, FloatThresholdCompare> map, int at, ulong site, FrameValue field, FrameValue constant)

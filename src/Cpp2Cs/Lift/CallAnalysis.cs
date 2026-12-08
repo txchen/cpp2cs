@@ -233,13 +233,25 @@ static class CallAnalysis
             return maxEnd;
         }
 
+        Dictionary<string, string> getterOrigins = [];
+        string ResolveGetterOrigin(string origin)
+        {
+            string cur = origin;
+            for (int depth = 0; depth < 4; depth++)
+            {
+                if (getterOrigins.TryGetValue(cur, out var mapped) && mapped != cur) cur = mapped;
+                else break;
+            }
+            return cur;
+        }
+
         void Step(CallFrame frame, Instruction op)
         {
             FrameValue? returned = null;
             FrameValue? instance = null;
             FrameValue? callback = null;
             int? outgoingStackBytes = null;
-            List<(string Buffer, FrameValue Value)>? outReceivers = null;
+            List<(string Buffer, FrameValue Value, int Width, long Delta)>? outReceivers = null;
             if (op.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {
                 returned = new("native result", "unknown", Origin: $"result:{op.IP:X}");
@@ -258,7 +270,30 @@ static class CallAnalysis
                                 returned = new("receiver", sel.Sig.Result, Origin: $"result:{op.IP:X}");
                             var outCursor = new AbiCursor(abi);
                             if (hidden) outCursor.Next(ParamClass.Integer);
-                            if ((row.Flags & 16) == 0) outCursor.Next(ParamClass.Integer);
+                            FrameValue? callRecv = null;
+                            if ((row.Flags & 16) == 0)
+                            {
+                                var recvSlot = outCursor.Next(ParamClass.Integer);
+                                callRecv = frame.LocationValue(recvSlot.Location);
+                            }
+                            if (!hidden && row.Parameters.Count == 0 && row.Name.StartsWith("get_", StringComparison.Ordinal) &&
+                                returned is { Kind: "receiver" } && returned.Origin.StartsWith("result:", StringComparison.Ordinal))
+                            {
+                                string recvOrig = callRecv is { Origin.Length: > 0 } ? ResolveGetterOrigin(callRecv.Origin) : "";
+                                getterOrigins[returned.Origin] = recvOrig.Length != 0 ? recvOrig + "." + row.Name : row.Name;
+                            }
+                            if (hidden && sel.Sig.Result is "UnityEngine.Vector2" or "UnityEngine.Vector3" &&
+                                returned is { Kind: "buffer" } vecBuf && vecBuf.Text.StartsWith("stack[", StringComparison.Ordinal))
+                            {
+                                frame.MarkBufferWidth(vecBuf.Text, 16);
+                                string recvOrig = callRecv is { Origin.Length: > 0 } ? ResolveGetterOrigin(callRecv.Origin) : "";
+                                string vecOrigin = recvOrig.Length != 0 ? recvOrig + "." + row.Name : row.Name;
+                                outReceivers ??= [];
+                                outReceivers.Add((vecBuf.Text, new("vector axis", "x", op.IP, vecOrigin), 4, 0));
+                                outReceivers.Add((vecBuf.Text, new("vector axis", "y", op.IP, vecOrigin), 4, 4));
+                                if (sel.Sig.Result == "UnityEngine.Vector3")
+                                    outReceivers.Add((vecBuf.Text, new("vector axis", "z", op.IP, vecOrigin), 4, 8));
+                            }
                             for (int n = 0; n < row.Parameters.Count; n++)
                             {
                                 string pType = sel.Sig.Parameters[n];
@@ -268,7 +303,7 @@ static class CallAnalysis
                                     frame.LocationValue(argLoc.Location) is { Kind: "buffer" } buf && buf.Text.StartsWith("stack[", StringComparison.Ordinal))
                                 {
                                     outReceivers ??= [];
-                                    outReceivers.Add((buf.Text, new("receiver", pType[..^1], Origin: $"out:{op.IP:X}:{n}")));
+                                    outReceivers.Add((buf.Text, new("receiver", pType[..^1], Origin: $"out:{op.IP:X}:{n}"), 8, 0));
                                 }
                             }
                         }
@@ -300,15 +335,49 @@ static class CallAnalysis
                 }
             }
             FrameValue? fieldReceiver = null;
-            if (op.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Mov or Mnemonic.Movsxd && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None && frame.Value(op.MemoryBase) is { Kind: "receiver" or "static fields" } source && typeNames.TryGetValue(source.Text, out int declaring) && metadata.Types[declaring].Container < 0)
+            if (op.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Mov or Mnemonic.Movsxd && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None)
             {
-                if (types.FieldAt(declaring, op.MemoryDisplacement64, source.Kind == "static fields") is { } field)
+                var memBase = frame.Value(op.MemoryBase);
+                if (memBase is { Kind: "receiver" or "static fields" } source && typeNames.TryGetValue(source.Text, out int declaring) && metadata.Types[declaring].Container < 0)
                 {
-                    string origin = source.Origin + "." + field.Name;
-                    if (op.Code == Code.Mov_r64_rm64 && types.IsReference(field.Type)) fieldReceiver = new("receiver", types.Type(field.Type), Origin: origin);
-                    else if (op.Mnemonic == Mnemonic.Movss && types.Type(field.Type) == "System.Single" || op.Mnemonic == Mnemonic.Movsd && types.Type(field.Type) == "System.Double") fieldReceiver = new("scalar field", types.Type(field.Type), op.IP, origin);
-                    else if ((op.Mnemonic == Mnemonic.Mov && op.Op0Register.GetSize() == 4 || op.Mnemonic == Mnemonic.Movsxd) && types.Type(field.Type) == "System.Int32") fieldReceiver = new("scalar field", "System.Int32", op.IP, origin);
+                    if (types.FieldAt(declaring, op.MemoryDisplacement64, source.Kind == "static fields") is { } field)
+                    {
+                        string origin = source.Origin + "." + field.Name;
+                        if (op.Code == Code.Mov_r64_rm64 && types.IsReference(field.Type)) fieldReceiver = new("receiver", types.Type(field.Type), Origin: origin);
+                        else if (op.Mnemonic == Mnemonic.Movss && types.Type(field.Type) == "System.Single" || op.Mnemonic == Mnemonic.Movsd && types.Type(field.Type) == "System.Double") fieldReceiver = new("scalar field", types.Type(field.Type), op.IP, origin);
+                        else if ((op.Mnemonic == Mnemonic.Mov && op.Op0Register.GetSize() == 4 || op.Mnemonic == Mnemonic.Movsxd) && types.Type(field.Type) == "System.Int32") fieldReceiver = new("scalar field", "System.Int32", op.IP, origin);
+                    }
+                    if (fieldReceiver == null && op.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd &&
+                        types.VectorComponentAt(declaring, op.MemoryDisplacement64, source.Kind == "static fields") is { } vec)
+                    {
+                        string baseOrigin = ResolveGetterOrigin(source.Origin);
+                        string vecSource = vec.FieldName == null ? baseOrigin : baseOrigin + "." + vec.FieldName;
+                        if (op.Mnemonic == Mnemonic.Movss) fieldReceiver = new("vector axis", vec.Axis, op.IP, vecSource);
+                        else if (vec.Axis == "x") fieldReceiver = new("vector xy", "xy", op.IP, vecSource);
+                    }
                 }
+                else if (memBase is { Kind: "parameter" } paramBase && paramBase.Text.StartsWith("arg", StringComparison.Ordinal) &&
+                    int.TryParse(paramBase.Text.AsSpan(3), out int paramIdx) && (uint)paramIdx < methodRow.Parameters.Count &&
+                    types.Type(metadata.Parameters[methodRow.Parameters.Start + paramIdx].Type) == "UnityEngine.Vector3")
+                {
+                    if (op.Mnemonic == Mnemonic.Movss && op.MemoryDisplacement64 is 0 or 4 or 8)
+                        fieldReceiver = new("vector axis", op.MemoryDisplacement64 switch { 0 => "x", 4 => "y", _ => "z" }, op.IP, paramBase.Text);
+                    else if (op.Mnemonic == Mnemonic.Movsd && op.MemoryDisplacement64 == 0)
+                        fieldReceiver = new("vector xy", "xy", op.IP, paramBase.Text);
+                }
+            }
+            else if (op.Mnemonic == Mnemonic.Lea && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Memory &&
+                op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None &&
+                frame.Value(op.MemoryBase) is { Kind: "receiver" } leaRecv &&
+                typeNames.TryGetValue(leaRecv.Text, out int leaDecl) && metadata.Types[leaDecl].Container < 0 &&
+                types.FieldAt(leaDecl, op.MemoryDisplacement64, false) is { } leaField && types.IsReference(leaField.Type))
+            {
+                fieldReceiver = new("field address", leaField.Name, op.IP, leaRecv.Origin);
+            }
+            else if (op.Mnemonic == Mnemonic.Shufps && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Register && op.Op0Register == op.Op1Register && op.Immediate8 == 0x55 &&
+                frame.Value(op.Op0Register) is { Kind: "vector xy" } vecPair)
+            {
+                fieldReceiver = new("vector axis", "y", op.IP, vecPair.Origin);
             }
             if (op.Code == Code.Mov_r64_rm64 && op.Op1Kind == OpKind.Memory && op.SegmentPrefix == Register.None && op.MemoryIndex == Register.None && op.MemoryDisplacement64 == staticFieldsOffset && frame.Value(op.MemoryBase) is { Kind: "type" } klass) fieldReceiver = new("static fields", klass.Text, Origin: "static");
             frame.Step(op, types.Slot, literals.GetValueOrDefault(op.IP), MethodAt, abi, outgoingStackBytes);
@@ -317,7 +386,13 @@ static class CallAnalysis
             if (instance is { Kind: "receiver" or "native result" } && callback != null) frame.Replace(instance, callback);
             if (returned != null) frame.Assign(Register.RAX, returned);
             if (outReceivers != null)
-                foreach (var (buf, val) in outReceivers) frame.AssignBuffer(buf, val);
+            {
+                foreach (var (buf, val, width, delta) in outReceivers)
+                {
+                    frame.AssignBuffer(buf, val, width, delta);
+                    if (val.Kind == "vector axis") frame.UnescapeBuffer(buf);
+                }
+            }
         }
         var byStart = blocks.ToDictionary(b => b.Start);
         var entry = reg.Entries[method];

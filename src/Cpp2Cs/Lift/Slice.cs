@@ -231,6 +231,26 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         }
         return ok;
     }
+    bool IsKnownRuntimeSwitchHelper(ulong target)
+    {
+        if (entries.Contains(target)) return false;
+        ulong? mark = writeBarrier.Value is ulong wb ? RuntimeExports.BarrierMark(image, wb, sorted) : null;
+        resolvedRegisterHelpers ??= new[] { writeBarrier.Value, mark, valueBox.Value, classInit.Value, objectNew.Value, metadataInit.Value, arrayNew.Value, assignable.Value }
+            .OfType<ulong>()
+            .SelectMany(e => new[] { e, RuntimeExports.ResolveThunk(image, e, sorted) })
+            .ToHashSet();
+        ulong resolved = RuntimeExports.ResolveThunk(image, target, sorted);
+        return resolvedRegisterHelpers.Contains(target) || resolvedRegisterHelpers.Contains(resolved) || ResolvesTypes(target) || ResolvesTypes(resolved);
+    }
+
+    bool IsWriteBarrierTarget(ulong target)
+    {
+        if (writeBarrier.Value is not ulong wb) return false;
+        ulong resolvedTarget = RuntimeExports.ResolveThunk(image, target, sorted);
+        ulong resolvedWb = RuntimeExports.ResolveThunk(image, wb, sorted);
+        return target == wb || target == resolvedWb || resolvedTarget == wb || resolvedTarget == resolvedWb;
+    }
+
     readonly Dictionary<ulong, bool> typeResolvers = [];
     bool ResolvesTypes(ulong helper)
     {
@@ -298,6 +318,9 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             List<FieldTest> tests = [];
             List<FloatThresholdCompare> thresholdCompares = [];
             Dictionary<ulong, (FrameValue Field, string? Constant, bool Reversed)> floatTests = [];
+            Dictionary<ulong, (string LeftSource, string LeftAxis, string RightSource, string RightAxis)> vectorCompares = [];
+            List<(ulong Site, (string LeftSource, string LeftAxis, string RightSource, string RightAxis) Cmp, string Relation, Register Dest)> vectorSetccs = [];
+            List<(ulong Site, (string LeftSource, string LeftAxis, string RightSource, string RightAxis) Cmp, string Relation, ulong Taken, ulong Fallthrough)> vectorBranches = [];
             HashSet<ulong> receiverTests = [];
             Dictionary<ulong, int> arrayTests = [];
             var info = new InstructionInfoFactory();
@@ -357,12 +380,45 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     {
                         if (literalBySite.TryGetValue(i.IP, out var lit))
                             b = new("scalar", lit.Text, lit.Bits, LiteralSite: lit.Site);
-                        else if (i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None &&
-                            frame.Value(i.MemoryBase) is { Kind: "receiver" } cmpSrc &&
-                            owners.TryGetValue(cmpSrc.Text, out int cmpDecl) && metadata.Types[cmpDecl].Container < 0 &&
-                            types.FieldAt(cmpDecl, i.MemoryDisplacement64, false) is { } cmpFld &&
-                            types.Type(cmpFld.Type) is "System.Single" or "System.Double")
-                            b = new("scalar field", types.Type(cmpFld.Type), i.IP, cmpSrc.Origin + "." + cmpFld.Name);
+                        else if (i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None)
+                        {
+                            var memBase = frame.Value(i.MemoryBase);
+                            if (memBase is { Kind: "receiver" or "static fields" } cmpSrc &&
+                                owners.TryGetValue(cmpSrc.Text, out int cmpDecl) && metadata.Types[cmpDecl].Container < 0)
+                            {
+                                if (types.FieldAt(cmpDecl, i.MemoryDisplacement64, cmpSrc.Kind == "static fields") is { } cmpFld &&
+                                    types.Type(cmpFld.Type) is "System.Single" or "System.Double")
+                                    b = new("scalar field", types.Type(cmpFld.Type), i.IP, cmpSrc.Origin + "." + cmpFld.Name);
+                                else if (i.Mnemonic is Mnemonic.Ucomiss or Mnemonic.Comiss &&
+                                    types.VectorComponentAt(cmpDecl, i.MemoryDisplacement64, cmpSrc.Kind == "static fields") is { } vec)
+                                    b = new("vector axis", vec.Axis, i.IP, vec.FieldName == null ? cmpSrc.Origin : cmpSrc.Origin + "." + vec.FieldName);
+                            }
+                            else if (i.Mnemonic is Mnemonic.Ucomiss or Mnemonic.Comiss && memBase is { Kind: "parameter" } cmpParam &&
+                                cmpParam.Text.StartsWith("arg", StringComparison.Ordinal) &&
+                                int.TryParse(cmpParam.Text.AsSpan(3), out int cmpParamIdx) && (uint)cmpParamIdx < method.Parameters.Count &&
+                                types.Type(metadata.Parameters[method.Parameters.Start + cmpParamIdx].Type) == "UnityEngine.Vector3" &&
+                                i.MemoryDisplacement64 is 0 or 4 or 8)
+                            {
+                                b = new("vector axis", i.MemoryDisplacement64 switch { 0 => "x", 4 => "y", _ => "z" }, i.IP, cmpParam.Text);
+                            }
+                            if (b == null && i.Mnemonic is Mnemonic.Ucomiss or Mnemonic.Comiss)
+                                b = frame.StackSlot(i);
+                        }
+                    }
+                    if (i.Mnemonic is Mnemonic.Ucomiss or Mnemonic.Comiss)
+                    {
+                        static (string Source, string Axis)? AsVectorOperand(FrameValue? v) => v switch
+                        {
+                            { Kind: "vector axis", Origin.Length: > 0 } => (v.Origin, v.Text),
+                            { Kind: "vector xy", Origin.Length: > 0 } => (v.Origin, "x"),
+                            { Kind: "scalar field", Origin.Length: > 0 } => (v.Origin, ""),
+                            { Kind: "parameter", Text.Length: > 0 } => (v.Text, ""),
+                            { Kind: "scalar", Text.Length: > 0 } => (v.Text, ""),
+                            { Kind: "zero vector" } => ("0f", ""),
+                            _ => null
+                        };
+                        if (AsVectorOperand(a) is { } va && AsVectorOperand(b) is { } vb && (va.Axis.Length != 0 || vb.Axis.Length != 0))
+                            vectorCompares[i.IP] = (va.Source, va.Axis, vb.Source, vb.Axis);
                     }
                     bool Zero(FrameValue? v) => v is { Kind: "zero vector" } or { Kind: "scalar", Bits: 0 };
                     if (i.Op1Kind == OpKind.Register)
@@ -432,6 +488,18 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                         int mask = i.Mnemonic switch { Mnemonic.Ja => 4, Mnemonic.Jae => 6, Mnemonic.Jb => 9, Mnemonic.Jbe => 11, Mnemonic.Je => 10, Mnemonic.Jne => 5, Mnemonic.Jp => 8, Mnemonic.Jnp => 7, _ => 0 };
                         if (mask != 0) tests.Add(new(i.IP, evidence.Field.Bits, evidence.Field.Origin, evidence.Field.Text, evidence.Constant, evidence.Reversed ? FieldGuardParity.Reverse(mask) : mask));
                     }
+                    if (flags is { } vCmp && vectorCompares.TryGetValue(vCmp.IP, out var vOperands))
+                    {
+                        string? rel = i.Mnemonic switch { Mnemonic.Ja => ">", Mnemonic.Jae => ">=", Mnemonic.Jb => "<", Mnemonic.Jbe => "<=", _ => null };
+                        if (rel != null) vectorBranches.Add((i.IP, vOperands, rel, i.NearBranchTarget, i.NextIP));
+                    }
+                }
+                if (i.Mnemonic is Mnemonic.Seta or Mnemonic.Setae or Mnemonic.Setb or Mnemonic.Setbe && i.Op0Kind == OpKind.Register &&
+                    frame.Flags is { } setFlags && ((setFlags.RflagsWritten | setFlags.RflagsSet | setFlags.RflagsCleared) & i.RflagsRead) == i.RflagsRead &&
+                    vectorCompares.TryGetValue(setFlags.IP, out var setOperands))
+                {
+                    string rel = i.Mnemonic switch { Mnemonic.Seta => ">", Mnemonic.Setae => ">=", Mnemonic.Setb => "<", _ => "<=" };
+                    vectorSetccs.Add((i.IP, setOperands, rel, i.Op0Register));
                 }
                 if (i.Op1Kind == OpKind.Memory && i.Mnemonic is Mnemonic.Mov or Mnemonic.Movsx or Mnemonic.Movsxd or Mnemonic.Movzx or Mnemonic.Movss or Mnemonic.Movsd &&
                     i.MemoryBase != Register.None && i.MemoryIndex != Register.None &&
@@ -494,6 +562,27 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     };
                     returns.Add(new(i.IP, result, expression) { StorageType = storage, SourceCall = returned is { Kind: "native result" } && returned.Origin.StartsWith("result:", StringComparison.Ordinal) && ulong.TryParse(returned.Origin.AsSpan(7), System.Globalization.NumberStyles.HexNumber, null, out ulong source) ? source : null });
                     if (expression == null) unknowns.Add(new(i.IP, "return value"));
+                }
+                if (i.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch && IsWriteBarrierTarget(i.NearBranchTarget) &&
+                    frame.Argument(abi, 0, false) is { Kind: "receiver" } wbObj &&
+                    frame.Argument(abi, 1, false) is { Kind: "field address" } wbField &&
+                    wbField.Origin == wbObj.Origin &&
+                    owners.TryGetValue(wbObj.Text, out int wbType))
+                {
+                    var wbRow = metadata.Types[wbType];
+                    string wbFieldType = "System.Object";
+                    string wbStorageType = "System.Object";
+                    for (int fi = 0; fi < wbRow.Fields.Count; fi++)
+                    {
+                        var candidateField = metadata.Fields[wbRow.Fields.Start + fi];
+                        if (candidateField.Name == wbField.Text && !types.IsStaticField(candidateField.Type))
+                        {
+                            wbFieldType = types.Type(candidateField.Type);
+                            wbStorageType = types.StorageType(candidateField.Type);
+                            break;
+                        }
+                    }
+                    fields.Add(new(i.IP, wbObj.Origin, wbField.Text, wbFieldType, OpAccess.Write, null) { DeclaringType = types.Name(wbType), StorageType = wbStorageType });
                 }
                 if (frame.Value(i.MemoryBase) is not { Kind: "receiver" or "static fields" } receiver || !owners.TryGetValue(receiver.Text, out int t) || i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None) return;
                 var owner = metadata.Types[t];
@@ -678,22 +767,90 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 return false;
             }
             var unresolvedNullTraps = nullTraps.Where(t => !userNullChecks.Contains(t.Origin) && !ProtectedByMemoryNullCheck(t)).GroupBy(t => t.Origin, StringComparer.Ordinal).Select(g => g.First()).ToArray();
+            var contractFlow = projected.Select(b => new ContractBlock(b.Start, [.. b.Instructions.Select(i => i.IP)], b.Edges)).ToArray();
+            var contractFields = fields.ToArray();
+            var contractReturns = returns.ToArray();
+            var contractSwitches = SwitchArms.Read(blocks, physical.Tables);
+            var (nativeSwitchCases, nativeSwitchDefaults) = ExtractNativeDispatchCases(projected, contractSwitches, abi, info);
+            HashSet<ulong> ignoredSwitchCalls = [];
+            HashSet<ulong> ignoredSwitchBlocks = [];
+            foreach (var guard in metadataGuards)
+            {
+                foreach (ulong cSite in guard.Calls)
+                {
+                    ignoredSwitchCalls.Add(cSite);
+                    if (blockBySite.TryGetValue(cSite, out var guardBlk))
+                        ignoredSwitchBlocks.Add(guardBlk.Start);
+                }
+            }
+            foreach (var blk in projected)
+                foreach (var ins in blk.Instructions)
+                    if (ins.FlowControl == FlowControl.Call && IsKnownRuntimeSwitchHelper(ins.NearBranchTarget))
+                        ignoredSwitchCalls.Add(ins.IP);
+            var switchCaseWrites = SwitchFieldWriteParity.ExtractIsolatedCaseWrites(contractFlow, contractFields, calls, types.Name(method.Owner), nativeSwitchCases, nativeSwitchDefaults, ignoredSwitchCalls, ignoredSwitchBlocks);
+            List<VectorAxisCompare> vectorAxisCompares = [];
+            foreach (var (brSite, cmp, rel, taken, fallthrough) in vectorBranches)
+            {
+                if (!live.Contains(brSite)) continue;
+                var (resolvedRel, isReturnOrGuard) = VectorAxisCompareParity.ResolveBranchPolarity(contractFlow, contractFields, calls, contractReturns, taken, fallthrough, rel);
+                vectorAxisCompares.Add(VectorAxisCompareParity.Canonicalize(brSite, cmp.LeftSource, cmp.LeftAxis, cmp.RightSource, cmp.RightAxis, resolvedRel, isReturnOrGuard));
+            }
+            foreach (var (setSite, cmp, rel, dest) in vectorSetccs)
+            {
+                if (!live.Contains(setSite)) continue;
+                string? resolvedRel = null;
+                bool isReturnOrGuard = false;
+                if (blockBySite.TryGetValue(setSite, out var setBlock) && setBlock.Instructions[^1].FlowControl == FlowControl.Return && types.Type(method.Result) == "System.Boolean")
+                {
+                    string curRel = rel;
+                    Register tracked = dest.GetFullRegister();
+                    bool ok = true;
+                    bool pastSet = false;
+                    foreach (var ins in setBlock.Instructions)
+                    {
+                        if (ins.IP == setSite) { pastSet = true; continue; }
+                        if (!pastSet || ins.FlowControl == FlowControl.Return) continue;
+                        if (ins.FlowControl != FlowControl.Next) { ok = false; break; }
+                        if (ins.Mnemonic == Mnemonic.Xor && ins.Op0Kind == OpKind.Register && ins.Op0Register.GetFullRegister() == tracked && ins.Op1Kind == OpKind.Immediate8 && ins.GetImmediate(1) == 1)
+                        {
+                            curRel = VectorAxisCompareParity.Negate(curRel);
+                            continue;
+                        }
+                        if (ins.Mnemonic is Mnemonic.Movzx or Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op1Register.GetFullRegister() == tracked)
+                        {
+                            tracked = ins.Op0Register.GetFullRegister();
+                            continue;
+                        }
+                        if (info.GetInfo(ins).GetUsedRegisters().Any(r => r.Access != OpAccess.Read && r.Register.GetFullRegister() == tracked))
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok && tracked == Register.RAX)
+                    {
+                        resolvedRel = curRel;
+                        isReturnOrGuard = true;
+                    }
+                }
+                vectorAxisCompares.Add(VectorAxisCompareParity.Canonicalize(setSite, cmp.LeftSource, cmp.LeftAxis, cmp.RightSource, cmp.RightAxis, resolvedRel, isReturnOrGuard));
+            }
             contracts.Add(new(Key(metadata, m), types.Method(m), entry, identity)
             {
-                Flow = [.. projected.Select(b => new ContractBlock(b.Start, [.. b.Instructions.Select(i => i.IP)], b.Edges))],
+                Flow = contractFlow,
                 Operations = [.. projected.SelectMany(b => b.Instructions).Where(i => i.Mnemonic is Mnemonic.Add or Mnemonic.Sub or Mnemonic.Mul or Mnemonic.Imul or Mnemonic.Div or Mnemonic.Idiv or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor or Mnemonic.Shl or Mnemonic.Shr or Mnemonic.Sar).Select(i => new NumericOperation(i.IP, i.Mnemonic switch { Mnemonic.Imul => "mul", Mnemonic.Idiv => "div", Mnemonic.Div => "div.un", Mnemonic.Shr => "shr.un", Mnemonic.Sar => "shr", _ => i.Mnemonic.ToString().ToLowerInvariant() }))],
                 PInvoke = import,
                 BitTestReturn = bitTestReturn,
                 ScalarOperations = [.. scalarOperations.Where(op => live.Contains(op.Site))],
                 RawBlocks = rawBlocks,
                 Blocks = projected,
-                Switches = SwitchArms.Read(blocks, physical.Tables),
+                Switches = contractSwitches,
                 Guards = guards,
                 ValueSwitches = SparseSwitch.Values(projected),
                 DiagnosticReloads = usages.Count >= 3 ? DiagnosticArray.Read(physical.Instructions, [.. usages], calls, arrayNew.Value, assignable.Value) : [],
                 Literals = literals.ToArray(),
                 Usages = usages.ToArray(),
-                Fields = fields.ToArray(),
+                Fields = contractFields,
                 Calls = calls,
                 Delegates = delegates,
                 Predicates = predicates.ToArray(),
@@ -701,8 +858,10 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 FieldTests = [.. tests.Where(t => live.Contains(t.Site) && live.Contains(t.Read))],
                 FloatThresholdCompares = [.. thresholdCompares.Where(c => live.Contains(c.Site) && live.Contains(c.Read))],
                 ArrayIndexLoads = [.. arrayIndexLoads.Where(a => live.Contains(a.Site))],
+                SwitchCaseWrites = switchCaseWrites,
+                VectorAxisCompares = [.. vectorAxisCompares],
                 Vectors = vectors.ToArray(),
-                Returns = returns.ToArray(),
+                Returns = contractReturns,
                 Unknowns = unknowns.ToArray(),
                 Fragments = physical.Fragments,
                 CallSites = image.LandingPads(entry),
@@ -725,6 +884,154 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             if (unique || witnessed) Body(m);
         }
         return contracts.ToArray();
+    }
+
+    static (List<(long CaseValue, ulong Target, ulong DispatchSite)> Cases, HashSet<ulong> Defaults) ExtractNativeDispatchCases(BasicBlock[] projected, SwitchMap[] switches, IAbiLowering abi, InstructionInfoFactory info)
+    {
+        List<(long CaseValue, ulong Target, ulong DispatchSite)> cases = [];
+        HashSet<ulong> defaults = [];
+        foreach (var map in switches)
+        {
+            defaults.Add(map.Default);
+            foreach (var arm in map.Arms)
+                if (arm.Kind == "case" && arm.Cases is [long caseValue])
+                    cases.Add((caseValue, arm.Target, map.Site));
+        }
+
+        if (projected.Length == 0) return (cases, defaults);
+        var byStart = projected.ToDictionary(b => b.Start);
+        Dictionary<ulong, int> inDegree = projected.ToDictionary(b => b.Start, _ => 0);
+        Dictionary<ulong, List<ulong>> preds = projected.ToDictionary(b => b.Start, _ => new List<ulong>());
+        foreach (var b in projected)
+        {
+            foreach (var e in b.Edges)
+            {
+                if (inDegree.ContainsKey(e.Target))
+                {
+                    inDegree[e.Target]++;
+                    preds[e.Target].Add(b.Start);
+                }
+            }
+        }
+        var volatileRegs = abi.VolatileRegisters.Select(r => r.GetFullRegister()).ToHashSet();
+        ulong entryStart = projected[0].Start;
+
+        bool IsCleanChainStart(BasicBlock startBlock, string key)
+        {
+            if (key.StartsWith("m:", StringComparison.Ordinal))
+                return startBlock.Start == entryStart || !preds[startBlock.Start].Any(p => byStart[p].Instructions.Any(ins => ins.Mnemonic is Mnemonic.Sub or Mnemonic.Dec or Mnemonic.Add or Mnemonic.Inc));
+            if (!key.StartsWith("r:", StringComparison.Ordinal) || !Enum.TryParse<Register>(key.AsSpan(2), out var targetReg))
+                return false;
+
+            for (int idx = startBlock.Instructions.Length - 3; idx >= 0; idx--)
+            {
+                var ins = startBlock.Instructions[idx];
+                if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                {
+                    if (volatileRegs.Contains(targetReg)) return false;
+                    continue;
+                }
+                bool writesReg = info.GetInfo(ins).GetUsedRegisters().Any(r => r.Access is not (OpAccess.Read or OpAccess.CondRead) && r.Register.GetFullRegister() == targetReg);
+                if (!writesReg) continue;
+                return ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd &&
+                    ins.Op0Kind == OpKind.Register && ins.Op0Register.GetFullRegister() == targetReg;
+            }
+
+            if (startBlock.Start == entryStart) return true;
+            HashSet<ulong> visited = [];
+            Queue<ulong> back = new();
+            foreach (ulong p in preds[startBlock.Start]) back.Enqueue(p);
+            bool reachedEntry = false;
+            while (back.TryDequeue(out ulong cur))
+            {
+                if (!visited.Add(cur)) continue;
+                if (cur == entryStart) reachedEntry = true;
+                var blk = byStart[cur];
+                foreach (var ins in blk.Instructions)
+                {
+                    if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                    {
+                        if (volatileRegs.Contains(targetReg)) return false;
+                        continue;
+                    }
+                    if (info.GetInfo(ins).GetUsedRegisters().Any(r => r.Access is not (OpAccess.Read or OpAccess.CondRead) && r.Register.GetFullRegister() == targetReg))
+                        return false;
+                }
+                foreach (ulong p in preds[cur]) back.Enqueue(p);
+            }
+            return reachedEntry;
+        }
+
+        static (string Key, long Value, long NextOffset)? ReadDispatchStep(BasicBlock block, string? expectedKey, long offset)
+        {
+            if (block.Instructions.Length < 2) return null;
+            var jump = block.Instructions[^1];
+            if (jump.Mnemonic is not (Mnemonic.Je or Mnemonic.Jne)) return null;
+            var test = block.Instructions[^2];
+            if (test.Mnemonic == Mnemonic.Cmp && test.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate8to64 or OpKind.Immediate32to64)
+            {
+                string? key = test.Op0Kind == OpKind.Register
+                    ? "r:" + test.Op0Register.GetFullRegister()
+                    : test.Op0Kind == OpKind.Memory && test.MemoryIndex == Register.None && test.SegmentPrefix == Register.None && test.MemoryBase != Register.None
+                        ? $"m:{test.MemoryBase.GetFullRegister()}:{test.MemoryDisplacement64:X}"
+                        : null;
+                if (key == null || expectedKey != null && key != expectedKey) return null;
+                long imm = unchecked((int)test.GetImmediate(1));
+                return (key, offset + imm, offset);
+            }
+            if (test.Mnemonic == Mnemonic.Test && test.Op0Kind == OpKind.Register && test.Op1Kind == OpKind.Register && test.Op0Register == test.Op1Register)
+            {
+                string key = "r:" + test.Op0Register.GetFullRegister();
+                if (expectedKey != null && key != expectedKey) return null;
+                return (key, offset, offset);
+            }
+            if (test.Op0Kind == OpKind.Register)
+            {
+                string key = "r:" + test.Op0Register.GetFullRegister();
+                if (expectedKey != null && key != expectedKey) return null;
+                if (test.Mnemonic == Mnemonic.Dec)
+                    return (key, offset + 1, offset + 1);
+                if (test.Mnemonic == Mnemonic.Sub && test.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate8to64 or OpKind.Immediate32to64)
+                {
+                    long delta = unchecked((int)test.GetImmediate(1));
+                    if (delta > 0) return (key, offset + delta, offset + delta);
+                }
+            }
+            return null;
+        }
+
+        HashSet<ulong> consumedChainBlocks = [];
+        foreach (var startBlock in projected)
+        {
+            if (consumedChainBlocks.Contains(startBlock.Start)) continue;
+            if (ReadDispatchStep(startBlock, null, 0) is not { } first) continue;
+            if (!IsCleanChainStart(startBlock, first.Key)) continue;
+            List<(long CaseValue, ulong Target, ulong DispatchSite)> chain = [];
+            HashSet<ulong> visited = [];
+            string key = first.Key;
+            long offset = 0;
+            BasicBlock? cur = startBlock;
+            ulong lastElseTarget = 0;
+            while (cur != null && visited.Add(cur.Start))
+            {
+                if (cur != startBlock && (inDegree[cur.Start] != 1 || cur.Instructions.Length > 3)) break;
+                if (ReadDispatchStep(cur, key, offset) is not { } step) break;
+                var jump = cur.Instructions[^1];
+                ulong eqTarget = jump.Mnemonic == Mnemonic.Je ? jump.NearBranchTarget : jump.NextIP;
+                ulong neTarget = jump.Mnemonic == Mnemonic.Je ? jump.NextIP : jump.NearBranchTarget;
+                chain.Add((step.Value, eqTarget, jump.IP));
+                offset = step.NextOffset;
+                lastElseTarget = neTarget;
+                cur = byStart.TryGetValue(neTarget, out var nextBlock) ? nextBlock : null;
+            }
+            if (chain.Select(c => c.CaseValue).Distinct().Count() >= 2)
+            {
+                consumedChainBlocks.UnionWith(visited);
+                cases.AddRange(chain);
+                if (lastElseTarget != 0) defaults.Add(lastElseTarget);
+            }
+        }
+        return (cases, defaults);
     }
 
     static string PredicateText(Predicate p)

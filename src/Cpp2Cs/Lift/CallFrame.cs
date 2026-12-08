@@ -9,7 +9,7 @@ sealed class CallFrame
 {
     readonly Dictionary<Register, FrameValue> registers = [];
     readonly Dictionary<long, (FrameValue Value, int Width)> stack = [];
-    readonly HashSet<long> escapedStack = [];
+    readonly Dictionary<long, int> escapedStack = [];
     readonly InstructionInfoFactory info = new();
     long? depth = 0;
     long? frameOffset;
@@ -19,7 +19,7 @@ sealed class CallFrame
         var copy = new CallFrame { depth = depth, frameOffset = frameOffset, Flags = Flags };
         foreach (var pair in registers) copy.registers.Add(pair.Key, pair.Value);
         foreach (var pair in stack) copy.stack.Add(pair.Key, pair.Value);
-        foreach (var addr in escapedStack) copy.escapedStack.Add(addr);
+        foreach (var pair in escapedStack) copy.escapedStack.Add(pair.Key, pair.Value);
         return copy;
     }
 
@@ -29,9 +29,14 @@ sealed class CallFrame
         if (Flags.HasValue && Flags != incoming.Flags) { Flags = null; changed = true; }
         if (depth != incoming.depth && depth.HasValue) { depth = null; stack.Clear(); escapedStack.Clear(); changed = true; }
         if (frameOffset != incoming.frameOffset && frameOffset.HasValue) { frameOffset = null; changed = true; }
-        int priorEscaped = escapedStack.Count;
-        escapedStack.UnionWith(incoming.escapedStack);
-        if (escapedStack.Count != priorEscaped) changed = true;
+        foreach (var (addr, width) in incoming.escapedStack)
+        {
+            if (!escapedStack.TryGetValue(addr, out int existing) || width > existing)
+            {
+                escapedStack[addr] = width;
+                changed = true;
+            }
+        }
         static FrameValue? Join(FrameValue left, FrameValue? right) =>
             left == right ? left : right != null && left with { LiteralSite = right.LiteralSite } == right ? left with { LiteralSite = null } : null;
         foreach (var key in registers.Keys.ToArray())
@@ -94,16 +99,53 @@ sealed class CallFrame
     public FrameValue? LocationValue(ArgumentLocation location, int width = 8) =>
         location.Register != Register.None ? Value(location.Register) : depth is long offset && stack.TryGetValue(offset + location.StackOffset, out var saved) && saved.Width >= width ? saved.Value : null;
 
-    public void AssignBuffer(string bufferText, FrameValue value, int width = 8)
+    static bool TryParseStackAddress(string bufferText, out long address)
     {
-        if (!depth.HasValue || !bufferText.StartsWith("stack[", StringComparison.Ordinal) || !bufferText.EndsWith(']') ||
-            !long.TryParse(bufferText.AsSpan(6, bufferText.Length - 7), System.Globalization.CultureInfo.InvariantCulture, out long address))
+        address = 0;
+        return bufferText.StartsWith("stack[", StringComparison.Ordinal) && bufferText.EndsWith(']') &&
+            long.TryParse(bufferText.AsSpan(6, bufferText.Length - 7), System.Globalization.CultureInfo.InvariantCulture, out address);
+    }
+
+    public FrameValue? StackSlot(Instruction i)
+    {
+        if (i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None) return null;
+        long? address = null;
+        if (depth.HasValue && i.MemoryBase == Register.RSP)
+            address = depth.Value + (long)i.MemoryDisplacement64;
+        else if (frameOffset.HasValue && i.MemoryBase == Register.RBP)
+            address = frameOffset.Value + (long)i.MemoryDisplacement64;
+        else if (i.MemoryBase != Register.None && Value(i.MemoryBase) is { Kind: "buffer" } buf && TryParseStackAddress(buf.Text, out long baseAddr))
+            address = baseAddr + (long)i.MemoryDisplacement64;
+        if (address is not long slotAddr || !stack.TryGetValue(slotAddr, out var saved)) return null;
+        int size = i.MemorySize.GetSize();
+        if (saved.Width == size) return saved.Value;
+        if (size == 8 && i.Mnemonic == Mnemonic.Movsd && saved.Width == 4 && saved.Value is { Kind: "vector axis", Text: "x", Origin.Length: > 0 })
+            return new("vector xy", "xy", i.IP, saved.Value.Origin);
+        return null;
+    }
+
+    public void AssignBuffer(string bufferText, FrameValue value, int width = 8, long delta = 0)
+    {
+        if (!depth.HasValue || !TryParseStackAddress(bufferText, out long address))
             return;
+        address += delta;
         foreach (var k in stack.Keys.Where(k => k < address + width && k + stack[k].Width > address).ToArray()) stack.Remove(k);
         stack[address] = (value, width);
     }
 
-    bool IsEscaped(long slot) => escapedStack.Any(e => e <= slot && slot - e < 32);
+    public void MarkBufferWidth(string bufferText, int width)
+    {
+        if (TryParseStackAddress(bufferText, out long address) && escapedStack.ContainsKey(address))
+            escapedStack[address] = width;
+    }
+
+    public void UnescapeBuffer(string bufferText)
+    {
+        if (TryParseStackAddress(bufferText, out long address))
+            escapedStack.Remove(address);
+    }
+
+    bool IsEscaped(long slot) => escapedStack.Any(e => e.Key <= slot && slot - e.Key < e.Value);
 
     void PruneEscaped()
     {
@@ -111,13 +153,12 @@ sealed class CallFrame
         HashSet<long> live = [];
         static void Collect(FrameValue v, HashSet<long> set)
         {
-            if (v.Kind == "buffer" && v.Text.StartsWith("stack[", StringComparison.Ordinal) && v.Text.EndsWith(']') &&
-                long.TryParse(v.Text.AsSpan(6, v.Text.Length - 7), System.Globalization.CultureInfo.InvariantCulture, out long addr))
+            if (v.Kind == "buffer" && TryParseStackAddress(v.Text, out long addr))
                 set.Add(addr);
         }
         foreach (var v in registers.Values) Collect(v, live);
         foreach (var (v, _) in stack.Values) Collect(v, live);
-        escapedStack.IntersectWith(live);
+        foreach (var k in escapedStack.Keys.Where(k => !live.Contains(k)).ToArray()) escapedStack.Remove(k);
     }
 
     public void Step(Instruction i, Func<ulong, Usage?> usage, LiteralUse? literal, Func<ulong, string?>? methodAt = null, IAbiLowering? abi = null, int? outgoingStackBytes = null)
@@ -160,12 +201,12 @@ sealed class CallFrame
             else if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() >= 4) value = Value(i.Op1Register);
             else if (i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate32to64) value = new("integer", i.GetImmediate(1).ToString(System.Globalization.CultureInfo.InvariantCulture), i.GetImmediate(1));
             else if (i.Code == Code.Mov_r64_rm64 && i.IsIPRelativeMemoryOperand && usage(i.IPRelativeMemoryAddress) is { } slot) value = new(slot.Kind == 1 ? "type" : slot.Kind == 3 ? "method" : slot.Kind == 6 ? "spec" : "usage", slot.Value, (uint)slot.Index);
-            else if (stackOperand && i.Op1Kind == OpKind.Memory && stack.TryGetValue(address, out var saved) && saved.Width == i.MemorySize.GetSize()) value = saved.Value;
+            else if (i.Op1Kind == OpKind.Memory && StackSlot(i) is { } stackVal) value = stackVal;
             else if (i.Op1Kind == OpKind.Memory) value = Memory(i);
         }
         else if (i.Mnemonic == Mnemonic.Pop && depth is long top && stack.TryGetValue(top, out var popped) && popped.Width == 8) value = popped.Value;
         else if (i.Mnemonic == Mnemonic.Lea && i.IsIPRelativeMemoryOperand && methodAt?.Invoke(i.IPRelativeMemoryAddress) is string method) value = new("method pointer", method);
-        else if (i.Mnemonic == Mnemonic.Lea && stackOperand && i.Op0Register.GetFullRegister() != Register.RBP) { value = new("buffer", $"stack[{address}]"); escapedStack.Add(address); }
+        else if (i.Mnemonic == Mnemonic.Lea && stackOperand && i.Op0Register.GetFullRegister() != Register.RBP) { value = new("buffer", $"stack[{address}]"); escapedStack[address] = 32; }
         else if (i.Mnemonic == Mnemonic.Movsxd && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && Value(i.Op1Register) is { Kind: "parameter" or "scalar field" or "index offset" } signExt) value = signExt;
         else if (i.Mnemonic == Mnemonic.Lea && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Memory && i.MemoryBase != Register.None && i.MemoryIndex == Register.None && Value(i.MemoryBase) is { Kind: "parameter" or "scalar field" } leaBase && unchecked((long)i.MemoryDisplacement64) is 1 or -1)
             value = new("index offset", unchecked((long)i.MemoryDisplacement64) > 0 ? "+1" : "-1", Origin: leaBase.Origin.Length != 0 ? leaBase.Origin : leaBase.Text);
@@ -213,7 +254,7 @@ sealed class CallFrame
             {
                 int width = i.MemorySize.GetSize();
                 foreach (var k in stack.Keys.Where(k => k < address + width && k + stack[k].Width > address).ToArray()) stack.Remove(k);
-                if (value != null && (value.Kind == "integer" && width is 1 or 2 or 4 or 8 || value.Kind == "scalar" && width is 4 or 8 || width == 8)) stack[address] = (value, width);
+                if (value != null && (value.Kind == "integer" && width is 1 or 2 or 4 or 8 || value.Kind is "scalar" or "vector axis" && width is 4 or 8 || width == 8)) stack[address] = (value, width);
             }
         }
         if (value == null || i.Op0Kind != OpKind.Register || i.Mnemonic == Mnemonic.Movss && value.Kind == "scalar" && !value.Text.EndsWith('f')) return;
