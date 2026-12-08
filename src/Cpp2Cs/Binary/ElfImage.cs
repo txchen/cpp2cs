@@ -23,6 +23,7 @@ sealed class ElfImage : IBinaryImage
     readonly record struct Section(string Name, uint Type, ulong Flags, ulong Addr, ulong Offset, ulong Size, uint Link, ulong EntSize);
     readonly record struct Cie(byte FdeEncoding, byte LsdaEncoding, bool HasAugmentation);
 
+    static readonly byte[] ZeroBuffer = new byte[64];
     readonly MappedFile bytes;
     readonly Segment[] segments;
     readonly (ulong Start, ulong End)[] data;
@@ -550,10 +551,23 @@ sealed class ElfImage : IBinaryImage
             if (literal && (seg.Flags & PfW) != 0) continue;
             if ((seg.Flags & needed) != needed || address < seg.VAddr) continue;
             ulong offset = address - seg.VAddr;
-            if (offset > seg.FileSize || (ulong)size > seg.FileSize - offset) continue;
-            ulong filePos = seg.FileOffset + offset;
-            if (filePos <= (ulong)bytes.Length && (ulong)size <= (ulong)bytes.Length - filePos)
-                return bytes.Bytes.Slice((int)filePos, size);
+            if (offset > seg.MemSize || (ulong)size > seg.MemSize - offset) continue;
+            if (offset <= seg.FileSize && (ulong)size <= seg.FileSize - offset)
+            {
+                ulong filePos = seg.FileOffset + offset;
+                if (filePos <= (ulong)bytes.Length && (ulong)size <= (ulong)bytes.Length - filePos)
+                    return bytes.Bytes.Slice((int)filePos, size);
+                continue;
+            }
+            if (literal || (needed & PfX) != 0 || (seg.Flags & PfX) != 0) continue;
+            if (offset >= seg.FileSize)
+                return size <= ZeroBuffer.Length ? ZeroBuffer.AsSpan(0, size) : new byte[size];
+            int rawPart = checked((int)(seg.FileSize - offset));
+            ulong rawPos = seg.FileOffset + offset;
+            if (rawPos > (ulong)bytes.Length || (ulong)rawPart > (ulong)bytes.Length - rawPos) continue;
+            byte[] combined = new byte[size];
+            bytes.Bytes.Slice((int)rawPos, rawPart).CopyTo(combined);
+            return combined;
         }
         throw new InvalidDataException("Pointer outside a mapped ELF segment.");
     }

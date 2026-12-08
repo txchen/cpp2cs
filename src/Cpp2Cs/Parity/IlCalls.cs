@@ -115,7 +115,8 @@ static class IlCalls
             if (completeEffects) compared?.Invoke("EXTRA_CRITICAL_CALL");
             if (completeEffects) compared?.Invoke("UNITY_LIFECYCLE_OVERLOAD_MISMATCH");
             var knownCalls = required.Select(g => g.Key).ToHashSet();
-            foreach (var extra in effects.Where(Critical).Select(ParentingCall.Normalize).Distinct().Where(name => !knownCalls.Contains(name)))
+            var knownBcl = knownCalls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
+            foreach (var extra in effects.Where(Critical).Select(ParentingCall.Normalize).Distinct().Where(name => !knownCalls.Contains(name) && !knownBcl.Contains(NormalizeBcl(name))))
                 Add(ParentingCall.IsMutation(extra) && knownCalls.Any(ParentingCall.IsMutation) ? "UNITY_LIFECYCLE_OVERLOAD_MISMATCH" : "EXTRA_CRITICAL_CALL", "HIGH", contract.Entry, "absent", extra);
         }
         if (il == null || contract.Blocks.Length != 1 && table == null && RegistrationOrder.LinearOrder(contract) == null) return findings.ToArray();
@@ -134,6 +135,7 @@ static class IlCalls
     {
         if (name.StartsWith("netstandard.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[16..];
         if (name.StartsWith("System.Core.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[16..];
+        if (name.StartsWith("System.IO.FileSystem.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[25..];
         if (name.StartsWith("System.Private.CoreLib.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[27..];
         if (name.StartsWith("System.Runtime.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[19..];
         return name;

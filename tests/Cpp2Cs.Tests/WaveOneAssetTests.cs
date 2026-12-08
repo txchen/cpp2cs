@@ -949,5 +949,93 @@ public sealed class WaveOneAssetTests : IDisposable
         Assert.Equal(["OnGhost on Assets/Unit.prefab fileID 1"], details);
     }
 
+    [Theory]
+    [InlineData("Assets/DistanceField.shader", "TextMeshPro/Distance Field", false)]
+    [InlineData("Assets/Overlay.shader", "Hidden/TextMeshPro/Overlay", false)]
+    [InlineData("Assets/tmp_button.shader", "UI/Button", true)]
+    [InlineData("Assets/Menu.shader", "Sample/Menu", true)]
+    public void ExemptTextMeshProShadersFromUiPerRendererData(string path, string shaderName, bool finding)
+    {
+        Write(path, $$"""
+            Shader "{{shaderName}}" {
+                Properties {
+                    _MainTex ("Font Atlas", 2D) = "white" {}
+                }
+                SubShader {
+                    ZTest [unity_GUIZTestMode]
+                    Pass {}
+                }
+            }
+            """);
+        Assert.Equal(finding ? ["SHADER_UI_MISSING_PER_RENDERER_DATA"] : [], Audit());
+    }
+
+    [Fact]
+    public void ResolveNonPublicAnimationEventReceivers()
+    {
+        const string baseGuid = "33333333333333333333333333333333";
+        const string controllerGuid = "44444444444444444444444444444444";
+        Write("Assets/BaseReceiver.cs", """
+            class MonoBehaviour { }
+            class BaseReceiver : MonoBehaviour
+            {
+                private void OnBasePrivate() { }
+                protected void OnBaseProtected(int step) { }
+            }
+            """);
+        Write("Assets/BaseReceiver.cs.meta", $"guid: {baseGuid}\n");
+        Write("Assets/Receiver.cs", """
+            class Receiver : BaseReceiver
+            {
+                private void OnPrivate() { }
+                protected void OnProtected(float weight) { }
+                internal void OnInternal(string label) { }
+                protected internal void OnProtectedInternal() { }
+                private static void OnStatic() { }
+            }
+            """);
+        Write("Assets/Receiver.cs.meta", $"guid: {ScriptGuid}\n");
+        Write("Assets/Clip.anim", """
+            AnimationClip:
+              m_Events:
+              - functionName: OnPrivate
+              - functionName: OnProtected
+              - functionName: OnInternal
+              - functionName: OnProtectedInternal
+              - functionName: OnBasePrivate
+              - functionName: OnBaseProtected
+              - functionName: OnStatic
+              - functionName: OnMissing
+            """);
+        Write("Assets/Clip.anim.meta", $"guid: {MotionGuid}\n");
+        Write("Assets/Rig.controller", $$"""
+            --- !u!1102 &10
+            AnimatorState:
+              m_Motion: {fileID: 7400000, guid: {{MotionGuid}}, type: 2}
+            """);
+        Write("Assets/Rig.controller.meta", $"guid: {controllerGuid}\n");
+        Write("Assets/Actor.prefab", $$"""
+            --- !u!1 &1
+            GameObject:
+              m_Component:
+              - component: {fileID: 2}
+              - component: {fileID: 3}
+            --- !u!95 &2
+            Animator:
+              m_GameObject: {fileID: 1}
+              m_Controller: {fileID: 9100000, guid: {{controllerGuid}}, type: 2}
+            --- !u!114 &3
+            MonoBehaviour:
+              m_GameObject: {fileID: 1}
+              m_Script: {fileID: 11500000, guid: {{ScriptGuid}}, type: 3}
+            """);
+        Assert.Equal(2, Audit().Length);
+        var details = Findings().Where(f => f.Code == "ANIM_EVENT_MISSING_RECEIVER").Select(f => f.Detail).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal([
+            "OnMissing on Assets/Actor.prefab fileID 1",
+            "OnStatic on Assets/Actor.prefab fileID 1"
+        ], details);
+    }
+
     public void Dispose() => Directory.Delete(root, true);
 }

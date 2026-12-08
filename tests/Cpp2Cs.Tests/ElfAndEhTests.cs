@@ -41,6 +41,44 @@ public sealed class ElfAndEhTests
     }
 
     [Fact]
+    public void ReadElfBssAndRawToBssStraddlingRange()
+    {
+        byte[] elf = new byte[256];
+        "ELF"u8.CopyTo(elf);
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // little-endian
+        elf[6] = 1;
+        BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(16), 3); // ET_DYN
+        BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(18), 62); // AMD64
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(20), 1);
+        BinaryPrimitives.WriteUInt64LittleEndian(elf.AsSpan(32), 64UL); // phoff
+        BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(54), 56); // phentsize
+        BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(56), 1); // phnum
+        // Single RW PT_LOAD segment: vaddr=0x4000, offset=128, filesz=16, memsz=64
+        int ph = 64;
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(ph), 1u); // PT_LOAD
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(ph + 4), 6u); // PF_R | PF_W
+        BinaryPrimitives.WriteUInt64LittleEndian(elf.AsSpan(ph + 8), 128UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(elf.AsSpan(ph + 16), 0x4000UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(elf.AsSpan(ph + 32), 16UL);
+        BinaryPrimitives.WriteUInt64LittleEndian(elf.AsSpan(ph + 40), 64UL);
+        new byte[] { 0xAA, 0xBB, 0xCC, 0xDD }.CopyTo(elf, 128 + 12);
+
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(path, elf);
+            using var mapped = new MappedFile(path);
+            var image = BinaryImages.Open(mapped);
+            Assert.Equal<byte>([0, 0, 0, 0], image.Read(0x4010UL, 4, SectionCharacteristics.MemRead).ToArray());
+            Assert.Equal<byte>([0xAA, 0xBB, 0xCC, 0xDD, 0, 0, 0, 0], image.Read(0x400CUL, 8, SectionCharacteristics.MemRead).ToArray());
+            Assert.Throws<InvalidDataException>(() => image.Read(0x4010UL, 4, SectionCharacteristics.MemRead, literal: true));
+            Assert.Throws<InvalidDataException>(() => image.Read(0x4010UL, 4, SectionCharacteristics.MemExecute));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public void SysVAbiLowersRegistersAndPackedVector3()
     {
         var sysv = new SysV();

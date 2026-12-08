@@ -22,8 +22,8 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
     static IEnumerable<int> Indices(Rows rows) => Enumerable.Range(Math.Max(0, rows.Start), rows.Count);
     static InvalidDataException Invalid(string part) => new($"Cannot emit declaration metadata: {part}.");
     public static byte[] Emit(ImageRow image, Metadata catalog, RuntimeTypes runtime) => new NativeAssembly(image, catalog, runtime).Build();
-    public static byte[] EmitDeclarationView(ImageRow image, Metadata catalog, RuntimeTypes runtime) =>
-        new NativeAssembly(image, catalog, runtime).Build(allowUnresolvedImports: true);
+    public static byte[] EmitDeclarationView(ImageRow image, Metadata catalog, RuntimeTypes runtime, bool allowOmittedAttributes = false) =>
+        new NativeAssembly(image, catalog, runtime).Build(allowUnresolvedImports: true, allowOmittedAttributes: allowOmittedAttributes);
 
     internal static (MethodAttributes Flags, MethodImplAttributes Implementation) UnresolvedImport(MethodRow method) =>
         ((MethodAttributes)method.Flags & ~MethodAttributes.PinvokeImpl,
@@ -63,7 +63,7 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
         return methods[index] = MemberReference(Definition(m.Owner), Text(m.Name), MethodSignature(m));
     }
 
-    byte[] Build(bool compilerContracts = false, bool attributeGetters = false, bool allowUnresolvedImports = false)
+    byte[] Build(bool compilerContracts = false, bool attributeGetters = false, bool allowUnresolvedImports = false, bool allowOmittedAttributes = false)
     {
         var a = catalog.Assemblies[image.Assembly];
         var mvid = builder.ReserveGuid();
@@ -181,7 +181,8 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
             }
         foreach (var row in constants.OrderBy(row => CodedIndex.HasConstant(row.Parent))) builder.AddConstant(row.Parent, row.Value);
         foreach (var row in semantics.OrderBy(row => CodedIndex.HasSemantics(row.Association))) builder.AddMethodSemantics(row.Association, row.Kind, row.Method);
-        NativeAttributes.Emit(builder, image, catalog, runtime, Constructor, token => parents.TryGetValue(token, out var p) ? p : throw Invalid($"custom attribute parent 0x{token:X8}"));
+        if (!allowOmittedAttributes || catalog.Version >= 29)
+            NativeAttributes.Emit(builder, image, catalog, runtime, Constructor, token => parents.TryGetValue(token, out var p) ? p : throw Invalid($"custom attribute parent 0x{token:X8}"));
         var pe = new ManagedPEBuilder(new PEHeaderBuilder(imageCharacteristics: Characteristics.ExecutableImage | Characteristics.Dll), new MetadataRootBuilder(builder), il, mappedFieldData: fieldData, deterministicIdProvider: blobs =>
         {
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);

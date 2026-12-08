@@ -87,7 +87,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 60 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 61 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -120,6 +120,7 @@ The tables list 60 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `VECTOR_COMPONENT_MISMATCH` | H | A getter's single proven vector component differs. |
 | `DIV_OP_MISSING` | H | Native scalar division lacks matching float division, operator division or equivalent reciprocal multiply. |
 | `ARITH_SIGN_MISMATCH` | H | Pure add becomes pure subtract or conversely in a compact method (up to 120 native operations and 80 IL instructions, no neg/rem). |
+| `ARRAY_INDEX_OFFSET_MISMATCH` | H | Recovered CIL applies a constant +/-1 offset to an argument or field before indexing an array while native indexes directly, or vice versa. |
 | `EDGE_GUARD_MISSING` | H | A pre-mutation snapshot guarding a transition/event is compared after mutation or the guard disappears. |
 
 | Calls, delegates and ABI slots | Severity | Report when |
@@ -193,3 +194,15 @@ Run these runtime checks in a built player to catch serialization, prefab and ga
 5. **Targeted 4-pattern static code review**: Audit (a) lock, blocker and singleton-subscription symmetry (matching key types and cleanup in `OnExit`, `OnDisable` or `OnDestroy`), (b) `ISaveable` save/load symmetry and accidental `UnityEngine.Object` to `bool` implicit conversions on optional `bool` arguments, (c) initially-inactive (`m_IsActive: 0`) scene singletons referenced through `.Instance` lookups, and (d) `await`, `WaitUntil` and `ToUniTask` waits plus `try`/`finally` lock cleanup.
 6. **Checkpoint-injected parallel coverage and live-effect GPU audit**: Jump directly into target stages, floors, modes or save states across parallel shards instead of linear playthroughs from stage 1. Inspect transient GPU shaders and materials (such as screen-shatter or fullscreen VFX) while active rather than after deactivation.
 7. **Modular test and driver file discipline**: Keep authored test and end-to-end driver files modular (target 500 lines or fewer per file) by splitting partials and report validators.
+
+#### Runtime `Player.log` gate template
+
+Fail built-player test runs when `Player.log` contains any of the following error patterns, even if the process exits 0:
+
+- **DOTween Safe Mode swallowed callback exceptions**:
+  - Rich-text warning prefixes: `<color=#0099bc><b>DOTWEEN ► </b></color>` paired with `An error inside a tween callback`.
+  - Shutdown summary counts: `- <N> errors inside callbacks` or `- <N> undetermined errors` where `N > 0`.
+  - Do **not** fail the gate on benign scene-teardown summaries such as `- <N> missing target or field errors`.
+- **GPU and shader compilation errors**:
+  - `Hidden/InternalErrorShader`, `ErrorShader`, `Shader error in`, `Shader Unsupported:`, `shader is not supported on this GPU`.
+  - Apple Metal backend failures: `Metal: (Error|Failed|Shader|Unsupported)` or `Failed to create Metal`.

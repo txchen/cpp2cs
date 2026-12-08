@@ -5,7 +5,9 @@ namespace Cpp2Cs.Tests;
 public class BinaryReaderTests
 {
     [Theory]
+    [InlineData(27, 32, 12, 80)]
     [InlineData(27, 32, 12, 88)]
+    [InlineData(27, 32, 16, 88)]
     [InlineData(29, 32, 16, 104)]
     [InlineData(31, 36, 12, 104)]
     [InlineData(30, 36, 16, 88)]
@@ -335,10 +337,92 @@ public class BinaryReaderTests
     }
 
     [Fact]
-    public void RejectTwoUsableGenericTables()
+    public void ReadZeroInitializedBssFieldOffsetsForV271Registration()
+    {
+        var sample = new BinarySample(27, 32);
+        sample.Generic(16, 88, false);
+        // Expand .data VirtualSize beyond SizeOfRawData so [4096, 8192) is zero-filled BSS.
+        BinarySample.Put(sample.Image, 432 + 8, 8192);
+        sample.Tables[19][68] = 1;
+        sample.Tables[11].AddRange(BinarySample.Words(sample.Name("ZeroOffsetField"), 0, 0x04000001));
+        sample.Pointer(216, 1400);
+        sample.Word(1400, BinarySample.Base + 8192 + 4096);
+        var registration = sample.Read(Registrations.Find);
+        Assert.Equal(16, registration.GenericStride);
+        Assert.Equal(-88, registration.PointerOffset);
+        Assert.Equal([0], registration.FieldOffsets[0]);
+    }
+
+    [Theory]
+    [InlineData(27)]
+    [InlineData(29)]
+    public void ReadNonAsciiDefaultValueString(int version)
+    {
+        const string expected = "A中😀";
+        byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(expected);
+        var sample = new BinarySample(version, 32);
+        int start = sample.Tables[8].Count;
+        if (version < 29)
+            sample.Tables[8].AddRange(BinarySample.Words(expected.Length));
+        else
+            sample.Tables[8].Add((byte)(utf8.Length << 1));
+        sample.Tables[8].AddRange(utf8);
+        sample.Read((_, metadata) =>
+        {
+            Assert.Equal(expected, DefaultValues.Read(metadata, new DefaultRow(0, 0, start), 0x0e));
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void ReadPeRawToBssStraddlingRange()
+    {
+        var sample = new BinarySample(27, 32);
+        BinarySample.Put(sample.Image, 432 + 8, 8192);
+        byte[] prefix = [0x11, 0x22, 0x33, 0x44];
+        prefix.CopyTo(sample.Image, 1024 + 4092);
+        sample.Read((pe, _) =>
+        {
+            ulong boundary = BinarySample.Base + 8192 + 4092;
+            byte[] straddle = pe.Read(boundary, 8, System.Reflection.PortableExecutable.SectionCharacteristics.MemRead).ToArray();
+            Assert.Equal<byte>([0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0], straddle);
+            Assert.Throws<InvalidDataException>(() => pe.Read(boundary, 8, System.Reflection.PortableExecutable.SectionCharacteristics.MemRead, literal: true));
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void VerifyPreV29WithoutDummyCannotExitZeroWhenAttributesExist()
+    {
+        var sample = new BinarySample(27, 32);
+        sample.Set(20, 36, 1);
+        sample.Files((binary, metadata) =>
+        {
+            string root = Path.GetDirectoryName(binary)!;
+            string refs = Path.Combine(AppContext.BaseDirectory, "reference");
+            string supplied = Directory.CreateDirectory(Path.Combine(root, "supplied")).FullName;
+            var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+                "Sample",
+                [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText("public class DoubleConstReturnSample { public double Read() => 1.0; }")],
+                [Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(Path.Combine(refs, "System.Runtime.dll"))],
+                new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary));
+            using (var stream = File.Create(Path.Combine(supplied, "Sample.dll")))
+                Assert.True(compilation.Emit(stream).Success);
+            string work = Path.Combine(root, "work");
+            Assert.Equal(2, Program.Main(["verify", "--binary", binary, "--metadata", metadata, "--out", work, "--reference", refs, "--assemblies", supplied]));
+            var report = Reports.Load<Report>(Path.Combine(work, "needs-review.json"));
+            Assert.Contains(report.Items.SelectMany(i => i.Unresolved), u => u.Contains("pre-v29 custom attributes", StringComparison.Ordinal));
+            return 0;
+        });
+    }
+
+    [Theory]
+    [InlineData(16, 88)]
+    [InlineData(12, 80)]
+    public void RejectTwoUsableGenericTables(int stride, int offset)
     {
         var sample = new BinarySample();
-        sample.Generic(16, 88, true);
+        sample.Generic(stride, offset, true);
         Assert.Contains("Ambiguous", Assert.Throws<InvalidDataException>(() => sample.Read(Registrations.Find)).Message);
     }
     [Fact]

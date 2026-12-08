@@ -352,7 +352,7 @@ public static class ShaderAudit
         if (spritePrograms.Length == 0 && Regex.IsMatch(shader.Text, ShaderPrograms.SpriteTag)) spritePrograms = programs;
         if (!ui && spritePrograms.Any(program => program.Complete && !ShaderPrograms.UsesRendererColor(program)))
             finding(shader.Path, "SHADER_SPRITE_MISSING_RENDERER_COLOR", "The sprite shader has no renderer color.");
-        if (ui && Regex.Match(ShaderPrograms.MaskStrings(shader.PropertyBlock), @"((?:\[[^\]]+\]\s*)*)\b_MainTex\s*\(") is { Success: true } mainTexture &&
+        if (ui && !IsTextMeshProShader(shader) && Regex.Match(ShaderPrograms.MaskStrings(shader.PropertyBlock), @"((?:\[[^\]]+\]\s*)*)\b_MainTex\s*\(") is { Success: true } mainTexture &&
             !Regex.IsMatch(mainTexture.Groups[1].Value, @"\[\s*PerRendererData\s*\]"))
             finding(shader.Path, "SHADER_UI_MISSING_PER_RENDERER_DATA", "_MainTex has no PerRendererData attribute.");
 
@@ -369,6 +369,10 @@ public static class ShaderAudit
         foreach (string fragment in programs.Where(program => program.Complete).SelectMany(ShaderPrograms.DoubleTint).Distinct())
             finding(shader.Path, "SHADER_DOUBLE_VERTEX_COLOR", $"{fragment} multiplies the same channels by vertex color twice.");
     }
+
+    static bool IsTextMeshProShader(Shader shader) =>
+        shader.Name?.StartsWith("TextMeshPro/", StringComparison.Ordinal) == true ||
+        shader.Name?.StartsWith("Hidden/TextMeshPro/", StringComparison.Ordinal) == true;
 
     static IEnumerable<string> DirectiveTokens(string text, string directive) =>
         Regex.Matches(text, $@"(?m)^[ \t]*#[ \t]*{directive}([^\r\n]*)")

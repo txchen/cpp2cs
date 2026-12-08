@@ -61,7 +61,7 @@ static class Registrations
         {
             foreach (var code in modules)
             {
-                ResolveFunctions(pe, registration, code, valid, reasons);
+                ResolveFunctions(pe, metadata, registration, code, valid, reasons);
                 if (valid.Count > 1)
                     throw new InvalidDataException("Ambiguous code or metadata registration.");
             }
@@ -198,7 +198,7 @@ static class Registrations
         return candidate;
     }
 
-    static void ResolveFunctions(IBinaryImage pe, Registration meta, (ulong Hit, ulong[] Entries) code, List<Registration> valid, SortedSet<string> reasons)
+    static void ResolveFunctions(IBinaryImage pe, Metadata metadata, Registration meta, (ulong Hit, ulong[] Entries) code, List<Registration> valid, SortedSet<string> reasons)
     {
         int count = (int)pe.Word(meta.MetadataAddress + 32);
         ulong rows = pe.Word(meta.MetadataAddress + 40);
@@ -239,7 +239,8 @@ static class Registrations
                     });
                     continue;
                 }
-                foreach (uint offset in new uint[] { 88, 104 })
+                uint[] offsets = stride == 12 && metadata.Version == 27 ? [80, 88, 104] : [88, 104];
+                foreach (uint offset in offsets)
                     try
                     {
                         ulong n = pe.Word(code.Hit - offset), pointer = pe.Word(code.Hit - offset + 8);

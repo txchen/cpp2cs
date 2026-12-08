@@ -34,6 +34,7 @@ static class ParityCatalog
         new("VECTOR_COMPONENT_MISMATCH", "HIGH", "A getter's single proven vector component differs."),
         new("DIV_OP_MISSING", "HIGH", "Native scalar division lacks matching float division, operator division or equivalent reciprocal multiply."),
         new("ARITH_SIGN_MISMATCH", "HIGH", "Pure add becomes pure subtract or conversely in a compact method (up to 120 native operations and 80 IL instructions, no neg/rem)."),
+        new("ARRAY_INDEX_OFFSET_MISMATCH", "HIGH", "Recovered CIL applies a constant +/-1 offset to an argument or field before indexing an array while native indexes directly, or vice versa."),
         new("EDGE_GUARD_MISSING", "HIGH", "A pre-mutation snapshot guarding a transition/event is compared after mutation or the guard disappears."),
         new("CALLEE_MISSING", "HIGH/MEDIUM", "A proven direct, spec, interface or virtual callee disappears after inlining reconciliation. H for critical effects or stubs, M for other proven omissions."),
         new("EXTRA_CRITICAL_CALL", "HIGH", "A complete native body has no counterpart to a fabricated base call or selected critical mutation."),

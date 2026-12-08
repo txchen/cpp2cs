@@ -166,6 +166,16 @@ sealed class CallFrame
         else if (i.Mnemonic == Mnemonic.Pop && depth is long top && stack.TryGetValue(top, out var popped) && popped.Width == 8) value = popped.Value;
         else if (i.Mnemonic == Mnemonic.Lea && i.IsIPRelativeMemoryOperand && methodAt?.Invoke(i.IPRelativeMemoryAddress) is string method) value = new("method pointer", method);
         else if (i.Mnemonic == Mnemonic.Lea && stackOperand && i.Op0Register.GetFullRegister() != Register.RBP) { value = new("buffer", $"stack[{address}]"); escapedStack.Add(address); }
+        else if (i.Mnemonic == Mnemonic.Movsxd && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && Value(i.Op1Register) is { Kind: "parameter" or "scalar field" or "index offset" } signExt) value = signExt;
+        else if (i.Mnemonic == Mnemonic.Lea && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Memory && i.MemoryBase != Register.None && i.MemoryIndex == Register.None && Value(i.MemoryBase) is { Kind: "parameter" or "scalar field" } leaBase && unchecked((long)i.MemoryDisplacement64) is 1 or -1)
+            value = new("index offset", unchecked((long)i.MemoryDisplacement64) > 0 ? "+1" : "-1", Origin: leaBase.Origin.Length != 0 ? leaBase.Origin : leaBase.Text);
+        else if (i.Mnemonic is Mnemonic.Inc or Mnemonic.Dec && i.Op0Kind == OpKind.Register && Value(i.Op0Register) is { Kind: "parameter" or "scalar field" } stepBase)
+            value = new("index offset", i.Mnemonic == Mnemonic.Inc ? "+1" : "-1", Origin: stepBase.Origin.Length != 0 ? stepBase.Origin : stepBase.Text);
+        else if (i.Mnemonic is Mnemonic.Add or Mnemonic.Sub && i.Op0Kind == OpKind.Register && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 && Value(i.Op0Register) is { Kind: "parameter" or "scalar field" } arithBase)
+        {
+            long delta = (i.Mnemonic == Mnemonic.Sub ? -1L : 1L) * unchecked((long)i.GetImmediate(1));
+            if (delta is 1 or -1) value = new("index offset", delta > 0 ? "+1" : "-1", Origin: arithBase.Origin.Length != 0 ? arithBase.Origin : arithBase.Text);
+        }
         else if (i.Mnemonic == Mnemonic.Xor && i.Op0Register == i.Op1Register && i.Op0Register.GetSize() >= 4) value = new("integer", "0");
         foreach (var r in info.GetInfo(i).GetUsedRegisters())
         {
@@ -207,13 +217,13 @@ sealed class CallFrame
             }
         }
         if (value == null || i.Op0Kind != OpKind.Register || i.Mnemonic == Mnemonic.Movss && value.Kind == "scalar" && !value.Text.EndsWith('f')) return;
-        if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 4 && value.Kind != "integer") return;
+        if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 4 && value.Kind != "integer" && !(i.Mnemonic == Mnemonic.Movsxd && value.Kind is "parameter" or "scalar field" or "index offset")) return;
         if (i.Op0Register.GetSize() == 4 && value.Kind == "integer")
         {
             uint bits = (uint)value.Bits;
             value = new("integer", bits.ToString(System.Globalization.CultureInfo.InvariantCulture), bits);
         }
-        else if (i.Op0Register.GetSize() < 8) return;
+        else if (i.Op0Register.GetSize() < 8 && !(i.Op0Register.GetSize() == 4 && value.Kind == "index offset")) return;
         Assign(i.Op0Register, value);
     }
 

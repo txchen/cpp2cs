@@ -55,7 +55,7 @@ static class PlayerAssetChecks
             {
                 string pngPath = path[..^5];
                 string stem = Path.GetFileNameWithoutExtension(pngPath);
-                if (pointUncompressedByName.Contains(stem))
+                if (pointUncompressedByName.Contains(stem) && !ImporterRules.IsDataLookupTexture(stem))
                 {
                     string meta = File.ReadAllText(path);
                     if (HasLossyCompression(meta))

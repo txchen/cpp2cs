@@ -300,13 +300,14 @@ static class CallAnalysis
                 }
             }
             FrameValue? fieldReceiver = null;
-            if (op.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Mov && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None && frame.Value(op.MemoryBase) is { Kind: "receiver" } source && typeNames.TryGetValue(source.Text, out int declaring) && metadata.Types[declaring].Container < 0)
+            if (op.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Mov or Mnemonic.Movsxd && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None && frame.Value(op.MemoryBase) is { Kind: "receiver" or "static fields" } source && typeNames.TryGetValue(source.Text, out int declaring) && metadata.Types[declaring].Container < 0)
             {
-                if (types.FieldAt(declaring, op.MemoryDisplacement64, false) is { } field)
+                if (types.FieldAt(declaring, op.MemoryDisplacement64, source.Kind == "static fields") is { } field)
                 {
                     string origin = source.Origin + "." + field.Name;
                     if (op.Code == Code.Mov_r64_rm64 && types.IsReference(field.Type)) fieldReceiver = new("receiver", types.Type(field.Type), Origin: origin);
                     else if (op.Mnemonic == Mnemonic.Movss && types.Type(field.Type) == "System.Single" || op.Mnemonic == Mnemonic.Movsd && types.Type(field.Type) == "System.Double") fieldReceiver = new("scalar field", types.Type(field.Type), op.IP, origin);
+                    else if ((op.Mnemonic == Mnemonic.Mov && op.Op0Register.GetSize() == 4 || op.Mnemonic == Mnemonic.Movsxd) && types.Type(field.Type) == "System.Int32") fieldReceiver = new("scalar field", "System.Int32", op.IP, origin);
                 }
             }
             if (op.Code == Code.Mov_r64_rm64 && op.Op1Kind == OpKind.Memory && op.SegmentPrefix == Register.None && op.MemoryIndex == Register.None && op.MemoryDisplacement64 == staticFieldsOffset && frame.Value(op.MemoryBase) is { Kind: "type" } klass) fieldReceiver = new("static fields", klass.Text, Origin: "static");

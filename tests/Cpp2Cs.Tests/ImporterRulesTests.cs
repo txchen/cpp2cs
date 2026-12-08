@@ -42,6 +42,27 @@ public class ImporterRulesTests
         Assert.Equal(text, Empty.Repair(Path.GetFullPath(file), text, (_, _) => Assert.Fail("Unexpected repair.")));
     }
 
+    [Theory]
+    [InlineData("ColorLut.png.meta", false)]
+    [InlineData("LUT_Day.png.meta", false)]
+    [InlineData("DensityMap.png.meta", false)]
+    [InlineData("CloudDensityMap.png.meta", false)]
+    [InlineData("ScatterMap_01.png.meta", false)]
+    [InlineData("PerlinNoise.png.meta", false)]
+    [InlineData("ToonRamp.png.meta", false)]
+    [InlineData("SkyGradient.png.meta", false)]
+    [InlineData("Grid.png.meta", true)]
+    [InlineData("Cramp.png.meta", true)]
+    [InlineData("Flute.png.meta", true)]
+    [InlineData("HeroSprite.png.meta", true)]
+    public void ExemptDataLookupTexturesFromPixelArtLossyCompression(string file, bool flagged)
+    {
+        const string input = "TextureImporter:\n  textureSettings:\n    filterMode: 0\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    textureCompression: 1\n";
+        var codes = new List<string>();
+        Empty.Repair(Path.GetFullPath(file), input, (_, audit) => codes.Add(audit));
+        Assert.Equal(flagged ? ["PIXEL_ART_LOSSY_COMPRESSION"] : [], codes);
+    }
+
     [Fact]
     public void PointFilteringRemovesLossyCompressionFromPlatformSettings()
     {

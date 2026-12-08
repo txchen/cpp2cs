@@ -84,8 +84,9 @@ sealed class BinarySample
         Word(16, 0);
         Word(960, 1);
         Pointer(968, 32);
-        Word(960 - (offset == 88 ? 104 : 88), ambiguous ? 5u : 4u);
-        Pointer(968 - (offset == 88 ? 104 : 88), 1200);
+        int decoy = offset == 104 ? 88 : 104;
+        Word(960 - decoy, ambiguous ? 5u : 4u);
+        Pointer(968 - decoy, 1200);
         Word(960 - offset, 5);
         Pointer(968 - offset, 1200);
         for (int i = 0; i < 5; i++)

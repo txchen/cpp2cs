@@ -38,6 +38,7 @@ record Predicate(ulong Site, Instruction? Flags, Mnemonic Condition, ulong Taken
 record NullTrapCheck(ulong Site, string Origin);
 record NullBranch(ulong Site, string Origin, ulong NullTarget, ulong NonNullTarget);
 record ElementWrite(ulong Site, string? Receiver);
+record ArrayIndexLoad(ulong Site, string Array, string Index, int Offset);
 record BoolOperands(string Left, string Right);
 record FieldTest(ulong Site, ulong Read, string Field, string Type, string? Constant, int Outcomes);
 record FloatThresholdCompare(ulong Site, ulong Read, string Field, string Type, int Width, ulong Bits, string Text);
@@ -82,6 +83,7 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public NullTrapCheck[] NullTraps { get; init; } = [];
     public NullBranch[] NullBranches { get; init; } = [];
     public ElementWrite[] ElementWrites { get; init; } = [];
+    public ArrayIndexLoad[] ArrayIndexLoads { get; init; } = [];
     public VectorUse[] Vectors { get; init; } = [];
     public ReturnSite[] Returns { get; init; } = [];
     public Obligation[] Unknowns { get; init; } = [];

@@ -17,7 +17,7 @@ After the version check, route by request:
 
 For each native recovery verb, pass `--binary GameAssembly.dll --metadata global-metadata.dat`. Select `--assembly NAME` for each recovery target. Use `dummy --out DIR` for declaration DLLs only. Supply `--reference DIR` or `--dummy DIR` to override native reference or declaration synthesis. Supply dummy evidence for pre-v29 custom attributes.
 
-1. Run `cpp2cs --version`. Use the v0.6.6 release binary or .NET tool. Check for `0.6.6` and exit 0.
+1. Run `cpp2cs --version`. Use the v0.6.7 release binary or .NET tool. Check for `0.6.7` and exit 0.
 2. Run `cpp2cs inspect` with the input options. Check for a supported Windows AMD64 PE (`PE32+ AMD64`) or Linux AMD64 ELF (`ELF64 AMD64 SysV`), matching metadata (27–31) and the requested image. Copy exact method keys from stdout. Add `--project DIR [--out DIR]` to compute a scene-rooted stub `Frontier:`, or repeat `--coupling PREFIX` to query SDK coupling and transitive caller closure.
 3. Run `scaffold` with those inputs and `--out DIR` outside the checkout. Add `--script-identity-map` for script identities. Check for source in `DIR/src` and the requested map. Reuse DIR only for the same binary and metadata. Keep edits: if lift reports a conflict, verify the edited source or lift into a fresh directory.
 4. Run `lift --tier 0 --out DIR` with the same inputs. Inspect `needs-review.json` for open bodies. A throwing placeholder can compile. It is not a recovered body.

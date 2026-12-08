@@ -75,6 +75,142 @@ public partial class ParityTests
     }
 
     [CatalogTheory]
+    [InlineData("ARRAY_INDEX_OFFSET_MISMATCH")]
+    public void DetectArrayIndexOffsetMismatchWithoutFlaggingLoopsOrLengthBounds(string code)
+    {
+        using var pe = Compile("""
+            class Table
+            {
+                public static int Direct(int[] items, int index) => items[index];
+                public static int MinusOne(int[] items, int index) => items[index - 1];
+                public static int PlusOne(int[] items, int index) => items[index + 1];
+                public static int LocalMinusOne(int[] items, int index) { int slot = index - 1; return items[slot]; }
+                public static int LastElement(int[] items, int index) => items[items.Length - 1];
+                public static int NeighborSum(int[] items, int index) => items[index] + items[index - 1];
+                public static int SumLoop(int[] items, int index)
+                {
+                    int total = 0;
+                    for (int i = 0; i < items.Length; i++) total += items[i];
+                    return total;
+                }
+                public static int LoopFromIndex(int[] items, int index)
+                {
+                    int total = 0;
+                    for (int i = index; i < items.Length; i++) total += items[i];
+                    return total;
+                }
+                public static int PartialUnresolved(int[] items, int index) => items[index - 1] + items[items.Length - 1];
+            }
+            class FieldIndexed
+            {
+                public int[] items;
+                public int slot;
+                public int FieldDirect() => items[slot];
+                public int FieldMinusOne() => items[slot - 1];
+            }
+            """);
+        MethodContract ReadCil(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+        var nativeDirect = Body(1) with { CompleteExtent = true, ArrayIndexLoads = [new(128, "arg0", "arg1", 0)] };
+        var nativeMinusOne = Body(1) with { CompleteExtent = true, ArrayIndexLoads = [new(128, "arg0", "arg1", -1)] };
+
+        Assert.Empty(ArrayIndexParity.Compare(nativeDirect, ReadCil("Direct"), 0));
+        Assert.Empty(ArrayIndexParity.Compare(nativeMinusOne, ReadCil("MinusOne"), 0));
+        Assert.Equal(code, Assert.Single(ArrayIndexParity.Compare(nativeDirect, ReadCil("MinusOne"), 0)).Code);
+        Assert.Equal(code, Assert.Single(ArrayIndexParity.Compare(nativeDirect, ReadCil("PlusOne"), 0)).Code);
+        Assert.Equal(code, Assert.Single(ArrayIndexParity.Compare(nativeDirect, ReadCil("LocalMinusOne"), 0)).Code);
+        Assert.Equal(code, Assert.Single(ArrayIndexParity.Compare(nativeMinusOne, ReadCil("Direct"), 0)).Code);
+        Assert.Empty(ArrayIndexParity.Compare(nativeDirect, ReadCil("LastElement"), 0));
+        Assert.Empty(ArrayIndexParity.Compare(nativeDirect, ReadCil("NeighborSum"), 0));
+        Assert.Empty(ArrayIndexParity.Compare(nativeDirect, ReadCil("SumLoop"), 0));
+        Assert.Empty(ArrayIndexParity.Compare(nativeMinusOne, ReadCil("LoopFromIndex"), 0));
+        Assert.Empty(ArrayIndexParity.Compare(nativeDirect, ReadCil("PartialUnresolved"), 0));
+
+        // Verify native x86-64 extraction for direct [rcx+rdx*4+0x20], folded [rcx+rdx*4+0x1c], dec edx; movsxd rax, edx; [rcx+rax*4+0x20], and mismatched scale.
+        MethodContract NativeSlice(string hex)
+        {
+            var s = new BinarySample();
+            s.Set(5, 8, 3);
+            s.Set(5, 12, 0);
+            s.Tables[5][24] = 0x96; // public static
+            s.Tables[5][30] = 2; // 2 parameters: int[] items, int index
+            s.Tables[10].AddRange(BinarySample.Words(s.Name("items"), 0x08000001, 4, s.Name("index"), 0x08000002, 3));
+            s.Word(176, 5);
+            s.Pointer(184, 800);
+            foreach (var (n, offset) in new[] { 264, 368, 384, 900, 916 }.Index()) s.Pointer(800 + 8 * n, offset);
+            s.Data(900, 0, 0, 8 << 16); // System.Int32
+            s.Pointer(916, 900);
+            s.Data(924, 0x1d << 16); // SZARRAY of Int32
+            Convert.FromHexString(hex).CopyTo(s.Image, 512);
+            return s.Root();
+        }
+        var directNative = NativeSlice("4863c28b448120c3"); // movsxd rax, edx; mov eax, [rcx+rax*4+0x20]; ret
+        var foldedMinus = NativeSlice("4863c28b44811cc3"); // movsxd rax, edx; mov eax, [rcx+rax*4+0x1c]; ret
+        var decMinus = NativeSlice("ffca4863c28b448120c3"); // dec edx; movsxd rax, edx; mov eax, [rcx+rax*4+0x20]; ret
+        var badScale = NativeSlice("4863c20fb6448120c3"); // movsxd rax, edx; movzx eax, byte ptr [rcx+rax*4+0x20]; ret
+        Assert.Equal(0, Assert.Single(directNative.ArrayIndexLoads).Offset);
+        Assert.Equal(-1, Assert.Single(foldedMinus.ArrayIndexLoads).Offset);
+        Assert.Equal(-1, Assert.Single(decMinus.ArrayIndexLoads).Offset);
+        Assert.Equal("?", Assert.Single(badScale.ArrayIndexLoads).Index);
+        Assert.Empty(ArrayIndexParity.Compare(badScale, ReadCil("MinusOne"), BinarySample.Base));
+        Assert.Equal(code, Assert.Single(ArrayIndexParity.Compare(directNative, ReadCil("MinusOne"), BinarySample.Base)).Code);
+        Assert.Equal(code, Assert.Single(ArrayIndexParity.Compare(decMinus, ReadCil("Direct"), BinarySample.Base)).Code);
+
+        // Verify native System.Int32 scalar field tracking via movsxd into array index load.
+        var fieldSample = new BinarySample();
+        fieldSample.Set(19, 0, fieldSample.Name("FieldIndexed"));
+        fieldSample.Set(19, 28, 1);
+        fieldSample.Tables[19][68] = 2;
+        fieldSample.Set(5, 0, fieldSample.Name("Direct"));
+        fieldSample.Set(5, 8, 3);
+        fieldSample.Tables[5][24] = 0x86; // public instance
+        fieldSample.Tables[11].AddRange(BinarySample.Words(fieldSample.Name("items"), 4, 0x04000001, fieldSample.Name("slot"), 3, 0x04000002));
+        fieldSample.Word(176, 5);
+        fieldSample.Pointer(184, 800);
+        foreach (var (n, offset) in new[] { 264, 368, 384, 900, 916 }.Index()) fieldSample.Pointer(800 + 8 * n, offset);
+        fieldSample.Data(900, 0, 0, 8 << 16); // System.Int32
+        fieldSample.Pointer(916, 900);
+        fieldSample.Data(924, 0x1d << 16); // SZARRAY of Int32
+        fieldSample.Pointer(216, 940);
+        fieldSample.Pointer(940, 956);
+        fieldSample.Data(956, 16, 24);
+        // mov rax, [rcx+0x10]; movsxd rdx, dword ptr [rcx+0x18]; mov eax, [rax+rdx*4+0x20]; ret
+        Convert.FromHexString("488b4110486351188b449020c3").CopyTo(fieldSample.Image, 512);
+        var fieldNative = fieldSample.Root();
+        var fieldLoad = Assert.Single(fieldNative.ArrayIndexLoads);
+        Assert.Equal(("this.items", "this.slot", 0), (fieldLoad.Array, fieldLoad.Index, fieldLoad.Offset));
+        Assert.Empty(ArrayIndexParity.Compare(fieldNative, ReadCil("FieldDirect"), BinarySample.Base));
+        Assert.Equal(code, Assert.Single(ArrayIndexParity.Compare(fieldNative, ReadCil("FieldMinusOne"), BinarySample.Base)).Code);
+    }
+
+    [Fact]
+    public void FlagFabricatedDestructiveStorageCallsAsExtraCriticalCall()
+    {
+        using var pe = Compile("""
+            namespace UnityEngine { public static class PlayerPrefs { public static void DeleteKey(string key) {} public static void DeleteAll() {} } }
+            class Saver
+            {
+                public static void DeleteFile(string p) => System.IO.File.Delete(p);
+                public static void DeleteDir(string p) => System.IO.Directory.Delete(p, true);
+                public static void DeletePrefKey(string k) => UnityEngine.PlayerPrefs.DeleteKey(k);
+                public static void DeleteAllPrefs() => UnityEngine.PlayerPrefs.DeleteAll();
+            }
+            """, "UnityEngine.CoreModule");
+        var empty = Body(1) with { CompleteExtent = true };
+        Assert.Contains(IlCalls.Compare(empty, 0, pe, Token(pe, "DeleteFile")), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.Contains(IlCalls.Compare(empty, 0, pe, Token(pe, "DeleteDir")), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.Contains(IlCalls.Compare(empty, 0, pe, Token(pe, "DeletePrefKey")), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.Contains(IlCalls.Compare(empty, 0, pe, Token(pe, "DeleteAllPrefs")), f => f.Code == "EXTRA_CRITICAL_CALL");
+
+        var nativeWithFileDelete = empty with
+        {
+            Calls = [new CallSite(0, ["mscorlib.dll!System.IO.File::Delete(System.String)->System.Void"]) { Result = new("System.Void", Register.None, false, null) }]
+        };
+        Assert.DoesNotContain(IlCalls.Compare(nativeWithFileDelete, 0, pe, Token(pe, "DeleteFile")), f => f.Code == "EXTRA_CRITICAL_CALL");
+        var noopHandle = MetadataTokens.MethodDefinitionHandle(Token(pe, "DeleteAllPrefs") & 0xffffff);
+        Assert.Empty(ShimParity.Compare(nativeWithFileDelete, true, pe, noopHandle, new Dictionary<string, MethodDefinitionHandle>(), Reports.Policy(null)));
+    }
+
+    [CatalogTheory]
     [InlineData("BITMASK_SWITCH_MISMATCH", "SWITCH_CASE_ID_MISSING")]
     public void CompareSparseCasesAtTheirInputValues(params string[] codes)
     {

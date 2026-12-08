@@ -39,6 +39,7 @@ static class BinaryImages
 
 sealed class PeImage : IBinaryImage
 {
+    static readonly byte[] ZeroBuffer = new byte[64];
     readonly MappedFile bytes;
     readonly PEHeaders headers;
     public BinaryFormat Format => BinaryFormat.Pe64Win64;
@@ -195,13 +196,33 @@ sealed class PeImage : IBinaryImage
             ulong offset = address - start;
             if (
                 size < 0
+                || section.SizeOfRawData < 0
                 || offset > int.MaxValue
-                || (long)offset + size > Math.Min(section.SizeOfRawData, section.VirtualSize)
+                || (long)offset + size > section.VirtualSize
             )
                 continue;
-            long file = section.PointerToRawData + (long)offset;
-            if (file >= 0 && file + size <= bytes.Length)
-                return bytes.Bytes.Slice((int)file, size);
+            if ((long)offset + size <= section.SizeOfRawData)
+            {
+                long file = section.PointerToRawData + (long)offset;
+                if (file >= 0 && file + size <= bytes.Length)
+                    return bytes.Bytes.Slice((int)file, size);
+                continue;
+            }
+            if (
+                literal
+                || (required & SectionCharacteristics.MemExecute) != 0
+                || (section.SectionCharacteristics & SectionCharacteristics.MemExecute) != 0
+            )
+                continue;
+            if (offset >= (uint)section.SizeOfRawData)
+                return size <= ZeroBuffer.Length ? ZeroBuffer.AsSpan(0, size) : new byte[size];
+            int rawPart = section.SizeOfRawData - (int)offset;
+            long rawFile = section.PointerToRawData + (long)offset;
+            if (rawFile < 0 || rawFile + rawPart > bytes.Length)
+                continue;
+            byte[] combined = new byte[size];
+            bytes.Bytes.Slice((int)rawFile, rawPart).CopyTo(combined);
+            return combined;
         }
         throw new InvalidDataException("Pointer outside a mapped PE section.");
     }

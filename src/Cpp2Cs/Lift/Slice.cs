@@ -288,6 +288,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             List<SlotUse> usages = [];
             List<VectorUse> vectors = [];
             List<ScalarOperation> scalarOperations = [];
+            List<ArrayIndexLoad> arrayIndexLoads = [];
             BoolOperands? bitTestReturn = null;
             bool BoolParameter(FrameValue value) => value.Kind == "parameter" && value.Text.StartsWith("arg", StringComparison.Ordinal) && int.TryParse(value.Text.AsSpan(3), out int index) && (uint)index < method.Parameters.Count && types.Type(metadata.Parameters[method.Parameters.Start + index].Type) == "System.Boolean";
             List<Obligation> unknowns = [];
@@ -431,6 +432,41 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                         int mask = i.Mnemonic switch { Mnemonic.Ja => 4, Mnemonic.Jae => 6, Mnemonic.Jb => 9, Mnemonic.Jbe => 11, Mnemonic.Je => 10, Mnemonic.Jne => 5, Mnemonic.Jp => 8, Mnemonic.Jnp => 7, _ => 0 };
                         if (mask != 0) tests.Add(new(i.IP, evidence.Field.Bits, evidence.Field.Origin, evidence.Field.Text, evidence.Constant, evidence.Reversed ? FieldGuardParity.Reverse(mask) : mask));
                     }
+                }
+                if (i.Op1Kind == OpKind.Memory && i.Mnemonic is Mnemonic.Mov or Mnemonic.Movsx or Mnemonic.Movsxd or Mnemonic.Movzx or Mnemonic.Movss or Mnemonic.Movsd &&
+                    i.MemoryBase != Register.None && i.MemoryIndex != Register.None &&
+                    frame.Value(i.MemoryBase) is { Kind: "receiver", Origin.Length: > 0 } arrayBase && arrayBase.Text.EndsWith("[]", StringComparison.Ordinal))
+                {
+                    int scale = i.MemoryIndexScale;
+                    int memSize = i.MemorySize.GetSize();
+                    int expectedScale = arrayBase.Text[..^2] switch
+                    {
+                        "System.Boolean" or "System.Byte" or "System.SByte" => 1,
+                        "System.Char" or "System.Int16" or "System.UInt16" => 2,
+                        "System.Int32" or "System.UInt32" or "System.Single" => 4,
+                        "System.Int64" or "System.UInt64" or "System.Double" or "System.IntPtr" or "System.UIntPtr" or "System.String" or "System.Object" => 8,
+                        _ => 0
+                    };
+                    bool scaleMatches = expectedScale > 0
+                        ? scale == expectedScale && memSize == expectedScale
+                        : scale == memSize && scale is 1 or 2 or 4 or 8;
+                    long disp = unchecked((long)i.MemoryDisplacement64);
+                    var indexVal = frame.Value(i.MemoryIndex);
+                    ArrayIndexLoad? parsed = null;
+                    if (scaleMatches)
+                    {
+                        if (indexVal is { Kind: "parameter" or "scalar field" })
+                        {
+                            string indexOrigin = indexVal.Origin.Length != 0 ? indexVal.Origin : indexVal.Text;
+                            int? offset = disp == 0x20 ? 0 : disp == 0x20 - scale ? -1 : disp == 0x20 + scale ? 1 : null;
+                            if (offset is int foundOffset) parsed = new(i.IP, arrayBase.Origin, indexOrigin, foundOffset);
+                        }
+                        else if (indexVal is { Kind: "index offset", Origin.Length: > 0 } && disp == 0x20 && indexVal.Text is "+1" or "-1")
+                        {
+                            parsed = new(i.IP, arrayBase.Origin, indexVal.Origin, indexVal.Text == "+1" ? 1 : -1);
+                        }
+                    }
+                    arrayIndexLoads.Add(parsed ?? new(i.IP, arrayBase.Origin, "?", 0));
                 }
                 if (i.Code == Code.Cmp_r64_rm64 && frame.Value(i.MemoryBase) is { Kind: "receiver", Origin: var origin } && origin.StartsWith("arg", StringComparison.Ordinal) &&
                     int.TryParse(origin.AsSpan(3), out int parameter) && (uint)parameter < method.Parameters.Count &&
@@ -664,6 +700,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 NullTraps = unresolvedNullTraps,
                 FieldTests = [.. tests.Where(t => live.Contains(t.Site) && live.Contains(t.Read))],
                 FloatThresholdCompares = [.. thresholdCompares.Where(c => live.Contains(c.Site) && live.Contains(c.Read))],
+                ArrayIndexLoads = [.. arrayIndexLoads.Where(a => live.Contains(a.Site))],
                 Vectors = vectors.ToArray(),
                 Returns = returns.ToArray(),
                 Unknowns = unknowns.ToArray(),

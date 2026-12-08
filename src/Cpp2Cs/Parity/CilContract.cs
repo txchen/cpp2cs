@@ -43,6 +43,7 @@ static class CilContract
         Dictionary<int, Predicate> predicates = [];
         Dictionary<int, NullBranch> nullBranches = [];
         Dictionary<int, ElementWrite> elementWrites = [];
+        Dictionary<int, ArrayIndexLoad> arrayIndexLoads = [];
         Dictionary<int, FieldTest> fieldTests = [];
         Dictionary<int, FloatThresholdCompare> floatThresholdCompares = [];
         Dictionary<int, SwitchMap> switches = [];
@@ -326,6 +327,20 @@ static class CilContract
                 returns[at] = new(site, signature.ReturnType, signature.ReturnType == "System.Void" ? "" : value is { Origin.Length: > 0 } ? value.Origin : value?.Text) { StringValue = value, SourceCall = value is { Kind: "result" } && value.Origin.StartsWith("call:", StringComparison.Ordinal) && ulong.TryParse(value.Origin.AsSpan(5), out ulong source) ? source : null };
             }
             else if (op == OpCodes.Leave || op == OpCodes.Leave_S) stack.Clear();
+            else if (name.StartsWith("ldelem", StringComparison.Ordinal))
+            {
+                arrayIndexLoads.Remove(at);
+                var indexValue = Pop();
+                var array = Pop();
+                if (array?.Origin is { Length: > 0 } arrayOrigin)
+                {
+                    if (TryParseArrayIndex(indexValue, out string indexOrigin, out int indexOffset))
+                        arrayIndexLoads[at] = new(site, arrayOrigin, indexOrigin, indexOffset);
+                    else
+                        arrayIndexLoads[at] = new(site, arrayOrigin, "?", 0);
+                }
+                stack.Add(null);
+            }
             else if (name.StartsWith("stelem", StringComparison.Ordinal))
             {
                 Pop();
@@ -379,7 +394,7 @@ static class CilContract
             foreach (var value in state.Stack.TakeLast(count))
                 if (value?.Kind is "usage" or "formal" or "string choice" or "call term" or "result") stringReads.Add(value);
         }
-        return contract with { Flow = body.Blocks(), StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = [.. calls.OrderBy(p => p.Key).Select(p => p.Value)], Fields = [.. fields.OrderBy(p => p.Key).Select(p => p.Value)], Returns = [.. returns.Values], Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = body.Blocks(), StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = [.. calls.OrderBy(p => p.Key).Select(p => p.Value)], Fields = [.. fields.OrderBy(p => p.Key).Select(p => p.Value)], Returns = [.. returns.Values], Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
     }
 
     static void RecordFloatThresholdCompare(Dictionary<int, FloatThresholdCompare> map, int at, ulong site, FrameValue field, FrameValue constant)
@@ -407,6 +422,30 @@ static class CilContract
         public bool GetFunctionPointerType(MethodSignature<bool> signature) => false;
         public bool GetGenericMethodParameter(object? genericContext, int index) => false;
         public bool GetGenericTypeParameter(object? genericContext, int index) => false;
+    }
+
+    static bool TryParseArrayIndex(FrameValue? value, out string indexOrigin, out int offset)
+    {
+        indexOrigin = "";
+        offset = 0;
+        if (value == null) return false;
+        if (value.Kind is "parameter" or "scalar field")
+        {
+            indexOrigin = value.Origin.Length != 0 ? value.Origin : value.Text;
+            return indexOrigin.Length != 0;
+        }
+        if (value.Kind == "expression" && (value.Text.StartsWith("add(", StringComparison.Ordinal) || value.Text.StartsWith("sub(", StringComparison.Ordinal)) && value.Text.EndsWith(')'))
+        {
+            bool sub = value.Text.StartsWith("sub(", StringComparison.Ordinal);
+            string inner = value.Text[4..^1];
+            int comma = inner.IndexOf(',');
+            if (comma <= 0 || inner.IndexOf(',', comma + 1) >= 0) return false;
+            string lhs = inner[..comma], rhs = inner[(comma + 1)..];
+            static bool IsSimpleIndexOrigin(string s) => s.StartsWith("arg", StringComparison.Ordinal) || s.StartsWith("this.", StringComparison.Ordinal) || s.StartsWith("static.", StringComparison.Ordinal);
+            if (rhs == "1" && IsSimpleIndexOrigin(lhs)) { indexOrigin = lhs; offset = sub ? -1 : 1; return true; }
+            if (!sub && lhs == "1" && IsSimpleIndexOrigin(rhs)) { indexOrigin = rhs; offset = 1; return true; }
+        }
+        return false;
     }
 
     static bool TrackedNullOrigin(string? origin) =>

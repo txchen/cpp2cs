@@ -11,7 +11,7 @@ static class ShimParity
         if (!reached) return [];
         Finding Missing(string code, string subject) => new(code, "HIGH", null, subject, "absent", Reports.Fingerprint(new[] { original.Key, code, subject }), false);
         if (method == null) return [Missing("SHIM_METHOD_MISSING", original.Signature)];
-        bool Observable(string name) => EngineEffects.Observable(name) || options.CriticalCalls.Contains(name) && name.StartsWith("UnityEngine.", StringComparison.Ordinal);
+        bool Observable(string name) => (EngineEffects.Observable(name) || options.CriticalCalls.Contains(name)) && name.StartsWith("UnityEngine.", StringComparison.Ordinal);
         HashSet<string> effects = [], setters = [], visited = [];
         Queue<(MethodContract Body, int Depth)> originals = new([(original, 0)]);
         while (originals.TryDequeue(out var item))

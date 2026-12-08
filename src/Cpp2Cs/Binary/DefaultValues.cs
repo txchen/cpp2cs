@@ -48,9 +48,33 @@ static class DefaultValues
             int length = Integer();
             if (length == -1)
                 return null;
+            if (length < 0)
+                throw new InvalidDataException("Invalid default data string.");
+            int start = position;
+            int bytes;
+            if (metadata.Version < 29)
+            {
+                int units = 0;
+                while (units < length)
+                {
+                    byte lead = Take(1)[0];
+                    int width = lead < 0x80 ? 1 : (lead & 0xe0) == 0xc0 ? 2 : (lead & 0xf0) == 0xe0 ? 3 : (lead & 0xf8) == 0xf0 ? 4 : throw new InvalidDataException("Invalid default data string.");
+                    if (width > 1)
+                        Take(width - 1);
+                    units += width == 4 ? 2 : 1;
+                    if (units > length)
+                        throw new InvalidDataException("Invalid default data string.");
+                }
+                bytes = position - start;
+            }
+            else
+            {
+                bytes = length;
+                position += length;
+            }
             try
             {
-                return new UTF8Encoding(false, true).GetString(Take(length));
+                return new UTF8Encoding(false, true).GetString(metadata.DefaultData(start, bytes));
             }
             catch (DecoderFallbackException) { throw new InvalidDataException("Invalid default data string."); }
         }

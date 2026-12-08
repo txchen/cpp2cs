@@ -39,8 +39,8 @@ sealed partial class NativeAssembly
     public static bool IsCoreLibrary(ImageRow image, Metadata catalog) => catalog.Assemblies[image.Assembly].Name is ("mscorlib" or "System.Private.CoreLib") &&
         Indices(image.Types).Any(i => catalog.Types[i] is { Namespace: "System", Name: "Object", Parent: < 0 });
 
-    public static byte[] EmitCompilerReference(ImageRow image, Metadata catalog, RuntimeTypes runtime) =>
-        new NativeAssembly(image, catalog, runtime).Build(IsCoreLibrary(image, catalog), attributeGetters: true, allowUnresolvedImports: true);
+    public static byte[] EmitCompilerReference(ImageRow image, Metadata catalog, RuntimeTypes runtime, bool allowOmittedAttributes = false) =>
+        new NativeAssembly(image, catalog, runtime).Build(IsCoreLibrary(image, catalog), attributeGetters: true, allowUnresolvedImports: true, allowOmittedAttributes: allowOmittedAttributes);
 
     void PrepareContracts(int[] indices)
     {

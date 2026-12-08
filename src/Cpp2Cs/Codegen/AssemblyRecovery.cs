@@ -39,11 +39,12 @@ static class AssemblyRecovery
                     names.Add(catalog.Assemblies[catalog.ReferencedAssemblies[i]].Name);
                 if (!files.ContainsKey(name))
                 {
-                    byte[] bytes = NativeAssembly.EmitDeclarationView(image, catalog, runtime);
+                    bool omitAttributes = verb == "verify" && supplied != null;
+                    byte[] bytes = NativeAssembly.EmitDeclarationView(image, catalog, runtime, allowOmittedAttributes: omitAttributes);
                     if (targets.ContainsKey(name)) nativeDeclarations.Add(name, bytes);
                     files.Add(name, MetadataReference.CreateFromImage(bytes));
                     if (!targets.ContainsKey(name) && (NativeAssembly.IsCoreLibrary(image, catalog) || NativeAssembly.NeedsAttributeGetters(image, catalog, runtime)))
-                        compilerContracts[files[name]] = MetadataReference.CreateFromImage(NativeAssembly.EmitCompilerReference(image, catalog, runtime));
+                        compilerContracts[files[name]] = MetadataReference.CreateFromImage(NativeAssembly.EmitCompilerReference(image, catalog, runtime, allowOmittedAttributes: omitAttributes));
                 }
             }
             if (files.TryGetValue(name, out var file))
@@ -552,8 +553,9 @@ static class AssemblyRecovery
                     var module = type?.ContainingModule.GetMetadata();
                     return storageDefinitions[index] = type == null || module == null ? null : new(module.GetMetadataReader(), MetadataTokens.TypeDefinitionHandle(type.MetadataToken & 0xffffff), !compilerReferences.ContainsKey(dependency) && reader.GetMetadataReference(type.ContainingAssembly) == files.GetValueOrDefault(dependency));
                 }
+                bool omittedAttributes = declarationBytes != null && catalog.Version < 29 && image.AttributeCount > 0;
                 bool implementation = candidate.Identity.Equals(original.Identity) && !candidate.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.ReferenceAssemblyAttribute");
-                bool globals = implementation && (declarationBytes == null ? DeclarationMetadata.Matches(originalPe, managedPe, globalsOnly: true) : DeclarationMetadata.NativeGlobalsMatch(originalPe, managedPe, compilation));
+                bool globals = !omittedAttributes && implementation && (declarationBytes == null ? DeclarationMetadata.Matches(originalPe, managedPe, globalsOnly: true) : DeclarationMetadata.NativeGlobalsMatch(originalPe, managedPe, compilation));
                 Dictionary<string, MethodContract?> generatedMatches = [];
                 Dictionary<string, List<Finding>> familyFindings = [];
                 HashSet<(string Parent, string Child)> pairedEdges = [];
@@ -588,10 +590,10 @@ static class AssemblyRecovery
                     }
                 }
                 var localTokens = generatedMatches.Where(p => p.Value != null && catalog.Methods[indices[p.Key]].Name.Contains(">g__", StringComparison.Ordinal)).ToDictionary(p => catalog.Methods[indices[p.Key]].Token, p => p.Value!.Identity.Token);
-                bool exactDeclarations = implementation && originalMetadata.TypeDefinitions.Count == image.Types.Count + (hasModuleType ? 0 : 1) && DeclarationMetadata.Matches(originalPe, managedPe, localTokens: localTokens.ToDictionary(p => (uint)declarationMethods[p.Key], p => p.Value));
-                bool declarations = exactDeclarations || globals && declarationMethods.All(p => p.Key == (uint)p.Value) && DeclarationOnlyScope.Matches(originalPe, managedPe, catalog, image);
+                bool exactDeclarations = !omittedAttributes && implementation && originalMetadata.TypeDefinitions.Count == image.Types.Count + (hasModuleType ? 0 : 1) && DeclarationMetadata.Matches(originalPe, managedPe, localTokens: localTokens.ToDictionary(p => (uint)declarationMethods[p.Key], p => p.Value));
+                bool declarations = !omittedAttributes && (exactDeclarations || globals && declarationMethods.All(p => p.Key == (uint)p.Value) && DeclarationOnlyScope.Matches(originalPe, managedPe, catalog, image));
                 var unselectedLocals = scope == null ? null : generatedMatches.Where(p => p.Value == null && !Selected(p.Key)).Select(p => catalog.Methods[indices[p.Key]].Token).ToHashSet();
-                bool simple = globals && simpleOriginal.Value && SimpleScope.Matches(managedPe, catalog, image, runtime, localTokens, unselectedLocals);
+                bool simple = !omittedAttributes && globals && simpleOriginal.Value && SimpleScope.Matches(managedPe, catalog, image, runtime, localTokens, unselectedLocals);
                 var aliases = comparisons.Values.Distinct().SelectMany(c => c.Types).Distinct().GroupBy(p => p.Key).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().Value);
                 for (int i = image.Types.Start; i < image.Types.Start + image.Types.Count; i++)
                 {
@@ -716,7 +718,7 @@ static class AssemblyRecovery
                         completedChecks.Add((key, "EXTRA_CRITICAL_CALL"));
                         if (scalars.ContainsKey(j)) completedChecks.Add((key, ScalarParity.Code(runtime.Type(catalog.Methods[j].Result))));
                     }
-                    bool independent = implementation && actual != null && (simpleBody || equalExpression && (integerBodies.Contains(j) || fieldLeaves.Contains(j)) || method.IsAbstract && actual.IsAbstract && reg.Entries[j] == 0)
+                    bool independent = !omittedAttributes && implementation && actual != null && (simpleBody || equalExpression && (integerBodies.Contains(j) || fieldLeaves.Contains(j)) || method.IsAbstract && actual.IsAbstract && reg.Entries[j] == 0)
                         && SimpleScope.IndependentMethod(originalPe, method.MetadataToken, managedPe, actual.MetadataToken, catalog, runtime, image, j, fieldLeaves.Contains(j), ResolveStorage);
                     var review = BodyParity.Compare(key, method, actual, managedPe, runtime.Type(catalog.Methods[j].Result), scalars.TryGetValue(j, out double value) ? value : null, empty.Contains(j), equalExpression, draft, findings, independent || exactDeclarations || simple && generatedMatches.GetValueOrDefault(key) != null);
                     if (!probe && failures.TryGetValue(key, out var rejectedBody)) review = rejectedBody with { Draft = draft };
@@ -742,6 +744,18 @@ static class AssemblyRecovery
                     int item = items.FindIndex(r => r.Method == declarationObligation);
                     if (item < 0) items.Add(new(declarationObligation, "unknown", 0, null, [], [], [obligation]));
                     else items[item] = items[item] with { Unresolved = [.. items[item].Unresolved, obligation] };
+                }
+                string? attributeTarget = selectedTypes != null
+                    ? Enumerable.Range(image.Types.Start, image.Types.Count)
+                        .Select(i => $"{image.Name}!0x{catalog.Types[i].Token:X8}")
+                        .FirstOrDefault(selectedTypes.Contains)
+                    : image.Types.Count > 0 ? $"{image.Name}!0x{catalog.Types[image.Types.Start].Token:X8}" : null;
+                if (omittedAttributes && attributeTarget != null)
+                {
+                    const string attributeObligation = "Supply --dummy declaration metadata to verify pre-v29 custom attributes.";
+                    int item = items.FindIndex(r => r.Method == attributeTarget);
+                    if (item < 0) items.Add(new(attributeTarget, "unknown", 0, null, [], [], [attributeObligation]));
+                    else items[item] = items[item] with { Unresolved = [.. items[item].Unresolved, attributeObligation] };
                 }
                 if (!probe) foreach (string child in plumbing) tiers[child] = pairedEdges.Any(e => e.Child == child) ? "T0b paired" : "T0b pending";
                 foreach (var (key, related) in linked)

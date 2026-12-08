@@ -94,12 +94,13 @@ public sealed class ImporterRules
                     result = Importer(text, "TextureImporter", Atlas);
                     (repair, audit) = ("TMP_SDF_META", "TMP_ATLAS_NOT_ALPHA8");
                 }
-                else
+                else if (!IsDataLookupTexture(Path.GetFileNameWithoutExtension(asset)))
                 {
                     result = Importer(text, "TextureImporter", root => Regex.IsMatch(root, @"(?m)^(?:  filterMode: *|  textureSettings:[ \t]*\r?\n(?:    [^\n]*\n)*?    filterMode: *)0(?=[ \t]*\r?$)")
                         ? PointTexture(root) : root);
                     (repair, audit) = ("PIXEL_ART_META", "PIXEL_ART_LOSSY_COMPRESSION");
                 }
+                else return text;
             }
             else return text;
         }
@@ -109,6 +110,15 @@ public sealed class ImporterRules
     }
 
     static string Importer(string text, string name, Func<string, string> apply) => Regex.Replace(text, $@"(?m)^{name}:[ \t]*\r?$(?:\n(?: +[^\n]*|\r?$))*", m => apply(m.Value));
+
+    static readonly Regex DataTextureToken = new(
+        @"(?:^|[_\-\s.])(?:lut|luts|densitymap|scattermap|noise|ramp|gradient)(?:$|[_\-\s.\d])",
+        RegexOptions.IgnoreCase);
+    static readonly Regex DataTextureSuffix = new(
+        @"(?:Lut|LUT|DensityMap|ScatterMap|Noise|Ramp|Gradient)(?:[_\-\s.\d]|$)");
+
+    internal static bool IsDataLookupTexture(string assetStem) =>
+        DataTextureToken.IsMatch(assetStem) || DataTextureSuffix.IsMatch(assetStem);
 
     const string PlatformEntry = @"(?m)^  - (?:serializedVersion|buildTarget):[^\n]*(?:\n    [^\n]*)*";
 
