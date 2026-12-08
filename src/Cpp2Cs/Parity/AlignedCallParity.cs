@@ -2,7 +2,10 @@ namespace Cpp2Cs;
 
 static class AlignedCallParity
 {
+    const string UnityObjectImplicitBool = "!UnityEngine.Object::op_Implicit(UnityEngine.Object)->System.Boolean";
     static string? Name(CallSite site) => site.Candidates is [var name] ? ParentingCall.Normalize(name.Split(" slot ", 2)[0]) : null;
+    static bool IsUnityObjectImplicitBool(FrameValue value) =>
+        value.Kind == "result" && value.Text.EndsWith(UnityObjectImplicitBool, StringComparison.Ordinal);
 
     public static IEnumerable<Finding> Compare(MethodContract original, MethodContract candidate, ulong imageBase, ParityOptions? options = null)
     {
@@ -10,6 +13,14 @@ static class AlignedCallParity
         var left = original.Calls.ToLookup(Name);
         var right = candidate.Calls.ToLookup(Name);
         if (left.Contains(null) || right.Contains(null)) yield break;
+        HashSet<FrameValue> branchedResults = [.. candidate.StringReads];
+        bool IsInlineImplicitBoolArg(FrameValue value) => IsUnityObjectImplicitBool(value) && !branchedResults.Contains(value);
+        HashSet<string> implicitArgOrigins = [];
+        foreach (var call in candidate.Calls)
+            foreach (var arg in call.Arguments)
+                if (arg.Role is not ("receiver" or "result") && arg.Type == "System.Boolean" && arg.Value is { } v && IsInlineImplicitBoolArg(v) && v.Origin.Length != 0)
+                    implicitArgOrigins.Add(v.Origin);
+        var candidateWithoutImplicitArgs = implicitArgOrigins.Count == 0 ? candidate : candidate with { Calls = [.. candidate.Calls.Where(c => !implicitArgOrigins.Contains($"call:{c.Site}"))] };
         foreach (var group in left)
         foreach (var before in group)
         {
@@ -17,6 +28,7 @@ static class AlignedCallParity
             var peers = right[group.Key].ToArray();
             if (peers.Length == 0) continue;
             var arm = TruthArms.At(original, before.Site);
+            var candidateForArm = arm?.Predicate.EndsWith(UnityObjectImplicitBool, StringComparison.Ordinal) == true ? candidateWithoutImplicitArgs : candidate;
             int? occurrence = null;
             if (group.Count() != 1 || peers.Length != 1)
             {
@@ -27,8 +39,8 @@ static class AlignedCallParity
                 }
                 else
                 {
-                    if (arm == null || group.Any(c => TruthArms.At(original, c.Site)?.Predicate != arm.Predicate) || peers.Any(c => TruthArms.At(candidate, c.Site)?.Predicate != arm.Predicate) || group.Count(c => TruthArms.At(original, c.Site) == arm) != 1) continue;
-                    peers = [.. peers.Where(c => TruthArms.At(candidate, c.Site) == arm)];
+                    if (arm == null || group.Any(c => TruthArms.At(original, c.Site)?.Predicate != arm.Predicate) || peers.Any(c => TruthArms.At(candidateForArm, c.Site)?.Predicate != arm.Predicate) || group.Count(c => TruthArms.At(original, c.Site) == arm) != 1) continue;
+                    peers = [.. peers.Where(c => TruthArms.At(candidateForArm, c.Site) == arm)];
                 }
             }
             if (peers is not [var after]) continue;
@@ -36,7 +48,7 @@ static class AlignedCallParity
             string subject = arm == null ? group.Key : $"{group.Key} when {arm.Predicate} is {(arm.Value ? "true" : "false")}";
             if (occurrence != null) subject += $" call {occurrence.Value + 1}";
             Finding Difference(string code, string slot, string expected, string actual) => new(code, "HIGH", site, $"{subject} {slot}: {expected}", $"{slot}: {actual}", Reports.Fingerprint(new[] { original.Key, code, subject, slot, expected, actual }), false);
-            var peerArm = TruthArms.At(candidate, after.Site);
+            var peerArm = TruthArms.At(candidateForArm, after.Site);
             if (arm != peerArm)
             {
                 if (arm != null && peerArm?.Predicate == arm.Predicate && before.Result.Type == "System.Void") yield return Difference("BRANCH_CALL_POLARITY_MISMATCH", arm.Predicate, arm.Value.ToString(), peerArm.Value.ToString());
@@ -54,6 +66,11 @@ static class AlignedCallParity
             for (int i = 0; i < a.Length; i++)
             {
                 if (a[i].Value is not { } x || b[i].Value is not { } y) continue;
+                if (a[i].Type == "System.Boolean" && x.Kind == "integer" && x.Bits <= 1 && IsInlineImplicitBoolArg(y))
+                {
+                    yield return Difference("STACK_BOOL_ARG_MISMATCH", $"argument {i}", $"{(x.Bits == 0 ? "false" : "true")} ({x.Bits})", "UnityEngine.Object::op_Implicit(UnityEngine.Object)");
+                    continue;
+                }
                 string? code = a[i].Type switch
                 {
                     _ when a[i].IsEnum && x.Kind == "integer" && y.Kind == "integer" && x.Bits != y.Bits && x.Bits <= 0x0fffffff => x.Bits >= 100 ? "CALL_INT_ID_MISSING" : "ENUM_ARG_MISMATCH",

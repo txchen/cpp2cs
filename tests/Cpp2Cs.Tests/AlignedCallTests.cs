@@ -1,3 +1,7 @@
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Xunit;
 using Cpp2Cs;
 
@@ -58,5 +62,106 @@ public class AlignedCallTests
         Assert.Equal(code, Assert.Single(ExtentParity.Compare(partial, 30)).Code);
         Assert.Empty(ExtentParity.Compare(partial, 31));
         Assert.Empty(ExtentParity.Compare(partial with { CompleteExtent = true }, 30));
+    }
+
+    [Fact]
+    public void FlagImplicitUnityObjectBoolPassedForLiteralConstant()
+    {
+        const string source = """
+            namespace UnityEngine
+            {
+                public class Object
+                {
+                    public static implicit operator bool(Object exists) => exists != null;
+                }
+            }
+            public class Grid {}
+            public class Config : UnityEngine.Object {}
+            public class Holder
+            {
+                public Holder(Grid grid, bool flag = false, Config cfg = null) {}
+                public void Apply(int a, int b, int c, bool flag = false, Config cfg = null) {}
+            }
+            public class Caller
+            {
+                public Holder CtorBug(Grid grid, Config cfg) => new Holder(grid, cfg);
+                public Holder CtorLiteral(Grid grid, Config cfg) => new Holder(grid, false, cfg);
+                public Holder CtorExplicit(Grid grid, Config cfg) => new Holder(grid, (bool)cfg, null);
+                public void MethodStackBug(Holder h, Config cfg) => h.Apply(1, 2, 3, cfg);
+                public void MethodStackLiteral(Holder h, Config cfg) => h.Apply(1, 2, 3, false, cfg);
+                public void GuardedStackBug(Holder h, Config cfg) { if (cfg) h.Apply(1, 2, 3, cfg); }
+                public void GuardedStackLiteral(Holder h, Config cfg) { if (cfg) h.Apply(1, 2, 3, false, cfg); }
+                public Holder BranchedLocalTrue(Grid grid, Config cfg) { bool valid = cfg; if (valid) return new Holder(grid, valid, cfg); return null; }
+                public Holder GuardedLiteralTrue(Grid grid, Config cfg) { if (cfg) return new Holder(grid, true, cfg); return null; }
+            }
+            """;
+        var syntax = CSharpSyntaxTree.ParseText(source);
+        var refs = new[] { MetadataReference.CreateFromFile(typeof(object).Assembly.Location) };
+        var compilation = CSharpCompilation.Create("Sample", [syntax], refs, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+        using var stream = new MemoryStream();
+        var emitted = compilation.Emit(stream);
+        Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+        stream.Position = 0;
+        using var pe = new PEReader(stream);
+        var reader = pe.GetMetadataReader();
+        MethodContract Read(string methodName)
+        {
+            var handle = reader.MethodDefinitions.Single(h => reader.GetString(reader.GetMethodDefinition(h).Name) == methodName);
+            return CilContract.Read(pe, handle);
+        }
+
+        var nativeCtorLiteral = Read("CtorLiteral");
+        var ctorBugFinding = Assert.Single(AlignedCallParity.Compare(nativeCtorLiteral, Read("CtorBug"), 0));
+        Assert.Equal("STACK_BOOL_ARG_MISMATCH", ctorBugFinding.Code);
+        Assert.Equal("HIGH", ctorBugFinding.Severity);
+        Assert.Contains("false (0)", ctorBugFinding.Expected);
+        Assert.Contains("UnityEngine.Object::op_Implicit(UnityEngine.Object)", ctorBugFinding.Actual);
+
+        Assert.Empty(AlignedCallParity.Compare(nativeCtorLiteral, Read("CtorLiteral"), 0));
+        Assert.Empty(AlignedCallParity.Compare(Read("CtorExplicit"), Read("CtorBug"), 0));
+
+        var nativeNonConst = Body() with
+        {
+            Calls = [new CallSite(10, ["Sample.dll!Holder::.ctor(Grid,System.Boolean,Config)->System.Void"])
+            {
+                Result = new("System.Void", default, false, null),
+                Arguments =
+                [
+                    new(0, "receiver", "Holder", new("receiver", "Holder")),
+                    new(1, "grid", "Grid", new("receiver", "Grid")),
+                    new(2, "flag", "System.Boolean", new("native result", "unknown", Origin: "result:8")),
+                    new(3, "cfg", "Config", new("null", "null"))
+                ]
+            }]
+        };
+        Assert.Empty(AlignedCallParity.Compare(nativeNonConst, Read("CtorBug"), 0));
+
+        var nativeTrue = nativeNonConst with
+        {
+            Calls = [nativeNonConst.Calls[0] with
+            {
+                Arguments = [nativeNonConst.Calls[0].Arguments[0], nativeNonConst.Calls[0].Arguments[1], new(2, "flag", "System.Boolean", new("integer", "1", 1)), nativeNonConst.Calls[0].Arguments[3]]
+            }]
+        };
+        var trueFinding = Assert.Single(AlignedCallParity.Compare(nativeTrue, Read("CtorBug"), 0));
+        Assert.Equal("STACK_BOOL_ARG_MISMATCH", trueFinding.Code);
+        Assert.Contains("true (1)", trueFinding.Expected);
+
+        var nativeMethodLiteral = Read("MethodStackLiteral");
+        var methodBugFinding = Assert.Single(AlignedCallParity.Compare(nativeMethodLiteral, Read("MethodStackBug"), 0));
+        Assert.Equal("STACK_BOOL_ARG_MISMATCH", methodBugFinding.Code);
+        Assert.Equal("HIGH", methodBugFinding.Severity);
+        Assert.Contains("false (0)", methodBugFinding.Expected);
+        Assert.Contains("UnityEngine.Object::op_Implicit(UnityEngine.Object)", methodBugFinding.Actual);
+
+        Assert.Empty(AlignedCallParity.Compare(nativeMethodLiteral, Read("MethodStackLiteral"), 0));
+
+        var guardedFinding = Assert.Single(AlignedCallParity.Compare(Read("GuardedStackLiteral"), Read("GuardedStackBug"), 0));
+        Assert.Equal("STACK_BOOL_ARG_MISMATCH", guardedFinding.Code);
+        Assert.Equal("HIGH", guardedFinding.Severity);
+        Assert.Contains("false (0)", guardedFinding.Expected);
+        Assert.Contains("UnityEngine.Object::op_Implicit(UnityEngine.Object)", guardedFinding.Actual);
+
+        Assert.Empty(AlignedCallParity.Compare(Read("GuardedLiteralTrue"), Read("BranchedLocalTrue"), 0));
     }
 }

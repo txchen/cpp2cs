@@ -133,7 +133,7 @@ The tables list 60 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `UNITY_LIFECYCLE_OVERLOAD_MISMATCH` | H | A component lookup scope, parenting overload/default, or instantiate-with-parent overload changes. |
 | `BUTTON_LISTENER_MISSING` | H | Lifecycle/event hookup omits an add-accessor, listener target or associated UI field. |
 | `BOOL_ARG_INVERSION` | H | A proven literal on a single-bool parameter call flips. |
-| `STACK_BOOL_ARG_MISMATCH` | H | A bool in Win64 physical position 4 or later differs, including omitted optional arguments. |
+| `STACK_BOOL_ARG_MISMATCH` | H | A bool in Win64 physical position 4 or later differs, including omitted optional arguments, or candidate passes `UnityEngine.Object::op_Implicit` where native passes a literal bool constant. |
 | `CALL_INT_ID_MISSING` | H | A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot. |
 | `ENUM_ARG_MISMATCH` | H | A small enum (0–99) differs at a typed, aligned call site. |
 | `CALL_SMALL_INT_ARG_MISMATCH` | H | A plain int (0–99) or typed integer dictionary key differs at its aligned site. |
@@ -190,3 +190,6 @@ Run these runtime checks in a built player to catch serialization, prefab and ga
 2. **Database-driven mechanism and effect sweep**: Enumerate all authored passive events, destructible events, modals and concrete effect subclasses from the project's config databases. Execute each entry through real gameplay or UI flows rather than relying only on random playthroughs.
 3. **Built-player binary serialization round-trip**: Verify Odin or custom binary `SerializedBytes` round-trips under `DataFormat.Binary` in built players, not only in Editor YAML loads. Missing attributes such as `[OdinSerialize]` can load in Editor YAML yet strip fields to `null` during player builds.
 4. **Strict `Player.log` zero-exception gate**: Fail runtime suites on unhandled Unity exceptions and swallowed tween or callback warning summaries (such as positive callback-error summaries), not only on process exit codes.
+5. **Targeted 4-pattern static code review**: Audit (a) lock, blocker and singleton-subscription symmetry (matching key types and cleanup in `OnExit`, `OnDisable` or `OnDestroy`), (b) `ISaveable` save/load symmetry and accidental `UnityEngine.Object` to `bool` implicit conversions on optional `bool` arguments, (c) initially-inactive (`m_IsActive: 0`) scene singletons referenced through `.Instance` lookups, and (d) `await`, `WaitUntil` and `ToUniTask` waits plus `try`/`finally` lock cleanup.
+6. **Checkpoint-injected parallel coverage and live-effect GPU audit**: Jump directly into target stages, floors, modes or save states across parallel shards instead of linear playthroughs from stage 1. Inspect transient GPU shaders and materials (such as screen-shatter or fullscreen VFX) while active rather than after deactivation.
+7. **Modular test and driver file discipline**: Keep authored test and end-to-end driver files modular (target 500 lines or fewer per file) by splitting partials and report validators.

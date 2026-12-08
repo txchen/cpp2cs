@@ -44,7 +44,7 @@ static class ParityCatalog
         new("UNITY_LIFECYCLE_OVERLOAD_MISMATCH", "HIGH", "A component lookup scope, parenting overload/default, or instantiate-with-parent overload changes."),
         new("BUTTON_LISTENER_MISSING", "HIGH", "Lifecycle/event hookup omits an add-accessor, listener target or associated UI field."),
         new("BOOL_ARG_INVERSION", "HIGH", "A proven literal on a single-bool parameter call flips."),
-        new("STACK_BOOL_ARG_MISMATCH", "HIGH", "A bool in Win64 physical position 4 or later differs, including omitted optional arguments."),
+        new("STACK_BOOL_ARG_MISMATCH", "HIGH", "A bool in Win64 physical position 4 or later differs, including omitted optional arguments, or candidate passes UnityEngine.Object::op_Implicit where native passes a literal bool constant."),
         new("CALL_INT_ID_MISSING", "HIGH", "A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot."),
         new("ENUM_ARG_MISMATCH", "HIGH", "A small enum (0–99) differs at a typed, aligned call site."),
         new("CALL_SMALL_INT_ARG_MISMATCH", "HIGH", "A plain int (0–99) or typed integer dictionary key differs at its aligned site."),
