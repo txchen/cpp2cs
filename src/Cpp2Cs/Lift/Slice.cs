@@ -22,6 +22,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
     readonly HashSet<ulong> entries = reg.Entries.Concat(reg.SpecEntries).Where(a => a != 0).ToHashSet();
     readonly ulong[] sorted = reg.Entries.Concat(reg.SpecEntries).Where(a => a != 0).Distinct().Order().ToArray();
     readonly Dictionary<string, int> owners = Enumerable.Range(0, metadata.Types.Length).GroupBy(types.Name).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+    readonly ILookup<string, int> typesByName = Enumerable.Range(0, metadata.Types.Length).ToLookup(types.Name, StringComparer.Ordinal);
     readonly ILookup<(int Owner,string Name),int> generated = Generated(metadata,types);
 
     readonly Dictionary<int, int[]> interfaceMethods = [];
@@ -356,8 +357,18 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             HashSet<string> userNullChecks = new(StringComparer.Ordinal);
             static bool TrackedNullOrigin(string origin) => origin.StartsWith("arg", StringComparison.Ordinal) || origin.StartsWith("this.", StringComparison.Ordinal);
             var literalBySite = literals.ToDictionary(l => l.Site);
+            var blockStarts = blocks.Select(b => b.Start).ToHashSet();
+            Dictionary<ulong, Dictionary<Register, int>> blockEntryInts = [];
             var calls = CallAnalysis.Analyze(metadata, types, reg, m, blocks, literalBySite, targets, owners, InterfaceMethods, (i, frame) =>
             {
+                if (blockStarts.Contains(i.IP) && !blockEntryInts.ContainsKey(i.IP))
+                {
+                    Dictionary<Register, int> ints = [];
+                    foreach (var r in GeneralRegisters)
+                        if (frame.Value(r) is { Kind: "integer" } iv)
+                            ints[r] = unchecked((int)iv.Bits);
+                    blockEntryInts[i.IP] = ints;
+                }
                 if (i.Mnemonic is Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd or Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd && frame.Value(i.Op0Register) is { Kind: "parameter" or "scalar field" } lhs)
                 {
                     string operand = lhs.Kind == "parameter" ? lhs.Text : lhs.Origin;
@@ -837,6 +848,23 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 }
                 vectorAxisCompares.Add(VectorAxisCompareParity.Canonicalize(setSite, cmp.LeftSource, cmp.LeftAxis, cmp.RightSource, cmp.RightAxis, resolvedRel, isReturnOrGuard));
             }
+            HashSet<string> openGenericParams = new(StringComparer.Ordinal);
+            void CollectContainerParams(int containerIdx)
+            {
+                if (containerIdx < 0) return;
+                var gp = metadata.Containers[containerIdx].Parameters;
+                for (int gi = 0; gi < gp.Count; gi++)
+                    openGenericParams.Add(metadata.GenericParameters[gp.Start + gi].Name);
+            }
+            CollectContainerParams(metadata.Types[method.Owner].Container);
+            CollectContainerParams(method.Container);
+            var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial) = ExtractNativeCollectionAdds(
+                projected,
+                calls,
+                abi,
+                info,
+                blockEntryInts,
+                elementType => ClassifyNativeCollectionElement(elementType, openGenericParams));
             contracts.Add(new(Key(metadata, m), types.Method(m), entry, identity)
             {
                 Flow = contractFlow,
@@ -862,6 +890,9 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 ArrayIndexLoads = [.. arrayIndexLoads.Where(a => live.Contains(a.Site))],
                 SwitchCaseWrites = switchCaseWrites,
                 VectorAxisCompares = [.. vectorAxisCompares],
+                CollectionAddLiterals = collectionAddLiterals,
+                UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes,
+                CollectionAddPartial = collectionAddPartial,
                 Vectors = vectors.ToArray(),
                 Returns = contractReturns,
                 Unknowns = unknowns.ToArray(),
@@ -886,6 +917,199 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             if (unique || witnessed) Body(m);
         }
         return contracts.ToArray();
+    }
+
+    enum CollectionElementKind { Skip, Tracked, Unresolved, OpenGeneric }
+
+    CollectionElementKind ClassifyNativeCollectionElement(string elementType, HashSet<string> openGenericParams)
+    {
+        if (elementType == "System.Int32") return CollectionElementKind.Tracked;
+        if (openGenericParams.Contains(elementType)) return CollectionElementKind.OpenGeneric;
+        int[] matching = [.. typesByName[elementType]];
+        if (matching.Length == 0)
+        {
+            if (elementType.StartsWith("System.", StringComparison.Ordinal) || elementType.IndexOfAny(['[', '<', '&', '*']) >= 0)
+                return CollectionElementKind.Skip;
+            return CollectionElementKind.OpenGeneric;
+        }
+        if (matching.Length > 1)
+            return matching.All(t => (metadata.Types[t].Bits & 2) == 0) ? CollectionElementKind.Skip : CollectionElementKind.Unresolved;
+        var row = metadata.Types[matching[0]];
+        if ((row.Bits & 2) == 0) return CollectionElementKind.Skip;
+        string underlying = row.Element >= 0 ? types.Type(row.Element) : "";
+        return underlying is "System.Int32" or "System.UInt32" ? CollectionElementKind.Tracked : CollectionElementKind.Unresolved;
+    }
+
+    static readonly Register[] GeneralRegisters =
+    [
+        Register.RAX, Register.RBX, Register.RCX, Register.RDX,
+        Register.RSI, Register.RDI, Register.R8, Register.R9,
+        Register.R10, Register.R11, Register.R12, Register.R13,
+        Register.R14, Register.R15
+    ];
+
+    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial) ExtractNativeCollectionAdds(
+        BasicBlock[] projected,
+        CallSite[] calls,
+        IAbiLowering abi,
+        InstructionInfoFactory info,
+        Dictionary<ulong, Dictionary<Register, int>> blockEntryInts,
+        Func<string, CollectionElementKind> classifyElement)
+    {
+        if (calls.Length == 0) return ([], [], false);
+
+        var byStart = projected.ToDictionary(b => b.Start);
+        var blockBySite = projected.SelectMany(b => b.Instructions.Select(i => (i.IP, Block: b))).ToDictionary(p => p.IP, p => p.Block);
+        Dictionary<ulong, HashSet<ulong>> preds = projected.ToDictionary(b => b.Start, _ => new HashSet<ulong>());
+        foreach (var b in projected)
+            foreach (var e in b.Edges)
+                if (e.Kind != "tail call" && preds.TryGetValue(e.Target, out var set))
+                    set.Add(b.Start);
+
+        var volatileRegs = abi.VolatileRegisters.Select(r => r.GetFullRegister()).ToHashSet();
+        var valueArgReg = abi.Argument(1, false).Register.GetFullRegister();
+
+        static bool WritesRegister(InstructionInfoFactory infoFactory, Instruction ins, Register target) =>
+            infoFactory.GetInfo(ins).GetUsedRegisters().Any(r => r.Access is not (OpAccess.Read or OpAccess.CondRead) && r.Register.GetFullRegister() == target);
+
+        bool TryCollectBackwardImmediates(BasicBlock callBlock, int startIndex, Register initialReg, out int[] resolved)
+        {
+            const int MaxSteps = 16;
+            int steps = 0;
+            HashSet<(ulong BlockStart, Register Reg)> active = [];
+            Dictionary<(ulong BlockStart, Register Reg), int[]> memo = [];
+
+            bool Resolve(BasicBlock block, int fromIdx, Register reg, out int[] values)
+            {
+                values = [];
+                if (++steps > MaxSteps) return false;
+                Register cur = reg;
+                for (int k = fromIdx; k >= 0; k--)
+                {
+                    var ins = block.Instructions[k];
+                    if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                    {
+                        if (volatileRegs.Contains(cur)) return false;
+                        continue;
+                    }
+                    if (!WritesRegister(info, ins, cur)) continue;
+                    if (ins.Mnemonic is Mnemonic.Xor or Mnemonic.Sub &&
+                        ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register &&
+                        ins.Op0Register == ins.Op1Register && ins.Op0Register.GetSize() >= 4 &&
+                        ins.Op0Register.GetFullRegister() == cur)
+                    {
+                        values = [0];
+                        return true;
+                    }
+                    if (ins.Mnemonic == Mnemonic.Mov &&
+                        ins.Op0Kind == OpKind.Register && ins.Op0Register.GetSize() >= 4 &&
+                        ins.Op0Register.GetFullRegister() == cur &&
+                        ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64)
+                    {
+                        values = [unchecked((int)ins.GetImmediate(1))];
+                        return true;
+                    }
+                    if (ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movsxd &&
+                        ins.Op0Kind == OpKind.Register && ins.Op0Register.GetSize() >= 4 &&
+                        ins.Op0Register.GetFullRegister() == cur &&
+                        ins.Op1Kind == OpKind.Register && ins.Op1Register.GetSize() >= 4)
+                    {
+                        cur = ins.Op1Register.GetFullRegister();
+                        continue;
+                    }
+                    return false;
+                }
+
+                if (blockEntryInts.TryGetValue(block.Start, out var entryInts) && entryInts.TryGetValue(cur, out int entryConst))
+                {
+                    values = [entryConst];
+                    return true;
+                }
+                if (!preds.TryGetValue(block.Start, out var blockPreds) || blockPreds.Count == 0)
+                    return false;
+
+                var key = (block.Start, cur);
+                if (memo.TryGetValue(key, out var cached))
+                {
+                    values = cached;
+                    return true;
+                }
+                if (!active.Add(key)) return false;
+
+                List<int> collected = [];
+                foreach (ulong predStart in blockPreds.Order())
+                {
+                    var predBlock = byStart[predStart];
+                    if (!Resolve(predBlock, predBlock.Instructions.Length - 1, cur, out var predValues))
+                    {
+                        active.Remove(key);
+                        return false;
+                    }
+                    collected.AddRange(predValues);
+                }
+                active.Remove(key);
+                values = [.. collected.Distinct()];
+                memo[key] = values;
+                return values.Length != 0;
+            }
+
+            return Resolve(callBlock, startIndex, initialReg, out resolved);
+        }
+
+        List<CollectionAddLiteral> results = [];
+        HashSet<string> unresolvedTypes = new(StringComparer.Ordinal);
+        bool partial = false;
+        foreach (var call in calls)
+        {
+            if (call.Candidates.Length != 1)
+            {
+                if (call.Candidates.Any(c => CollectionAddParity.TryGetCollectionAddElementType(c, out _)))
+                    partial = true;
+                continue;
+            }
+            if (!CollectionAddParity.TryGetCollectionAddElementType(call.Candidates[0], out string? elementType))
+                continue;
+            if (elementType == null || call.Result == null)
+            {
+                partial = true;
+                continue;
+            }
+
+            var kind = classifyElement(elementType);
+            if (kind == CollectionElementKind.Skip) continue;
+            if (kind == CollectionElementKind.OpenGeneric)
+            {
+                partial = true;
+                continue;
+            }
+            if (kind == CollectionElementKind.Unresolved)
+            {
+                unresolvedTypes.Add(elementType);
+                continue;
+            }
+
+            var valueArg = call.Arguments.FirstOrDefault(a => a.Role != "receiver" && a.Role != "result");
+            if (valueArg is { Value: { Kind: "integer" } direct })
+            {
+                results.Add(new(call.Site, elementType, unchecked((int)direct.Bits)));
+                continue;
+            }
+
+            if (valueArg is { Value: null } && blockBySite.TryGetValue(call.Site, out var callBlock))
+            {
+                int callIndex = Array.FindIndex(callBlock.Instructions, ins => ins.IP == call.Site);
+                if (callIndex >= 0 && TryCollectBackwardImmediates(callBlock, callIndex - 1, valueArgReg, out var resolved))
+                {
+                    foreach (int imm in resolved)
+                        results.Add(new(call.Site, elementType, imm));
+                    continue;
+                }
+            }
+
+            unresolvedTypes.Add(elementType);
+        }
+
+        return ([.. results], [.. unresolvedTypes.Order(StringComparer.Ordinal)], partial);
     }
 
     static (List<(long CaseValue, ulong Target, ulong DispatchSite)> Cases, HashSet<ulong> Defaults) ExtractNativeDispatchCases(BasicBlock[] projected, SwitchMap[] switches, IAbiLowering abi, InstructionInfoFactory info)

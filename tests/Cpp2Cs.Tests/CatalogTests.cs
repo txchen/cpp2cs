@@ -1297,4 +1297,335 @@ public partial class ParityTests
         Assert.Empty(SwitchFieldWriteParity.Compare(nativeWb, ReadWb("RouteRef"), BinarySample.Base));
         Assert.Equal(2, SwitchFieldWriteParity.Compare(nativeWb, ReadWb("RouteRefSwapped"), BinarySample.Base).Length);
     }
+
+    [CatalogTheory]
+    [InlineData("COLLECTION_ADD_LITERAL_MISMATCH")]
+    public void DetectCollectionAddLiteralMismatchAcrossTailMergedBranches(string code)
+    {
+        // Build a synthetic x86-64 native binary with:
+        //   Type 0: Collector (field items: List<int> at 0x10; method 0: void Collect(int mode) at 0x1000)
+        //   Type 1: System.Collections.Generic.List`1 (generic container 0, param T; method 1: void Add(T item) at 0x1080)
+        //   Spec 0: List`1<System.Int32>::Add(System.Int32) -> 0x1080, metadata slot at 0x2000 + 1400
+        var s = new BinarySample();
+        s.Tables[14].AddRange(BinarySample.Words(1, 1, 0, 0));
+        s.Tables[12].AddRange(BinarySample.Words(0, s.Name("T"), 65535, 0));
+
+        // Type 0: Collector (method 0, field 0)
+        s.Set(19, 0, s.Name("Collector")); s.Set(19, 28, 1); s.Tables[19][64] = 1; s.Tables[19][68] = 1;
+        // Type 1: System.Collections.Generic.List`1 (generic container 0, method 1)
+        byte[] typeRow = new byte[88];
+        s.Tables[19].AddRange(typeRow);
+        s.Set(19, 88, s.Name("List`1"));
+        s.Set(19, 88 + 4, s.Name("System.Collections.Generic"));
+        s.Set(19, 88 + 8, 7);
+        s.Set(19, 88 + 12, -1);
+        s.Set(19, 88 + 16, 2);
+        s.Set(19, 88 + 20, -1);
+        s.Set(19, 88 + 24, 0);
+        s.Set(19, 88 + 28, 1);
+        s.Set(19, 88 + 36, 1);
+        s.Tables[19][88 + 64] = 1;
+        s.Set(19, 88 + 84, 0x02000002);
+        s.Set(20, 12, 2);
+
+        // Field 0 on Collector: items (type index 5 = List<int>)
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("items"), 5, 0x04000001));
+        // Parameters: 0 = mode (System.Int32, type 3), 1 = item (T, type 4)
+        s.Tables[10].AddRange(BinarySample.Words(
+            s.Name("mode"), 0x08000001, 3,
+            s.Name("item"), 0x08000002, 4));
+        // Method 0: void Collect(int mode) on Collector
+        s.Set(5, 0, s.Name("Collect")); s.Set(5, 8, 6); s.Set(5, 12, 0); s.Set(5, 24, 0x86); s.Tables[5][30] = 1;
+        // Method 1: void Add(T item) on List`1
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("Add"), 1, 6, 1, -1, 0x06000002, 0x86, 65535 | (1 << 16)));
+
+        // Types table: 0=264, 1=368, 2=384(object), 3=1904(int32), 4=1920(VAR 0), 5=1936(List<int>), 6=1952(void), 7=1984(List`1)
+        s.Word(176, 8); s.Pointer(184, 1840);
+        foreach (var (n, off) in new[] { 264, 368, 384, 1904, 1920, 1936, 1952, 1984 }.Index()) s.Pointer(1840 + 8 * n, off);
+        s.Data(1904, 0, 0, 8 << 16);        // System.Int32 (ELEMENT_TYPE_I4 = 8)
+        s.Data(1920, 0, 0, 0x13 << 16);     // Generic VAR 0 (T)
+        s.Pointer(1936, 1968); s.Data(1944, 0x15 << 16); // GENERICINST List`1<System.Int32>
+        s.Data(1952, 0, 0, 1 << 16);        // System.Void
+        s.Data(1984, 1, 0, 0x12 << 16);     // CLASS type index 1 (List`1)
+        s.Pointer(1968, 1984); s.Pointer(1976, 672); // generic class: type=List`1(1984), inst=672(<int>)
+
+        // Field offsets for Type 0 (Collector): items at 0x10
+        s.Word(208, 2); s.Pointer(216, 2000);
+        s.Pointer(2000, 2016); s.Data(2016, 0x10);
+        s.Word(224, 2); s.Pointer(232, 2032);
+        s.Pointer(2032, 2048); s.Pointer(2040, 2064);
+
+        // Method entries: method 0 -> 0x1000, method 1 -> 0x1080
+        s.Word(48, 2); s.Pointer(56, 2100);
+        s.Word(2100, BinarySample.Base + 0x1000);
+        s.Word(2108, BinarySample.Base + 0x1080);
+
+        // Generic instantiations: 0 = <System.Int32>, 1 = <System.Object>
+        s.Word(144, 2); s.Pointer(152, 640);
+        s.Pointer(640, 672); s.Pointer(648, 688);
+        s.Word(672, 1); s.Pointer(680, 704); s.Pointer(704, 1904);
+        s.Word(688, 1); s.Pointer(696, 712); s.Pointer(712, 384);
+
+        // MethodSpecs: 0 = List`1<Int32>::Add, 1 = List`1<Object>::Add
+        s.Word(192, 2); s.Pointer(200, 800);
+        s.Data(800, 1, 0, -1, 1, 1, -1);
+        s.Word(160, 2); s.Pointer(168, 768);
+        s.Data(768, 0, 0, -1, -1, 1, 1, -1, -1);
+
+        // Generic method pointer table: 2 entries -> 0x1080
+        s.Word(16, 0);
+        s.Word(960, 1); s.Pointer(968, 32);
+        s.Word(960 - 88, 2); s.Pointer(968 - 88, 1200);
+        s.Word(1200, BinarySample.Base + 0x1080);
+        s.Word(1208, BinarySample.Base + 0x1080);
+
+        // Usage slot at 0x2000 + 1400 -> kind 6 (MethodSpec) index 0 (LSB=1 tag)
+        s.Word(1400, 0xc0000001);
+
+        // Native method 0 (0x1000) with 3-predecessor MSVC tail-merged List<int>.Add
+        // passing through a shared IL2CPP NullCheck block (`test rcx, rcx; je trap`):
+        //   00: sub rsp, 28h           ; 48 83 ec 28
+        //   04: cmp edx, 1             ; 83 fa 01
+        //   07: je  0x1012             ; 74 09
+        //   09: cmp edx, 2             ; 83 fa 02
+        //   0c: je  0x1019             ; 74 0b
+        //   0e: xor edx, edx           ; 31 d2           (pred 1: 0)
+        //   10: jmp 0x101e             ; eb 0c
+        //   12: mov edx, 10            ; ba 0a 00 00 00  (pred 2: 10)
+        //   17: jmp 0x101e             ; eb 05
+        //   19: mov edx, 20            ; ba 14 00 00 00  (pred 3: 20, fallthrough)
+        //   1e: mov rcx, [rcx+10h]     ; 48 8b 49 10     (shared_nullcheck block: 3 preds)
+        //   22: test rcx, rcx          ; 48 85 c9
+        //   25: je  0x1038             ; 74 11           (cold trap at 0x1038)
+        //   27: mov r8, [rip+disp32]   ; 4c 8b 05 ...    (call block: 1 pred = shared_nullcheck!)
+        //   2e: call 0x1080            ; e8 ...          (List<int>::Add)
+        //   33: add rsp, 28h           ; 48 83 c4 28
+        //   37: ret                    ; c3
+        //   38: add rsp, 28h; ret      ; 48 83 c4 28 c3  (cold null-check branch)
+        List<byte> nativeBytes =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0x83, 0xfa, 0x01,
+            0x74, 0x09,
+            0x83, 0xfa, 0x02,
+            0x74, 0x0b,
+            0x31, 0xd2,
+            0xeb, 0x0c,
+            0xba, 0x0a, 0x00, 0x00, 0x00,
+            0xeb, 0x05,
+            0xba, 0x14, 0x00, 0x00, 0x00,
+            0x48, 0x8b, 0x49, 0x10,
+            0x48, 0x85, 0xc9,
+            0x74, 0x11,
+            0x4c, 0x8b, 0x05
+        ];
+        nativeBytes.AddRange(BinarySample.Words((0x2000 + 1400) - (0x1000 + nativeBytes.Count + 4)));
+        nativeBytes.Add(0xe8);
+        nativeBytes.AddRange(BinarySample.Words(0x1080 - (0x1000 + nativeBytes.Count + 4)));
+        nativeBytes.AddRange([0x48, 0x83, 0xc4, 0x28, 0xc3, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        nativeBytes.ToArray().CopyTo(s.Image, 512);
+        s.Image[512 + 0x80] = 0xc3;
+
+        var native = s.Root();
+        Assert.False(native.CollectionAddPartial);
+        Assert.Empty(native.UnresolvedCollectionAddTypes);
+        Assert.Equal([0, 10, 20], native.CollectionAddLiterals.Select(a => a.Value).Distinct().Order().ToArray());
+
+        const string source = """
+            using System;
+            using System.Collections.Generic;
+            enum Tag { Alpha = 1, Beta = 2 }
+            enum SmallFlag : byte { One = 1, Two = 2 }
+            class Collector
+            {
+                List<int> items;
+                HashSet<int> unique;
+                List<Tag> tags;
+                List<object> refs;
+                List<DayOfWeek> days;
+                List<SmallFlag> smallFlags;
+
+                public void MatchBranches(int mode)
+                {
+                    if (mode == 1) items.Add(10);
+                    else if (mode == 2) items.Add(20);
+                    else items.Add(0);
+                }
+
+                public void MatchTernary(int mode)
+                {
+                    items.Add(mode == 1 ? 10 : mode == 2 ? 20 : 0);
+                }
+
+                public void MatchWithUnrelatedObjectAdd(int mode, object obj)
+                {
+                    refs.Add(obj);
+                    if (mode == 1) items.Add(10);
+                    else if (mode == 2) items.Add(20);
+                    else items.Add(0);
+                }
+
+                public void SwappedLiteral(int mode)
+                {
+                    if (mode == 1) items.Add(10);
+                    else if (mode == 2) items.Add(99);
+                    else items.Add(0);
+                }
+
+                public void MissingLiteral(int mode)
+                {
+                    if (mode == 1) items.Add(10);
+                    else if (mode == 2) items.Add(20);
+                }
+
+                public void DroppedAll(int mode) { }
+
+                public void ExtraLiteral(int mode)
+                {
+                    if (mode == 1) items.Add(10);
+                    else if (mode == 2) items.Add(20);
+                    else if (mode == 3) items.Add(30);
+                    else items.Add(0);
+                }
+
+                public void DynamicLoop(int mode)
+                {
+                    for (int i = 0; i < mode; i++) items.Add(i);
+                }
+
+                void AddDefaults()
+                {
+                    items.Add(10);
+                    items.Add(20);
+                    items.Add(0);
+                }
+
+                public void ExtractedHelper(int mode)
+                {
+                    AddDefaults();
+                }
+
+                public void SetMatch()
+                {
+                    unique.Add(10);
+                    unique.Add(20);
+                }
+
+                public void SetMismatch()
+                {
+                    unique.Add(10);
+                    unique.Add(30);
+                }
+
+                public void EnumMatch()
+                {
+                    tags.Add(Tag.Alpha);
+                    tags.Add(Tag.Beta);
+                }
+
+                public void EnumMismatch()
+                {
+                    tags.Add(Tag.Alpha);
+                }
+
+                public void SystemEnumMatch()
+                {
+                    days.Add(DayOfWeek.Monday);
+                    days.Add(DayOfWeek.Friday);
+                }
+
+                public void SystemEnumMismatch()
+                {
+                    days.Add(DayOfWeek.Monday);
+                }
+
+                public void SystemEnumDynamic(DayOfWeek[] input)
+                {
+                    for (int i = 0; i < input.Length; i++) days.Add(input[i]);
+                }
+
+                public void ByteEnumAdd()
+                {
+                    smallFlags.Add(SmallFlag.One);
+                }
+            }
+            """;
+        var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+            "Example",
+            [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source)],
+            [
+                Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+                Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(HashSet<>).Assembly.Location)
+            ],
+            new(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary, optimizationLevel: Microsoft.CodeAnalysis.OptimizationLevel.Release));
+        using var peStream = new MemoryStream();
+        var emit = compilation.Emit(peStream);
+        Assert.True(emit.Success, string.Join('\n', emit.Diagnostics));
+        using var pe = new PEReader(new MemoryStream(peStream.ToArray()));
+        MethodContract ReadCil(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        // (a) Missing/swapped/dropped/extra literals caught against tail-merged native (through NullCheck block)
+        Assert.Equal(code, Assert.Single(CollectionAddParity.Compare(native, ReadCil("SwappedLiteral"), BinarySample.Base)).Code);
+        Assert.Equal(code, Assert.Single(CollectionAddParity.Compare(native, ReadCil("MissingLiteral"), BinarySample.Base)).Code);
+        Assert.Equal(code, Assert.Single(CollectionAddParity.Compare(native, ReadCil("DroppedAll"), BinarySample.Base)).Code);
+        Assert.Equal(code, Assert.Single(CollectionAddParity.Compare(native, ReadCil("ExtraLiteral"), BinarySample.Base)).Code);
+
+        // (b) Matching tail-merge non-FP (separate branches, ternary, unrelated object add, and extracted local helper)
+        Assert.Empty(CollectionAddParity.Compare(native, ReadCil("MatchBranches"), BinarySample.Base));
+        Assert.Empty(CollectionAddParity.Compare(native, ReadCil("MatchTernary"), BinarySample.Base));
+        Assert.Empty(CollectionAddParity.Compare(native, ReadCil("MatchWithUnrelatedObjectAdd"), BinarySample.Base));
+        Assert.Empty(CollectionAddParity.Compare(native, ReadCil("ExtractedHelper"), BinarySample.Base));
+
+        // (c) Dynamic loop Add(i) non-FP on candidate side
+        var cilLoop = ReadCil("DynamicLoop");
+        Assert.Contains("System.Int32", cilLoop.UnresolvedCollectionAddTypes);
+        Assert.Empty(CollectionAddParity.Compare(native, cilLoop, BinarySample.Base));
+
+        // (c2) Native dynamic predecessor (`nop; nop` instead of `xor edx, edx`) -> unresolved System.Int32 non-FP
+        s.Image[512 + 0x0e] = 0x90;
+        s.Image[512 + 0x0f] = 0x90;
+        var nativeDynamic = s.Root();
+        Assert.Contains("System.Int32", nativeDynamic.UnresolvedCollectionAddTypes);
+        Assert.Empty(CollectionAddParity.Compare(nativeDynamic, ReadCil("SwappedLiteral"), BinarySample.Base));
+        Assert.Empty(CollectionAddParity.Compare(nativeDynamic, ReadCil("DroppedAll"), BinarySample.Base));
+
+        // (c3) Native 8-bit sub-register `xor dl, dl` (30 d2) does not zero upper bits -> unresolved non-FP
+        s.Image[512 + 0x0e] = 0x30;
+        s.Image[512 + 0x0f] = 0xd2;
+        var nativeSubReg = s.Root();
+        Assert.Contains("System.Int32", nativeSubReg.UnresolvedCollectionAddTypes);
+        Assert.Empty(CollectionAddParity.Compare(nativeSubReg, ReadCil("SwappedLiteral"), BinarySample.Base));
+
+        // (c4) Unresolved native generic call (`MethodSpec` slot cleared -> call.Result == null) -> partial non-FP
+        s.Image[512 + 0x0e] = 0x31;
+        s.Image[512 + 0x0f] = 0xd2;
+        s.Word(1400, 0);
+        var nativeUnresolvedSpec = s.Root();
+        Assert.True(nativeUnresolvedSpec.CollectionAddPartial);
+        Assert.Empty(CollectionAddParity.Compare(nativeUnresolvedSpec, ReadCil("SwappedLiteral"), BinarySample.Base));
+
+        // HashSet<int>, local 32-bit enum, System.DayOfWeek enum, external dynamic enum, and non-32-bit byte enum
+        var setMatch = ReadCil("SetMatch");
+        var setMismatch = ReadCil("SetMismatch");
+        Assert.Empty(CollectionAddParity.Compare(setMatch, setMatch, 0));
+        Assert.Equal(code, Assert.Single(CollectionAddParity.Compare(setMatch, setMismatch, 0)).Code);
+
+        var enumMatch = ReadCil("EnumMatch");
+        var enumMismatch = ReadCil("EnumMismatch");
+        Assert.Empty(CollectionAddParity.Compare(enumMatch, enumMatch, 0));
+        Assert.Equal(code, Assert.Single(CollectionAddParity.Compare(enumMatch, enumMismatch, 0)).Code);
+
+        var sysEnumMatch = ReadCil("SystemEnumMatch");
+        var sysEnumMismatch = ReadCil("SystemEnumMismatch");
+        var sysEnumDynamic = ReadCil("SystemEnumDynamic");
+        Assert.Equal([1, 5], sysEnumMatch.CollectionAddLiterals.Select(a => a.Value).Order().ToArray());
+        Assert.Empty(CollectionAddParity.Compare(sysEnumMatch, sysEnumMatch, 0));
+        Assert.Equal(code, Assert.Single(CollectionAddParity.Compare(sysEnumMatch, sysEnumMismatch, 0)).Code);
+        Assert.Contains("System.DayOfWeek", sysEnumDynamic.UnresolvedCollectionAddTypes);
+        Assert.Empty(CollectionAddParity.Compare(sysEnumMatch, sysEnumDynamic, 0));
+
+        var byteEnum = ReadCil("ByteEnumAdd");
+        Assert.Contains("SmallFlag", byteEnum.UnresolvedCollectionAddTypes);
+        Assert.Empty(byteEnum.CollectionAddLiterals);
+    }
 }

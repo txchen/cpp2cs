@@ -87,7 +87,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 63 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 64 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -141,6 +141,7 @@ The tables list 63 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `CALL_SMALL_INT_ARG_MISMATCH` | H | A plain int (0–99) or typed integer dictionary key differs at its aligned site. |
 | `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal in a register, stack slot or complete CFG join differs at a matched call. |
+| `COLLECTION_ADD_LITERAL_MISMATCH` | H | Complete constant List<T>.Add or HashSet<T>.Add integer/enum literal sets differ between native (including tail-merged multi-predecessor immediates) and candidate CIL. |
 
 | Control flow, returns and extent | Severity | Report when |
 |---|---|---|

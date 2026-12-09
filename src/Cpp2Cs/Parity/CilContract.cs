@@ -539,7 +539,163 @@ static class CilContract
             vectorAxisCompares.Add(VectorAxisCompareParity.Canonicalize(exprSite, expr.LeftSource, expr.LeftAxis, expr.RightSource, expr.RightAxis, null, false));
         }
 
-        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial) = ExtractCilCollectionAdds(metadata, names, body, indices, contractCalls);
+
+        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+    }
+
+    enum LocalTypeKind { External, NonEnum, Int32Enum, OtherEnum }
+
+    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial) ExtractCilCollectionAdds(
+        MetadataReader metadata,
+        CallNames names,
+        CilBody body,
+        Dictionary<int, int> indices,
+        CallSite[] calls)
+    {
+        if (calls.Length == 0) return ([], [], false);
+
+        static bool IsKnownNonEnumSystemType(string typeName) => typeName is
+            "System.Boolean" or "System.Byte" or "System.SByte" or
+            "System.Int16" or "System.UInt16" or "System.UInt32" or
+            "System.Int64" or "System.UInt64" or "System.Char" or
+            "System.Single" or "System.Double" or "System.Decimal" or
+            "System.String" or "System.Object" or "System.IntPtr" or
+            "System.UIntPtr" or "System.Void" or "System.Type" or
+            "System.Guid" or "System.DateTime" or "System.TimeSpan";
+
+        Dictionary<string, LocalTypeKind>? typeCache = null;
+        LocalTypeKind ClassifyLocalType(string typeName)
+        {
+            typeCache ??= new Dictionary<string, LocalTypeKind>(StringComparer.Ordinal);
+            if (typeCache.TryGetValue(typeName, out var cached)) return cached;
+            var found = LocalTypeKind.External;
+            foreach (var handle in metadata.TypeDefinitions)
+            {
+                if (names.GetTypeFromDefinition(metadata, handle, 0) != typeName) continue;
+                var td = metadata.GetTypeDefinition(handle);
+                if (td.BaseType.IsNil || names.Owner(td.BaseType) != "System.Enum")
+                {
+                    found = LocalTypeKind.NonEnum;
+                }
+                else
+                {
+                    found = LocalTypeKind.OtherEnum;
+                    foreach (var fieldHandle in td.GetFields())
+                    {
+                        var fd = metadata.GetFieldDefinition(fieldHandle);
+                        if (!metadata.StringComparer.Equals(fd.Name, "value__")) continue;
+                        string underlying = fd.DecodeSignature(names, default);
+                        found = underlying is "System.Int32" or "System.UInt32" ? LocalTypeKind.Int32Enum : LocalTypeKind.OtherEnum;
+                        break;
+                    }
+                }
+                break;
+            }
+            typeCache[typeName] = found;
+            return found;
+        }
+
+        List<int>[]? cilPreds = null;
+        List<int>[] GetPreds()
+        {
+            if (cilPreds != null) return cilPreds;
+            cilPreds = new List<int>[body.Instructions.Length];
+            for (int k = 0; k < cilPreds.Length; k++) cilPreds[k] = [];
+            for (int k = 0; k < body.Instructions.Length; k++)
+            {
+                var ins = body.Instructions[k];
+                foreach (int target in ins.Targets)
+                    if (indices.TryGetValue(target, out int targetIdx))
+                        cilPreds[targetIdx].Add(k);
+                if (ins.Op.FlowControl is not (FlowControl.Branch or FlowControl.Return or FlowControl.Throw) && k + 1 < body.Instructions.Length)
+                    cilPreds[k + 1].Add(k);
+            }
+            return cilPreds;
+        }
+
+        static bool TryReadLdcI4(CilInstruction ins, out int value)
+        {
+            var op = ins.Op;
+            if (op.Value >= OpCodes.Ldc_I4_M1.Value && op.Value <= OpCodes.Ldc_I4_8.Value)
+            {
+                value = op.Value - OpCodes.Ldc_I4_0.Value;
+                return true;
+            }
+            if (op == OpCodes.Ldc_I4 || op == OpCodes.Ldc_I4_S)
+            {
+                value = unchecked((int)ins.Bits);
+                return true;
+            }
+            value = 0;
+            return false;
+        }
+
+        bool TryResolveMergedImmediates(ulong site, out List<int> immediates)
+        {
+            immediates = [];
+            if (!indices.TryGetValue((int)site, out int callIdx)) return false;
+            var preds = GetPreds();
+            if (preds[callIdx].Count < 2) return false;
+            foreach (int pred in preds[callIdx])
+            {
+                int src = pred;
+                if (body.Instructions[src].Op == OpCodes.Br || body.Instructions[src].Op == OpCodes.Br_S)
+                {
+                    if (src == 0 || preds[src].Count != 1 || preds[src][0] != src - 1) return false;
+                    src--;
+                }
+                if (!TryReadLdcI4(body.Instructions[src], out int imm)) return false;
+                immediates.Add(imm);
+            }
+            return immediates.Count >= 2;
+        }
+
+        List<CollectionAddLiteral> results = [];
+        HashSet<string> unresolvedTypes = new(StringComparer.Ordinal);
+        bool partial = false;
+
+        foreach (var call in calls)
+        {
+            if (call.Candidates is not [var callee] || !CollectionAddParity.TryGetCollectionAddElementType(callee, out string? elemType))
+                continue;
+            if (elemType == null || elemType.StartsWith('!'))
+            {
+                partial = true;
+                continue;
+            }
+
+            if (elemType != "System.Int32")
+            {
+                if (IsKnownNonEnumSystemType(elemType) || elemType.IndexOfAny(['[', '<', '&', '*']) >= 0)
+                    continue;
+                var localKind = ClassifyLocalType(elemType);
+                if (localKind == LocalTypeKind.NonEnum) continue;
+                if (localKind == LocalTypeKind.OtherEnum)
+                {
+                    unresolvedTypes.Add(elemType);
+                    continue;
+                }
+            }
+
+            var valueArg = call.Arguments.FirstOrDefault(a => a.Role != "receiver" && a.Role != "result");
+            if (valueArg is { Value: { Kind: "integer" } direct })
+            {
+                results.Add(new(call.Site, elemType, unchecked((int)direct.Bits)));
+                continue;
+            }
+
+            if (valueArg is { Value: null } && TryResolveMergedImmediates(call.Site, out var merged))
+            {
+                foreach (int imm in merged)
+                    results.Add(new(call.Site, elemType, imm));
+                continue;
+            }
+
+            unresolvedTypes.Add(elemType);
+        }
+
+        return ([.. results], [.. unresolvedTypes.Order(StringComparer.Ordinal)], partial);
     }
 
     static long ParseSwitchBaseOffset(FrameValue? value)
