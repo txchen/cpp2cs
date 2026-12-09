@@ -2070,4 +2070,256 @@ public partial class ParityTests
         var aligned = familyComp.AlignCalls(unaligned);
         Assert.Equal(candidateLocal, Assert.Single(aligned.TailMergeCallArgs).Callee);
     }
+
+    [CatalogTheory]
+    [InlineData("TAIL_MERGE_RETURN_MISMATCH")]
+    public void DetectTailMergeReturnMismatch(string code)
+    {
+        // Native x86-64 binary with:
+        //   Type 0: Classifier (method 0: int Classify(int mode) at 0x1000; method 1: FlowAction Decide(int mode) at 0x1080; method 2: int ThrowExit(int mode) at 0x1100)
+        //   Type 1: FlowAction (32-bit enum: Continue=0, Pause=1, Stop=2)
+        var s = new BinarySample();
+        s.Set(19, 0, s.Name("Classifier")); s.Set(19, 28, 0); s.Set(19, 36, 0); s.Tables[19][64] = 3;
+
+        // Type 1: FlowAction enum (Bits & 2 != 0, Element = type 3 = System.Int32)
+        byte[] enumRow = new byte[88];
+        s.Tables[19].AddRange(enumRow);
+        s.Set(19, 88, s.Name("FlowAction"));
+        s.Set(19, 88 + 4, s.Name(""));
+        s.Set(19, 88 + 8, 5);
+        s.Set(19, 88 + 12, -1);
+        s.Set(19, 88 + 16, 2);
+        s.Set(19, 88 + 20, 3);
+        s.Set(19, 88 + 24, -1);
+        s.Set(19, 88 + 28, 2);
+        s.Set(19, 88 + 36, 2);
+        s.Set(19, 88 + 80, 2); // Bits = 2 (enum)
+        s.Set(19, 88 + 84, 0x02000002);
+        s.Set(20, 12, 2);
+
+        // Parameters: 0 = mode (int), 1 = mode (int), 2 = mode (int)
+        s.Tables[10].AddRange(BinarySample.Words(
+            s.Name("mode"), 0x08000001, 3,
+            s.Name("mode"), 0x08000002, 3,
+            s.Name("mode"), 0x08000003, 3));
+
+        // Method 0: int Classify(int mode) -> 0x1000
+        s.Set(5, 0, s.Name("Classify")); s.Set(5, 8, 3); s.Set(5, 12, 0); s.Set(5, 24, 0x86); s.Tables[5][30] = 1;
+        // Method 1: FlowAction Decide(int mode) -> 0x1080
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("Decide"), 0, 5, 1, -1, 0x06000002, 0x86, 65535 | (1 << 16)));
+        // Method 2: int ThrowExit(int mode) -> 0x1100
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("ThrowExit"), 0, 3, 2, -1, 0x06000003, 0x86, 65535 | (1 << 16)));
+
+        // Types table: 0=264, 1=368, 2=384(object), 3=1904(int32), 4=1952(void), 5=1984(FlowAction)
+        s.Word(176, 6); s.Pointer(184, 1840);
+        foreach (var (n, off) in new[] { 264, 368, 384, 1904, 1952, 1984 }.Index()) s.Pointer(1840 + 8 * n, off);
+        s.Data(1904, 0, 0, 8 << 16);        // System.Int32
+        s.Data(1952, 0, 0, 1 << 16);        // System.Void
+        s.Data(1984, 1, 0, 0x11 << 16);     // VALUETYPE type index 1 (FlowAction)
+
+        s.Word(208, 2); s.Pointer(216, 2000);
+        s.Pointer(2000, 2016);
+        s.Word(224, 2); s.Pointer(232, 2032);
+        s.Pointer(2032, 2048); s.Pointer(2040, 2064);
+
+        s.Word(48, 3); s.Pointer(56, 2100);
+        s.Word(2100, BinarySample.Base + 0x1000);
+        s.Word(2108, BinarySample.Base + 0x1080);
+        s.Word(2116, BinarySample.Base + 0x1100);
+
+        // Method 0 (0x1000): 3-branch shared ret epilogue returning -1, 0, 1
+        //   00: sub rsp, 28h        ; 48 83 ec 28
+        //   04: cmp edx, 1          ; 83 fa 01
+        //   07: je  0x1013          ; 74 0a
+        //   09: cmp edx, 2          ; 83 fa 02
+        //   0c: je  0x101a          ; 74 0c
+        //   0e: or  eax, -1         ; 83 c8 ff        (pred 1: -1)
+        //   11: jmp 0x101c          ; eb 09
+        //   13: mov eax, 1          ; b8 01 00 00 00  (pred 2: 1)
+        //   18: jmp 0x101c          ; eb 02
+        //   1a: xor eax, eax        ; 31 c0           (pred 3: 0)
+        //   1c: add rsp, 28h        ; 48 83 c4 28     (shared epilogue)
+        //   20: ret                 ; c3
+        byte[] m0 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0x83, 0xfa, 0x01,
+            0x74, 0x0a,
+            0x83, 0xfa, 0x02,
+            0x74, 0x0c,
+            0x83, 0xc8, 0xff,
+            0xeb, 0x09,
+            0xb8, 0x01, 0x00, 0x00, 0x00,
+            0xeb, 0x02,
+            0x31, 0xc0,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3
+        ];
+        m0.CopyTo(s.Image, 512);
+
+        // Method 1 (0x1080): 3-branch shared ret epilogue returning FlowAction { Continue=0, Pause=1, Stop=2 }
+        //   00: sub rsp, 28h        ; 48 83 ec 28
+        //   04: cmp edx, 1          ; 83 fa 01
+        //   07: je  0x1095          ; 74 0c
+        //   09: cmp edx, 2          ; 83 fa 02
+        //   0c: je  0x109c          ; 74 0e
+        //   0e: xor eax, eax        ; 31 c0           (Continue = 0)
+        //   10: jmp 0x10a1          ; eb 0f
+        //   12: nop; nop; nop       ; 90 90 90
+        //   15: mov eax, 1          ; b8 01 00 00 00  (Pause = 1)
+        //   1a: jmp 0x10a1          ; eb 05
+        //   1c: mov eax, 2          ; b8 02 00 00 00  (Stop = 2)
+        //   21: add rsp, 28h        ; 48 83 c4 28     (shared epilogue)
+        //   25: ret                 ; c3
+        byte[] m1 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0x83, 0xfa, 0x01,
+            0x74, 0x0c,
+            0x83, 0xfa, 0x02,
+            0x74, 0x0e,
+            0x31, 0xc0,
+            0xeb, 0x0f,
+            0x90, 0x90, 0x90,
+            0xb8, 0x01, 0x00, 0x00, 0x00,
+            0xeb, 0x05,
+            0xb8, 0x02, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3
+        ];
+        m1.CopyTo(s.Image, 512 + 0x80);
+
+        // Method 2 (0x1100): 2-branch return (10, 20) + noreturn int3 terminal block
+        //   00: cmp edx, 1          ; 83 fa 01
+        //   03: je  0x110b          ; 74 06
+        //   05: cmp edx, 2          ; 83 fa 02
+        //   08: je  0x1111          ; 74 07
+        //   0a: int3                ; cc              (non-return terminal exit)
+        //   0b: mov eax, 10         ; b8 0a 00 00 00
+        //   10: ret                 ; c3
+        //   11: mov eax, 20         ; b8 14 00 00 00
+        //   16: ret                 ; c3
+        byte[] m2 =
+        [
+            0x83, 0xfa, 0x01,
+            0x74, 0x06,
+            0x83, 0xfa, 0x02,
+            0x74, 0x07,
+            0xcc,
+            0xb8, 0x0a, 0x00, 0x00, 0x00,
+            0xc3,
+            0xb8, 0x14, 0x00, 0x00, 0x00,
+            0xc3
+        ];
+        m2.CopyTo(s.Image, 512 + 0x100);
+
+        var nativeInt = s.Root();
+        Assert.Equal([-1, 0, 1], nativeInt.TailMergeReturnValues);
+
+        var (nativeEnum, nativeThrow) = s.Read((binPe, meta) =>
+        {
+            var reg = Registrations.Find(binPe, meta);
+            var rt = new RuntimeTypes(binPe, meta, reg);
+            return (
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000002")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000003")[0]);
+        });
+        Assert.Equal([0, 1, 2], nativeEnum.TailMergeReturnValues);
+        Assert.Empty(nativeThrow.TailMergeReturnValues);
+
+        const string source = """
+            public enum FlowAction { Continue = 0, Pause = 1, Stop = 2 }
+            public class Classifier
+            {
+                public int MatchInt(int mode)
+                {
+                    if (mode == 1) return 1;
+                    if (mode == 2) return 0;
+                    return -1;
+                }
+                public int CollapsedInt(int mode)
+                {
+                    if (mode == 1) return 1;
+                    return 0;
+                }
+                public int WrongConstInt(int mode)
+                {
+                    if (mode == 1) return 1;
+                    if (mode == 2) return 0;
+                    return 2;
+                }
+                public int DynamicReturn(int mode)
+                {
+                    if (mode == 1) return 1;
+                    return mode + 1;
+                }
+                int Helper(int mode) => mode;
+                public int WithHelper(int mode)
+                {
+                    if (Helper(mode) == 1) return 1;
+                    return 0;
+                }
+                public int WithThrowDefault(int mode)
+                {
+                    if (mode == 1) return 1;
+                    if (mode == 2) return 0;
+                    throw new System.ArgumentOutOfRangeException();
+                }
+                public FlowAction MatchEnum(int mode)
+                {
+                    if (mode == 1) return FlowAction.Pause;
+                    if (mode == 2) return FlowAction.Stop;
+                    return FlowAction.Continue;
+                }
+                public FlowAction CollapsedEnum(int mode)
+                {
+                    if (mode == 1) return FlowAction.Continue;
+                    return FlowAction.Stop;
+                }
+            }
+            """;
+
+        using var pe = Compile(source);
+        MethodContract ReadCil(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        // (a) 3-branch shared ret epilogue catches collapsed and wrong constant int/enum returns
+        var collapsedFinding = Assert.Single(TailMergeReturnParity.Compare(nativeInt, ReadCil("CollapsedInt"), BinarySample.Base));
+        Assert.Equal(code, collapsedFinding.Code);
+        Assert.Equal("HIGH", collapsedFinding.Severity);
+        Assert.Equal("-1, 0, 1", collapsedFinding.Expected);
+        Assert.Equal("0, 1", collapsedFinding.Actual);
+
+        var wrongConstFinding = Assert.Single(TailMergeReturnParity.Compare(nativeInt, ReadCil("WrongConstInt"), BinarySample.Base));
+        Assert.Equal(code, wrongConstFinding.Code);
+
+        var collapsedEnumFinding = Assert.Single(TailMergeReturnParity.Compare(nativeEnum, ReadCil("CollapsedEnum"), BinarySample.Base));
+        Assert.Equal(code, collapsedEnumFinding.Code);
+        Assert.Equal("0, 1, 2", collapsedEnumFinding.Expected);
+        Assert.Equal("0, 2", collapsedEnumFinding.Actual);
+
+        // (b) Matching branches (Release and Debug local-merged IL) produce no false positives
+        Assert.Empty(TailMergeReturnParity.Compare(nativeInt, ReadCil("MatchInt"), BinarySample.Base));
+        Assert.Empty(TailMergeReturnParity.Compare(nativeEnum, ReadCil("MatchEnum"), BinarySample.Base));
+
+        var debugCompilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+            "Sample",
+            [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source)],
+            [Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary, optimizationLevel: Microsoft.CodeAnalysis.OptimizationLevel.Debug));
+        using var debugStream = new MemoryStream();
+        Assert.True(debugCompilation.Emit(debugStream).Success);
+        debugStream.Position = 0;
+        using var debugPe = new PEReader(debugStream);
+        MethodContract ReadDebugCil(string name) => CilContract.Read(debugPe, MetadataTokens.MethodDefinitionHandle(Token(debugPe, name) & 0xffffff));
+        Assert.Empty(TailMergeReturnParity.Compare(nativeInt, ReadDebugCil("MatchInt"), BinarySample.Base));
+        Assert.Equal(code, Assert.Single(TailMergeReturnParity.Compare(nativeInt, ReadDebugCil("CollapsedInt"), BinarySample.Base)).Code);
+
+        // (c) Dynamic return expression, asymmetric local helper, and throw exits abstain without false positives
+        Assert.True(ReadCil("DynamicReturn").ReturnConstantsPartial);
+        Assert.Empty(TailMergeReturnParity.Compare(nativeInt, ReadCil("DynamicReturn"), BinarySample.Base));
+        Assert.Empty(TailMergeReturnParity.Compare(nativeInt, ReadCil("WithHelper"), BinarySample.Base));
+        Assert.True(ReadCil("WithThrowDefault").ReturnConstantsPartial);
+        Assert.Empty(TailMergeReturnParity.Compare(nativeInt, ReadCil("WithThrowDefault"), BinarySample.Base));
+        Assert.Empty(TailMergeReturnParity.Compare(nativeThrow, ReadCil("MatchInt"), BinarySample.Base));
+    }
 }

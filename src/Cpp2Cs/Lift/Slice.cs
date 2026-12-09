@@ -858,13 +858,15 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             }
             CollectContainerParams(metadata.Types[method.Owner].Container);
             CollectContainerParams(method.Container);
-            var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, tailMergeCallArgs) = ExtractNativeCallImmediates(
+            var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, tailMergeCallArgs, tailMergeReturnValues) = ExtractNativeCallImmediates(
                 projected,
                 calls,
                 abi,
                 info,
                 blockEntryInts,
-                elementType => ClassifyNativeCollectionElement(elementType, openGenericParams));
+                elementType => ClassifyNativeCollectionElement(elementType, openGenericParams),
+                types.Type(method.Result),
+                physical.Complete && !physical.Handler);
             contracts.Add(new(Key(metadata, m), types.Method(m), entry, identity)
             {
                 Flow = contractFlow,
@@ -894,6 +896,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes,
                 CollectionAddPartial = collectionAddPartial,
                 TailMergeCallArgs = tailMergeCallArgs,
+                TailMergeReturnValues = tailMergeReturnValues,
                 Vectors = vectors.ToArray(),
                 Returns = contractReturns,
                 Unknowns = unknowns.ToArray(),
@@ -949,15 +952,21 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         Register.R14, Register.R15
     ];
 
-    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial, TailMergeCallArgs[] TailMergeArgs) ExtractNativeCallImmediates(
+    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial, TailMergeCallArgs[] TailMergeArgs, int[] TailMergeReturns) ExtractNativeCallImmediates(
         BasicBlock[] projected,
         CallSite[] calls,
         IAbiLowering abi,
         InstructionInfoFactory info,
         Dictionary<ulong, Dictionary<Register, int>> blockEntryInts,
-        Func<string, CollectionElementKind> classifyElement)
+        Func<string, CollectionElementKind> classifyElement,
+        string returnType,
+        bool completeNonOpaque)
     {
-        if (calls.Length == 0) return ([], [], false, []);
+        bool checkReturns = completeNonOpaque &&
+            classifyElement(returnType) == CollectionElementKind.Tracked &&
+            !projected.Any(b => b.Edges.Any(e => e.Kind == "tail call")) &&
+            !projected.Any(b => b.Edges.Length == 0 && (b.Instructions.Length == 0 || b.Instructions[^1].FlowControl != FlowControl.Return));
+        if (calls.Length == 0 && !checkReturns) return ([], [], false, [], []);
 
         var byStart = projected.ToDictionary(b => b.Start);
         var blockBySite = projected.SelectMany(b => b.Instructions.Select(i => (i.IP, Block: b))).ToDictionary(p => p.IP, p => p.Block);
@@ -1000,6 +1009,15 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                         ins.Op0Register.GetFullRegister() == cur)
                     {
                         values = [0];
+                        return true;
+                    }
+                    if (ins.Mnemonic == Mnemonic.Or &&
+                        ins.Op0Kind == OpKind.Register && ins.Op0Register.GetSize() >= 4 &&
+                        ins.Op0Register.GetFullRegister() == cur &&
+                        ins.Op1Kind is OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 &&
+                        unchecked((int)ins.GetImmediate(1)) == -1)
+                    {
+                        values = [-1];
                         return true;
                     }
                     if (ins.Mnemonic == Mnemonic.Mov &&
@@ -1140,7 +1158,29 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             }
         }
 
-        return ([.. results], [.. unresolvedTypes.Order(StringComparer.Ordinal)], partial, [.. tailMergeResults]);
+        int[] tailMergeReturnValues = [];
+        if (checkReturns)
+        {
+            var retBlocks = projected.Where(b => b.Instructions.Length > 0 && b.Instructions[^1].FlowControl == FlowControl.Return).ToArray();
+            if (retBlocks.Length > 0)
+            {
+                HashSet<int> returnImmediates = [];
+                bool allResolved = true;
+                foreach (var retBlock in retBlocks)
+                {
+                    if (!TryCollectBackwardImmediates(retBlock, retBlock.Instructions.Length - 2, Register.RAX, out var resolved))
+                    {
+                        allResolved = false;
+                        break;
+                    }
+                    returnImmediates.UnionWith(resolved);
+                }
+                if (allResolved && returnImmediates.Count >= 2)
+                    tailMergeReturnValues = [.. returnImmediates.Order()];
+            }
+        }
+
+        return ([.. results], [.. unresolvedTypes.Order(StringComparer.Ordinal)], partial, [.. tailMergeResults], tailMergeReturnValues);
     }
 
     static (List<(long CaseValue, ulong Target, ulong DispatchSite)> Cases, HashSet<ulong> Defaults) ExtractNativeDispatchCases(BasicBlock[] projected, SwitchMap[] switches, IAbiLowering abi, InstructionInfoFactory info)

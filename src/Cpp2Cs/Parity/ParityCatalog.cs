@@ -59,6 +59,7 @@ static class ParityCatalog
         new("CONST_INT_RETURN_MISMATCH", "HIGH", "A normalized integer/enum return differs, or a constant stub replaces substantial logic at the same threshold."),
         new("CONST_FLOAT_RETURN_MISMATCH", "HIGH", "A load-and-return constant float/double getter emits a different typed value."),
         new("BRANCH_INT_RETURN_MISMATCH", "HIGH", "Reachable integer/enum literal returns differ in an acyclic multi-exit method."),
+        new("TAIL_MERGE_RETURN_MISMATCH", "HIGH", "Native integer/enum constant returns across single or tail-merged ret epilogues differ from the candidate CIL constant return set."),
         new("SWITCH_INT_RETURN_MISSING", "HIGH", "A proven jump-table return immediate of at least 2 is absent from CIL return values."),
         new("BITMASK_SWITCH_MISMATCH", "HIGH", "A decoded bitmask case of at least 2 disappears from the equivalent CIL dispatch."),
         new("SWITCH_CASE_ID_MISSING", "HIGH", "A chain of at least four compare/jump case IDs of at least 100 loses a case."),

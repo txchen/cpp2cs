@@ -595,6 +595,8 @@ static class AssemblyRecovery
                 var unselectedLocals = scope == null ? null : generatedMatches.Where(p => p.Value == null && !Selected(p.Key)).Select(p => catalog.Methods[indices[p.Key]].Token).ToHashSet();
                 bool simple = !omittedAttributes && globals && simpleOriginal.Value && SimpleScope.Matches(managedPe, catalog, image, runtime, localTokens, unselectedLocals);
                 var aliases = comparisons.Values.Distinct().SelectMany(c => c.Types).Distinct().GroupBy(p => p.Key).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().Value);
+                var stateMachineAliases = ResolveStateMachineAliases(Enumerable.Range(image.Types.Start, image.Types.Count).Select(runtime.Name), candidate, aliases);
+                var stateTypeMap = stateMachineAliases.Count == 0 ? null : stateMachineAliases.ToDictionary(n => n, n => aliases[n], StringComparer.Ordinal);
                 for (int i = image.Types.Start; i < image.Types.Start + image.Types.Count; i++)
                 {
                     string typeName = runtime.Name(i), key = $"{image.Name}!0x{catalog.Types[i].Token:X8}";
@@ -641,10 +643,22 @@ static class AssemblyRecovery
                         items.Add(new(key, "unknown", 0, null, [], [], [$"Candidate import differs from native evidence. Native: {nativeImport.Describe()}."]));
                         continue;
                     }
-                    if (generatedMatches.TryGetValue(key, out var match)) actual = match == null ? null : candidate.GetTypeByMetadataName(match.Identity.DeclaringType)?.GetMembers().OfType<IMethodSymbol>().SingleOrDefault(m => m.MetadataToken == (int)match.Identity.Token);
-                    if (actual != null && plumbing.Contains(key) && !generatedMatches.ContainsKey(key))
-                        foreach (var parent in linked[key].Where(p => comparisons.TryGetValue(p, out var family) && family.Pairs.Values.Any(b => b.Identity.DeclaringType == NativeName(actual.ContainingType))))
-                            pairedEdges.Add((parent, key));
+                    if (generatedMatches.TryGetValue(key, out var match))
+                    {
+                        if (match != null)
+                            actual = candidate.GetTypeByMetadataName(match.Identity.DeclaringType)?.GetMembers().OfType<IMethodSymbol>().SingleOrDefault(m => m.MetadataToken == (int)match.Identity.Token);
+                        else if (!stateMachineAliases.Contains(ownerName))
+                            actual = null;
+                    }
+                    if (actual != null && plumbing.Contains(key))
+                    {
+                        if (!generatedMatches.ContainsKey(key))
+                            foreach (var parent in linked[key].Where(p => comparisons.TryGetValue(p, out var family) && family.Pairs.Values.Any(b => b.Identity.DeclaringType == NativeName(actual.ContainingType))))
+                                pairedEdges.Add((parent, key));
+                        if (stateMachineAliases.Contains(ownerName))
+                            foreach (var parent in linked[key])
+                                pairedEdges.Add((parent, key));
+                    }
                     var rootType = method.ContainingType;
                     while (rootType.ContainingType != null) rootType = rootType.ContainingType;
                     int group = top.FindIndex(t => SymbolEqualityComparer.Default.Equals(t.Symbol, rootType));
@@ -686,6 +700,7 @@ static class AssemblyRecovery
                         contract = Contract(key);
                         var comparison = comparisons.GetValueOrDefault(key);
                         if (comparison != null) contract = comparison.AlignCalls(contract);
+                        if (stateTypeMap != null) contract = FamilyComparison.AlignTypes(contract, stateTypeMap);
                         if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe, runtime.SameVirtualSlot)];
                     }
                     if ((probe || !failures.ContainsKey(key)) && declarations && actual != null && findings.Length == 0 && (method.IsAbstract || method.IsExtern)) { passed++; continue; }
@@ -852,5 +867,74 @@ static class AssemblyRecovery
         return verb == "scaffold" || items.Count == 0 ? 0 : 2;
     }
 
+    internal static bool TryParseStateMachineTypeName(string fullMetadataName, out string enclosing, out string prefix, out string aritySuffix)
+    {
+        enclosing = "";
+        prefix = "";
+        aritySuffix = "";
+        int plus = fullMetadataName.LastIndexOf('+');
+        if (plus <= 0 || plus + 1 >= fullMetadataName.Length) return false;
+        if (!TryParseStateMachineNestedName(fullMetadataName[(plus + 1)..], out prefix, out aritySuffix)) return false;
+        enclosing = fullMetadataName[..plus];
+        return true;
+    }
 
+    internal static bool TryParseStateMachineNestedName(string nestedMetadataName, out string prefix, out string aritySuffix)
+    {
+        prefix = "";
+        aritySuffix = "";
+        if (!nestedMetadataName.StartsWith('<')) return false;
+        int marker = nestedMetadataName.IndexOf(">d__", StringComparison.Ordinal);
+        if (marker <= 1) return false;
+        int pos = marker + 4;
+        int digitsStart = pos;
+        while (pos < nestedMetadataName.Length && char.IsAsciiDigit(nestedMetadataName[pos])) pos++;
+        if (pos == digitsStart) return false;
+        if (pos < nestedMetadataName.Length)
+        {
+            if (nestedMetadataName[pos] != '`') return false;
+            int arityStart = pos + 1;
+            int arityPos = arityStart;
+            while (arityPos < nestedMetadataName.Length && char.IsAsciiDigit(nestedMetadataName[arityPos])) arityPos++;
+            if (arityPos == arityStart || arityPos != nestedMetadataName.Length) return false;
+        }
+        prefix = nestedMetadataName[..(marker + 4)];
+        aritySuffix = nestedMetadataName[pos..];
+        return true;
+    }
+
+    internal static HashSet<string> ResolveStateMachineAliases(IEnumerable<string> nativeTypeNames, IAssemblySymbol candidate, Dictionary<string, string> aliases)
+    {
+        HashSet<string> resolved = new(StringComparer.Ordinal);
+        string[] allNative = [.. nativeTypeNames];
+        HashSet<string> nativeSet = new(allNative, StringComparer.Ordinal);
+        HashSet<string> claimedTargets = new(aliases.Values, StringComparer.Ordinal);
+        var nativeGroups = allNative
+            .Select(name => TryParseStateMachineTypeName(name, out string enclosing, out string prefix, out string arity)
+                ? (Valid: true, Name: name, Enclosing: enclosing, Prefix: prefix, Arity: arity)
+                : default)
+            .Where(x => x.Valid)
+            .GroupBy(x => (x.Enclosing, x.Prefix, x.Arity));
+
+        foreach (var group in nativeGroups.OrderBy(g => g.Key.Enclosing.Length))
+        {
+            if (group.Count() != 1) continue;
+            var entry = group.Single();
+            if (aliases.ContainsKey(entry.Name)) continue;
+            if (candidate.GetTypeByMetadataName(entry.Name) != null) continue;
+            string enclosingName = aliases.GetValueOrDefault(entry.Enclosing, entry.Enclosing);
+            var enclosingType = candidate.GetTypeByMetadataName(enclosingName);
+            if (enclosingType == null) continue;
+            var candidateMatches = enclosingType.GetTypeMembers()
+                .Where(nt => TryParseStateMachineNestedName(nt.MetadataName, out string p, out string a) && p == entry.Prefix && a == entry.Arity)
+                .ToArray();
+            if (candidateMatches.Length != 1) continue;
+            string candidateName = enclosingName + "+" + candidateMatches[0].MetadataName;
+            if (nativeSet.Contains(candidateName) || !claimedTargets.Add(candidateName)) continue;
+            aliases[entry.Name] = candidateName;
+            resolved.Add(entry.Name);
+        }
+
+        return resolved;
+    }
 }

@@ -36,6 +36,7 @@ static class CilContract
         Dictionary<int, CallSite> calls = [];
         Dictionary<int, FieldAccess> fields = [];
         Dictionary<int, ReturnSite> returns = [];
+        Dictionary<int, FrameValue?> retValues = [];
         Dictionary<int, LiteralUse> literals = [];
         Dictionary<int, Obligation> unknowns = [];
         Dictionary<int, NumericOperation> operations = [];
@@ -427,6 +428,7 @@ static class CilContract
                     vectorReturns[at] = (site, retVec.LeftSource, retVec.LeftAxis, retVec.RightSource, retVec.RightAxis, retVec.Relation);
                 }
                 returns[at] = new(site, signature.ReturnType, signature.ReturnType == "System.Void" ? "" : value is { Origin.Length: > 0 } ? value.Origin : value?.Text) { StringValue = value, SourceCall = value is { Kind: "result" } && value.Origin.StartsWith("call:", StringComparison.Ordinal) && ulong.TryParse(value.Origin.AsSpan(5), out ulong source) ? source : null };
+                retValues[at] = value;
             }
             else if (op == OpCodes.Leave || op == OpCodes.Leave_S) stack.Clear();
             else if (name.StartsWith("ldelem", StringComparison.Ordinal))
@@ -539,22 +541,23 @@ static class CilContract
             vectorAxisCompares.Add(VectorAxisCompareParity.Canonicalize(exprSite, expr.LeftSource, expr.LeftAxis, expr.RightSource, expr.RightAxis, null, false));
         }
 
-        var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, callArgLiterals, unresolvedCallArgSlots) = ExtractCilCallLiterals(metadata, names, body, indices, contractCalls);
+        var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, callArgLiterals, unresolvedCallArgSlots, returnConstants, returnConstantsPartial) = ExtractCilCallLiterals(metadata, names, body, indices, contractCalls, signature.ReturnType, retValues, inputs.Keys.ToHashSet());
 
-        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
     }
 
     enum LocalTypeKind { External, NonEnum, Int32Enum, OtherEnum }
 
-    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial, CallArgLiteral[] CallArgLiterals, CallArgSlot[] UnresolvedCallArgSlots) ExtractCilCallLiterals(
+    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial, CallArgLiteral[] CallArgLiterals, CallArgSlot[] UnresolvedCallArgSlots, int[] ReturnConstants, bool ReturnConstantsPartial) ExtractCilCallLiterals(
         MetadataReader metadata,
         CallNames names,
         CilBody body,
         Dictionary<int, int> indices,
-        CallSite[] calls)
+        CallSite[] calls,
+        string returnType,
+        Dictionary<int, FrameValue?> retValues,
+        HashSet<int> reachable)
     {
-        if (calls.Length == 0) return ([], [], false, [], []);
-
         static bool IsKnownNonEnumSystemType(string typeName) => typeName is
             "System.Boolean" or "System.Byte" or "System.SByte" or
             "System.Int16" or "System.UInt16" or "System.UInt32" or
@@ -604,6 +607,7 @@ static class CilContract
             for (int k = 0; k < cilPreds.Length; k++) cilPreds[k] = [];
             for (int k = 0; k < body.Instructions.Length; k++)
             {
+                if (!reachable.Contains(k)) continue;
                 var ins = body.Instructions[k];
                 foreach (int target in ins.Targets)
                     if (indices.TryGetValue(target, out int targetIdx))
@@ -650,6 +654,98 @@ static class CilContract
             }
             return immediates.Count >= 2;
         }
+
+        static bool TryReadLdloc(CilInstruction ins, out int index)
+        {
+            var op = ins.Op;
+            if (op == OpCodes.Ldloc_0) { index = 0; return true; }
+            if (op == OpCodes.Ldloc_1) { index = 1; return true; }
+            if (op == OpCodes.Ldloc_2) { index = 2; return true; }
+            if (op == OpCodes.Ldloc_3) { index = 3; return true; }
+            if (op == OpCodes.Ldloc || op == OpCodes.Ldloc_S) { index = (int)ins.Bits; return true; }
+            index = -1;
+            return false;
+        }
+
+        static bool TryReadStloc(CilInstruction ins, out int index)
+        {
+            var op = ins.Op;
+            if (op == OpCodes.Stloc_0) { index = 0; return true; }
+            if (op == OpCodes.Stloc_1) { index = 1; return true; }
+            if (op == OpCodes.Stloc_2) { index = 2; return true; }
+            if (op == OpCodes.Stloc_3) { index = 3; return true; }
+            if (op == OpCodes.Stloc || op == OpCodes.Stloc_S) { index = (int)ins.Bits; return true; }
+            index = -1;
+            return false;
+        }
+
+        bool TryResolveLocalMergedReturn(ulong retSite, out List<int> immediates)
+        {
+            immediates = [];
+            if (!indices.TryGetValue((int)retSite, out int retIdx) || retIdx == 0) return false;
+            var preds = GetPreds();
+            if (preds[retIdx].Count != 1 || preds[retIdx][0] != retIdx - 1) return false;
+            if (!TryReadLdloc(body.Instructions[retIdx - 1], out int localIdx)) return false;
+            var ldlocPreds = preds[retIdx - 1];
+            if (ldlocPreds.Count == 0) return false;
+            foreach (int pred in ldlocPreds)
+            {
+                int src = pred;
+                if (body.Instructions[src].Op == OpCodes.Br || body.Instructions[src].Op == OpCodes.Br_S)
+                {
+                    if (src == 0 || preds[src].Count != 1 || preds[src][0] != src - 1) return false;
+                    src--;
+                }
+                if (!TryReadStloc(body.Instructions[src], out int storeLocal) || storeLocal != localIdx) return false;
+                if (src == 0 || preds[src].Count != 1 || preds[src][0] != src - 1) return false;
+                if (!TryReadLdcI4(body.Instructions[src - 1], out int imm)) return false;
+                immediates.Add(imm);
+            }
+            return immediates.Count != 0;
+        }
+
+        HashSet<int> returnConstantSet = [];
+        bool returnConstantsPartial = false;
+        bool trackReturn = returnType == "System.Int32";
+        if (!trackReturn && returnType != "System.Void" && !returnType.StartsWith('!') &&
+            !IsKnownNonEnumSystemType(returnType) && returnType.IndexOfAny(['[', '<', '&', '*']) < 0)
+        {
+            var retKind = ClassifyLocalType(returnType);
+            if (retKind == LocalTypeKind.OtherEnum)
+                returnConstantsPartial = true;
+            else if (retKind != LocalTypeKind.NonEnum)
+                trackReturn = true;
+        }
+
+        if (trackReturn && reachable.Any(k => body.Instructions[k].Op.FlowControl == FlowControl.Throw))
+            returnConstantsPartial = true;
+
+        if (trackReturn && !returnConstantsPartial && retValues.Count != 0)
+        {
+            foreach (var (retAt, retVal) in retValues)
+            {
+                if (retVal is { Kind: "integer" } directRet)
+                {
+                    returnConstantSet.Add(unchecked((int)directRet.Bits));
+                    continue;
+                }
+                if (TryResolveMergedImmediates((ulong)retAt, out var mergedRet))
+                {
+                    returnConstantSet.UnionWith(mergedRet);
+                    continue;
+                }
+                if (TryResolveLocalMergedReturn((ulong)retAt, out var localMergedRet))
+                {
+                    returnConstantSet.UnionWith(localMergedRet);
+                    continue;
+                }
+                returnConstantsPartial = true;
+                break;
+            }
+        }
+        int[] returnConstants = returnConstantsPartial ? [] : [.. returnConstantSet.Order()];
+
+        if (calls.Length == 0) return ([], [], false, [], [], returnConstants, returnConstantsPartial);
 
         List<CollectionAddLiteral> results = [];
         HashSet<string> unresolvedTypes = new(StringComparer.Ordinal);
@@ -759,7 +855,9 @@ static class CilContract
             [.. unresolvedTypes.Order(StringComparer.Ordinal)],
             partial,
             [.. argLiterals],
-            [.. unresolvedArgSlots.OrderBy(s => s.Callee, StringComparer.Ordinal).ThenBy(s => s.ArgSlot)]);
+            [.. unresolvedArgSlots.OrderBy(s => s.Callee, StringComparer.Ordinal).ThenBy(s => s.ArgSlot)],
+            returnConstants,
+            returnConstantsPartial);
     }
 
     static long ParseSwitchBaseOffset(FrameValue? value)

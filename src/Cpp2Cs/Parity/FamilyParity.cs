@@ -2,18 +2,29 @@ namespace Cpp2Cs;
 
 record FamilyComparison(Dictionary<string, MethodContract> Pairs, ILookup<string, Finding> Findings, ILookup<string, string> Obligations, IReadOnlyDictionary<(string Type, string Field), string> CaptureTypes, Dictionary<string, string> Members, Dictionary<string, string> Types)
 {
+    public static MethodContract AlignTypes(MethodContract body, IReadOnlyDictionary<string, string> types)
+    {
+        if (types.Count == 0) return body;
+        string pattern = @"(?<![\w.+`])(?:" + string.Join('|', types.Keys.Select(System.Text.RegularExpressions.Regex.Escape)) + @")(?![\w+`])";
+        string Align(string signature)
+        {
+            string[] parts = signature.Split(" slot ", 2);
+            parts[0] = System.Text.RegularExpressions.Regex.Replace(parts[0], pattern, m => types[m.Value]);
+            return string.Join(" slot ", parts);
+        }
+        return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })] };
+    }
+
     public MethodContract AlignCalls(MethodContract body)
     {
         if (Members.Count == 0 && Types.Count == 0) return body;
+        string? pattern = Types.Count == 0 ? null : @"(?<![\w.+`])(?:" + string.Join('|', Types.Keys.Select(System.Text.RegularExpressions.Regex.Escape)) + @")(?![\w+`])";
         string Align(string signature)
         {
             string[] parts = signature.Split(" slot ", 2);
             if (Members.TryGetValue(parts[0], out var member)) parts[0] = member;
-            else if (Types.Count != 0)
-            {
-                string pattern = @"(?<![\w.+])(?:" + string.Join('|', Types.Keys.Select(System.Text.RegularExpressions.Regex.Escape)) + @")(?![\w+])";
+            else if (pattern != null)
                 parts[0] = System.Text.RegularExpressions.Regex.Replace(parts[0], pattern, m => Types[m.Value]);
-            }
             return string.Join(" slot ", parts);
         }
         return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })] };

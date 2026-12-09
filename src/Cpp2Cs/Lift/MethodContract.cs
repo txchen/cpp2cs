@@ -99,6 +99,9 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public TailMergeCallArgs[] TailMergeCallArgs { get; init; } = [];
     public CallArgLiteral[] CallArgLiterals { get; init; } = [];
     public CallArgSlot[] UnresolvedCallArgSlots { get; init; } = [];
+    public int[] TailMergeReturnValues { get; init; } = [];
+    public int[] ReturnConstants { get; init; } = [];
+    public bool ReturnConstantsPartial { get; init; }
     public VectorUse[] Vectors { get; init; } = [];
     public ReturnSite[] Returns { get; init; } = [];
     public Obligation[] Unknowns { get; init; } = [];
