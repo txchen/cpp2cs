@@ -283,9 +283,11 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
 
     public static MethodContract[] Extract(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, string key) => new Slice(image, metadata, reg, types).Extract(key);
 
+    public bool Contains(string key) => indices.ContainsKey(key);
+
     public MethodContract[] Extract(string key)
     {
-        if (!indices.TryGetValue(key, out int index)) throw new InvalidDataException("Unknown method key.");
+        if (!indices.TryGetValue(key, out int index)) throw new InvalidDataException($"Unknown method key: {key}.");
         List<MethodContract> contracts = [];
         void Body(int m)
         {

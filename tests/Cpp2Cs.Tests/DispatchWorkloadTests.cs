@@ -12,7 +12,7 @@ public class DispatchWorkloadTests
 {
     const string engine = "UnityEngine.CoreModule";
 
-    static void Create(string root, int version = 27)
+    internal static void Create(string root, int version = 27)
     {
         Directory.CreateDirectory(Path.Combine(root, "refs"));
         Directory.CreateDirectory(Path.Combine(root, "dummy"));

@@ -20,7 +20,7 @@ public static class Program
         ["inspect"] = "--assembly --project --out --coupling",
         ["dummy"] = "--assembly --out",
         ["scaffold"] = "--assembly --out --script-identity-map",
-        ["slice"] = "--method",
+        ["slice"] = "--method --methods-file --out",
         ["lift"] = "--assembly --out --method --tier --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity",
         ["apply"] = "--assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity",
         ["verify"] = "--assembly --out --method --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity",
@@ -104,7 +104,7 @@ public static class Program
                 "inspect" => "[--project DIR [--out DIR]] [--coupling PREFIX]...",
                 "dummy" => "--out DIR",
                 "scaffold" => "--out DIR [--script-identity-map]",
-                "slice" => "--method KEY",
+                "slice" => "[--method KEY]... [--methods-file FILE] [--out DIR]",
                 "apply" => "--out DIR (--method KEY [--candidate FILE] | --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity]",
                 "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity]",
                 _ =>
@@ -117,7 +117,7 @@ public static class Program
         }
         Dictionary<string, string> values = [];
         SortedSet<string> assemblies = new(StringComparer.Ordinal);
-        List<string> couplings = [], shimDirs = [];
+        List<string> couplings = [], shimDirs = [], sliceMethods = [];
         List<string> references = [],
             dummies = [];
         for (int n = 1; n < args.Length; n++)
@@ -138,6 +138,11 @@ public static class Program
                 );
             else if (key == "--shim-dir") shimDirs.Add(value);
             else if (key == "--assembly") assemblies.Add(value);
+            else if (verb == "slice" && key == "--method")
+            {
+                if (string.IsNullOrWhiteSpace(value)) throw new InvalidDataException("Supply a non-empty --method key.");
+                sliceMethods.Add(value);
+            }
             else if (key == "--coupling")
             {
                 if (string.IsNullOrWhiteSpace(value)) throw new InvalidDataException("Supply a non-empty --coupling prefix.");
@@ -185,6 +190,25 @@ public static class Program
             if (string.IsNullOrWhiteSpace(submission)) throw new InvalidDataException("Supply a candidate body.");
         }
         if (submission != null) submissions = new() { [Need("--method")] = submission };
+        if (verb == "slice")
+        {
+            if (Arg("--out") is string sliceOutArg && (string.IsNullOrWhiteSpace(sliceOutArg) || File.Exists(sliceOutArg)))
+                throw new InvalidDataException("Select an output directory for --out.");
+            if (Arg("--methods-file") is string methodsFile)
+            {
+                foreach (string raw in File.ReadLines(methodsFile))
+                {
+                    string line = raw.Trim();
+                    if (line.Length == 0 || line[0] == '#') continue;
+                    int comment = line.IndexOf('#');
+                    if (comment >= 0) line = line[..comment].TrimEnd();
+                    if (line.Length != 0) sliceMethods.Add(line);
+                }
+            }
+            sliceMethods = [.. sliceMethods.Distinct(StringComparer.Ordinal)];
+            if (sliceMethods.Count == 0)
+                throw new InvalidDataException("Missing --method or --methods-file.");
+        }
         using var binary = new MappedFile(Need("--binary"));
         using var metadata = new MappedFile(Need("--metadata"));
         var imageFile = BinaryImages.Open(binary);
@@ -260,7 +284,40 @@ public static class Program
         }
         if (verb == "slice")
         {
-            Console.Write(Slice.Render(imageFile, catalog, registration, runtime, Need("--method")));
+            var slicer = new Slice(imageFile, catalog, registration, runtime);
+            string[] missing = sliceMethods.Where(k => !slicer.Contains(k)).ToArray();
+            if (missing.Length == 1) throw new InvalidDataException($"Unknown method key: {missing[0]}.");
+            if (missing.Length > 1) throw new InvalidDataException($"Unknown method keys: {string.Join(", ", missing)}.");
+            var rendered = sliceMethods.Select(key => (Key: key, Text: Slice.Render(imageFile.Base, key, slicer.Extract(key)))).ToArray();
+            if (Arg("--out") is string sliceOut)
+            {
+                var outputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (key, sliceText) in rendered)
+                {
+                    int split = key.LastIndexOf('!');
+                    string file = Path.Combine(sliceOut, SourcePaths.Escape(key[..split]), key[(split + 1)..] + ".txt");
+                    if (!outputs.TryAdd(file, sliceText))
+                        throw new InvalidDataException($"Conflicting output path: {file}.");
+                }
+                foreach (var (file, sliceText) in outputs)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                    File.WriteAllText(file, sliceText);
+                }
+                Console.WriteLine(outputs.Count == 1 ? "Wrote 1 slice." : $"Wrote {outputs.Count} slices.");
+                return 0;
+            }
+            if (rendered.Length == 1)
+            {
+                Console.Write(rendered[0].Text);
+                return 0;
+            }
+            for (int i = 0; i < rendered.Length; i++)
+            {
+                if (i > 0) Console.WriteLine();
+                Console.WriteLine($"=== METHOD: {rendered[i].Key} ===");
+                Console.Write(rendered[i].Text);
+            }
             return 0;
         }
         var parityOptions = Reports.Policy(Arg("--config"), Arg("--include-debug") != null, Arg("--check-float-multiplicity") != null);
