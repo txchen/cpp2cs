@@ -270,7 +270,7 @@ static class CilContract
                 var pointer = Pop();
                 List<BoundArgument> bound = [];
                 for (int p = indirect.ParameterTypes.Length - 1; p >= 0; p--) bound.Add(new(p + (indirect.Header.IsInstance ? 1 : 0), $"arg{p}", indirect.ParameterTypes[p], Pop()));
-                if (indirect.Header.IsInstance) bound.Add(new(0, "receiver", "?", Pop()));
+                if (indirect.Header.IsInstance) bound.Add(new(0, "receiver", "?", Pop()) { IsImplicit = true });
                 bound.Reverse();
                 calls[at] = new(site, pointer is { Kind: "method pointer" } ? [pointer.Text] : []) { Arguments = [.. bound], Result = new(indirect.ReturnType, Iced.Intel.Register.None, false, null) };
                 if (pointer?.Kind != "method pointer") unknowns[at] = new(site, "Unknown indirect CIL target.");
@@ -285,7 +285,7 @@ static class CilContract
                 if (receiver)
                 {
                     var received = Pop();
-                    args.Add(new(0, "receiver", received is { Kind: "receiver" } ? received.Text : "?", received));
+                    args.Add(new(0, "receiver", received is { Kind: "receiver" } ? received.Text : "?", received) { IsImplicit = true });
                 }
                 args.Reverse();
                 string callee = names.Method(i.Member)!;
@@ -539,21 +539,21 @@ static class CilContract
             vectorAxisCompares.Add(VectorAxisCompareParity.Canonicalize(exprSite, expr.LeftSource, expr.LeftAxis, expr.RightSource, expr.RightAxis, null, false));
         }
 
-        var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial) = ExtractCilCollectionAdds(metadata, names, body, indices, contractCalls);
+        var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, callArgLiterals, unresolvedCallArgSlots) = ExtractCilCallLiterals(metadata, names, body, indices, contractCalls);
 
-        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
     }
 
     enum LocalTypeKind { External, NonEnum, Int32Enum, OtherEnum }
 
-    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial) ExtractCilCollectionAdds(
+    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial, CallArgLiteral[] CallArgLiterals, CallArgSlot[] UnresolvedCallArgSlots) ExtractCilCallLiterals(
         MetadataReader metadata,
         CallNames names,
         CilBody body,
         Dictionary<int, int> indices,
         CallSite[] calls)
     {
-        if (calls.Length == 0) return ([], [], false);
+        if (calls.Length == 0) return ([], [], false, [], []);
 
         static bool IsKnownNonEnumSystemType(string typeName) => typeName is
             "System.Boolean" or "System.Byte" or "System.SByte" or
@@ -654,48 +654,112 @@ static class CilContract
         List<CollectionAddLiteral> results = [];
         HashSet<string> unresolvedTypes = new(StringComparer.Ordinal);
         bool partial = false;
+        List<CallArgLiteral> argLiterals = [];
+        HashSet<CallArgSlot> unresolvedArgSlots = [];
 
         foreach (var call in calls)
         {
-            if (call.Candidates is not [var callee] || !CollectionAddParity.TryGetCollectionAddElementType(callee, out string? elemType))
+            if (call.Candidates is not [var rawCallee])
                 continue;
-            if (elemType == null || elemType.StartsWith('!'))
-            {
-                partial = true;
-                continue;
-            }
 
-            if (elemType != "System.Int32")
+            if (CollectionAddParity.TryGetCollectionAddElementType(rawCallee, out string? elemType))
             {
-                if (IsKnownNonEnumSystemType(elemType) || elemType.IndexOfAny(['[', '<', '&', '*']) >= 0)
-                    continue;
-                var localKind = ClassifyLocalType(elemType);
-                if (localKind == LocalTypeKind.NonEnum) continue;
-                if (localKind == LocalTypeKind.OtherEnum)
+                if (elemType == null || elemType.StartsWith('!'))
                 {
-                    unresolvedTypes.Add(elemType);
+                    partial = true;
                     continue;
                 }
-            }
 
-            var valueArg = call.Arguments.FirstOrDefault(a => a.Role != "receiver" && a.Role != "result");
-            if (valueArg is { Value: { Kind: "integer" } direct })
-            {
-                results.Add(new(call.Site, elemType, unchecked((int)direct.Bits)));
+                if (elemType != "System.Int32")
+                {
+                    if (IsKnownNonEnumSystemType(elemType) || elemType.IndexOfAny(['[', '<', '&', '*']) >= 0)
+                        continue;
+                    var localKind = ClassifyLocalType(elemType);
+                    if (localKind == LocalTypeKind.NonEnum) continue;
+                    if (localKind == LocalTypeKind.OtherEnum)
+                    {
+                        unresolvedTypes.Add(elemType);
+                        continue;
+                    }
+                }
+
+                var valueArg = call.Arguments.FirstOrDefault(a => !a.IsImplicit);
+                if (valueArg is { Value: { Kind: "integer" } direct })
+                {
+                    results.Add(new(call.Site, elemType, unchecked((int)direct.Bits)));
+                    continue;
+                }
+
+                if (valueArg is { Value: null } && TryResolveMergedImmediates(call.Site, out var merged))
+                {
+                    foreach (int imm in merged)
+                        results.Add(new(call.Site, elemType, imm));
+                    continue;
+                }
+
+                unresolvedTypes.Add(elemType);
                 continue;
             }
 
-            if (valueArg is { Value: null } && TryResolveMergedImmediates(call.Site, out var merged))
-            {
-                foreach (int imm in merged)
-                    results.Add(new(call.Site, elemType, imm));
+            string callee = rawCallee.Split(" slot ", 2)[0];
+            if (TailMergeCallArgParity.IsExcludedCallee(callee))
                 continue;
-            }
 
-            unresolvedTypes.Add(elemType);
+            int formalCount = 0;
+            foreach (var a in call.Arguments)
+                if (!a.IsImplicit)
+                    formalCount++;
+            if (formalCount == 0)
+                continue;
+
+            int formalSlot = 0;
+            foreach (var arg in call.Arguments)
+            {
+                if (arg.IsImplicit)
+                    continue;
+                int slotIdx = formalSlot++;
+                string argType = arg.Type;
+                if (argType.StartsWith('!'))
+                {
+                    unresolvedArgSlots.Add(new(callee, slotIdx));
+                    continue;
+                }
+                if (argType != "System.Int32")
+                {
+                    if (IsKnownNonEnumSystemType(argType) || argType.IndexOfAny(['[', '<', '&', '*']) >= 0)
+                        continue;
+                    var localKind = ClassifyLocalType(argType);
+                    if (localKind == LocalTypeKind.NonEnum) continue;
+                    if (localKind == LocalTypeKind.OtherEnum)
+                    {
+                        unresolvedArgSlots.Add(new(callee, slotIdx));
+                        continue;
+                    }
+                }
+
+                if (arg.Value is { Kind: "integer" } directArg)
+                {
+                    argLiterals.Add(new(call.Site, callee, slotIdx, unchecked((int)directArg.Bits)));
+                    continue;
+                }
+
+                if (arg.Value == null && slotIdx == formalCount - 1 && TryResolveMergedImmediates(call.Site, out var mergedArg))
+                {
+                    foreach (int imm in mergedArg)
+                        argLiterals.Add(new(call.Site, callee, slotIdx, imm));
+                    continue;
+                }
+
+                unresolvedArgSlots.Add(new(callee, slotIdx));
+            }
         }
 
-        return ([.. results], [.. unresolvedTypes.Order(StringComparer.Ordinal)], partial);
+        return (
+            [.. results],
+            [.. unresolvedTypes.Order(StringComparer.Ordinal)],
+            partial,
+            [.. argLiterals],
+            [.. unresolvedArgSlots.OrderBy(s => s.Callee, StringComparer.Ordinal).ThenBy(s => s.ArgSlot)]);
     }
 
     static long ParseSwitchBaseOffset(FrameValue? value)

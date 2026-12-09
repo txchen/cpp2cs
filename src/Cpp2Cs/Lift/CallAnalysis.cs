@@ -512,15 +512,15 @@ static class CallAnalysis
                         result = Result(selected.Sig.Result, hidden);
                         var cursor = new AbiCursor(abi);
                         int pos = 0;
-                        void Bind(string role, string type, ParamClass kind, int width = 8, int stackBytes = 8)
+                        void Bind(string role, string type, ParamClass kind, int width = 8, int stackBytes = 8, bool isImplicit = false)
                         {
                             var slot = cursor.Next(kind, stackBytes);
                             var val = frame.LocationValue(slot.Location, width);
                             var second = slot.SecondRegister != Register.None ? frame.Value(slot.SecondRegister) : null;
-                            arguments.Add(new(pos++, role, type, val) { SecondValue = second });
+                            arguments.Add(new(pos++, role, type, val) { IsImplicit = isImplicit, SecondValue = second });
                         }
-                        if (hidden) Bind("result", selected.Sig.Result, ParamClass.Integer);
-                        if ((row.Flags & 16) == 0) Bind("receiver", types.Name(row.Owner), ParamClass.Integer);
+                        if (hidden) Bind("result", selected.Sig.Result, ParamClass.Integer, isImplicit: true);
+                        if ((row.Flags & 16) == 0) Bind("receiver", types.Name(row.Owner), ParamClass.Integer, isImplicit: true);
                         for (int n = 0; n < row.Parameters.Count; n++)
                         {
                             string type = selected.Sig.Parameters[n];
@@ -547,13 +547,13 @@ static class CallAnalysis
                     genericArguments = signature.Arguments;
                     result = Result(signature.Result, hidden);
                     candidates = [$"{signature} slot {slot} receiver {binding.Receiver.Text}" + (binding.Buffer == null ? "" : $" result {binding.Buffer.Text}")];
-                    if (hidden) arguments.Add(new(0, "result", signature.Result, binding.Buffer));
+                    if (hidden) arguments.Add(new(0, "result", signature.Result, binding.Buffer) { IsImplicit = true });
                     var ifaceCursor = new AbiCursor(abi);
                     if (hidden) ifaceCursor.Next(ParamClass.Integer);
                     ifaceCursor.Next(ParamClass.Integer);
                     ifaceCursor.Next(ParamClass.Integer);
                     ifaceCursor.Next(ParamClass.Integer);
-                    arguments.Add(new(shift + 2, "receiver", iface.Text, binding.Receiver));
+                    arguments.Add(new(shift + 2, "receiver", iface.Text, binding.Receiver) { IsImplicit = true });
                     for (int n = 0; n < row.Parameters.Count; n++)
                     {
                         string type = signature.Parameters[n];
@@ -584,8 +584,8 @@ static class CallAnalysis
                         var receiver = frame.LocationValue(vCursor.Next(ParamClass.Integer).Location)!;
                         result = Result(types.Type(row.Result), hidden);
                         witness = new(member.Text, vslot, receiver, tableBase, member, MethodInfo(frame, member, id));
-                        if (hidden) arguments.Add(new(pos++, "result", result.Type, result.Buffer));
-                        arguments.Add(new(pos++, "receiver", member.Text, receiver));
+                        if (hidden) arguments.Add(new(pos++, "result", result.Type, result.Buffer) { IsImplicit = true });
+                        arguments.Add(new(pos++, "receiver", member.Text, receiver) { IsImplicit = true });
                         for (int n = 0; n < row.Parameters.Count; n++, pos++)
                         {
                             var parameter = metadata.Parameters[row.Parameters.Start + n];

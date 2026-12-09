@@ -53,6 +53,7 @@ static class ParityCatalog
         new("CALL_STRING_ARG_MISMATCH", "HIGH", "A selected string-taking API receives a different literal in the same formal slot."),
         new("CALL_FLOAT_ARG_MISMATCH", "HIGH", "A proven scalar literal in a register, stack slot or complete CFG join differs at a matched call."),
         new("COLLECTION_ADD_LITERAL_MISMATCH", "HIGH", "Complete constant List<T>.Add or HashSet<T>.Add integer/enum literal sets differ between native (including tail-merged multi-predecessor immediates) and candidate CIL."),
+        new("TAIL_MERGE_CALL_ARG_MISMATCH", "HIGH", "Native tail-merged call passes multiple distinct integer/enum immediates across incoming predecessors while candidate CIL passes a complete constant set missing one or more of them."),
         new("ORDER_MISMATCH", "HIGH", "A state write moves across a clear/reset effect."),
         new("BOOL_RETURN_MISMATCH", "HIGH", "A bool return or activation/enabled value flips, or a constant bool stub replaces substantial branching/calls (at least 20 native operations)."),
         new("CONST_INT_RETURN_MISMATCH", "HIGH", "A normalized integer/enum return differs, or a constant stub replaces substantial logic at the same threshold."),

@@ -1628,4 +1628,446 @@ public partial class ParityTests
         Assert.Contains("SmallFlag", byteEnum.UnresolvedCollectionAddTypes);
         Assert.Empty(byteEnum.CollectionAddLiterals);
     }
+
+    [CatalogTheory]
+    [InlineData("TAIL_MERGE_CALL_ARG_MISMATCH")]
+    public void DetectTailMergeCallArgMismatch(string code)
+    {
+        // Build a synthetic x86-64 native binary with:
+        //   Type 0: Dispatcher (field worker: Worker at 0x10; method 0: void Dispatch(int mode) at 0x1000; method 2: void DispatchStatic(int mode) at 0x1100)
+        //   Type 1: Worker (method 1: void Apply(int code) at 0x1080; method 3: static void Emit(int channel, int value) at 0x1180)
+        var s = new BinarySample();
+
+        // Type 0: Dispatcher (methods 0, 1; field 0 = worker)
+        s.Set(19, 0, s.Name("Dispatcher")); s.Set(19, 28, 0); s.Set(19, 36, 0); s.Tables[19][64] = 2; s.Tables[19][68] = 1;
+        // Type 1: Worker (methods 2, 3)
+        byte[] workerRow = new byte[88];
+        s.Tables[19].AddRange(workerRow);
+        s.Set(19, 88, s.Name("Worker"));
+        s.Set(19, 88 + 4, s.Name(""));
+        s.Set(19, 88 + 8, 5);
+        s.Set(19, 88 + 12, -1);
+        s.Set(19, 88 + 16, 2);
+        s.Set(19, 88 + 20, -1);
+        s.Set(19, 88 + 24, -1);
+        s.Set(19, 88 + 28, 1);
+        s.Set(19, 88 + 36, 2);
+        s.Tables[19][88 + 64] = 2;
+        s.Set(19, 88 + 84, 0x02000002);
+        s.Set(20, 12, 2);
+
+        // Field 0 on Dispatcher: worker (type index 5 = Worker)
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("worker"), 5, 0x04000001));
+        // Parameters:
+        //   0 = mode (int, type 3)
+        //   1 = mode (int, type 3)
+        //   2 = value (int, type 3)
+        //   3 = channel (int, type 3)
+        //   4 = amount (int, type 3)
+        s.Tables[10].AddRange(BinarySample.Words(
+            s.Name("mode"), 0x08000001, 3,
+            s.Name("mode"), 0x08000002, 3,
+            s.Name("value"), 0x08000003, 3,
+            s.Name("channel"), 0x08000004, 3,
+            s.Name("amount"), 0x08000005, 3));
+
+        // Methods on Type 0 (indices 0, 1):
+        //   Method 0: instance void Dispatch(int mode) -> 0x1000
+        s.Set(5, 0, s.Name("Dispatch")); s.Set(5, 8, 4); s.Set(5, 12, 0); s.Set(5, 24, 0x86); s.Tables[5][30] = 1;
+        //   Method 1: instance void DispatchStatic(int mode) -> 0x1100
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("DispatchStatic"), 0, 4, 1, -1, 0x06000002, 0x86, 65535 | (1 << 16)));
+        // Methods on Type 1 (indices 2, 3):
+        //   Method 2: instance void Apply(int value) -> 0x1080
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("Apply"), 1, 4, 2, -1, 0x06000003, 0x86, 65535 | (1 << 16)));
+        //   Method 3: static void Emit(int channel, int amount) -> 0x1180 (flags 0x96 = public static)
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("Emit"), 1, 4, 3, -1, 0x06000004, 0x96, 65535 | (2 << 16)));
+
+        // Types table: 0=264, 1=368, 2=384(object), 3=1904(int32), 4=1952(void), 5=1984(Worker)
+        s.Word(176, 6); s.Pointer(184, 1840);
+        foreach (var (n, off) in new[] { 264, 368, 384, 1904, 1952, 1984 }.Index()) s.Pointer(1840 + 8 * n, off);
+        s.Data(1904, 0, 0, 8 << 16);        // System.Int32
+        s.Data(1952, 0, 0, 1 << 16);        // System.Void
+        s.Data(1984, 1, 0, 0x12 << 16);     // CLASS type index 1 (Worker)
+
+        // Field offsets for Type 0 (Dispatcher): worker at 0x10
+        s.Word(208, 2); s.Pointer(216, 2000);
+        s.Pointer(2000, 2016); s.Data(2016, 0x10);
+        s.Word(224, 2); s.Pointer(232, 2032);
+        s.Pointer(2032, 2048); s.Pointer(2040, 2064);
+
+        // Method entries: 0->0x1000, 1->0x1100, 2->0x1080, 3->0x1180
+        s.Word(48, 4); s.Pointer(56, 2100);
+        s.Word(2100, BinarySample.Base + 0x1000);
+        s.Word(2108, BinarySample.Base + 0x1100);
+        s.Word(2116, BinarySample.Base + 0x1080);
+        s.Word(2124, BinarySample.Base + 0x1180);
+
+        // Method 0 (0x1000): 3-branch tail-merged `mov edx, imm; jmp shared_nullcheck` -> Worker::Apply(int)
+        //   00: sub rsp, 28h           ; 48 83 ec 28
+        //   04: cmp edx, 1             ; 83 fa 01
+        //   07: je  0x1012             ; 74 09
+        //   09: cmp edx, 2             ; 83 fa 02
+        //   0c: je  0x1019             ; 74 0b
+        //   0e: xor edx, edx           ; 31 d2           (pred 1: 0)
+        //   10: jmp 0x101e             ; eb 0c
+        //   12: mov edx, 10            ; ba 0a 00 00 00  (pred 2: 10)
+        //   17: jmp 0x101e             ; eb 05
+        //   19: mov edx, 20            ; ba 14 00 00 00  (pred 3: 20)
+        //   1e: mov rcx, [rcx+10h]     ; 48 8b 49 10     (shared NullCheck block: 3 preds)
+        //   22: test rcx, rcx          ; 48 85 c9
+        //   25: je  0x1031             ; 74 0a           (cold trap at 0x1031)
+        //   27: call 0x1080            ; e8 ...          (Worker::Apply)
+        //   2c: add rsp, 28h           ; 48 83 c4 28
+        //   30: ret                    ; c3
+        //   31: add rsp, 28h; ret      ; 48 83 c4 28 c3  (cold null-check branch)
+        List<byte> m0 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0x83, 0xfa, 0x01,
+            0x74, 0x09,
+            0x83, 0xfa, 0x02,
+            0x74, 0x0b,
+            0x31, 0xd2,
+            0xeb, 0x0c,
+            0xba, 0x0a, 0x00, 0x00, 0x00,
+            0xeb, 0x05,
+            0xba, 0x14, 0x00, 0x00, 0x00,
+            0x48, 0x8b, 0x49, 0x10,
+            0x48, 0x85, 0xc9,
+            0x74, 0x0a,
+            0xe8
+        ];
+        m0.AddRange(BinarySample.Words(0x1080 - (0x1000 + m0.Count + 4)));
+        m0.AddRange([0x48, 0x83, 0xc4, 0x28, 0xc3, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        m0.ToArray().CopyTo(s.Image, 512);
+        s.Image[512 + 0x80] = 0xc3;
+
+        // Method 1 (0x1100): 2-branch tail-merged static call Worker::Emit(int channel, int amount)
+        //   00: sub rsp, 28h           ; 48 83 ec 28
+        //   04: test edx, edx          ; 85 d2
+        //   06: je  0x1114             ; 74 0c
+        //   08: mov ecx, 1             ; b9 01 00 00 00  (channel = 1)
+        //   0d: mov edx, 100           ; ba 64 00 00 00  (amount = 100)
+        //   12: jmp 0x111e             ; eb 0a
+        //   14: mov ecx, 2             ; b9 02 00 00 00  (channel = 2)
+        //   19: mov edx, 200           ; ba c8 00 00 00  (amount = 200)
+        //   1e: call 0x1180            ; e8 ...          (Worker::Emit)
+        //   23: add rsp, 28h           ; 48 83 c4 28
+        //   27: ret                    ; c3
+        List<byte> m1 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0x85, 0xd2,
+            0x74, 0x0c,
+            0xb9, 0x01, 0x00, 0x00, 0x00,
+            0xba, 0x64, 0x00, 0x00, 0x00,
+            0xeb, 0x0a,
+            0xb9, 0x02, 0x00, 0x00, 0x00,
+            0xba, 0xc8, 0x00, 0x00, 0x00,
+            0xe8
+        ];
+        m1.AddRange(BinarySample.Words(0x1180 - (0x1100 + m1.Count + 4)));
+        m1.AddRange([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        m1.ToArray().CopyTo(s.Image, 512 + 0x100);
+        s.Image[512 + 0x180] = 0xc3;
+
+        MethodContract SliceKey(string key) => s.Read((pe, metadata) =>
+        {
+            var registration = Registrations.Find(pe, metadata);
+            return Slice.Extract(pe, metadata, registration, new(pe, metadata, registration), key)[0];
+        });
+
+        var nativeInstance = SliceKey("Sample.dll!0x06000001");
+        var instanceTail = Assert.Single(nativeInstance.TailMergeCallArgs);
+        Assert.Equal("Sample.dll!Worker::Apply(System.Int32)->System.Void", instanceTail.Callee);
+        Assert.Equal(0, instanceTail.ArgSlot);
+        Assert.Equal([0, 10, 20], instanceTail.DistinctNativeImmediates);
+
+        var nativeStatic = SliceKey("Sample.dll!0x06000002");
+        Assert.Equal(2, nativeStatic.TailMergeCallArgs.Length);
+        Assert.Equal([1, 2], nativeStatic.TailMergeCallArgs[0].DistinctNativeImmediates);
+        Assert.Equal(0, nativeStatic.TailMergeCallArgs[0].ArgSlot);
+        Assert.Equal([100, 200], nativeStatic.TailMergeCallArgs[1].DistinctNativeImmediates);
+        Assert.Equal(1, nativeStatic.TailMergeCallArgs[1].ArgSlot);
+
+        const string source = """
+            class Worker
+            {
+                public void Apply(int value) { }
+                public static void Emit(int channel, int amount) { }
+                public void Complete(int result, int code) { }
+            }
+
+            class BaseWorker
+            {
+                public virtual void Apply(int value) { }
+            }
+
+            class DerivedWorker : BaseWorker
+            {
+                public override void Apply(int value) { }
+            }
+
+            class SubDerivedWorker : DerivedWorker
+            {
+                DerivedWorker other;
+
+                public void VirtualMatch(int mode)
+                {
+                    if (mode != 0) other.Apply(10);
+                    else other.Apply(20);
+                }
+
+                public void VirtualWithBaseCall(int mode)
+                {
+                    base.Apply(99);
+                    if (mode != 0) other.Apply(10);
+                    else other.Apply(20);
+                }
+
+                public void VirtualCollapsed(int mode)
+                {
+                    other.Apply(10);
+                }
+            }
+
+            class Dispatcher
+            {
+                Worker worker;
+
+                public void MatchNamedResult(int mode)
+                {
+                    if (mode != 0) worker.Complete(100, 10);
+                    else worker.Complete(100, 20);
+                }
+
+                public void CollapsedNamedResult(int mode)
+                {
+                    worker.Complete(100, 10);
+                }
+
+                public void MatchBranches(int mode)
+                {
+                    if (mode == 1) worker.Apply(10);
+                    else if (mode == 2) worker.Apply(20);
+                    else worker.Apply(0);
+                }
+
+                public void MatchTernary(int mode)
+                {
+                    worker.Apply(mode == 1 ? 10 : mode == 2 ? 20 : 0);
+                }
+
+                public void MatchWithExtraCall(int mode)
+                {
+                    worker.Apply(99);
+                    if (mode == 1) worker.Apply(10);
+                    else if (mode == 2) worker.Apply(20);
+                    else worker.Apply(0);
+                }
+
+                public void CollapsedSingle(int mode)
+                {
+                    worker.Apply(10);
+                }
+
+                public void MissingBranch(int mode)
+                {
+                    if (mode == 1) worker.Apply(10);
+                    else worker.Apply(20);
+                }
+
+                public void SwappedBranch(int mode)
+                {
+                    if (mode == 1) worker.Apply(10);
+                    else if (mode == 2) worker.Apply(99);
+                    else worker.Apply(0);
+                }
+
+                public void DroppedAll(int mode) { }
+
+                public void DynamicLoop(int mode)
+                {
+                    for (int i = 0; i < mode; i++) worker.Apply(i);
+                }
+
+                public void DynamicParam(int mode)
+                {
+                    worker.Apply(mode);
+                }
+
+                void ApplyAll()
+                {
+                    worker.Apply(0);
+                    worker.Apply(10);
+                    worker.Apply(20);
+                }
+
+                public void ExtractedHelper(int mode)
+                {
+                    worker.Apply(10);
+                    ApplyAll();
+                }
+
+                public void StaticMatch(int mode)
+                {
+                    if (mode != 0) Worker.Emit(1, 100);
+                    else Worker.Emit(2, 200);
+                }
+
+                public void StaticCollapsedChannel(int mode)
+                {
+                    if (mode != 0) Worker.Emit(1, 100);
+                    else Worker.Emit(1, 200);
+                }
+
+                public void StaticCollapsedBoth(int mode)
+                {
+                    Worker.Emit(1, 100);
+                }
+            }
+            """;
+
+        var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+            "Sample",
+            [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source)],
+            [Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary, optimizationLevel: Microsoft.CodeAnalysis.OptimizationLevel.Release));
+        using var peStream = new MemoryStream();
+        var emit = compilation.Emit(peStream);
+        Assert.True(emit.Success, string.Join('\n', emit.Diagnostics));
+        using var pe = new PEReader(new MemoryStream(peStream.ToArray()));
+        MethodContract ReadCil(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        // (a) Positive catches: collapsed single, missing branch, swapped constant, and 2-branch static slots
+        Assert.Equal(code, Assert.Single(TailMergeCallArgParity.Compare(nativeInstance, ReadCil("CollapsedSingle"), BinarySample.Base)).Code);
+        Assert.Equal(code, Assert.Single(TailMergeCallArgParity.Compare(nativeInstance, ReadCil("MissingBranch"), BinarySample.Base)).Code);
+        Assert.Equal(code, Assert.Single(TailMergeCallArgParity.Compare(nativeInstance, ReadCil("SwappedBranch"), BinarySample.Base)).Code);
+        Assert.Equal(code, Assert.Single(TailMergeCallArgParity.Compare(nativeStatic, ReadCil("StaticCollapsedChannel"), BinarySample.Base)).Code);
+        Assert.Equal(2, TailMergeCallArgParity.Compare(nativeStatic, ReadCil("StaticCollapsedBoth"), BinarySample.Base).Length);
+
+        // (b) Matching branches (if/else, ternary, superset with extra call, static match) non-FP
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeInstance, ReadCil("MatchBranches"), BinarySample.Base));
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeInstance, ReadCil("MatchTernary"), BinarySample.Base));
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeInstance, ReadCil("MatchWithExtraCall"), BinarySample.Base));
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeStatic, ReadCil("StaticMatch"), BinarySample.Base));
+
+        // (c) Dynamic args, extracted local helper, dropped-all (covered by CALLEE_MISSING), and native dynamic predecessor non-FP
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeInstance, ReadCil("DynamicLoop"), BinarySample.Base));
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeInstance, ReadCil("DynamicParam"), BinarySample.Base));
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeInstance, ReadCil("ExtractedHelper"), BinarySample.Base));
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeInstance, ReadCil("DroppedAll"), BinarySample.Base));
+
+        s.Image[512 + 0x0e] = 0x90;
+        s.Image[512 + 0x0f] = 0x90;
+        var nativeDynamic = SliceKey("Sample.dll!0x06000001");
+        Assert.Empty(nativeDynamic.TailMergeCallArgs);
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeDynamic, ReadCil("CollapsedSingle"), BinarySample.Base));
+
+        // (d) Excluded callees
+        Assert.True(TailMergeCallArgParity.IsExcludedCallee("mscorlib.dll!System.Collections.Generic.List`1<System.Int32>::Add(System.Int32)->System.Void"));
+        Assert.True(TailMergeCallArgParity.IsExcludedCallee("Sample.dll!Worker::.ctor(System.Int32)->System.Void"));
+        Assert.True(TailMergeCallArgParity.IsExcludedCallee("Sample.dll!Worker::op_Equality(System.Int32,System.Int32)->System.Boolean"));
+        Assert.True(TailMergeCallArgParity.IsExcludedCallee("mscorlib.dll!System.Runtime.CompilerServices.RuntimeHelpers::InitializeArray(System.Array,System.RuntimeFieldHandle)->System.Void"));
+        Assert.False(TailMergeCallArgParity.IsExcludedCallee("Sample.dll!Worker::Apply(System.Int32)->System.Void"));
+
+        // (e) Formal parameter named "result" must not shift native ArgSlot (IsImplicit distinguishes synthetic slots)
+        var s2 = new BinarySample();
+        s2.Set(19, 0, s2.Name("Dispatcher")); s2.Set(19, 28, 0); s2.Set(19, 36, 0); s2.Tables[19][64] = 1; s2.Tables[19][68] = 1;
+        byte[] w2 = new byte[88];
+        s2.Tables[19].AddRange(w2);
+        s2.Set(19, 88, s2.Name("Worker"));
+        s2.Set(19, 88 + 4, s2.Name(""));
+        s2.Set(19, 88 + 8, 5);
+        s2.Set(19, 88 + 12, -1);
+        s2.Set(19, 88 + 16, 2);
+        s2.Set(19, 88 + 20, -1);
+        s2.Set(19, 88 + 24, -1);
+        s2.Set(19, 88 + 28, 1);
+        s2.Set(19, 88 + 36, 1);
+        s2.Tables[19][88 + 64] = 1;
+        s2.Set(19, 88 + 84, 0x02000002);
+        s2.Set(20, 12, 2);
+        s2.Tables[11].AddRange(BinarySample.Words(s2.Name("worker"), 5, 0x04000001));
+        s2.Tables[10].AddRange(BinarySample.Words(
+            s2.Name("mode"), 0x08000001, 3,
+            s2.Name("result"), 0x08000002, 3,
+            s2.Name("code"), 0x08000003, 3));
+        s2.Set(5, 0, s2.Name("DispatchNamedResult")); s2.Set(5, 8, 4); s2.Set(5, 12, 0); s2.Set(5, 24, 0x86); s2.Tables[5][30] = 1;
+        s2.Tables[5].AddRange(BinarySample.Words(s2.Name("Complete"), 1, 4, 1, -1, 0x06000002, 0x86, 65535 | (2 << 16)));
+        s2.Word(176, 6); s2.Pointer(184, 1840);
+        foreach (var (n, off) in new[] { 264, 368, 384, 1904, 1952, 1984 }.Index()) s2.Pointer(1840 + 8 * n, off);
+        s2.Data(1904, 0, 0, 8 << 16);
+        s2.Data(1952, 0, 0, 1 << 16);
+        s2.Data(1984, 1, 0, 0x12 << 16);
+        s2.Word(208, 2); s2.Pointer(216, 2000);
+        s2.Pointer(2000, 2016); s2.Data(2016, 0x10);
+        s2.Word(224, 2); s2.Pointer(232, 2032);
+        s2.Pointer(2032, 2048); s2.Pointer(2040, 2064);
+        s2.Word(48, 2); s2.Pointer(56, 2100);
+        s2.Word(2100, BinarySample.Base + 0x1000);
+        s2.Word(2108, BinarySample.Base + 0x1080);
+
+        // 00: sub rsp, 28h; 04: test edx, edx; 06: je 0x1010
+        // 08: mov r8d, 10; 0e: jmp 0x1016
+        // 10: mov r8d, 20
+        // 16: mov rcx, [rcx+10h]; 1a: mov edx, 100; 1f: call 0x1080; 24: add rsp, 28h; 28: ret
+        List<byte> mNamed =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0x85, 0xd2,
+            0x74, 0x08,
+            0x41, 0xb8, 0x0a, 0x00, 0x00, 0x00,
+            0xeb, 0x06,
+            0x41, 0xb8, 0x14, 0x00, 0x00, 0x00,
+            0x48, 0x8b, 0x49, 0x10,
+            0xba, 0x64, 0x00, 0x00, 0x00,
+            0xe8
+        ];
+        mNamed.AddRange(BinarySample.Words(0x1080 - (0x1000 + mNamed.Count + 4)));
+        mNamed.AddRange([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        mNamed.ToArray().CopyTo(s2.Image, 512);
+        s2.Image[512 + 0x80] = 0xc3;
+
+        var nativeNamed = s2.Root();
+        var namedTail = Assert.Single(nativeNamed.TailMergeCallArgs);
+        Assert.Equal("Sample.dll!Worker::Complete(System.Int32,System.Int32)->System.Void", namedTail.Callee);
+        Assert.Equal(1, namedTail.ArgSlot);
+        Assert.Equal([10, 20], namedTail.DistinctNativeImmediates);
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeNamed, ReadCil("MatchNamedResult"), BinarySample.Base));
+        Assert.Equal(code, Assert.Single(TailMergeCallArgParity.Compare(nativeNamed, ReadCil("CollapsedNamedResult"), BinarySample.Base)).Code);
+
+        // (f) Overridden virtual call matching via sameVirtualSlot (DerivedWorker::Apply <-> BaseWorker::Apply)
+        const string derivedApply = "Sample.dll!DerivedWorker::Apply(System.Int32)->System.Void";
+        const string baseApply = "Sample.dll!BaseWorker::Apply(System.Int32)->System.Void";
+        bool SameSlot(string left, string right) =>
+            (left == derivedApply && right == baseApply) || (left == baseApply && right == derivedApply);
+        var nativeVirtual = new MethodContract("Sample.dll!0x06000010", "Sample.dll!SubDerivedWorker::VirtualMatch(System.Int32)->System.Void", BinarySample.Base + 0x1000, new("Sample.dll", "SubDerivedWorker", 0x06000010, 0, null))
+        {
+            CompleteExtent = true,
+            Calls = [new(BinarySample.Base + 0x1020, [derivedApply + " slot 4"])],
+            TailMergeCallArgs = [new(BinarySample.Base + 0x1020, derivedApply, 0, [10, 20])]
+        };
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeVirtual, ReadCil("VirtualMatch"), BinarySample.Base, SameSlot));
+        Assert.Empty(TailMergeCallArgParity.Compare(nativeVirtual, ReadCil("VirtualWithBaseCall"), BinarySample.Base, SameSlot));
+        Assert.Equal(code, Assert.Single(TailMergeCallArgParity.Compare(nativeVirtual, ReadCil("VirtualCollapsed"), BinarySample.Base, SameSlot)).Code);
+
+        // (g) FamilyComparison.AlignCalls rewrites local-function names in TailMergeCallArgs
+        const string nativeLocal = "Sample.dll!Dispatcher::<Run>g__Step|0_0(System.Int32)->System.Void";
+        const string candidateLocal = "Sample.dll!Dispatcher::<Run>g__Step|1_0(System.Int32)->System.Void";
+        var familyComp = new FamilyComparison(
+            [],
+            Array.Empty<(string, Finding)>().ToLookup(p => p.Item1, p => p.Item2),
+            Array.Empty<(string, string)>().ToLookup(p => p.Item1, p => p.Item2),
+            new Dictionary<(string, string), string>(),
+            new Dictionary<string, string>(StringComparer.Ordinal) { [nativeLocal] = candidateLocal },
+            new Dictionary<string, string>(StringComparer.Ordinal));
+        var unaligned = nativeVirtual with
+        {
+            Calls = [new(BinarySample.Base + 0x1020, [nativeLocal])],
+            TailMergeCallArgs = [new(BinarySample.Base + 0x1020, nativeLocal, 0, [10, 20])]
+        };
+        var aligned = familyComp.AlignCalls(unaligned);
+        Assert.Equal(candidateLocal, Assert.Single(aligned.TailMergeCallArgs).Callee);
+    }
 }

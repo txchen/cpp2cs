@@ -1,6 +1,6 @@
 # cpp2cs architecture
 
-cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.6.10 covers PE32+ x86-64, Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
+cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.6.11 covers PE32+ x86-64, Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
 
 **Verified** means the selected scope compiled against the declared references, all required bodies were accounted for, the enabled parity checks passed and every required native contract fact was discharged. This is an evidence-based claim about a particular input, configuration and output. Compilation alone establishes syntax, types and accessibility. Missing evidence, an unsupported instruction with observable effects, an unpaired required body or an opaque exception region leaves the body in review. Behavioral equivalence for arbitrary machine code is beyond this verifier.
 
@@ -250,7 +250,7 @@ For `MoveNext`, lambdas and local functions, group by enclosing type and origina
 
 ### Parity catalog
 
-The inventory describes 63 invariants and enumerates **64 distinct reporting codes**. Keep all 64 IDs. This design groups 63 as semantic or metadata checks and keeps `ISIL_TRUNCATED_SIZE_GAP` as a separate completeness diagnostic. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
+The inventory describes 64 invariants and enumerates **65 distinct reporting codes**. Keep all 65 IDs. This design groups 64 as semantic or metadata checks and keeps `ISIL_TRUNCATED_SIZE_GAP` as a separate completeness diagnostic. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -305,6 +305,7 @@ The inventory describes 63 invariants and enumerates **64 distinct reporting cod
 | `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal in a register, stack slot or complete CFG join differs at a matched call. |
 | `COLLECTION_ADD_LITERAL_MISMATCH` | H | Complete constant List<T>.Add or HashSet<T>.Add integer/enum literal sets differ between native (including tail-merged multi-predecessor immediates) and candidate CIL. |
+| `TAIL_MERGE_CALL_ARG_MISMATCH` | H | Native tail-merged call passes multiple distinct integer/enum immediates across incoming predecessors while candidate CIL passes a complete constant set missing one or more of them. |
 
 | Control flow, returns and extent | Severity | Report when |
 |---|---|---|

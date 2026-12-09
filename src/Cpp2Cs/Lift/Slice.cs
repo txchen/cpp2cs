@@ -858,7 +858,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             }
             CollectContainerParams(metadata.Types[method.Owner].Container);
             CollectContainerParams(method.Container);
-            var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial) = ExtractNativeCollectionAdds(
+            var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, tailMergeCallArgs) = ExtractNativeCallImmediates(
                 projected,
                 calls,
                 abi,
@@ -893,6 +893,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 CollectionAddLiterals = collectionAddLiterals,
                 UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes,
                 CollectionAddPartial = collectionAddPartial,
+                TailMergeCallArgs = tailMergeCallArgs,
                 Vectors = vectors.ToArray(),
                 Returns = contractReturns,
                 Unknowns = unknowns.ToArray(),
@@ -948,7 +949,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         Register.R14, Register.R15
     ];
 
-    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial) ExtractNativeCollectionAdds(
+    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial, TailMergeCallArgs[] TailMergeArgs) ExtractNativeCallImmediates(
         BasicBlock[] projected,
         CallSite[] calls,
         IAbiLowering abi,
@@ -956,7 +957,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         Dictionary<ulong, Dictionary<Register, int>> blockEntryInts,
         Func<string, CollectionElementKind> classifyElement)
     {
-        if (calls.Length == 0) return ([], [], false);
+        if (calls.Length == 0) return ([], [], false, []);
 
         var byStart = projected.ToDictionary(b => b.Start);
         var blockBySite = projected.SelectMany(b => b.Instructions.Select(i => (i.IP, Block: b))).ToDictionary(p => p.IP, p => p.Block);
@@ -1059,6 +1060,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         List<CollectionAddLiteral> results = [];
         HashSet<string> unresolvedTypes = new(StringComparer.Ordinal);
         bool partial = false;
+        List<TailMergeCallArgs> tailMergeResults = [];
+        bool isWin64 = abi is Win64;
         foreach (var call in calls)
         {
             if (call.Candidates.Length != 1)
@@ -1067,49 +1070,77 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     partial = true;
                 continue;
             }
-            if (!CollectionAddParity.TryGetCollectionAddElementType(call.Candidates[0], out string? elementType))
-                continue;
-            if (elementType == null || call.Result == null)
+            if (CollectionAddParity.TryGetCollectionAddElementType(call.Candidates[0], out string? elementType))
             {
-                partial = true;
-                continue;
-            }
+                if (elementType == null || call.Result == null)
+                {
+                    partial = true;
+                    continue;
+                }
 
-            var kind = classifyElement(elementType);
-            if (kind == CollectionElementKind.Skip) continue;
-            if (kind == CollectionElementKind.OpenGeneric)
-            {
-                partial = true;
-                continue;
-            }
-            if (kind == CollectionElementKind.Unresolved)
-            {
+                var kind = classifyElement(elementType);
+                if (kind == CollectionElementKind.Skip) continue;
+                if (kind == CollectionElementKind.OpenGeneric)
+                {
+                    partial = true;
+                    continue;
+                }
+                if (kind == CollectionElementKind.Unresolved)
+                {
+                    unresolvedTypes.Add(elementType);
+                    continue;
+                }
+
+                var valueArg = call.Arguments.FirstOrDefault(a => !a.IsImplicit);
+                if (valueArg is { Value: { Kind: "integer" } direct })
+                {
+                    results.Add(new(call.Site, elementType, unchecked((int)direct.Bits)));
+                    continue;
+                }
+
+                if (valueArg is { Value: null } && blockBySite.TryGetValue(call.Site, out var addBlock))
+                {
+                    int addIndex = Array.FindIndex(addBlock.Instructions, ins => ins.IP == call.Site);
+                    if (addIndex >= 0 && TryCollectBackwardImmediates(addBlock, addIndex - 1, valueArgReg, out var resolved))
+                    {
+                        foreach (int imm in resolved)
+                            results.Add(new(call.Site, elementType, imm));
+                        continue;
+                    }
+                }
+
                 unresolvedTypes.Add(elementType);
                 continue;
             }
 
-            var valueArg = call.Arguments.FirstOrDefault(a => a.Role != "receiver" && a.Role != "result");
-            if (valueArg is { Value: { Kind: "integer" } direct })
-            {
-                results.Add(new(call.Site, elementType, unchecked((int)direct.Bits)));
+            if (!isWin64 || call.Result == null)
                 continue;
-            }
+            string callee = call.Candidates[0].Split(" slot ", 2)[0];
+            if (TailMergeCallArgParity.IsExcludedCallee(callee))
+                continue;
+            if (!blockBySite.TryGetValue(call.Site, out var callBlock))
+                continue;
+            int callIndex = Array.FindIndex(callBlock.Instructions, ins => ins.IP == call.Site);
+            if (callIndex < 0)
+                continue;
 
-            if (valueArg is { Value: null } && blockBySite.TryGetValue(call.Site, out var callBlock))
+            int formalSlot = 0;
+            foreach (var arg in call.Arguments)
             {
-                int callIndex = Array.FindIndex(callBlock.Instructions, ins => ins.IP == call.Site);
-                if (callIndex >= 0 && TryCollectBackwardImmediates(callBlock, callIndex - 1, valueArgReg, out var resolved))
-                {
-                    foreach (int imm in resolved)
-                        results.Add(new(call.Site, elementType, imm));
+                if (arg.IsImplicit)
                     continue;
-                }
+                int argSlot = formalSlot++;
+                if (arg.Position >= 4 || arg.Value != null)
+                    continue;
+                if (classifyElement(arg.Type) != CollectionElementKind.Tracked)
+                    continue;
+                var argReg = abi.Argument(arg.Position, false).Register.GetFullRegister();
+                if (TryCollectBackwardImmediates(callBlock, callIndex - 1, argReg, out var resolved) && resolved.Length >= 2)
+                    tailMergeResults.Add(new(call.Site, callee, argSlot, [.. resolved.Order()]));
             }
-
-            unresolvedTypes.Add(elementType);
         }
 
-        return ([.. results], [.. unresolvedTypes.Order(StringComparer.Ordinal)], partial);
+        return ([.. results], [.. unresolvedTypes.Order(StringComparer.Ordinal)], partial, [.. tailMergeResults]);
     }
 
     static (List<(long CaseValue, ulong Target, ulong DispatchSite)> Cases, HashSet<ulong> Defaults) ExtractNativeDispatchCases(BasicBlock[] projected, SwitchMap[] switches, IAbiLowering abi, InstructionInfoFactory info)

@@ -6,6 +6,7 @@ record LiteralUse(ulong Site, int Width, ulong Bits, string Text);
 record BoundArgument(int Position, string Role, string Type, FrameValue? Value)
 {
     public bool IsEnum { get; init; }
+    public bool IsImplicit { get; init; }
     public FrameValue? SecondValue { get; init; }
 }
 record DispatchWitness(string Owner, int Slot, FrameValue Receiver, ulong? TableBase, FrameValue? Function, FrameValue? MethodInfo);
@@ -42,6 +43,9 @@ record ArrayIndexLoad(ulong Site, string Array, string Index, int Offset);
 record SwitchCaseFieldWrite(long CaseValue, string[] Fields, ulong Site, ulong[]? WriteSites = null);
 record VectorAxisCompare(ulong Site, string LeftSource, string LeftAxis, string RightSource, string RightAxis, string? Relation, bool IsReturnOrGuard);
 record CollectionAddLiteral(ulong Site, string ElementType, int Value);
+record TailMergeCallArgs(ulong Site, string Callee, int ArgSlot, int[] DistinctNativeImmediates);
+record CallArgLiteral(ulong Site, string Callee, int ArgSlot, int Value);
+record CallArgSlot(string Callee, int ArgSlot);
 record BoolOperands(string Left, string Right);
 record FieldTest(ulong Site, ulong Read, string Field, string Type, string? Constant, int Outcomes);
 record FloatThresholdCompare(ulong Site, ulong Read, string Field, string Type, int Width, ulong Bits, string Text);
@@ -92,6 +96,9 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public CollectionAddLiteral[] CollectionAddLiterals { get; init; } = [];
     public string[] UnresolvedCollectionAddTypes { get; init; } = [];
     public bool CollectionAddPartial { get; init; }
+    public TailMergeCallArgs[] TailMergeCallArgs { get; init; } = [];
+    public CallArgLiteral[] CallArgLiterals { get; init; } = [];
+    public CallArgSlot[] UnresolvedCallArgSlots { get; init; } = [];
     public VectorUse[] Vectors { get; init; } = [];
     public ReturnSite[] Returns { get; init; } = [];
     public Obligation[] Unknowns { get; init; } = [];
