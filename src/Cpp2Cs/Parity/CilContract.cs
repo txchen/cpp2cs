@@ -541,23 +541,26 @@ static class CilContract
             vectorAxisCompares.Add(VectorAxisCompareParity.Canonicalize(exprSite, expr.LeftSource, expr.LeftAxis, expr.RightSource, expr.RightAxis, null, false));
         }
 
-        var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, callArgLiterals, unresolvedCallArgSlots, returnConstants, returnConstantsPartial) = ExtractCilCallLiterals(metadata, names, body, indices, contractCalls, signature.ReturnType, retValues, inputs.Keys.ToHashSet());
+        var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, callArgLiterals, unresolvedCallArgSlots, returnConstants, returnConstantsPartial, guardReturnChoices, discardedQueryCalls) = ExtractCilCallLiterals(metadata, names, body, indices, contractCalls, calls, signature.ReturnType, retValues, inputs, body.Regions.Length == 0 && unknowns.Count == 0);
 
-        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
     }
 
     enum LocalTypeKind { External, NonEnum, Int32Enum, OtherEnum }
 
-    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial, CallArgLiteral[] CallArgLiterals, CallArgSlot[] UnresolvedCallArgSlots, int[] ReturnConstants, bool ReturnConstantsPartial) ExtractCilCallLiterals(
+    static (CollectionAddLiteral[] Literals, string[] UnresolvedTypes, bool Partial, CallArgLiteral[] CallArgLiterals, CallArgSlot[] UnresolvedCallArgSlots, int[] ReturnConstants, bool ReturnConstantsPartial, GuardReturnChoice[] GuardReturnChoices, QueryCallSite[] DiscardedQueryCalls) ExtractCilCallLiterals(
         MetadataReader metadata,
         CallNames names,
         CilBody body,
         Dictionary<int, int> indices,
         CallSite[] calls,
+        Dictionary<int, CallSite> callsByOffset,
         string returnType,
         Dictionary<int, FrameValue?> retValues,
-        HashSet<int> reachable)
+        Dictionary<int, State> inputs,
+        bool completeNonOpaque)
     {
+        var reachable = inputs.Keys.ToHashSet();
         static bool IsKnownNonEnumSystemType(string typeName) => typeName is
             "System.Boolean" or "System.Byte" or "System.SByte" or
             "System.Int16" or "System.UInt16" or "System.UInt32" or
@@ -745,7 +748,125 @@ static class CilContract
         }
         int[] returnConstants = returnConstantsPartial ? [] : [.. returnConstantSet.Order()];
 
-        if (calls.Length == 0) return ([], [], false, [], [], returnConstants, returnConstantsPartial);
+        List<GuardReturnChoice> guardReturnChoices = [];
+        if (completeNonOpaque && trackReturn && calls.Length != 0)
+        {
+            bool TryAdvancePastNopAndBr(int startIdx, out int landedIdx)
+            {
+                landedIdx = startIdx;
+                HashSet<int> seen = [];
+                for (int step = 0; step < 16 && (uint)landedIdx < (uint)body.Instructions.Length; step++)
+                {
+                    if (!seen.Add(landedIdx)) return false;
+                    var op = body.Instructions[landedIdx].Op;
+                    if (op == OpCodes.Nop) { landedIdx++; continue; }
+                    if (op == OpCodes.Br || op == OpCodes.Br_S)
+                    {
+                        if (!indices.TryGetValue(body.Instructions[landedIdx].Targets[0], out landedIdx))
+                            return false;
+                        continue;
+                    }
+                    return true;
+                }
+                return false;
+            }
+
+            bool TryResolveCilConstReturnArm(int startIdx, out int value)
+            {
+                value = 0;
+                if (!TryAdvancePastNopAndBr(startIdx, out int idx)) return false;
+                if (!TryReadLdcI4(body.Instructions[idx], out int imm)) return false;
+                if (!TryAdvancePastNopAndBr(idx + 1, out int afterConst)) return false;
+                if (body.Instructions[afterConst].Op == OpCodes.Ret)
+                {
+                    value = imm;
+                    return true;
+                }
+                if (TryReadStloc(body.Instructions[afterConst], out int storeLoc))
+                {
+                    if (!TryAdvancePastNopAndBr(afterConst + 1, out int loadIdx)) return false;
+                    if (!TryReadLdloc(body.Instructions[loadIdx], out int loadLoc) || loadLoc != storeLoc) return false;
+                    if (!TryAdvancePastNopAndBr(loadIdx + 1, out int retIdx)) return false;
+                    if (body.Instructions[retIdx].Op == OpCodes.Ret)
+                    {
+                        value = imm;
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            foreach (var (n, state) in inputs)
+            {
+                var ins = body.Instructions[n];
+                var op = ins.Op;
+                if (op != OpCodes.Brfalse && op != OpCodes.Brfalse_S && op != OpCodes.Brtrue && op != OpCodes.Brtrue_S)
+                    continue;
+                var top = state.Stack.LastOrDefault();
+                int callAt = -1;
+                bool negated = false;
+                if (top is { Kind: "result", Origin: var origin } && origin.StartsWith("call:", StringComparison.Ordinal) &&
+                    int.TryParse(origin.AsSpan(5), CultureInfo.InvariantCulture, out int directAt))
+                {
+                    callAt = directAt;
+                }
+                else if (top is { Kind: "expression", Text: var expr } && TryParseCeqConst(expr, out string ceqKey, out long ceqVal) &&
+                    ceqVal == 0 && ceqKey.StartsWith("call:", StringComparison.Ordinal) &&
+                    int.TryParse(ceqKey.AsSpan(5), CultureInfo.InvariantCulture, out int negAt))
+                {
+                    callAt = negAt;
+                    negated = true;
+                }
+                if (callAt < 0 || !callsByOffset.TryGetValue(callAt, out var guardCall))
+                    continue;
+                if (guardCall.Candidates is not [var rawGuardCallee] || guardCall.Result?.Type != "System.Boolean")
+                    continue;
+                if (n + 1 >= body.Instructions.Length || !indices.TryGetValue(ins.Targets[0], out int takenIdx))
+                    continue;
+
+                bool isBrTrue = op == OpCodes.Brtrue || op == OpCodes.Brtrue_S;
+                if (negated) isBrTrue = !isBrTrue;
+                int trueIdx = isBrTrue ? takenIdx : n + 1;
+                int falseIdx = isBrTrue ? n + 1 : takenIdx;
+                if (TryResolveCilConstReturnArm(trueIdx, out int trueVal) &&
+                    TryResolveCilConstReturnArm(falseIdx, out int falseVal) &&
+                    trueVal != falseVal)
+                {
+                    guardReturnChoices.Add(new((ulong)callAt, rawGuardCallee.Split(" slot ", 2)[0], trueVal, falseVal));
+                }
+            }
+        }
+
+        List<QueryCallSite> discardedQueryCalls = [];
+        if (completeNonOpaque && calls.Length != 0)
+        {
+            var preds = GetPreds();
+            foreach (var call in calls)
+            {
+                if (call.Candidates is not [var rawCallee])
+                    continue;
+                if (call.Result is not { Type: var retType } || retType == "System.Void")
+                    continue;
+                if (!indices.TryGetValue((int)call.Site, out int callIdx))
+                    continue;
+                var callOp = body.Instructions[callIdx].Op;
+                if (callOp != OpCodes.Call && callOp != OpCodes.Callvirt)
+                    continue;
+                string callee = rawCallee.Split(" slot ", 2)[0];
+                if (!DiscardedQueryParity.IsQueryCallee(callee))
+                    continue;
+                if (call.Arguments.Any(a => !a.IsImplicit && a.Type.EndsWith('&')))
+                    continue;
+                if (callIdx + 1 < body.Instructions.Length &&
+                    body.Instructions[callIdx + 1].Op == OpCodes.Pop &&
+                    preds[callIdx + 1].Count == 1)
+                {
+                    discardedQueryCalls.Add(new(call.Site, callee));
+                }
+            }
+        }
+
+        if (calls.Length == 0) return ([], [], false, [], [], returnConstants, returnConstantsPartial, [.. guardReturnChoices], [.. discardedQueryCalls]);
 
         List<CollectionAddLiteral> results = [];
         HashSet<string> unresolvedTypes = new(StringComparer.Ordinal);
@@ -857,7 +978,9 @@ static class CilContract
             [.. argLiterals],
             [.. unresolvedArgSlots.OrderBy(s => s.Callee, StringComparer.Ordinal).ThenBy(s => s.ArgSlot)],
             returnConstants,
-            returnConstantsPartial);
+            returnConstantsPartial,
+            [.. guardReturnChoices],
+            [.. discardedQueryCalls]);
     }
 
     static long ParseSwitchBaseOffset(FrameValue? value)

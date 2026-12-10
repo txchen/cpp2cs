@@ -2322,4 +2322,379 @@ public partial class ParityTests
         Assert.Empty(TailMergeReturnParity.Compare(nativeInt, ReadCil("WithThrowDefault"), BinarySample.Base));
         Assert.Empty(TailMergeReturnParity.Compare(nativeThrow, ReadCil("MatchInt"), BinarySample.Base));
     }
+
+    [CatalogTheory]
+    [InlineData("GUARD_RETURN_CONSTANT_SWAP")]
+    public void DetectGuardReturnConstantSwap(string code)
+    {
+        // Build a synthetic x86-64 native binary with Type 0 (Evaluator):
+        //   Method 0: int EvalSetneLea() at 0x1000  — IsReady() ? 3 : 2 via xor ecx,ecx; test al,al; setne cl; lea eax,[rcx+2]
+        //   Method 1: int EvalNegSbbAdd() at 0x1040 — IsReady() ? 1 : 2 via neg al; sbb eax,eax; add eax,2
+        //   Method 2: int EvalDynamic(int x) at 0x1080 — returns x + (IsReady() ? 1 : 0) (non-constant)
+        //   Method 3: bool IsReady() at 0x1100
+        var s = new BinarySample();
+        s.Set(19, 0, s.Name("Evaluator")); s.Set(19, 28, 0); s.Set(19, 36, 0); s.Tables[19][64] = 4;
+
+        // Parameter 0: x (int32, type 3) for Method 2
+        s.Tables[10].AddRange(BinarySample.Words(s.Name("x"), 0x08000001, 3));
+
+        // Methods on Type 0:
+        //   Method 0: int EvalSetneLea() -> 0x1000
+        s.Set(5, 0, s.Name("EvalSetneLea")); s.Set(5, 8, 3); s.Set(5, 12, 0); s.Set(5, 24, 0x86); s.Tables[5][30] = 0;
+        //   Method 1: int EvalNegSbbAdd() -> 0x1040
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("EvalNegSbbAdd"), 0, 3, 0, -1, 0x06000002, 0x86, 65535));
+        //   Method 2: int EvalDynamic(int x) -> 0x1080
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("EvalDynamic"), 0, 3, 0, -1, 0x06000003, 0x86, 65535 | (1 << 16)));
+        //   Method 3: bool IsReady() -> 0x1100
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("IsReady"), 0, 4, 0, -1, 0x06000004, 0x86, 65535));
+
+        // Types table: 0=264, 1=368, 2=384(object), 3=1904(int32), 4=1952(bool)
+        s.Word(176, 5); s.Pointer(184, 1840);
+        foreach (var (n, off) in new[] { 264, 368, 384, 1904, 1952 }.Index()) s.Pointer(1840 + 8 * n, off);
+        s.Data(1904, 0, 0, 8 << 16);        // System.Int32
+        s.Data(1952, 0, 0, 2 << 16);        // System.Boolean
+
+        // Method entries: 0->0x1000, 1->0x1040, 2->0x1080, 3->0x1100
+        s.Word(48, 4); s.Pointer(56, 2100);
+        s.Word(2100, BinarySample.Base + 0x1000);
+        s.Word(2108, BinarySample.Base + 0x1040);
+        s.Word(2116, BinarySample.Base + 0x1080);
+        s.Word(2124, BinarySample.Base + 0x1100);
+
+        // Method 0 (0x1000): sub rsp,28h; call 0x1100; xor ecx,ecx; test al,al; setne cl; lea eax,[rcx+2]; add rsp,28h; ret
+        byte[] m0 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0xf7, 0x00, 0x00, 0x00,
+            0x31, 0xc9,
+            0x84, 0xc0,
+            0x0f, 0x95, 0xc1,
+            0x8d, 0x41, 0x02,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3
+        ];
+        m0.CopyTo(s.Image, 512);
+
+        // Method 1 (0x1040): sub rsp,28h; call 0x1100; neg al; sbb eax,eax; add eax,2; add rsp,28h; ret
+        byte[] m1 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0xb7, 0x00, 0x00, 0x00,
+            0xf6, 0xd8,
+            0x19, 0xc0,
+            0x83, 0xc0, 0x02,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3
+        ];
+        m1.CopyTo(s.Image, 512 + 0x40);
+
+        // Method 2 (0x1080): push rbx; sub rsp,20h; mov ebx,edx; call 0x1100; movzx eax,al; add eax,ebx; add rsp,20h; pop rbx; ret
+        byte[] m2 =
+        [
+            0x53,
+            0x48, 0x83, 0xec, 0x20,
+            0x89, 0xd3,
+            0xe8, 0x74, 0x00, 0x00, 0x00,
+            0x0f, 0xb6, 0xc0,
+            0x01, 0xd8,
+            0x48, 0x83, 0xc4, 0x20,
+            0x5b,
+            0xc3
+        ];
+        m2.CopyTo(s.Image, 512 + 0x80);
+
+        // Method 3 (0x1100): mov eax, 1; ret
+        byte[] m3 = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        m3.CopyTo(s.Image, 512 + 0x100);
+
+        var (nativeSetne, nativeNegSbb, nativeDynamic) = s.Read((binPe, meta) =>
+        {
+            var reg = Registrations.Find(binPe, meta);
+            var rt = new RuntimeTypes(binPe, meta, reg);
+            return (
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000001")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000002")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000003")[0]);
+        });
+
+        var setneChoice = Assert.Single(nativeSetne.GuardReturnChoices);
+        Assert.Equal(3, setneChoice.TrueValue);
+        Assert.Equal(2, setneChoice.FalseValue);
+
+        var negSbbChoice = Assert.Single(nativeNegSbb.GuardReturnChoices);
+        Assert.Equal(1, negSbbChoice.TrueValue);
+        Assert.Equal(2, negSbbChoice.FalseValue);
+
+        Assert.Empty(nativeDynamic.GuardReturnChoices);
+
+        const string source = """
+            public class Evaluator
+            {
+                public bool IsReady() => true;
+                public int MatchSetne() => IsReady() ? 3 : 2;
+                public int SwappedSetne() => IsReady() ? 2 : 3;
+                public int MatchNegSbb() => IsReady() ? 1 : 2;
+                public int SwappedNegSbb() => IsReady() ? 2 : 1;
+                public int DynamicCandidate(int x) => IsReady() ? x + 1 : 2;
+            }
+            """;
+
+        using var pe = Compile(source, "Sample");
+        MethodContract ReadCil(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        // (a) native setne + lea inversion catch
+        var setneFinding = Assert.Single(GuardReturnParity.Compare(nativeSetne, ReadCil("SwappedSetne"), BinarySample.Base));
+        Assert.Equal(code, setneFinding.Code);
+        Assert.Equal("HIGH", setneFinding.Severity);
+
+        // (b) native neg + sbb + add inversion catch
+        var negSbbFinding = Assert.Single(GuardReturnParity.Compare(nativeNegSbb, ReadCil("SwappedNegSbb"), BinarySample.Base));
+        Assert.Equal(code, negSbbFinding.Code);
+        Assert.Equal("HIGH", negSbbFinding.Severity);
+
+        // (c) matching branches produce no false positives (Release and Debug)
+        Assert.Empty(GuardReturnParity.Compare(nativeSetne, ReadCil("MatchSetne"), BinarySample.Base));
+        Assert.Empty(GuardReturnParity.Compare(nativeNegSbb, ReadCil("MatchNegSbb"), BinarySample.Base));
+
+        var debugCompilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+            "Sample",
+            [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source)],
+            [Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary, optimizationLevel: Microsoft.CodeAnalysis.OptimizationLevel.Debug));
+        using var debugStream = new MemoryStream();
+        Assert.True(debugCompilation.Emit(debugStream).Success);
+        debugStream.Position = 0;
+        using var debugPe = new PEReader(debugStream);
+        MethodContract ReadDebugCil(string name) => CilContract.Read(debugPe, MetadataTokens.MethodDefinitionHandle(Token(debugPe, name) & 0xffffff));
+        Assert.Empty(GuardReturnParity.Compare(nativeSetne, ReadDebugCil("MatchSetne"), BinarySample.Base));
+        Assert.Equal(code, Assert.Single(GuardReturnParity.Compare(nativeSetne, ReadDebugCil("SwappedSetne"), BinarySample.Base)).Code);
+
+        // (d) non-constant return abstention
+        Assert.Empty(GuardReturnParity.Compare(nativeDynamic, ReadCil("SwappedSetne"), BinarySample.Base));
+        Assert.Empty(GuardReturnParity.Compare(nativeSetne, ReadCil("DynamicCandidate"), BinarySample.Base));
+    }
+
+    [CatalogTheory]
+    [InlineData("DISCARDED_QUERY_RETURN")]
+    public void DetectDiscardedQueryReturn(string code)
+    {
+        // Build a synthetic x86-64 native binary with Type 0 (Runner):
+        //   Method 0: void RunBoolConsumed() at 0x1000 — calls IsReady(); test al,al; je; call SideEffect
+        //   Method 1: void RunGetConsumed() at 0x1040  — calls GetItems(); cmp dword ptr [rax+18h], 0; jle; call SideEffect
+        //   Method 2: void RunBoolDiscarded() at 0x1080 — calls IsReady(); ret (discards return value)
+        //   Method 3: void RunOutParam() at 0x10C0      — calls GetValue(out int); test al,al; je; call SideEffect
+        //   Method 4: bool IsReady() at 0x1100
+        //   Method 5: object GetItems() at 0x1120
+        //   Method 6: bool GetValue(out int value) at 0x1140
+        //   Method 7: void SideEffect() at 0x1180
+        //   Method 8: void RunGetSetgClobber() at 0x1190 — calls GetItems(); cmp ecx,edx; setg al; mov [rcx+14h],al; ret
+        //   Method 9: void RunGetSbbClobber() at 0x11B0  — calls GetItems(); sbb eax,eax; mov [rcx+14h],eax; ret
+        //   Method 10: void RunGetOrMinusOneClobber() at 0x11D0 — calls GetItems(); or eax,-1; mov [rcx+14h],eax; ret
+        var s = new BinarySample();
+        s.Set(19, 0, s.Name("Runner")); s.Set(19, 28, 0); s.Set(19, 36, 0); s.Tables[19][64] = 11;
+
+        // Parameter 0: value (System.Int32&, type 5) for Method 6
+        s.Tables[10].AddRange(BinarySample.Words(s.Name("value"), 0x08000001, 5));
+
+        // Methods on Type 0:
+        s.Set(5, 0, s.Name("RunBoolConsumed")); s.Set(5, 8, 3); s.Set(5, 12, 0); s.Set(5, 24, 0x86); s.Tables[5][30] = 0;
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("RunGetConsumed"), 0, 3, 0, -1, 0x06000002, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("RunBoolDiscarded"), 0, 3, 0, -1, 0x06000003, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("RunOutParam"), 0, 3, 0, -1, 0x06000004, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("IsReady"), 0, 4, 0, -1, 0x06000005, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("GetItems"), 0, 2, 0, -1, 0x06000006, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("GetValue"), 0, 4, 0, -1, 0x06000007, 0x86, 65535 | (1 << 16)));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("SideEffect"), 0, 3, 0, -1, 0x06000008, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("RunGetSetgClobber"), 0, 3, 0, -1, 0x06000009, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("RunGetSbbClobber"), 0, 3, 0, -1, 0x0600000A, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("RunGetOrMinusOneClobber"), 0, 3, 0, -1, 0x0600000B, 0x86, 65535));
+
+        // Types table: 0=264, 1=368, 2=384(object), 3=1904(void), 4=1952(bool), 5=1984(int32&)
+        s.Word(176, 6); s.Pointer(184, 1840);
+        foreach (var (n, off) in new[] { 264, 368, 384, 1904, 1952, 1984 }.Index()) s.Pointer(1840 + 8 * n, off);
+        s.Data(1904, 0, 0, 1 << 16);                  // System.Void
+        s.Data(1952, 0, 0, 2 << 16);                  // System.Boolean
+        s.Data(1984, 0, 0, (8 << 16) | (1 << 30));    // System.Int32&
+
+        // Method entries: 0..10
+        s.Word(48, 11); s.Pointer(56, 2100);
+        s.Word(2100, BinarySample.Base + 0x1000);
+        s.Word(2108, BinarySample.Base + 0x1040);
+        s.Word(2116, BinarySample.Base + 0x1080);
+        s.Word(2124, BinarySample.Base + 0x10C0);
+        s.Word(2132, BinarySample.Base + 0x1100);
+        s.Word(2140, BinarySample.Base + 0x1120);
+        s.Word(2148, BinarySample.Base + 0x1140);
+        s.Word(2156, BinarySample.Base + 0x1180);
+        s.Word(2164, BinarySample.Base + 0x1190);
+        s.Word(2172, BinarySample.Base + 0x11B0);
+        s.Word(2180, BinarySample.Base + 0x11D0);
+
+        // Method 0 (0x1000): sub rsp,28h; call 0x1100; test al,al; je +5; call 0x1180; add rsp,28h; ret
+        byte[] m0 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0xf7, 0x00, 0x00, 0x00,
+            0x84, 0xc0,
+            0x74, 0x05,
+            0xe8, 0x6e, 0x01, 0x00, 0x00,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3
+        ];
+        m0.CopyTo(s.Image, 512);
+
+        // Method 1 (0x1040): sub rsp,28h; call 0x1120; cmp dword ptr [rax+18h],0; jle +5; call 0x1180; add rsp,28h; ret
+        byte[] m1 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0xd7, 0x00, 0x00, 0x00,
+            0x83, 0x78, 0x18, 0x00,
+            0x7e, 0x05,
+            0xe8, 0x2c, 0x01, 0x00, 0x00,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3
+        ];
+        m1.CopyTo(s.Image, 512 + 0x40);
+
+        // Method 2 (0x1080): sub rsp,28h; call 0x1100; add rsp,28h; ret
+        byte[] m2 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0x77, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3
+        ];
+        m2.CopyTo(s.Image, 512 + 0x80);
+
+        // Method 3 (0x10C0): sub rsp,28h; lea rdx,[rsp+30h]; call 0x1140; test al,al; je +5; call 0x1180; add rsp,28h; ret
+        byte[] m3 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0x48, 0x8d, 0x54, 0x24, 0x30,
+            0xe8, 0x72, 0x00, 0x00, 0x00,
+            0x84, 0xc0,
+            0x74, 0x05,
+            0xe8, 0xa9, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3
+        ];
+        m3.CopyTo(s.Image, 512 + 0xC0);
+
+        // Callees at 0x1100, 0x1120, 0x1140, 0x1180
+        byte[] retOne = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        retOne.CopyTo(s.Image, 512 + 0x100);
+        retOne.CopyTo(s.Image, 512 + 0x120);
+        retOne.CopyTo(s.Image, 512 + 0x140);
+        s.Image[512 + 0x180] = 0xc3;
+
+        // Method 8 (0x1190): sub rsp,28h; call 0x1120; cmp ecx,edx; setg al; mov [rcx+14h],al; add rsp,28h; ret
+        byte[] m8 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0x87, 0xff, 0xff, 0xff,
+            0x39, 0xd1,
+            0x0f, 0x9f, 0xc0,
+            0x88, 0x41, 0x14,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3
+        ];
+        m8.CopyTo(s.Image, 512 + 0x190);
+
+        // Method 9 (0x11B0): sub rsp,28h; call 0x1120; sbb eax,eax; mov [rcx+14h],eax; add rsp,28h; ret
+        byte[] m9 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0x67, 0xff, 0xff, 0xff,
+            0x19, 0xc0,
+            0x89, 0x41, 0x14,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3
+        ];
+        m9.CopyTo(s.Image, 512 + 0x1B0);
+
+        // Method 10 (0x11D0): sub rsp,28h; call 0x1120; or eax,-1; mov [rcx+14h],eax; add rsp,28h; ret
+        byte[] m10 =
+        [
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0x47, 0xff, 0xff, 0xff,
+            0x83, 0xc8, 0xff,
+            0x89, 0x41, 0x14,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3
+        ];
+        m10.CopyTo(s.Image, 512 + 0x1D0);
+
+        var (nativeBoolConsumed, nativeGetConsumed, nativeBoolDiscarded, nativeOutParam, nativeSetgClobber, nativeSbbClobber, nativeOrClobber) = s.Read((binPe, meta) =>
+        {
+            var reg = Registrations.Find(binPe, meta);
+            var rt = new RuntimeTypes(binPe, meta, reg);
+            return (
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000001")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000002")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000003")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000004")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000009")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x0600000A")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x0600000B")[0]);
+        });
+
+        Assert.Single(nativeBoolConsumed.ConsumedQueryCalls);
+        Assert.Single(nativeGetConsumed.ConsumedQueryCalls);
+        Assert.Empty(nativeBoolDiscarded.ConsumedQueryCalls);
+        Assert.Empty(nativeOutParam.ConsumedQueryCalls);
+        Assert.Empty(nativeSetgClobber.ConsumedQueryCalls);
+        Assert.Empty(nativeSbbClobber.ConsumedQueryCalls);
+        Assert.Empty(nativeOrClobber.ConsumedQueryCalls);
+
+        const string source = """
+            public class Runner
+            {
+                public bool IsReady() => true;
+                public object GetItems() => this;
+                public bool GetValue(out int value) { value = 1; return true; }
+                public void SideEffect() { }
+
+                public void PopBool()
+                {
+                    IsReady();
+                }
+                public void UseBool()
+                {
+                    if (IsReady()) SideEffect();
+                }
+                public void PopGet()
+                {
+                    GetItems();
+                }
+                public void PopOutParam()
+                {
+                    GetValue(out _);
+                }
+            }
+            """;
+
+        using var pe = Compile(source, "Sample");
+        MethodContract ReadCil(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        // (a) IsReady() popped in CIL while native executes test al, al; je -> caught
+        var boolFinding = Assert.Single(DiscardedQueryParity.Compare(nativeBoolConsumed, ReadCil("PopBool"), BinarySample.Base));
+        Assert.Equal(code, boolFinding.Code);
+        Assert.Equal("HIGH", boolFinding.Severity);
+
+        // (b) GetItems() popped in CIL while native reads [rax+18h] -> caught
+        var getFinding = Assert.Single(DiscardedQueryParity.Compare(nativeGetConsumed, ReadCil("PopGet"), BinarySample.Base));
+        Assert.Equal(code, getFinding.Code);
+        Assert.Equal("HIGH", getFinding.Severity);
+
+        // (c) query discarded on BOTH sides (and query consumed on BOTH sides) -> non-FP
+        Assert.Empty(DiscardedQueryParity.Compare(nativeBoolDiscarded, ReadCil("PopBool"), BinarySample.Base));
+        Assert.Empty(DiscardedQueryParity.Compare(nativeBoolConsumed, ReadCil("UseBool"), BinarySample.Base));
+        Assert.Empty(DiscardedQueryParity.Compare(nativeSetgClobber, ReadCil("PopGet"), BinarySample.Base));
+        Assert.Empty(DiscardedQueryParity.Compare(nativeSbbClobber, ReadCil("PopGet"), BinarySample.Base));
+        Assert.Empty(DiscardedQueryParity.Compare(nativeOrClobber, ReadCil("PopGet"), BinarySample.Base));
+
+        // (d) query with out parameter -> abstains
+        Assert.Empty(ReadCil("PopOutParam").DiscardedQueryCalls);
+        Assert.Empty(DiscardedQueryParity.Compare(nativeOutParam, ReadCil("PopOutParam"), BinarySample.Base));
+    }
 }

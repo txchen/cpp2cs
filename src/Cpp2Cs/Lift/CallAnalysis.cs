@@ -491,7 +491,7 @@ static class CallAnalysis
             int? slot = null;
             ResultBinding? result = null;
             DispatchWitness? witness = null;
-            ResultBinding Result(string type, bool hidden) => new(type, type switch { "System.Void" => Register.None, "System.Single" or "System.Double" => Register.XMM0, _ => Register.RAX }, hidden, hidden ? frame.Value(abi.HiddenBufferRegister) : null);
+            ResultBinding Result(string type, bool hidden) => new(type, type == "System.Void" ? Register.None : !hidden && Classify(type).Kind is ParamClass.Float or ParamClass.PackedVector3 ? Register.XMM0 : Register.RAX, hidden, hidden ? frame.Value(abi.HiddenBufferRegister) : null);
             List<BoundArgument> arguments = [];
             string[] genericArguments = [];
             if (candidates.Length != 0)

@@ -12,7 +12,7 @@ record FamilyComparison(Dictionary<string, MethodContract> Pairs, ILookup<string
             parts[0] = System.Text.RegularExpressions.Regex.Replace(parts[0], pattern, m => types[m.Value]);
             return string.Join(" slot ", parts);
         }
-        return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })] };
+        return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })], GuardReturnChoices = [.. body.GuardReturnChoices.Select(g => g with { Callee = Align(g.Callee) })], ConsumedQueryCalls = [.. body.ConsumedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })], DiscardedQueryCalls = [.. body.DiscardedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })] };
     }
 
     public MethodContract AlignCalls(MethodContract body)
@@ -27,7 +27,7 @@ record FamilyComparison(Dictionary<string, MethodContract> Pairs, ILookup<string
                 parts[0] = System.Text.RegularExpressions.Regex.Replace(parts[0], pattern, m => Types[m.Value]);
             return string.Join(" slot ", parts);
         }
-        return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })] };
+        return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })], GuardReturnChoices = [.. body.GuardReturnChoices.Select(g => g with { Callee = Align(g.Callee) })], ConsumedQueryCalls = [.. body.ConsumedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })], DiscardedQueryCalls = [.. body.DiscardedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })] };
     }
 }
 

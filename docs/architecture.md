@@ -1,6 +1,6 @@
 # cpp2cs architecture
 
-cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.6.13 covers PE32+ x86-64, Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
+cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.6.14 covers PE32+ x86-64, Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
 
 **Verified** means the selected scope compiled against the declared references, all required bodies were accounted for, the enabled parity checks passed and every required native contract fact was discharged. This is an evidence-based claim about a particular input, configuration and output. Compilation alone establishes syntax, types and accessibility. Missing evidence, an unsupported instruction with observable effects, an unpaired required body or an opaque exception region leaves the body in review. Behavioral equivalence for arbitrary machine code is beyond this verifier.
 
@@ -250,7 +250,7 @@ For `MoveNext`, lambdas and local functions, group by enclosing type and origina
 
 ### Parity catalog
 
-The inventory describes 65 invariants and enumerates **66 distinct reporting codes**. Keep all 66 IDs. This design groups 65 as semantic or metadata checks and keeps `ISIL_TRUNCATED_SIZE_GAP` as a separate completeness diagnostic. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
+The inventory describes 67 invariants and enumerates **68 distinct reporting codes**. Keep all 68 IDs. This design groups 67 as semantic or metadata checks and keeps `ISIL_TRUNCATED_SIZE_GAP` as a separate completeness diagnostic. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -315,6 +315,8 @@ The inventory describes 65 invariants and enumerates **66 distinct reporting cod
 | `CONST_FLOAT_RETURN_MISMATCH` | H | A load-and-return constant float/double getter emits a different typed value. |
 | `BRANCH_INT_RETURN_MISMATCH` | H | Reachable integer/enum literal returns differ in an acyclic multi-exit method. |
 | `TAIL_MERGE_RETURN_MISMATCH` | H | Native integer/enum constant returns across single or tail-merged ret epilogues differ from the candidate CIL constant return set. |
+| `GUARD_RETURN_CONSTANT_SWAP` | H | A single-site boolean guard call selects the same two distinct integer/enum constants on native and candidate CIL with inverted branch polarity. |
+| `DISCARDED_QUERY_RETURN` | H | A single-site non-void query call (`Is*`/`Has*`/`Can*`/`Get*`) is immediately popped in candidate CIL while native consumes `AL`/`EAX`/`RAX`. |
 | `SWITCH_INT_RETURN_MISSING` | H | A proven jump-table return immediate of at least 2 is absent from CIL return values. |
 | `BITMASK_SWITCH_MISMATCH` | H | A decoded bitmask case of at least 2 disappears from the equivalent CIL dispatch. |
 | `SWITCH_CASE_ID_MISSING` | H | A chain of at least four compare/jump case IDs of at least 100 loses a case. |

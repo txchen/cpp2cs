@@ -87,7 +87,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 66 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 68 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -152,6 +152,8 @@ The tables list 66 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `CONST_FLOAT_RETURN_MISMATCH` | H | A load-and-return constant float/double getter emits a different typed value. |
 | `BRANCH_INT_RETURN_MISMATCH` | H | Reachable integer/enum literal returns differ in an acyclic multi-exit method. |
 | `TAIL_MERGE_RETURN_MISMATCH` | H | Native integer/enum constant returns across single or tail-merged ret epilogues differ from the candidate CIL constant return set. |
+| `GUARD_RETURN_CONSTANT_SWAP` | H | A single-site boolean guard call selects the same two distinct integer/enum constants on native and candidate CIL with inverted branch polarity. |
+| `DISCARDED_QUERY_RETURN` | H | A single-site non-void query call (`Is*`/`Has*`/`Can*`/`Get*`) is immediately popped in candidate CIL while native consumes `AL`/`EAX`/`RAX`. |
 | `SWITCH_INT_RETURN_MISSING` | H | A proven jump-table return immediate of at least 2 is absent from CIL return values. |
 | `BITMASK_SWITCH_MISMATCH` | H | A decoded bitmask case of at least 2 disappears from the equivalent CIL dispatch. |
 | `SWITCH_CASE_ID_MISSING` | H | A chain of at least four compare/jump case IDs of at least 100 loses a case. |

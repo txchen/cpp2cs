@@ -47,6 +47,8 @@ record CollectionAddLiteral(ulong Site, string ElementType, int Value);
 record TailMergeCallArgs(ulong Site, string Callee, int ArgSlot, int[] DistinctNativeImmediates);
 record CallArgLiteral(ulong Site, string Callee, int ArgSlot, int Value);
 record CallArgSlot(string Callee, int ArgSlot);
+record GuardReturnChoice(ulong Site, string Callee, int TrueValue, int FalseValue);
+record QueryCallSite(ulong Site, string Callee);
 record BoolOperands(string Left, string Right);
 record FieldTest(ulong Site, ulong Read, string Field, string Type, string? Constant, int Outcomes);
 record FloatThresholdCompare(ulong Site, ulong Read, string Field, string Type, int Width, ulong Bits, string Text);
@@ -103,6 +105,9 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public int[] TailMergeReturnValues { get; init; } = [];
     public int[] ReturnConstants { get; init; } = [];
     public bool ReturnConstantsPartial { get; init; }
+    public GuardReturnChoice[] GuardReturnChoices { get; init; } = [];
+    public QueryCallSite[] ConsumedQueryCalls { get; init; } = [];
+    public QueryCallSite[] DiscardedQueryCalls { get; init; } = [];
     public VectorUse[] Vectors { get; init; } = [];
     public ReturnSite[] Returns { get; init; } = [];
     public Obligation[] Unknowns { get; init; } = [];
