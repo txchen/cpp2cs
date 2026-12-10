@@ -25,18 +25,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.6.12-$rid.tar.gz"
+archive="cpp2cs-v0.6.13-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.6.12`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.6.13`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.6.12 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.6.13 --source ./packages
 ```
 
 ### Agent skill
@@ -95,7 +95,7 @@ cpp2cs audit-assets --project repaired-project --original player-data --report a
 cpp2cs verify --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work
 ```
 
-Check each result separately. Omit `--original` here too if unavailable. For `DUMMY_SHADER_PRESENT`, reconstruct the shader from authorized source or material requirements, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
+Check each result separately. Omit `--original` here too if unavailable. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with 1-level inlining reconciliation. For `DUMMY_SHADER_PRESENT`, reconstruct the shader from authorized source or material requirements, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
 
 ## Command overview
 

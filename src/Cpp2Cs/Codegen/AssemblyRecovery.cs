@@ -265,6 +265,7 @@ static class AssemblyRecovery
                 foreach (var child in group.Skip(1)) Link(key, child.Key);
                 return group[0];
             }
+            MethodContract? OriginalHelper(string signature) => signatures.Value[signature].Take(2).ToArray() is [int index] && catalog.Images[catalog.TypeImages[catalog.Methods[index].Owner]].Name == image.Name && reg.Entries[index] != 0 ? Contract($"{image.Name}!0x{catalog.Methods[index].Token:X8}") : null;
             HashSet<int> usedDeclarations = [];
             Dictionary<int, List<string>> propertyIssues = [];
             bool hasModuleType = false;
@@ -486,7 +487,7 @@ static class AssemblyRecovery
                     var locals = methods.Where(m => children.Contains(m.Index) && m.Method.Name.Contains(">g__", StringComparison.Ordinal)).Select(m => (m.Method, runtime.Signature(m.Index))).ToArray();
                     (Review? Review, object? Sites) Check(string response)
                     {
-                        var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe, runtime.SameVirtualSlot), CompareScope, family || submission != null, locals);
+                        var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper), CompareScope, family || submission != null, locals);
                         edits = proposed.Result;
                         return (proposed.Review, proposed.Sites);
                     }
@@ -680,7 +681,6 @@ static class AssemblyRecovery
                         for (var parent = method.ContainingType.BaseType; lifecycle && parent != null; parent = parent.BaseType)
                             if (parent.ToDisplayString() == "UnityEngine.MonoBehaviour" && parent.ContainingAssembly.Name is "UnityEngine.CoreModule" or "UnityEngine") { component = true; break; }
                         bool reached = component || nativeTargets.Value.Contains(runtime.Method(j));
-                        MethodContract? OriginalHelper(string signature) => signatures.Value[signature].Take(2).ToArray() is [int index] && catalog.Images[catalog.TypeImages[catalog.Methods[index].Owner]].Name == image.Name && reg.Entries[index] != 0 ? Contract($"{image.Name}!0x{catalog.Methods[index].Token:X8}") : null;
                         if (reached) findings = [.. findings, .. ShimParity.Compare(Contract(key), true, managedPe, actual == null ? null : MetadataTokens.MethodDefinitionHandle(actual.MetadataToken & 0xffffff), shimMethods, parityOptions, OriginalHelper)];
                     }
                     MethodContract? contract = null;
@@ -701,7 +701,7 @@ static class AssemblyRecovery
                         var comparison = comparisons.GetValueOrDefault(key);
                         if (comparison != null) contract = comparison.AlignCalls(contract);
                         if (stateTypeMap != null) contract = FamilyComparison.AlignTypes(contract, stateTypeMap);
-                        if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe, runtime.SameVirtualSlot)];
+                        if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper)];
                     }
                     if ((probe || !failures.ContainsKey(key)) && declarations && actual != null && findings.Length == 0 && (method.IsAbstract || method.IsExtern)) { passed++; continue; }
                     string? draft = null;

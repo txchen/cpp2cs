@@ -6,7 +6,7 @@ record NativeTarget(int Method, int ClassInstance = -1, int MethodInstance = -1,
 
 static class CallAnalysis
 {
-    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null, IAbiLowering? abi = null, ulong? vtableBase = null, Func<ulong, bool>? isRegisterOnlyHelper = null)
+    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null, IAbiLowering? abi = null, ulong? vtableBase = null, Func<ulong, bool>? isRegisterOnlyHelper = null, Func<ulong, bool>? isKnownRuntimeHelper = null)
     {
         if (blocks.Length == 0) return [];
         abi ??= new Win64();
@@ -598,7 +598,9 @@ static class CallAnalysis
                     candidates = [$"{types.Method(id)} slot {slot}"];
                 }
             }
-            calls.Add(new(op.IP, candidates) { Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments });
+            bool isRuntimeHelper = candidates.Length == 0 && op.FlowControl != FlowControl.IndirectCall &&
+                isKnownRuntimeHelper?.Invoke(tails.GetValueOrDefault(op.IP, op.NearBranchTarget)) == true;
+            calls.Add(new(op.IP, candidates) { Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments, IsRuntimeHelper = isRuntimeHelper });
         }
         return calls.ToArray();
     }

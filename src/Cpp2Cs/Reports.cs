@@ -223,7 +223,7 @@ static class Reports
         return resolved;
     }
 
-    public static ParityOptions Policy(string? path, bool includeDebug = false, bool checkFloatMultiplicity = false)
+    public static ParityOptions Policy(string? path, bool includeDebug = false, bool checkFloatMultiplicity = false, bool extraGameCalls = false)
     {
         var config = path == null ? new JsonObject { ["schemaVersion"] = 1 } : Load<JsonObject>(path);
         if (config["schemaVersion"]?.GetValue<int>() != 1) throw new InvalidDataException("Unsupported parity config version.");
@@ -232,13 +232,13 @@ static class Reports
             bool supported = key switch
             {
                 "schemaVersion" => true,
-                "includeDebug" or "checkFloatMultiplicity" => value is JsonValue flag && flag.TryGetValue<bool>(out _),
+                "includeDebug" or "checkFloatMultiplicity" or "extraGameCalls" => value is JsonValue flag && flag.TryGetValue<bool>(out _),
                 "criticalCalls" or "debugMethods" or "logCalls" or "shimAssemblies" or "stringCalls" or "vectorConsumers" => value is JsonArray items && items.All(item => item is JsonValue text && text.TryGetValue<string>(out var name) && (key == "shimAssemblies" ? ManagedSelector.Image(name) : ManagedSelector.Method(name))),
                 _ => false
             };
             if (!supported) throw new InvalidDataException($"Unsupported parity option: {key}.");
         }
         string[] Names(string key) => config[key] is JsonArray items ? [.. items.Select(item => item!.GetValue<string>()).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)] : [];
-        return new(includeDebug || config["includeDebug"]?.GetValue<bool>() == true, checkFloatMultiplicity || config["checkFloatMultiplicity"]?.GetValue<bool>() == true, Names("debugMethods"), Names("criticalCalls"), Names("logCalls"), Names("stringCalls"), Names("shimAssemblies"), Names("vectorConsumers"));
+        return new(includeDebug || config["includeDebug"]?.GetValue<bool>() == true, checkFloatMultiplicity || config["checkFloatMultiplicity"]?.GetValue<bool>() == true, Names("debugMethods"), Names("criticalCalls"), Names("logCalls"), Names("stringCalls"), Names("shimAssemblies"), Names("vectorConsumers"), extraGameCalls || config["extraGameCalls"]?.GetValue<bool>() == true);
     }
 }

@@ -24,9 +24,10 @@ public class PolicyTests
         string config = Path.GetTempFileName();
         try
         {
-            File.WriteAllText(config, """{"schemaVersion":1,"includeDebug":true,"checkFloatMultiplicity":true}""");
-            Assert.Equal(Reports.Policy(config).Hash, Reports.Policy(null, true, true).Hash);
-            Assert.NotEqual(Reports.Policy(config).Hash, Reports.Policy(null, true, false).Hash);
+            File.WriteAllText(config, """{"schemaVersion":1,"includeDebug":true,"checkFloatMultiplicity":true,"extraGameCalls":true}""");
+            Assert.Equal(Reports.Policy(config).Hash, Reports.Policy(null, true, true, true).Hash);
+            Assert.NotEqual(Reports.Policy(config).Hash, Reports.Policy(null, true, false, true).Hash);
+            Assert.NotEqual(Reports.Policy(config).Hash, Reports.Policy(null, true, true, false).Hash);
         }
         finally { File.Delete(config); }
         string Hash(string generated, string offset, string path, string detail) => Reports.Fingerprint(["Sample.dll!0x06000001", "DELEGATE_ORDER_MISMATCH", generated, offset, path, detail]);

@@ -67,7 +67,7 @@ Each root requires integer `schemaVersion: 1`. Use only the listed fields. Keys 
 | AssetItem | `path: string` (project-relative with slash separators), `code: string`, `detail: string`. Sort by code, path and detail in ordinal order. |
 | `script-identity-map.json` root | `schemaVersion`, `scripts: Script[]`. One entry per source-declared script type with proven script base ancestry. No generated closures. |
 | Script | `assembly: string` (image name), `namespace: string` (empty for global), `typeName: string` (metadata name, nested names joined by `+`), `deterministicGuid: string` (32 lowercase hex digits), `fileId11500000: integer` (exactly 11500000). |
-| `parity-config.json` root | `schemaVersion`. Optional fields `includeDebug: bool` and `checkFloatMultiplicity: bool` default false. `stringCalls`, `criticalCalls`, `logCalls`, `debugMethods`, `vectorConsumers` and `shimAssemblies` are optional string arrays defaulting to empty. |
+| `parity-config.json` root | `schemaVersion`. Optional fields `includeDebug: bool`, `checkFloatMultiplicity: bool` and `extraGameCalls: bool` default false. `stringCalls`, `criticalCalls`, `logCalls`, `debugMethods`, `vectorConsumers` and `shimAssemblies` are optional string arrays defaulting to empty. |
 | `parity-baseline.json` root | `schemaVersion`, `input: Input`, `policyHash: hash`, `findings: BaselineEntry[]`. |
 | Input | `binarySha256: hash`, `metadataSha256: hash`, `referencesSha256: hash`. The last hash covers role, assembly identity and content digest for all reference and dummy inputs in ordinal order. |
 | BaselineEntry | `method: string` (KEY or image-scoped TypeDef token for a type finding), `code: string` (catalog ID), `fingerprint: hash`, optional `reason: string`. Each fingerprint occurs once. |
@@ -127,7 +127,7 @@ The tables list 66 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | Calls, delegates and ABI slots | Severity | Report when |
 |---|---|---|
 | `CALLEE_MISSING` | H/M | A proven direct, spec, interface or virtual callee disappears after inlining reconciliation. H for critical effects or stubs, M for other proven omissions. |
-| `EXTRA_CRITICAL_CALL` | H | A complete native body has no counterpart to a fabricated base call or selected critical mutation. |
+| `EXTRA_CRITICAL_CALL` | H | A bounded native body with resolved callees has no counterpart to a fabricated base call, critical mutation, or opted-in same-assembly game call. |
 | `OVERLOAD_PARITY` | H | An individually signature-matched overload lacks its own fields or calls despite aggregate coverage. |
 | `DELEGATE_MISSING` | H | A bound MethodInfo target has no matching ldftn/ldvirtftn target or proved wrapper lambda. |
 | `DELEGATE_ORDER_MISMATCH` | H | Delegate registrations swap straight-line order or change the key-to-target binding. |

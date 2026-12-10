@@ -7,7 +7,7 @@ namespace Cpp2Cs;
 
 static class MethodParity
 {
-    public static Finding[] Compare(MethodContract original, ulong imageBase, PEReader pe, IMethodSymbol method, RegistrationTable? table, ParityOptions options, FamilyComparison? family, Func<string, int, bool> diagnosticSlot, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null)
+    public static Finding[] Compare(MethodContract original, ulong imageBase, PEReader pe, IMethodSymbol method, RegistrationTable? table, ParityOptions options, FamilyComparison? family, Func<string, int, bool> diagnosticSlot, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null)
     {
         int token = method.MetadataToken;
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
@@ -21,7 +21,7 @@ static class MethodParity
         var returnFindings = ReturnParity.Compare(original, candidate);
         List<Finding> findings = [.. ExtentParity.Compare(original, body.GetILReader().Length), .. EffectParity.Compare(original, candidate, imageBase, reuse), .. FieldGuardParity.Compare(original, candidate, imageBase), .. NullFallthroughParity.Compare(original, candidate, decoded, imageBase, pe), .. ScalarMathParity.Compare(original, candidate, imageBase), .. ArrayIndexParity.Compare(original, candidate, imageBase), .. SwitchFieldWriteParity.Compare(original, candidate, imageBase), .. VectorAxisCompareParity.Compare(original, candidate, imageBase), .. CollectionAddParity.Compare(original, candidate, imageBase), .. TailMergeCallArgParity.Compare(original, candidate, imageBase, sameVirtualSlot), .. returnFindings, .. (returnFindings.Length == 0 ? TailMergeReturnParity.Compare(original, candidate, imageBase, sameVirtualSlot) : []), .. BoolTailParity.Compare(original, candidate), .. LiteralParity.Floats(original, candidate, imageBase, options.CheckFloatMultiplicity)];
         if (method.Parameters is [{ Type.SpecialType: SpecialType.System_Int32 }]) findings.AddRange(DispatchParity.Compare(original, decoded, !method.IsStatic));
-        if (original.Calls.Length != 0 || candidate.Calls.Length != 0) findings.AddRange(IlCalls.Compare(original, imageBase, pe, token, table, options, decoded, candidate, diagnosticSlot, compared, originalMethod, originalPe, sameVirtualSlot));
+        if (original.Calls.Length != 0 || candidate.Calls.Length != 0) findings.AddRange(IlCalls.Compare(original, imageBase, pe, token, table, options, decoded, candidate, diagnosticSlot, compared, originalMethod, originalPe, sameVirtualSlot, resolveOriginal));
         if (method.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>().Skip(1).Any()) findings.AddRange(OverloadCoverage.Compare(pe, token, original));
         if (original.Fields.Length != 0) findings.AddRange(FieldParity.Compare(original, imageBase, pe, token, family?.CaptureTypes));
         if (original.CompleteExtent && !original.OpaqueHandler && original.Flow.Sum(b => b.Sites.Length) >= 20 && (original.Predicates.Length != 0 || original.Calls.Length != 0) && original.Returns.Any(r => r.Value == null) && method.ReturnType.SpecialType is SpecialType.System_Boolean or SpecialType.System_Int32 && ScalarParity.Read(body.GetILReader(), method.ReturnType.SpecialType == SpecialType.System_Boolean ? "System.Boolean" : "System.Int32") is double value)

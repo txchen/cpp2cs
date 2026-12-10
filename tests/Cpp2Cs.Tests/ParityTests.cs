@@ -746,4 +746,94 @@ public partial class ParityTests
         Assert.Null(RegistrationOrder.Native(partial));
         Assert.Empty(IlCalls.Compare(partial, 128, swapped, token));
     }
+
+    [Fact]
+    public void ExtraCriticalCallRunsWithUnknownArgsAndRuntimeHelpersButAbstainsOnUnresolvedCall()
+    {
+        const string source = """
+            namespace UnityEngine
+            {
+                public class GameObject { public void SetActive(bool value) {} }
+            }
+            class Sample
+            {
+                static void Work(int value) {}
+                static void Run(UnityEngine.GameObject target, int value) { Work(value); target.SetActive(true); }
+            }
+            """;
+        using var pe = Compile(source, "UnityEngine.CoreModule");
+        int token = Token(pe, "Run");
+        var resolvedCall = new CallSite(128, ["UnityEngine.CoreModule.dll!Sample::Work(System.Int32)->System.Void"])
+        {
+            Arguments = [new(0, "value", "System.Int32", null)],
+            Result = new("System.Void", Register.None, false, null)
+        };
+        var runtimeHelper = new CallSite(132, []) { IsRuntimeHelper = true };
+        var bounded = Body(token) with
+        {
+            Calls = [resolvedCall, runtimeHelper],
+            Unknowns =
+            [
+                new(128, "unknown value at position 0"),
+                new(132, "unresolved call"),
+                new(134, "unresolved native effect")
+            ]
+        };
+        var extra = Assert.Single(IlCalls.Compare(bounded, 128, pe, token), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.Equal("UnityEngine.CoreModule.dll!UnityEngine.GameObject::SetActive(System.Boolean)->System.Void", extra.Actual);
+
+        var withIndirect = bounded with
+        {
+            Calls = [.. bounded.Calls, new CallSite(136, [])],
+            Unknowns = [.. bounded.Unknowns, new(136, "unresolved call")]
+        };
+        Assert.DoesNotContain(IlCalls.Compare(withIndirect, 128, pe, token), f => f.Code == "EXTRA_CRITICAL_CALL");
+
+        var opaque = bounded with { OpaqueHandler = true };
+        Assert.DoesNotContain(IlCalls.Compare(opaque, 128, pe, token), f => f.Code == "EXTRA_CRITICAL_CALL");
+    }
+
+    [Fact]
+    public void CheckExtraGameCallsCatchesFabricatedCallsAndReconcilesInlinedHelpers()
+    {
+        const string source = """
+            using System;
+            class Sample
+            {
+                int State;
+                int Count => State;
+                static void Keep() {}
+                static void Fabricated() {}
+                static void InlinedCalleeHelper() => Keep();
+                void InlinedFieldHelper() { State = 7; }
+                void WithFabricated() { Keep(); Fabricated(); }
+                void WithInlinedCallee() { Keep(); InlinedCalleeHelper(); }
+                void WithInlinedField() { Keep(); InlinedFieldHelper(); }
+                int WithGetterAndArray() { Keep(); int[] data = [1, 2, 3, 4]; return Count + data[0]; }
+            }
+            """;
+        using var pe = Compile(source);
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+        var callerContract = Body(Token(pe, "WithFabricated")) with
+        {
+            Calls = [new CallSite(128, ["Example.dll!Sample::Keep()->System.Void"]) { Result = new("System.Void", Register.None, false, null) }],
+            Fields = [new FieldAccess(132, "this", "State", "System.Int32", OpAccess.Write, "7") { DeclaringType = "Sample" }]
+        };
+        var helpers = new Dictionary<string, MethodContract>(StringComparer.Ordinal)
+        {
+            ["Example.dll!Sample::Fabricated()->System.Void"] = Read("Fabricated"),
+            ["Example.dll!Sample::InlinedCalleeHelper()->System.Void"] = Read("InlinedCalleeHelper"),
+            ["Example.dll!Sample::InlinedFieldHelper()->System.Void"] = Read("InlinedFieldHelper"),
+        };
+        MethodContract? Resolve(string name) => helpers.GetValueOrDefault(name);
+        var enabled = Reports.Policy(null, extraGameCalls: true);
+        var disabled = Reports.Policy(null, extraGameCalls: false);
+
+        var caught = Assert.Single(IlCalls.Compare(callerContract, 128, pe, Token(pe, "WithFabricated"), options: enabled, resolveOriginal: Resolve), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.Equal("Example.dll!Sample::Fabricated()->System.Void", caught.Actual);
+        Assert.DoesNotContain(IlCalls.Compare(callerContract, 128, pe, Token(pe, "WithFabricated"), options: disabled, resolveOriginal: Resolve), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.DoesNotContain(IlCalls.Compare(callerContract, 128, pe, Token(pe, "WithInlinedCallee"), options: enabled, resolveOriginal: Resolve), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.DoesNotContain(IlCalls.Compare(callerContract, 128, pe, Token(pe, "WithInlinedField"), options: enabled, resolveOriginal: Resolve), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.DoesNotContain(IlCalls.Compare(callerContract, 128, pe, Token(pe, "WithGetterAndArray"), options: enabled, resolveOriginal: Resolve), f => f.Code == "EXTRA_CRITICAL_CALL");
+    }
 }

@@ -244,6 +244,44 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         return resolvedRegisterHelpers.Contains(target) || resolvedRegisterHelpers.Contains(resolved) || ResolvesTypes(target) || ResolvesTypes(resolved);
     }
 
+    readonly Dictionary<ulong, bool> knownRuntimeHelperCache = [];
+    HashSet<ulong>? extraRuntimeHelpers;
+    bool IsKnownRuntimeHelper(ulong target)
+    {
+        if (entries.Contains(target)) return false;
+        if (!knownRuntimeHelperCache.TryGetValue(target, out bool ok))
+        {
+            if (IsKnownRuntimeSwitchHelper(target) || RuntimeExports.ForwardsTo(image, target, metadataInit.Value, sorted))
+                ok = true;
+            else
+            {
+                extraRuntimeHelpers ??= new[]
+                {
+                    "il2cpp_codegen_raise_null_reference_exception",
+                    "il2cpp_raise_exception",
+                    "il2cpp_exception_from_name_msg",
+                    "il2cpp_get_corlib",
+                    "il2cpp_class_from_name",
+                    "il2cpp_codegen_marshal_store_last_error",
+                    "il2cpp_string_new",
+                    "il2cpp_string_new_len",
+                    "il2cpp_string_new_utf16",
+                    "il2cpp_array_new_specific",
+                    "il2cpp_class_from_il2cpp_type",
+                    "il2cpp_type_get_object",
+                }.Select(name => RuntimeExports.Entry(image, name))
+                    .OfType<ulong>()
+                    .SelectMany(e => new[] { e, RuntimeExports.ResolveThunk(image, e, sorted) })
+                    .ToHashSet();
+                ulong resolved = RuntimeExports.ResolveThunk(image, target, sorted);
+                ok = extraRuntimeHelpers.Contains(target) || extraRuntimeHelpers.Contains(resolved) ||
+                    (exceptions ??= new(image, sorted)).NullThrow(target) || exceptions.BoundsThrow(target);
+            }
+            knownRuntimeHelperCache[target] = ok;
+        }
+        return ok;
+    }
+
     bool IsWriteBarrierTarget(ulong target)
     {
         if (writeBarrier.Value is not ulong wb) return false;
@@ -609,7 +647,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 else if (i.Op0Kind == OpKind.Memory && i.Op1Kind == OpKind.Register && frame.Value(i.Op1Register) is { Kind: "integer" or "scalar" } stored && i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd)
                     value = Immediate(types.StorageType(field.Type), stored.Bits, i.MemorySize.GetSize());
                 fields.Add(new(i.IP, receiver.Origin, field.Name, types.Type(field.Type), memory[0].Access, value) { DeclaringType = types.Name(t), StorageType = types.StorageType(field.Type) });
-            }, method.Name == ".cctor" ? staticFields.Value : null, Abi.For(image.Format), vtableBase.Value, IsRegisterOnlyRuntimeHelper);
+            }, method.Name == ".cctor" ? staticFields.Value : null, Abi.For(image.Format), vtableBase.Value, IsRegisterOnlyRuntimeHelper, IsKnownRuntimeHelper);
             bool VectorResult(CallSite call)
             {
                 if (call.Result is not { Type: var result, Indirect: true, Buffer.Kind: "buffer" } || !owners.TryGetValue(result, out int vector) || types.ValueSize(vector) != 12) return false;

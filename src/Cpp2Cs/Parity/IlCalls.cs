@@ -22,7 +22,7 @@ static class IlCalls
         return result;
     }
 
-    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, RegistrationTable? table = null, ParityOptions? options = null, CilBody? decoded = null, MethodContract? direct = null, Func<string, int, bool>? diagnosticSlot = null, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null)
+    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, RegistrationTable? table = null, ParityOptions? options = null, CilBody? decoded = null, MethodContract? direct = null, Func<string, int, bool>? diagnosticSlot = null, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null)
     {
         var reader = pe.GetMetadataReader();
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
@@ -103,21 +103,30 @@ static class IlCalls
         if (completeCoverage && required.Length != 0 && contract.Calls.All(c => c.Result != null && c.Candidates.Length == 1)) compared?.Invoke("CALLEE_MISSING");
         foreach (var group in required)
             if (completeCoverage && !Matches(group)) Add("CALLEE_MISSING", stub || Critical(group.Key) ? "HIGH" : "MEDIUM", group.First().Site, group.Key, "absent");
-        bool KnownEffect(Obligation open)
-        {
-            if (open.Reason == "return value") return true;
-            if (open.Reason != "unresolved memory access") return false;
-            var instruction = contract.Blocks.SelectMany(b => b.Instructions).FirstOrDefault(i => i.IP == open.Site);
-            return !instruction.IsInvalid && instruction.FlowControl == Iced.Intel.FlowControl.Next && new Iced.Intel.InstructionInfoFactory().GetInfo(instruction).GetUsedMemory().All(m => m.Access is Iced.Intel.OpAccess.Read or Iced.Intel.OpAccess.CondRead);
-        }
-        if (contract.Unknowns.All(KnownEffect) && contract.Calls.All(c => c.Result != null && c.Candidates.Length == 1))
+        if (contract.Calls.All(c => c.IsRuntimeHelper || c.Result != null && c.Candidates.Length == 1))
         {
             if (completeEffects) compared?.Invoke("EXTRA_CRITICAL_CALL");
             if (completeEffects) compared?.Invoke("UNITY_LIFECYCLE_OVERLOAD_MISMATCH");
             var knownCalls = required.Select(g => g.Key).ToHashSet();
             var knownBcl = knownCalls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
-            foreach (var extra in effects.Where(Critical).Select(ParentingCall.Normalize).Distinct().Where(name => !knownCalls.Contains(name) && !knownBcl.Contains(NormalizeBcl(name))))
+            var virtualKnown = required.Where(g => g.Any(c => c.Slot.HasValue)).Select(g => g.Key).ToHashSet(StringComparer.Ordinal);
+            bool KnownCall(string name, bool isBaseCall) =>
+                knownCalls.Contains(name) ||
+                knownBcl.Contains(NormalizeBcl(name)) ||
+                (!isBaseCall && virtualKnown.Count != 0 && MatchesVirtualOverride(name, virtualKnown, reader, names, sameVirtualSlot));
+            HashSet<(string? DeclaringType, string Field)>? callerFields = null;
+            HashSet<string> emitted = new(StringComparer.Ordinal);
+            bool checkExtraGameCalls = options?.ExtraGameCalls == true;
+            foreach (var raw in effects)
+            {
+                bool core = Critical(raw);
+                bool game = !core && checkExtraGameCalls && IsExtraGameCall(raw, direct.Identity.Image, originalMethod);
+                if (!core && !game) continue;
+                string extra = ParentingCall.Normalize(raw);
+                if (!emitted.Add(extra) || KnownCall(extra, baseCalls.Contains(raw))) continue;
+                if (game && WasInlined(extra, contract, knownCalls, knownBcl, ref callerFields, resolveOriginal)) continue;
                 Add(ParentingCall.IsMutation(extra) && knownCalls.Any(ParentingCall.IsMutation) ? "UNITY_LIFECYCLE_OVERLOAD_MISMATCH" : "EXTRA_CRITICAL_CALL", "HIGH", contract.Entry, "absent", extra);
+            }
         }
         if (il == null || contract.Blocks.Length != 1 && table == null && RegistrationOrder.LinearOrder(contract) == null) return findings.ToArray();
         var functions = il.Where(i => i.Op == OpCodes.Ldftn || i.Op == OpCodes.Ldvirtftn).Select(i => names.Method(i.Member)).ToArray();
@@ -129,6 +138,60 @@ static class IlCalls
         if ((table?.Entries ?? RegistrationOrder.Native(contract)) is { } native && RegistrationOrder.Managed(il, names, native) is { } managed && !native.SequenceEqual(managed))
             Add(native.Length == managed.Length ? "DELEGATE_ORDER_MISMATCH" : "DELEGATE_MISSING", "HIGH", contract.Entry, System.Text.Json.JsonSerializer.Serialize(native), System.Text.Json.JsonSerializer.Serialize(managed));
         return findings.ToArray();
+    }
+
+    static bool IsExtraGameCall(string name, string localImage, Func<string, bool>? originalMethod)
+    {
+        if (!name.StartsWith(localImage + "!", StringComparison.Ordinal)) return false;
+        if (originalMethod != null && !originalMethod(name)) return false;
+        int bang = localImage.Length;
+        int sep = name.IndexOf("::", bang + 1, StringComparison.Ordinal);
+        if (sep <= bang + 1) return false;
+        int paren = name.IndexOf('(', sep + 2);
+        if (paren <= sep + 2) return false;
+        var typeSpan = name.AsSpan(bang + 1, sep - bang - 1);
+        var methodSpan = name.AsSpan(sep + 2, paren - sep - 2);
+        if (IsCompilerGenerated(typeSpan, methodSpan)) return false;
+        if (methodSpan.StartsWith("get_", StringComparison.Ordinal)) return false;
+        return true;
+    }
+
+    static bool IsCompilerGenerated(ReadOnlySpan<char> typeSpan, ReadOnlySpan<char> methodSpan)
+    {
+        if (methodSpan.StartsWith("<", StringComparison.Ordinal)) return true;
+        int depth = 0;
+        for (int i = 0; i < typeSpan.Length; i++)
+        {
+            char c = typeSpan[i];
+            if (c == '<')
+            {
+                if (depth == 0 && (i == 0 || typeSpan[i - 1] is '.' or '+')) return true;
+                depth++;
+            }
+            else if (c == '>' && depth > 0) depth--;
+        }
+        return false;
+    }
+
+    static bool WasInlined(string helperName, MethodContract caller, HashSet<string> callerCalls, HashSet<string> callerBclCalls, ref HashSet<(string? DeclaringType, string Field)>? callerFields, Func<string, MethodContract?>? resolveOriginal)
+    {
+        if (resolveOriginal?.Invoke(helperName) is not { } helper) return false;
+        foreach (var call in helper.Calls)
+        {
+            if (call.Candidates.Length != 1 || call.Result == null) continue;
+            string target = ParentingCall.Normalize(call.Candidates[0].Split(" slot ", 2)[0]);
+            if (callerCalls.Contains(target) || callerBclCalls.Contains(NormalizeBcl(target))) return true;
+        }
+        if (helper.Fields.Length != 0 && caller.Fields.Length != 0)
+        {
+            callerFields ??= caller.Fields.Select(f => (f.DeclaringType, f.Field)).ToHashSet();
+            foreach (var field in helper.Fields)
+                if (callerFields.Contains((field.DeclaringType, field.Field)) ||
+                    field.DeclaringType == null && caller.Fields.Any(f => f.Field == field.Field) ||
+                    caller.Fields.Any(f => f.DeclaringType == null && f.Field == field.Field))
+                    return true;
+        }
+        return false;
     }
 
     static string NormalizeBcl(string name)

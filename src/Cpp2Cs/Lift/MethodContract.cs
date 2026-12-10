@@ -19,6 +19,7 @@ record CallSite(ulong Site, string[] Candidates)
     public DispatchWitness? Dispatch { get; init; }
     public ResultBinding? Result { get; init; }
     public string[] GenericArguments { get; init; } = [];
+    public bool IsRuntimeHelper { get; init; }
 }
 record FieldAccess(ulong Site, string Receiver, string Field, string Type, OpAccess Access, string? Value)
 {

@@ -38,7 +38,7 @@ static class ParityCatalog
         new("ARRAY_INDEX_OFFSET_MISMATCH", "HIGH", "Recovered CIL applies a constant +/-1 offset to an argument or field before indexing an array while native indexes directly, or vice versa."),
         new("EDGE_GUARD_MISSING", "HIGH", "A pre-mutation snapshot guarding a transition/event is compared after mutation or the guard disappears."),
         new("CALLEE_MISSING", "HIGH/MEDIUM", "A proven direct, spec, interface or virtual callee disappears after inlining reconciliation. H for critical effects or stubs, M for other proven omissions."),
-        new("EXTRA_CRITICAL_CALL", "HIGH", "A complete native body has no counterpart to a fabricated base call or selected critical mutation."),
+        new("EXTRA_CRITICAL_CALL", "HIGH", "A bounded native body with resolved callees has no counterpart to a fabricated base call, critical mutation, or opted-in same-assembly game call."),
         new("OVERLOAD_PARITY", "HIGH", "An individually signature-matched overload lacks its own fields or calls despite aggregate coverage."),
         new("DELEGATE_MISSING", "HIGH", "A bound MethodInfo target has no matching ldftn/ldvirtftn target or proved wrapper lambda."),
         new("DELEGATE_ORDER_MISMATCH", "HIGH", "Delegate registrations swap straight-line order or change the key-to-target binding."),
