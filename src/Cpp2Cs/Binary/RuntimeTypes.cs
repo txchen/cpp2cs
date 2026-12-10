@@ -360,6 +360,38 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
         return match;
     }
 
+    public static int FloatStructSize(string type) => type switch
+    {
+        "UnityEngine.Vector2" => 8,
+        "UnityEngine.Vector3" => 12,
+        "UnityEngine.Vector4" or "UnityEngine.Quaternion" or "UnityEngine.Color" => 16,
+        _ => 0
+    };
+
+    public bool IsFloatStructComponentAt(int owner, ulong offset, bool isStatic)
+    {
+        if (offset > int.MaxValue || (offset & 3) != 0) return false;
+        int off = (int)offset;
+        if (!isStatic && FloatStructSize(Name(owner)) is int ownerSize && ownerSize > 0)
+            return off < ownerSize;
+        var type = metadata.Types[owner];
+        if ((type.Flags & 0x18) == 0x10) return false;
+        if (off == 0 && (type.Container >= 0 || !isStatic && (type.Bits & 1) == 0)) return false;
+        bool matched = false;
+        for (int i = 0; i < type.Fields.Count; i++)
+        {
+            var field = metadata.Fields[type.Fields.Start + i];
+            if (IsStaticField(field.Type) != isStatic) continue;
+            int fieldSize = FloatStructSize(Type(field.Type));
+            if (fieldSize == 0) continue;
+            int delta = off - FieldOffset(owner, i);
+            if (delta < 0 || delta >= fieldSize || (delta & 3) != 0) continue;
+            if (matched) return false;
+            matched = true;
+        }
+        return matched;
+    }
+
     public bool IsStaticField(int type) => (Integer(Descriptor(type) + 8) & 16) != 0;
 
     public string StorageType(int type)

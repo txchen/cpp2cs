@@ -134,7 +134,7 @@ The tables list 68 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `GENERIC_COMP_MISMATCH` | H | A closed generic component call uses a different proven type argument. |
 | `UNITY_LIFECYCLE_OVERLOAD_MISMATCH` | H | A component lookup scope, parenting overload/default, or instantiate-with-parent overload changes. |
 | `BUTTON_LISTENER_MISSING` | H | Lifecycle/event hookup omits an add-accessor, listener target or associated UI field. |
-| `BOOL_ARG_INVERSION` | H | A proven literal on a single-bool parameter call flips. |
+| `BOOL_ARG_INVERSION` | H | A proven literal on a register-passed bool parameter flips at an aligned call. |
 | `STACK_BOOL_ARG_MISMATCH` | H | A bool in Win64 physical position 4 or later differs, including omitted optional arguments, or candidate passes `UnityEngine.Object::op_Implicit` where native passes a literal bool constant. |
 | `CALL_INT_ID_MISSING` | H | A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot. |
 | `ENUM_ARG_MISMATCH` | H | A small enum (0–99) differs at a typed, aligned call site. |

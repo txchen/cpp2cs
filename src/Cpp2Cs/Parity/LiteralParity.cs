@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
+using Iced.Intel;
 
 namespace Cpp2Cs;
 
@@ -8,9 +9,71 @@ static class LiteralParity
 {
     static bool Diagnostic(string name, ParityOptions? options) => options?.LogCalls.Contains(name) == true || name is "UnityEngine.CoreModule.dll!UnityEngine.Debug::Log(System.Object)->System.Void" or "UnityEngine.CoreModule.dll!UnityEngine.Debug::LogWarning(System.Object)->System.Void" or "UnityEngine.CoreModule.dll!UnityEngine.Debug::LogError(System.Object)->System.Void" or "UnityEngine.CoreModule.dll!UnityEngine.Debug::LogFormat(System.String,System.Object[])->System.Void" or "System.Console.dll!System.Console::WriteLine(System.String)->System.Void";
 
+    static bool IsPureFloatStructCtor(CallSite call) => call.Candidates is [var name] && (
+        name.Contains("!UnityEngine.Vector2::.ctor(", StringComparison.Ordinal) ||
+        name.Contains("!UnityEngine.Vector3::.ctor(", StringComparison.Ordinal) ||
+        name.Contains("!UnityEngine.Vector4::.ctor(", StringComparison.Ordinal) ||
+        name.Contains("!UnityEngine.Quaternion::.ctor(", StringComparison.Ordinal) ||
+        name.Contains("!UnityEngine.Color::.ctor(", StringComparison.Ordinal));
+
+    static (bool AddSub, bool MulDiv) ClassifySseUse(BasicBlock[] blocks, ulong site)
+    {
+        foreach (var block in blocks)
+        {
+            for (int k = 0; k < block.Instructions.Length; k++)
+            {
+                var ins = block.Instructions[k];
+                if (ins.IP != site) continue;
+                if (ins.Mnemonic is Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd)
+                    return (true, false);
+                if (ins.Mnemonic is Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd)
+                    return (false, true);
+                if (ins.Mnemonic is not (Mnemonic.Movss or Mnemonic.Movsd) || ins.Op0Kind != OpKind.Register)
+                    return (false, false);
+                var reg = ins.Op0Register.GetFullRegister();
+                bool addSub = false, mulDiv = false;
+                for (int m = k + 1; m < block.Instructions.Length; m++)
+                {
+                    var next = block.Instructions[m];
+                    bool usesReg = (next.Op0Kind == OpKind.Register && next.Op0Register.GetFullRegister() == reg)
+                        || (next.Op1Kind == OpKind.Register && next.Op1Register.GetFullRegister() == reg);
+                    if (usesReg)
+                    {
+                        if (next.Mnemonic is Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd)
+                            addSub = true;
+                        else if (next.Mnemonic is Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd)
+                            mulDiv = true;
+                    }
+                    if (next.FlowControl is FlowControl.Call or FlowControl.IndirectCall) break;
+                    if (next.Op0Kind == OpKind.Register && next.Op0Register.GetFullRegister() == reg)
+                        break;
+                }
+                return (addSub, mulDiv);
+            }
+        }
+        return (false, false);
+    }
+
     public static IEnumerable<Finding> Floats(MethodContract original, MethodContract candidate, ulong imageBase, bool multiplicity)
     {
-        if (original.OpaqueHandler || !candidate.CompleteExtent || candidate.OpaqueHandler || candidate.Calls.Length != 0) yield break;
+        if (original.OpaqueHandler || !candidate.CompleteExtent || candidate.OpaqueHandler) yield break;
+        if (candidate.Calls.Length != 0)
+        {
+            var originalCounts = original.Calls
+                .Where(c => c.Candidates.Length == 1)
+                .GroupBy(c => c.Candidates[0].Split(" slot ", 2)[0], StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            Dictionary<string, int> candidateCounts = new(StringComparer.Ordinal);
+            foreach (var c in candidate.Calls)
+            {
+                if (IsPureFloatStructCtor(c)) continue;
+                if (c.Candidates is not [var name]) yield break;
+                string key = name.Split(" slot ", 2)[0];
+                int count = candidateCounts.GetValueOrDefault(key) + 1;
+                candidateCounts[key] = count;
+                if (count > originalCounts.GetValueOrDefault(key)) yield break;
+            }
+        }
         var available = candidate.Literals.Where(l => l.Width is 4 or 8 && (l.Text.EndsWith('f') || l.Text.EndsWith('d'))).ToList();
         static double Value(LiteralUse l) => l.Width == 4 ? BitConverter.UInt32BitsToSingle((uint)l.Bits) : BitConverter.UInt64BitsToDouble(l.Bits);
         static bool Near(LiteralUse left, LiteralUse right) => left.Width == right.Width && Math.Abs(Value(left) - Value(right)) <= Math.Abs(Value(left)) * 0.0001;
@@ -29,6 +92,22 @@ static class LiteralParity
         Match((a, b) => a.Width == b.Width && a.Bits == b.Bits);
         Match(Near);
         Match((a, b) => original.ScalarOperations.FirstOrDefault(op => (op.LiteralSite ?? op.Site) == a.Site) is { } operation && candidate.ScalarOperations.Any(op => op.LiteralSite == b.Site && ScalarMathParity.Equivalent(operation, op)));
+        bool candHasAddSub = candidate.Operations.Any(op => op.Operator is "add" or "sub");
+        bool candHasMulDiv = candidate.Operations.Any(op => op.Operator is "mul" or "div");
+        if (original.Blocks.Length != 0 && (candHasAddSub || candHasMulDiv))
+        {
+            Match((a, b) =>
+            {
+                if (a.Width != b.Width) return false;
+                var (usedInAddSub, usedInMulDiv) = ClassifySseUse(original.Blocks, a.Site);
+                double va = Value(a), vb = Value(b);
+                if (usedInAddSub && candHasAddSub && Math.Abs(va + vb) <= Math.Abs(va) * 0.0001)
+                    return true;
+                if (usedInMulDiv && candHasMulDiv && vb != 0 && Math.Abs(va - 1.0 / vb) <= Math.Abs(va) * 0.0001)
+                    return true;
+                return false;
+            });
+        }
         foreach (var group in required.GroupBy(l => (l.Width, l.Bits)))
         {
             int matched = group.Count(l => matchedSites.Contains(l.Site));

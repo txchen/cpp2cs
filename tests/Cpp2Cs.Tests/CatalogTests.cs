@@ -2697,4 +2697,500 @@ public partial class ParityTests
         Assert.Empty(ReadCil("PopOutParam").DiscardedQueryCalls);
         Assert.Empty(DiscardedQueryParity.Compare(nativeOutParam, ReadCil("PopOutParam"), BinarySample.Base));
     }
+
+    [Fact]
+    public void IgnoreNullCheckOnlyGuardOnDiscardedQueryReturn()
+    {
+        var s = new BinarySample();
+        // Methods on Type 0:
+        // 0: RunNullGuardIgnored at 0x1000
+        // 1: RunNullGuardDeref at 0x1040
+        // 2: RunUserNullCheck at 0x1080
+        // 3: GetItems at 0x1100
+        // 4: SideEffect at 0x1120
+        // 5: RunUserMultiInstThrow at 0x1140
+        // 6: RunRegisteredThrowHelper at 0x1180
+        s.Set(19, 0, s.Name("Runner")); s.Set(19, 28, 0); s.Set(19, 36, 0); s.Tables[19][64] = 7;
+
+        s.Set(5, 0, s.Name("RunNullGuardIgnored")); s.Set(5, 8, 3); s.Set(5, 12, 0); s.Set(5, 24, 0x86); s.Tables[5][30] = 0;
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("RunNullGuardDeref"), 0, 3, 0, -1, 0x06000002, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("RunUserNullCheck"), 0, 3, 0, -1, 0x06000003, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("GetItems"), 0, 2, 0, -1, 0x06000004, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("SideEffect"), 0, 3, 0, -1, 0x06000005, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("RunUserMultiInstThrow"), 0, 3, 0, -1, 0x06000006, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("RunRegisteredThrowHelper"), 0, 3, 0, -1, 0x06000007, 0x86, 65535));
+
+        s.Word(176, 4); s.Pointer(184, 1840);
+        foreach (var (n, off) in new[] { 264, 368, 384, 1904 }.Index()) s.Pointer(1840 + 8 * n, off);
+        s.Data(1904, 0, 0, 1 << 16); // System.Void
+
+        s.Word(48, 7); s.Pointer(56, 2100);
+        s.Word(2100, BinarySample.Base + 0x1000);
+        s.Word(2108, BinarySample.Base + 0x1040);
+        s.Word(2116, BinarySample.Base + 0x1080);
+        s.Word(2124, BinarySample.Base + 0x1100);
+        s.Word(2132, BinarySample.Base + 0x1120);
+        s.Word(2140, BinarySample.Base + 0x1140);
+        s.Word(2148, BinarySample.Base + 0x1180);
+
+        // Method 0 (0x1000): sub rsp,28h; call 0x1100; test rax,rax; je +7 (0x1015); xor eax,eax; add rsp,28h; ret; [0x1015]: call 0x1200; int3
+        byte[] m0 =
+        [
+            0x48, 0x83, 0xec, 0x28,             // +0: sub rsp, 28h
+            0xe8, 0xf7, 0x00, 0x00, 0x00,       // +4: call 0x1100 (next=0x1009, rel=0xF7)
+            0x48, 0x85, 0xc0,                   // +9: test rax, rax
+            0x74, 0x07,                         // +12: je +7 -> +21 (0x1015)
+            0x31, 0xc0,                         // +14: xor eax, eax
+            0x48, 0x83, 0xc4, 0x28,             // +16: add rsp, 28h
+            0xc3,                               // +20: ret
+            0xe8, 0xe6, 0x01, 0x00, 0x00,       // +21 (0x1015): call 0x1200 (next=0x101A, rel=0x1E6)
+            0xcc                                // +26: int3
+        ];
+        m0.CopyTo(s.Image, 512);
+
+        // Method 1 (0x1040): sub rsp,28h; call 0x1100; test rax,rax; je +16 (0x105E); cmp dword ptr [rax+18h],0; jle +5; call 0x1120; add rsp,28h; ret; [0x105E]: call 0x1200; int3
+        byte[] m1 =
+        [
+            0x48, 0x83, 0xec, 0x28,             // +0: sub rsp, 28h
+            0xe8, 0xb7, 0x00, 0x00, 0x00,       // +4: call 0x1100 (next=0x1049, rel=0xB7)
+            0x48, 0x85, 0xc0,                   // +9: test rax, rax
+            0x74, 0x10,                         // +12: je +16 -> +30 (0x105E)
+            0x83, 0x78, 0x18, 0x00,             // +14: cmp dword ptr [rax+18h], 0
+            0x7e, 0x05,                         // +18: jle +5 -> +25 (0x1059)
+            0xe8, 0xc2, 0x00, 0x00, 0x00,       // +20: call 0x1120 (next=0x1059, rel=0xC2)
+            0x48, 0x83, 0xc4, 0x28,             // +25: add rsp, 28h
+            0xc3,                               // +29: ret
+            0xe8, 0x9d, 0x01, 0x00, 0x00,       // +30 (0x105E): call 0x1200 (next=0x1063, rel=0x19D)
+            0xcc                                // +35: int3
+        ];
+        m1.CopyTo(s.Image, 512 + 0x40);
+
+        // Method 2 (0x1080): sub rsp,28h; call 0x1100; test rax,rax; je +5 (0x1093); call 0x1120; add rsp,28h; ret
+        byte[] m2 =
+        [
+            0x48, 0x83, 0xec, 0x28,             // +0: sub rsp, 28h
+            0xe8, 0x77, 0x00, 0x00, 0x00,       // +4: call 0x1100 (next=0x1089, rel=0x77)
+            0x48, 0x85, 0xc0,                   // +9: test rax, rax
+            0x74, 0x05,                         // +12: je +5 -> +19 (0x1093)
+            0xe8, 0x88, 0x00, 0x00, 0x00,       // +14: call 0x1120 (next=0x1093, rel=0x88)
+            0x48, 0x83, 0xc4, 0x28,             // +19: add rsp, 28h
+            0xc3                                // +23: ret
+        ];
+        m2.CopyTo(s.Image, 512 + 0x80);
+
+        s.Image[512 + 0x100] = 0xc3; // GetItems
+        s.Image[512 + 0x120] = 0xc3; // SideEffect
+
+        // Method 5 (0x1140): sub rsp,28h; call 0x1100; test rax,rax; je +7 (0x1155); xor eax,eax; add rsp,28h; ret; [0x1155]: mov ecx,1; call 0x1200; call 0x1210; int3
+        byte[] m5 =
+        [
+            0x48, 0x83, 0xec, 0x28,             // +0: sub rsp, 28h
+            0xe8, 0xb7, 0xff, 0xff, 0xff,       // +4: call 0x1100 (next=0x1149, rel=-0x49)
+            0x48, 0x85, 0xc0,                   // +9: test rax, rax
+            0x74, 0x07,                         // +12: je +7 -> +21 (0x1155)
+            0x31, 0xc0,                         // +14: xor eax, eax
+            0x48, 0x83, 0xc4, 0x28,             // +16: add rsp, 28h
+            0xc3,                               // +20: ret
+            0xb9, 0x01, 0x00, 0x00, 0x00,       // +21 (0x1155): mov ecx, 1
+            0xe8, 0xa1, 0x00, 0x00, 0x00,       // +26: call 0x1200 (next=0x115F, rel=0xA1)
+            0xe8, 0xac, 0x00, 0x00, 0x00,       // +31: call 0x1210 (next=0x1164, rel=0xAC)
+            0xcc                                // +36: int3
+        ];
+        m5.CopyTo(s.Image, 512 + 0x140);
+
+        // Method 6 (0x1180): sub rsp,28h; call 0x1100; test rax,rax; je +7 (0x1195); xor eax,eax; add rsp,28h; ret; [0x1195]: call 0x1120 (registered SideEffect!); int3
+        byte[] m6 =
+        [
+            0x48, 0x83, 0xec, 0x28,             // +0: sub rsp, 28h
+            0xe8, 0x77, 0xff, 0xff, 0xff,       // +4: call 0x1100 (next=0x1189, rel=-0x89)
+            0x48, 0x85, 0xc0,                   // +9: test rax, rax
+            0x74, 0x07,                         // +12: je +7 -> +21 (0x1195)
+            0x31, 0xc0,                         // +14: xor eax, eax
+            0x48, 0x83, 0xc4, 0x28,             // +16: add rsp, 28h
+            0xc3,                               // +20: ret
+            0xe8, 0x86, 0xff, 0xff, 0xff,       // +21 (0x1195): call 0x1120 (next=0x119A, rel=-0x7A)
+            0xcc                                // +26: int3
+        ];
+        m6.CopyTo(s.Image, 512 + 0x180);
+
+        var (ignored, deref, userCheck, userMultiThrow, registeredThrow) = s.Read((binPe, meta) =>
+        {
+            var reg = Registrations.Find(binPe, meta);
+            var rt = new RuntimeTypes(binPe, meta, reg);
+            return (
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000001")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000002")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000003")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000006")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000007")[0]);
+        });
+
+        Assert.Empty(ignored.ConsumedQueryCalls);
+        Assert.Single(deref.ConsumedQueryCalls);
+        Assert.Single(userCheck.ConsumedQueryCalls);
+        Assert.Single(userMultiThrow.ConsumedQueryCalls);
+        Assert.Single(registeredThrow.ConsumedQueryCalls);
+
+        const string source = """
+            public class Runner
+            {
+                public object GetItems() => null;
+                public void PopGet() { GetItems(); }
+            }
+            """;
+        using var pe = Compile(source, "Sample");
+        var popGet = CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, "PopGet") & 0xffffff));
+
+        Assert.Empty(DiscardedQueryParity.Compare(ignored, popGet, BinarySample.Base));
+        Assert.Equal("DISCARDED_QUERY_RETURN", Assert.Single(DiscardedQueryParity.Compare(deref, popGet, BinarySample.Base)).Code);
+        Assert.Equal("DISCARDED_QUERY_RETURN", Assert.Single(DiscardedQueryParity.Compare(userCheck, popGet, BinarySample.Base)).Code);
+        Assert.Equal("DISCARDED_QUERY_RETURN", Assert.Single(DiscardedQueryParity.Compare(userMultiThrow, popGet, BinarySample.Base)).Code);
+        Assert.Equal("DISCARDED_QUERY_RETURN", Assert.Single(DiscardedQueryParity.Compare(registeredThrow, popGet, BinarySample.Base)).Code);
+    }
+
+    [Fact]
+    public void ExtractInlineDwordFloatLiteralsForVectorStructsAndIgnoreIntegers()
+    {
+        var s = new BinarySample();
+        int nsUnity = s.Name("UnityEngine");
+        int vec3Name = s.Name("Vector3");
+
+        // Type 0: Runner (fields 0..1: int Count @ +0x10, UnityEngine.Vector3 Offset @ +0x18; methods 0..3)
+        s.Set(19, 0, s.Name("Runner"));
+        s.Set(19, 32, 0); // FieldStart = 0
+        s.Set(19, 36, 0); // MethodStart = 0
+        s.Tables[19][64] = 4; // MethodCount = 4
+        s.Tables[19][68] = 2; // FieldCount = 2
+
+        // Type 1: UnityEngine.Vector3 (valuetype, bits=1, fields 2..4: x, y, z @ +0, +4, +8)
+        int[] vec3Type = new int[22];
+        vec3Type[0] = vec3Name;
+        vec3Type[1] = nsUnity;
+        vec3Type[2] = 6; // Self type index = 6 (Vector3 valuetype)
+        vec3Type[3] = -1; // Declaring
+        vec3Type[4] = -1; // Parent
+        vec3Type[5] = -1; // Element
+        vec3Type[6] = -1; // Container
+        vec3Type[8] = 2; // FieldStart = 2
+        vec3Type[9] = 4; // MethodStart = 4
+        vec3Type[17] = 3; // FieldCount = 3 (offset 68)
+        vec3Type[20] = 1; // Bits = 1 (valuetype, offset 80)
+        vec3Type[21] = 0x02000002;
+        foreach (int w in vec3Type) s.Tables[19].AddRange(BitConverter.GetBytes(w));
+
+        // Image 0 now has 2 types (Type 0 and Type 1)
+        s.Set(20, 12, 2);
+
+        // Fields (table 11):
+        // 0: Runner.Count (System.Int32, type 4)
+        // 1: Runner.Offset (UnityEngine.Vector3, type 6)
+        // 2: Vector3.x (System.Single, type 5)
+        // 3: Vector3.y (System.Single, type 5)
+        // 4: Vector3.z (System.Single, type 5)
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("Count"), 4, 0x04000001));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("Offset"), 6, 0x04000002));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("x"), 5, 0x04000003));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("y"), 5, 0x04000004));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("z"), 5, 0x04000005));
+
+        // Field offsets & type definition sizes for Type 0 (Runner) and Type 1 (Vector3):
+        s.Word(208, 2); s.Pointer(216, 2300);
+        s.Pointer(2300, 2320); // Type 0 field offsets
+        s.Pointer(2308, 2336); // Type 1 field offsets
+        s.Data(2320, 0x10, 0x18); // Runner.Count=+0x10, Runner.Offset=+0x18
+        s.Data(2336, 0, 4, 8);    // Vector3.x=+0, y=+4, z=+8
+        s.Word(224, 2); s.Pointer(232, 2360);
+        s.Pointer(2360, 2376); s.Pointer(2368, 2392);
+        s.Data(2376, 40, 0, 0, 0); // Runner instance_size = 40
+        s.Data(2392, 28, 0, 0, 0); // Vector3 instance_size = 16 + 12 = 28 (ValueSize = 12)
+
+        // Parameter 0: v (UnityEngine.Vector3, type 6) for ConsumeVector3
+        s.Tables[10].AddRange(BinarySample.Words(s.Name("v"), 0x08000001, 6));
+
+        // Methods on Type 0:
+        // 0: ApplyOffset() -> void at 0x1000
+        // 1: WriteStructField() -> void at 0x1040
+        // 2: WriteIntFieldAndStackInt() -> void at 0x1080
+        // 3: ConsumeVector3(UnityEngine.Vector3 v) -> void at 0x1100
+        s.Set(5, 0, s.Name("ApplyOffset")); s.Set(5, 8, 3); s.Set(5, 12, 0); s.Set(5, 24, 0x86); s.Tables[5][30] = 0;
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("WriteStructField"), 0, 3, 0, -1, 0x06000002, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("WriteIntFieldAndStackInt"), 0, 3, 0, -1, 0x06000003, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("ConsumeVector3"), 0, 3, 0, -1, 0x06000004, 0x86, 65535 | (1 << 16)));
+
+        // Types table: 0=264, 1=368, 2=384, 3=1904(void), 4=1920(int32), 5=1936(float), 6=1952(Vector3 valuetype)
+        s.Word(176, 7); s.Pointer(184, 1840);
+        foreach (var (n, off) in new[] { 264, 368, 384, 1904, 1920, 1936, 1952 }.Index()) s.Pointer(1840 + 8 * n, off);
+        s.Data(1904, 0, 0, 1 << 16);   // System.Void
+        s.Data(1920, 0, 0, 8 << 16);   // System.Int32
+        s.Data(1936, 0, 0, 12 << 16);  // System.Single
+        s.Data(1952, 1, 0, 0x11 << 16); // ELEMENT_TYPE_VALUETYPE -> Type 1 (UnityEngine.Vector3)
+
+        // Method entries: 0..3
+        s.Word(48, 4); s.Pointer(56, 2100);
+        s.Word(2100, BinarySample.Base + 0x1000);
+        s.Word(2108, BinarySample.Base + 0x1040);
+        s.Word(2116, BinarySample.Base + 0x1080);
+        s.Word(2124, BinarySample.Base + 0x1100);
+
+        // Method 0 (0x1000): sub rsp,48h; mov dword [rsp+30h], 1.5f; mov dword [rsp+34h], 2.5f; mov dword [rsp+38h], 0f; lea rdx,[rsp+30h]; call 0x1100; add rsp,48h; ret
+        byte[] m0 =
+        [
+            0x48, 0x83, 0xec, 0x48,
+            0xc7, 0x44, 0x24, 0x30, 0x00, 0x00, 0xc0, 0x3f, // 1.5f
+            0xc7, 0x44, 0x24, 0x34, 0x00, 0x00, 0x20, 0x40, // 2.5f
+            0xc7, 0x44, 0x24, 0x38, 0x00, 0x00, 0x00, 0x00, // 0.0f
+            0x48, 0x8d, 0x54, 0x24, 0x30,                   // lea rdx, [rsp+30h]
+            0xe8, 0xda, 0x00, 0x00, 0x00,                   // call 0x1100 (offset +33, next=+38=0x1026, rel=0xDA)
+            0x48, 0x83, 0xc4, 0x48,
+            0xc3
+        ];
+        m0.CopyTo(s.Image, 512);
+
+        // Method 1 (0x1040): mov dword [rcx+18h], 3.5f; mov dword [rcx+1Ch], -0.75f; ret
+        byte[] m1 =
+        [
+            0xc7, 0x41, 0x18, 0x00, 0x00, 0x60, 0x40,       // 3.5f
+            0xc7, 0x41, 0x1c, 0x00, 0x00, 0x40, 0xbf,       // -0.75f
+            0xc3
+        ];
+        m1.CopyTo(s.Image, 512 + 0x40);
+
+        // Method 2 (0x1080): sub rsp,48h; mov dword [rcx+10h], 0x3F800000 (int field!); mov dword [rsp+30h], 0x3FC00000 (unpassed stack int!); add rsp,48h; ret
+        byte[] m2 =
+        [
+            0x48, 0x83, 0xec, 0x48,
+            0xc7, 0x41, 0x10, 0x00, 0x00, 0x80, 0x3f,
+            0xc7, 0x44, 0x24, 0x30, 0x00, 0x00, 0xc0, 0x3f,
+            0x48, 0x83, 0xc4, 0x48,
+            0xc3
+        ];
+        m2.CopyTo(s.Image, 512 + 0x80);
+
+        s.Image[512 + 0x100] = 0xc3; // ConsumeVector3
+
+        var (applyOffset, writeStructField, writeInts) = s.Read((binPe, meta) =>
+        {
+            var reg = Registrations.Find(binPe, meta);
+            var rt = new RuntimeTypes(binPe, meta, reg);
+            return (
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000001")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000002")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000003")[0]);
+        });
+
+        Assert.Contains(applyOffset.Literals, l => l.Text == "1.5f");
+        Assert.Contains(applyOffset.Literals, l => l.Text == "2.5f");
+        Assert.Contains(writeStructField.Literals, l => l.Text == "3.5f");
+        Assert.Contains(writeStructField.Literals, l => l.Text == "-0.75f");
+        Assert.Empty(writeInts.Literals);
+
+        const string source = """
+            namespace UnityEngine
+            {
+                public struct Vector3
+                {
+                    public float x, y, z;
+                    public Vector3(float x, float y, float z) { this.x = x; this.y = y; this.z = z; }
+                }
+            }
+            public class Runner
+            {
+                public void ConsumeVector3(UnityEngine.Vector3 v) {}
+                public void GoodApply() => ConsumeVector3(new UnityEngine.Vector3(1.5f, 2.5f, 0f));
+                public void BadApply() => ConsumeVector3(new UnityEngine.Vector3(1.25f, 2.5f, 0f));
+            }
+            """;
+        using var pe = Compile(source, "Sample");
+        MethodContract ReadCil(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        Assert.Empty(LiteralParity.Floats(applyOffset, ReadCil("GoodApply"), BinarySample.Base, false));
+        var missing = Assert.Single(LiteralParity.Floats(applyOffset, ReadCil("BadApply"), BinarySample.Base, false));
+        Assert.Equal("CONST_FLOAT_MISSING", missing.Code);
+        Assert.Contains("1.5f", missing.Expected);
+    }
+
+    [Fact]
+    public void RejectReusedStackSlotsHiddenReturnBuffersSubnormalsAndExplicitUnions()
+    {
+        var s = new BinarySample();
+        int nsUnity = s.Name("UnityEngine");
+        int vec3Name = s.Name("Vector3");
+
+        // Type 0: Runner (ExplicitLayout 0x10! overlapping int Count @ +0x10 and Vector3 Offset @ +0x10; methods 0..4)
+        s.Set(19, 0, s.Name("Runner"));
+        s.Set(19, 28, 0x191); // Flags: ExplicitLayout (0x10) | Public | AutoClass
+        s.Set(19, 32, 0);
+        s.Set(19, 36, 0);
+        s.Tables[19][64] = 5;
+        s.Tables[19][68] = 2;
+
+        // Type 1: UnityEngine.Vector3 (valuetype, bits=1, fields 2..4: x, y, z @ +0, +4, +8)
+        int[] vec3Type = new int[22];
+        vec3Type[0] = vec3Name;
+        vec3Type[1] = nsUnity;
+        vec3Type[2] = 6;
+        vec3Type[3] = -1;
+        vec3Type[4] = -1;
+        vec3Type[5] = -1;
+        vec3Type[6] = -1;
+        vec3Type[8] = 2;
+        vec3Type[9] = 5;
+        vec3Type[17] = 3;
+        vec3Type[20] = 1;
+        vec3Type[21] = 0x02000002;
+        foreach (int w in vec3Type) s.Tables[19].AddRange(BitConverter.GetBytes(w));
+        s.Set(20, 12, 2);
+
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("Count"), 4, 0x04000001));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("Offset"), 6, 0x04000002));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("x"), 5, 0x04000003));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("y"), 5, 0x04000004));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("z"), 5, 0x04000005));
+
+        s.Word(208, 2); s.Pointer(216, 2300);
+        s.Pointer(2300, 2320);
+        s.Pointer(2308, 2336);
+        s.Data(2320, 0x10, 0x10); // ExplicitLayout union: Count & Offset share +0x10
+        s.Data(2336, 0, 4, 8);
+        s.Word(224, 2); s.Pointer(232, 2360);
+        s.Pointer(2360, 2376); s.Pointer(2368, 2392);
+        s.Data(2376, 40, 0, 0, 0);
+        s.Data(2392, 28, 0, 0, 0);
+
+        s.Tables[10].AddRange(BinarySample.Words(s.Name("v"), 0x08000001, 6));
+
+        // Methods:
+        // 0: ReusedStackSlotAfterCall at 0x1000
+        // 1: HiddenReturnBufferReuse at 0x1040
+        // 2: ExplicitUnionAndSubnormal at 0x1080
+        // 3: ConsumeVector3(Vector3) at 0x1100
+        // 4: GetVector3() -> Vector3 at 0x1120
+        s.Set(5, 0, s.Name("ReusedStackSlotAfterCall")); s.Set(5, 8, 3); s.Set(5, 12, 0); s.Set(5, 24, 0x86); s.Tables[5][30] = 0;
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("HiddenReturnBufferReuse"), 0, 3, 0, -1, 0x06000002, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("ExplicitUnionAndSubnormal"), 0, 3, 0, -1, 0x06000003, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("ConsumeVector3"), 0, 3, 0, -1, 0x06000004, 0x86, 65535 | (1 << 16)));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("GetVector3"), 0, 6, 0, -1, 0x06000005, 0x86, 65535));
+
+        s.Word(176, 7); s.Pointer(184, 1840);
+        foreach (var (n, off) in new[] { 264, 368, 384, 1904, 1920, 1936, 1952 }.Index()) s.Pointer(1840 + 8 * n, off);
+        s.Data(1904, 0, 0, 1 << 16);
+        s.Data(1920, 0, 0, 8 << 16);
+        s.Data(1936, 0, 0, 12 << 16);
+        s.Data(1952, 1, 0, 0x11 << 16);
+
+        s.Word(48, 5); s.Pointer(56, 2100);
+        s.Word(2100, BinarySample.Base + 0x1000);
+        s.Word(2108, BinarySample.Base + 0x1040);
+        s.Word(2116, BinarySample.Base + 0x1080);
+        s.Word(2124, BinarySample.Base + 0x1100);
+        s.Word(2132, BinarySample.Base + 0x1120);
+
+        // Method 0 (0x1000): sub rsp,48h; mov dword [rsp+30h], 1.5f; lea rdx,[rsp+30h]; call ConsumeVector3; mov dword [rsp+30h], 0x40000000 (reused int!); add rsp,48h; ret
+        byte[] m0 =
+        [
+            0x48, 0x83, 0xec, 0x48,
+            0xc7, 0x44, 0x24, 0x30, 0x00, 0x00, 0xc0, 0x3f, // 1.5f (reaches ConsumeVector3)
+            0x48, 0x8d, 0x54, 0x24, 0x30,                   // lea rdx, [rsp+30h]
+            0xe8, 0xea, 0x00, 0x00, 0x00,                   // call 0x1100 (offset +17, next=+22=0x1016, rel=0xEA)
+            0xc7, 0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x40, // 0x40000000 AFTER call (reused slot -> MUST NOT decode as 2f!)
+            0x48, 0x83, 0xc4, 0x48,
+            0xc3
+        ];
+        m0.CopyTo(s.Image, 512);
+
+        // Method 1 (0x1040): sub rsp,48h; mov dword [rsp+30h], 0x40000000; lea rcx,[rsp+30h]; call GetVector3 (hidden return buffer!); add rsp,48h; ret
+        byte[] m1 =
+        [
+            0x48, 0x83, 0xec, 0x48,
+            0xc7, 0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x40, // dead int write before hidden return buffer call
+            0x48, 0x8d, 0x4c, 0x24, 0x30,                   // lea rcx, [rsp+30h] (hidden result buffer!)
+            0xe8, 0xca, 0x00, 0x00, 0x00,                   // call 0x1120 (offset +17, next=+22=0x1056, rel=0xCA)
+            0x48, 0x83, 0xc4, 0x48,
+            0xc3
+        ];
+        m1.CopyTo(s.Image, 512 + 0x40);
+
+        // Method 2 (0x1080): mov dword [rcx+10h], 0x40000000 (ExplicitLayout union); mov dword [rcx+14h], 2 (subnormal & ExplicitLayout); ret
+        byte[] m2 =
+        [
+            0xc7, 0x41, 0x10, 0x00, 0x00, 0x00, 0x40,
+            0xc7, 0x41, 0x14, 0x02, 0x00, 0x00, 0x00,
+            0xc3
+        ];
+        m2.CopyTo(s.Image, 512 + 0x80);
+
+        s.Image[512 + 0x100] = 0xc3;
+        s.Image[512 + 0x120] = 0xc3;
+
+        var (reused, hiddenRet, unionSubnormal) = s.Read((binPe, meta) =>
+        {
+            var reg = Registrations.Find(binPe, meta);
+            var rt = new RuntimeTypes(binPe, meta, reg);
+            return (
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000001")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000002")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000003")[0]);
+        });
+
+        Assert.Equal("1.5f", Assert.Single(reused.Literals).Text);
+        Assert.Empty(hiddenRet.Literals);
+        Assert.Empty(unionSubnormal.Literals);
+    }
+
+    [Fact]
+    public void LiteralParityFloatsHandlesSignReciprocalAndPartialInlining()
+    {
+        const string source = """
+            public class Calc
+            {
+                public float GetDelay() => 1f;
+                public float SubDelay() => GetDelay() - 1.5f;
+                public float DivDelay() => GetDelay() / 2f;
+                public float TwiceHelper() => GetDelay() + GetDelay();
+            }
+            """;
+        using var pe = Compile(source, "Sample");
+        MethodContract ReadCil(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        static BasicBlock[] DecodeBlock(byte[] bytes)
+        {
+            var decoder = Iced.Intel.Decoder.Create(64, bytes, 0);
+            List<Iced.Intel.Instruction> list = [];
+            while (decoder.IP < (ulong)bytes.Length) list.Add(decoder.Decode());
+            return [new BasicBlock(0, [.. list], [])];
+        }
+
+        // 1. Native compiles GetDelay() - 1.5f as addss xmm0, [-1.5f] (RIP-relative) -> must NOT FP
+        byte[] addNegCode = [0xf3, 0x0f, 0x58, 0x05, 0x00, 0x00, 0x00, 0x00, 0xc3]; // addss xmm0, dword ptr [rip]
+        var addNegBlocks = DecodeBlock(addNegCode);
+        var subCil = ReadCil("SubDelay");
+        var addNegNative = Body(1) with
+        {
+            Blocks = addNegBlocks,
+            Calls = subCil.Calls,
+            Literals = [new(0, 4, BitConverter.SingleToUInt32Bits(-1.5f), "-1.5f")]
+        };
+        Assert.Empty(LiteralParity.Floats(addNegNative, subCil, 0, false));
+
+        // 2. Native compiles GetDelay() / 2f as mulss xmm0, [0.5f] (RIP-relative) -> must NOT FP
+        byte[] mulRecipCode = [0xf3, 0x0f, 0x59, 0x05, 0x00, 0x00, 0x00, 0x00, 0xc3]; // mulss xmm0, dword ptr [rip]
+        var mulRecipBlocks = DecodeBlock(mulRecipCode);
+        var divCil = ReadCil("DivDelay");
+        var mulRecipNative = Body(1) with
+        {
+            Blocks = mulRecipBlocks,
+            Calls = divCil.Calls,
+            Literals = [new(0, 4, BitConverter.SingleToUInt32Bits(0.5f), "0.5f")]
+        };
+        Assert.Empty(LiteralParity.Floats(mulRecipNative, divCil, 0, false));
+
+        // 3. Candidate calls GetDelay() twice, native inlined one site (only 1 call + inlined 3.5f literal) -> abstains
+        var twiceCil = ReadCil("TwiceHelper");
+        var partialInlinedNative = Body(1) with
+        {
+            Calls = [twiceCil.Calls[0]],
+            Literals = [new(0, 4, BitConverter.SingleToUInt32Bits(3.5f), "3.5f")]
+        };
+        Assert.Empty(LiteralParity.Floats(partialInlinedNative, twiceCil, 0, false));
+    }
 }

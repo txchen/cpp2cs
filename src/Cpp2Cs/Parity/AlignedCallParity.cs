@@ -75,7 +75,7 @@ static class AlignedCallParity
                 {
                     _ when a[i].IsEnum && x.Kind == "integer" && y.Kind == "integer" && x.Bits != y.Bits && x.Bits <= 0x0fffffff => x.Bits >= 100 ? "CALL_INT_ID_MISSING" : "ENUM_ARG_MISMATCH",
                     "System.Int32" when x.Kind == "integer" && y.Kind == "integer" && (int)x.Bits != (int)y.Bits && x.Bits <= 0x0fffffff => x.Bits >= 100 ? "CALL_INT_ID_MISSING" : "CALL_SMALL_INT_ARG_MISMATCH",
-                    "System.Boolean" when x.Kind == "integer" && y.Kind == "integer" && x.Bits <= 1 && y.Bits <= 1 && x.Bits != y.Bits => a[i].Position >= 4 ? "STACK_BOOL_ARG_MISMATCH" : a.Count(p => p.Type == "System.Boolean") == 1 ? "BOOL_ARG_INVERSION" : null,
+                    "System.Boolean" when x.Kind == "integer" && y.Kind == "integer" && x.Bits <= 1 && y.Bits <= 1 && x.Bits != y.Bits => a[i].Position >= 4 ? "STACK_BOOL_ARG_MISMATCH" : "BOOL_ARG_INVERSION",
                     "System.String" when x.Kind is "usage" or "string" && y.Kind is "usage" or "string" && x.Text != y.Text && (a.Count(p => p.Type == "System.String") == 1 || options?.StringCalls.Contains(group.Key) == true) => "CALL_STRING_ARG_MISMATCH",
                     "System.Single" or "System.Double" when x.Kind == "scalar" && y.Kind == "scalar" && x.Bits != y.Bits => "CALL_FLOAT_ARG_MISMATCH",
                     _ => null

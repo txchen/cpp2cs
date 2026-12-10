@@ -8,16 +8,21 @@ record InterfaceBinding(int Method, int Slot, FrameValue Receiver, FrameValue? B
 sealed class CallFrame
 {
     readonly Dictionary<Register, FrameValue> registers = [];
+    readonly Dictionary<Register, FrameValue> byteRegisters = [];
     readonly Dictionary<long, (FrameValue Value, int Width)> stack = [];
     readonly Dictionary<long, int> escapedStack = [];
     readonly InstructionInfoFactory info = new();
     long? depth = 0;
     long? frameOffset;
     public Instruction? Flags { get; private set; }
+    static bool IsTrackedLowByteArgRegister(Register reg) =>
+        reg is Register.CL or Register.DL or Register.R8L or Register.R9L or Register.DIL or Register.SIL;
+
     public CallFrame Copy()
     {
         var copy = new CallFrame { depth = depth, frameOffset = frameOffset, Flags = Flags };
         foreach (var pair in registers) copy.registers.Add(pair.Key, pair.Value);
+        foreach (var pair in byteRegisters) copy.byteRegisters.Add(pair.Key, pair.Value);
         foreach (var pair in stack) copy.stack.Add(pair.Key, pair.Value);
         foreach (var pair in escapedStack) copy.escapedStack.Add(pair.Key, pair.Value);
         return copy;
@@ -52,7 +57,24 @@ sealed class CallFrame
                 var merged = new FrameValue("receiver", shared, Origin: $"join:{site:X}:{key}");
                 if (left != merged) { registers[key] = merged; changed = true; }
             }
-            else { registers.Remove(key); changed = true; }
+            else
+            {
+                if (left.Kind == "integer" && left.Bits <= 1 && incoming.byteRegisters.TryGetValue(key, out var incomingByte) && Join(left, incomingByte) is { } joinedByte)
+                    byteRegisters[key] = joinedByte;
+                registers.Remove(key);
+                changed = true;
+            }
+        }
+        foreach (var key in byteRegisters.Keys.ToArray())
+        {
+            var left = byteRegisters[key];
+            var right = incoming.byteRegisters.GetValueOrDefault(key)
+                ?? (incoming.registers.TryGetValue(key, out var full) && full.Kind == "integer" && full.Bits <= 1 ? full : null);
+            if (Join(left, right) is { } joined)
+            {
+                if (left != joined) { byteRegisters[key] = joined; changed = true; }
+            }
+            else { byteRegisters.Remove(key); changed = true; }
         }
         foreach (var key in stack.Keys.ToArray())
         {
@@ -83,7 +105,20 @@ sealed class CallFrame
     }
 
     public FrameValue? Value(Register register) => registers.GetValueOrDefault(register.GetFullRegister());
-    public void Assign(Register register, FrameValue value) => registers[register.GetFullRegister()] = value;
+    FrameValue? LowByteBoolValue(Register register)
+    {
+        var full = register.GetFullRegister();
+        if (byteRegisters.TryGetValue(full, out var low)) return low;
+        return registers.TryGetValue(full, out var fullVal) && fullVal.Kind == "integer" && fullVal.Bits <= 1 ? fullVal : null;
+    }
+
+    public void Assign(Register register, FrameValue value)
+    {
+        var full = register.GetFullRegister();
+        registers[full] = value;
+        byteRegisters.Remove(full);
+    }
+
     public void EntryLocation(ArgumentLocation location, FrameValue value, int width)
     {
         if (location.Register != Register.None) Assign(location.Register, value);
@@ -97,26 +132,42 @@ sealed class CallFrame
         LocationValue(abi.Argument(position, scalar), width);
 
     public FrameValue? LocationValue(ArgumentLocation location, int width = 8) =>
-        location.Register != Register.None ? Value(location.Register) : depth is long offset && stack.TryGetValue(offset + location.StackOffset, out var saved) && saved.Width >= width ? saved.Value : null;
+        location.Register != Register.None
+            ? Value(location.Register) ?? (width == 1 ? byteRegisters.GetValueOrDefault(location.Register.GetFullRegister()) : null)
+            : depth is long offset && stack.TryGetValue(offset + location.StackOffset, out var saved) && saved.Width >= width ? saved.Value : null;
 
-    static bool TryParseStackAddress(string bufferText, out long address)
+    public static bool TryParseStackAddress(string bufferText, out long address)
     {
         address = 0;
         return bufferText.StartsWith("stack[", StringComparison.Ordinal) && bufferText.EndsWith(']') &&
             long.TryParse(bufferText.AsSpan(6, bufferText.Length - 7), System.Globalization.CultureInfo.InvariantCulture, out address);
     }
 
+    public bool TryGetStackAddress(Instruction i, out long address)
+    {
+        address = 0;
+        if (i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None) return false;
+        if (depth.HasValue && i.MemoryBase == Register.RSP)
+        {
+            address = depth.Value + (long)i.MemoryDisplacement64;
+            return true;
+        }
+        if (frameOffset.HasValue && i.MemoryBase == Register.RBP)
+        {
+            address = frameOffset.Value + (long)i.MemoryDisplacement64;
+            return true;
+        }
+        if (i.MemoryBase != Register.None && Value(i.MemoryBase) is { Kind: "buffer" } buf && TryParseStackAddress(buf.Text, out long baseAddr))
+        {
+            address = baseAddr + (long)i.MemoryDisplacement64;
+            return true;
+        }
+        return false;
+    }
+
     public FrameValue? StackSlot(Instruction i)
     {
-        if (i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None) return null;
-        long? address = null;
-        if (depth.HasValue && i.MemoryBase == Register.RSP)
-            address = depth.Value + (long)i.MemoryDisplacement64;
-        else if (frameOffset.HasValue && i.MemoryBase == Register.RBP)
-            address = frameOffset.Value + (long)i.MemoryDisplacement64;
-        else if (i.MemoryBase != Register.None && Value(i.MemoryBase) is { Kind: "buffer" } buf && TryParseStackAddress(buf.Text, out long baseAddr))
-            address = baseAddr + (long)i.MemoryDisplacement64;
-        if (address is not long slotAddr || !stack.TryGetValue(slotAddr, out var saved)) return null;
+        if (!TryGetStackAddress(i, out long slotAddr) || !stack.TryGetValue(slotAddr, out var saved)) return null;
         int size = i.MemorySize.GetSize();
         if (saved.Width == size) return saved.Value;
         if (size == 8 && i.Mnemonic == Mnemonic.Movsd && saved.Width == 4 && saved.Value is { Kind: "vector axis", Text: "x", Origin.Length: > 0 })
@@ -166,7 +217,12 @@ sealed class CallFrame
         var activeAbi = abi ?? new Win64();
         if (i.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
         {
-            foreach (var r in activeAbi.VolatileRegisters) registers.Remove(r.GetFullRegister());
+            foreach (var r in activeAbi.VolatileRegisters)
+            {
+                var full = r.GetFullRegister();
+                registers.Remove(full);
+                byteRegisters.Remove(full);
+            }
             Flags = null;
             if (outgoingStackBytes is int knownOutgoing && depth is long d)
             {
@@ -199,6 +255,7 @@ sealed class CallFrame
         {
             if (literal != null) value = new("scalar", literal.Text, literal.Bits, LiteralSite: literal.Site);
             else if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() >= 4) value = Value(i.Op1Register);
+            else if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 1 && i.Op1Register is not (Register.AH or Register.BH or Register.CH or Register.DH)) value = LowByteBoolValue(i.Op1Register);
             else if (i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate32to64) value = new("integer", i.GetImmediate(1).ToString(System.Globalization.CultureInfo.InvariantCulture), i.GetImmediate(1));
             else if (i.Code == Code.Mov_r64_rm64 && i.IsIPRelativeMemoryOperand && usage(i.IPRelativeMemoryAddress) is { } slot) value = new(slot.Kind == 1 ? "type" : slot.Kind == 3 ? "method" : slot.Kind == 6 ? "spec" : "usage", slot.Value, (uint)slot.Index);
             else if (i.Op1Kind == OpKind.Memory && StackSlot(i) is { } stackVal) value = stackVal;
@@ -217,13 +274,15 @@ sealed class CallFrame
             long delta = (i.Mnemonic == Mnemonic.Sub ? -1L : 1L) * unchecked((long)i.GetImmediate(1));
             if (delta is 1 or -1) value = new("index offset", delta > 0 ? "+1" : "-1", Origin: arithBase.Origin.Length != 0 ? arithBase.Origin : arithBase.Text);
         }
-        else if (i.Mnemonic == Mnemonic.Xor && i.Op0Register == i.Op1Register && i.Op0Register.GetSize() >= 4) value = new("integer", "0");
+        else if (i.Mnemonic == Mnemonic.Xor && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && i.Op0Register == i.Op1Register && (i.Op0Register.GetSize() >= 4 || IsTrackedLowByteArgRegister(i.Op0Register))) value = new("integer", "0");
         foreach (var r in info.GetInfo(i).GetUsedRegisters())
         {
             if (r.Access is OpAccess.Read or OpAccess.CondRead) continue;
-            registers.Remove(r.Register.GetFullRegister());
-            if (r.Register.GetFullRegister() == Register.RBP) frameOffset = nextFrameOffset;
-            if (r.Register.GetFullRegister() == Register.RSP)
+            var full = r.Register.GetFullRegister();
+            registers.Remove(full);
+            byteRegisters.Remove(full);
+            if (full == Register.RBP) frameOffset = nextFrameOffset;
+            if (full == Register.RSP)
             {
                 if (i.Op0Register == Register.RSP && i.Mnemonic is Mnemonic.Sub or Mnemonic.Add && i.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64) depth += (i.Mnemonic == Mnemonic.Sub ? -1 : 1) * (long)i.GetImmediate(1);
                 else if (push) depth -= 8;
@@ -258,6 +317,12 @@ sealed class CallFrame
             }
         }
         if (value == null || i.Op0Kind != OpKind.Register || i.Mnemonic == Mnemonic.Movss && value.Kind == "scalar" && !value.Text.EndsWith('f')) return;
+        if (IsTrackedLowByteArgRegister(i.Op0Register))
+        {
+            if (value.Kind == "integer" && value.Bits <= 1)
+                byteRegisters[i.Op0Register.GetFullRegister()] = new("integer", value.Bits == 0 ? "0" : "1", value.Bits);
+            return;
+        }
         if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 4 && value.Kind != "integer" && !(i.Mnemonic == Mnemonic.Movsxd && value.Kind is "parameter" or "scalar field" or "index offset")) return;
         if (i.Op0Register.GetSize() == 4 && value.Kind == "integer")
         {

@@ -164,4 +164,115 @@ public class AlignedCallTests
 
         Assert.Empty(AlignedCallParity.Compare(Read("GuardedLiteralTrue"), Read("BranchedLocalTrue"), 0));
     }
+
+    [Fact]
+    public void TrackEightBitBoolArgumentRegistersWithoutCorruptingIntegers()
+    {
+        static Iced.Intel.Instruction Decode(params byte[] bytes)
+        {
+            var decoder = Iced.Intel.Decoder.Create(64, bytes, 0x1000);
+            return decoder.Decode();
+        }
+
+        var win64 = new Win64();
+        var frame = new CallFrame();
+        // mov cl, 1; mov dl, 0; mov r8b, 1; mov r9b, 0
+        frame.Step(Decode(0xB1, 0x01), _ => null, null, abi: win64);
+        frame.Step(Decode(0xB2, 0x00), _ => null, null, abi: win64);
+        frame.Step(Decode(0x41, 0xB0, 0x01), _ => null, null, abi: win64);
+        frame.Step(Decode(0x41, 0xB1, 0x00), _ => null, null, abi: win64);
+
+        Assert.Equal(new FrameValue("integer", "1", 1), frame.LocationValue(win64.Argument(0, false), 1));
+        Assert.Equal(new FrameValue("integer", "0", 0), frame.LocationValue(win64.Argument(1, false), 1));
+        Assert.Equal(new FrameValue("integer", "1", 1), frame.LocationValue(win64.Argument(2, false), 1));
+        Assert.Equal(new FrameValue("integer", "0", 0), frame.LocationValue(win64.Argument(3, false), 1));
+
+        // 32/64-bit integer reads must never see 8-bit-only writes.
+        Assert.Null(frame.Value(Iced.Intel.Register.RCX));
+        Assert.Null(frame.LocationValue(win64.Argument(0, false), 4));
+        Assert.Null(frame.LocationValue(win64.Argument(2, false), 8));
+
+        // Non-boolean immediate (>1) in low 8-bit register stays unknown.
+        frame.Step(Decode(0xB2, 0x05), _ => null, null, abi: win64);
+        Assert.Null(frame.LocationValue(win64.Argument(1, false), 1));
+
+        // xor dl, dl sets low byte to 0 without populating 32-bit RDX.
+        frame.Step(Decode(0x30, 0xD2), _ => null, null, abi: win64);
+        Assert.Equal(new FrameValue("integer", "0", 0), frame.LocationValue(win64.Argument(1, false), 1));
+        Assert.Null(frame.Value(Iced.Intel.Register.RDX));
+
+        // SysV low 8-bit argument registers: mov dil, 1; mov sil, 0
+        var sysv = new SysV();
+        var sysvFrame = new CallFrame();
+        sysvFrame.Step(Decode(0x40, 0xB7, 0x01), _ => null, null, abi: sysv);
+        sysvFrame.Step(Decode(0x40, 0xB6, 0x00), _ => null, null, abi: sysv);
+        Assert.Equal(new FrameValue("integer", "1", 1), sysvFrame.LocationValue(sysv.Argument(0, false), 1));
+        Assert.Equal(new FrameValue("integer", "0", 0), sysvFrame.LocationValue(sysv.Argument(1, false), 1));
+        Assert.Null(sysvFrame.LocationValue(sysv.Argument(0, false), 4));
+
+        // CFG Meet preserves matching bool constants even across 32-bit vs 8-bit writes.
+        var left = new CallFrame();
+        left.Step(Decode(0x31, 0xD2), _ => null, null, abi: win64); // xor edx, edx
+        var right = new CallFrame();
+        right.Step(Decode(0xB2, 0x00), _ => null, null, abi: win64); // mov dl, 0
+        Assert.True(left.Meet(right));
+        Assert.Null(left.LocationValue(win64.Argument(1, false), 4));
+        Assert.Equal(new FrameValue("integer", "0", 0), left.LocationValue(win64.Argument(1, false), 1));
+    }
+
+    [Fact]
+    public void FlagRegisterAndOptionalBoolArgInversionsOnMultiBoolCalls()
+    {
+        const string source = """
+            public class Target
+            {
+                public void Configure(bool primary, bool secondary = false, bool tertiary = false, bool stackFlag = false) {}
+            }
+            public class Caller
+            {
+                public void Expected(Target t) => t.Configure(true, false, true, false);
+                public void FlipSecondRegister(Target t) => t.Configure(true, true, true, false);
+                public void OmitOptionalRegister(Target t) => t.Configure(true, false);
+                public void FlipStack(Target t) => t.Configure(true, false, true, true);
+                public void MultiSite(Target t, bool cond)
+                {
+                    if (cond) t.Configure(true, false, true, false);
+                    else t.Configure(false, false, true, false);
+                }
+            }
+            """;
+        var syntax = CSharpSyntaxTree.ParseText(source);
+        var refs = new[] { MetadataReference.CreateFromFile(typeof(object).Assembly.Location) };
+        var compilation = CSharpCompilation.Create("Sample", [syntax], refs, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+        using var stream = new MemoryStream();
+        var emitted = compilation.Emit(stream);
+        Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+        stream.Position = 0;
+        using var pe = new PEReader(stream);
+        var reader = pe.GetMetadataReader();
+        MethodContract Read(string methodName)
+        {
+            var handle = reader.MethodDefinitions.Single(h => reader.GetString(reader.GetMethodDefinition(h).Name) == methodName);
+            return CilContract.Read(pe, handle);
+        }
+
+        var expected = Read("Expected");
+        Assert.Empty(AlignedCallParity.Compare(expected, expected, 0));
+
+        var secondFlip = Assert.Single(AlignedCallParity.Compare(expected, Read("FlipSecondRegister"), 0));
+        Assert.Equal("BOOL_ARG_INVERSION", secondFlip.Code);
+        Assert.Contains("argument 1: 0", secondFlip.Expected);
+        Assert.Contains("argument 1: 1", secondFlip.Actual);
+
+        var optionalFlip = Assert.Single(AlignedCallParity.Compare(expected, Read("OmitOptionalRegister"), 0));
+        Assert.Equal("BOOL_ARG_INVERSION", optionalFlip.Code);
+        Assert.Contains("argument 2: 1", optionalFlip.Expected);
+        Assert.Contains("argument 2: 0", optionalFlip.Actual);
+
+        var stackFlip = Assert.Single(AlignedCallParity.Compare(expected, Read("FlipStack"), 0));
+        Assert.Equal("STACK_BOOL_ARG_MISMATCH", stackFlip.Code);
+
+        // Multi-site unaligned calls abstain.
+        Assert.Empty(AlignedCallParity.Compare(Read("MultiSite"), expected, 0));
+    }
 }

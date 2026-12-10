@@ -395,6 +395,16 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             HashSet<string> userNullChecks = new(StringComparer.Ordinal);
             static bool TrackedNullOrigin(string origin) => origin.StartsWith("arg", StringComparison.Ordinal) || origin.StartsWith("this.", StringComparison.Ordinal);
             var literalBySite = literals.ToDictionary(l => l.Site);
+            var literalSites = literals.Select(l => l.Site).ToHashSet();
+            Dictionary<ulong, (long Address, uint Bits)> stackImm32BySite = [];
+            Dictionary<ulong, (long Address, int Width)> stackWritesBySite = [];
+            void RecordInlineFloatLiteral(ulong site, uint bits)
+            {
+                if (!literalSites.Add(site)) return;
+                float decoded = BitConverter.UInt32BitsToSingle(bits);
+                if (!float.IsFinite(decoded) || decoded != 0f && !float.IsNormal(decoded)) return;
+                literals.Add(new(site, 4, bits, Immediate("System.Single", bits, 4)!));
+            }
             var blockStarts = blocks.Select(b => b.Start).ToHashSet();
             Dictionary<ulong, Dictionary<Register, int>> blockEntryInts = [];
             var calls = CallAnalysis.Analyze(metadata, types, reg, m, blocks, literalBySite, targets, owners, InterfaceMethods, (i, frame) =>
@@ -635,6 +645,52 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     }
                     fields.Add(new(i.IP, wbObj.Origin, wbField.Text, wbFieldType, OpAccess.Write, null) { DeclaringType = types.Name(wbType), StorageType = wbStorageType });
                 }
+                if (info.GetInfo(i).GetUsedMemory().Any(m => m.Access is not (OpAccess.Read or OpAccess.CondRead)) &&
+                    frame.TryGetStackAddress(i, out long writtenStackAddr))
+                {
+                    int writtenWidth = Math.Max(1, i.MemorySize.GetSize());
+                    stackWritesBySite[i.IP] = (writtenStackAddr, writtenWidth);
+                }
+                if (i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Memory &&
+                    i.Op1Kind is OpKind.Immediate32 or OpKind.Immediate32to64 &&
+                    i.MemorySize.GetSize() == 4 && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None)
+                {
+                    uint immBits = unchecked((uint)i.GetImmediate(1));
+                    var memBase = frame.Value(i.MemoryBase);
+                    if (memBase is { Kind: "buffer", Text: "result" })
+                    {
+                        int retSize = RuntimeTypes.FloatStructSize(types.Type(method.Result));
+                        if (retSize > 0 && i.MemoryDisplacement64 < (ulong)retSize && (i.MemoryDisplacement64 & 3) == 0)
+                            RecordInlineFloatLiteral(i.IP, immBits);
+                    }
+                    else if (memBase is { Kind: "parameter" } p && p.Text.StartsWith("arg", StringComparison.Ordinal) &&
+                        int.TryParse(p.Text.AsSpan(3), out int pIdx) && (uint)pIdx < method.Parameters.Count)
+                    {
+                        string pType = types.Type(metadata.Parameters[method.Parameters.Start + pIdx].Type);
+                        if (pType.EndsWith('&')) pType = pType[..^1];
+                        int pSize = RuntimeTypes.FloatStructSize(pType);
+                        if (pSize > 0 && i.MemoryDisplacement64 < (ulong)pSize && (i.MemoryDisplacement64 & 3) == 0)
+                            RecordInlineFloatLiteral(i.IP, immBits);
+                    }
+                    else if (memBase is { Kind: "receiver" or "static fields" } memReceiver && owners.TryGetValue(memReceiver.Text, out int memOwner))
+                    {
+                        bool isStaticMem = memReceiver.Kind == "static fields";
+                        if (types.FieldAt(memOwner, i.MemoryDisplacement64, isStaticMem) is { } memField)
+                        {
+                            if (types.StorageType(memField.Type) == "System.Single" ||
+                                RuntimeTypes.FloatStructSize(types.Type(memField.Type)) > 0 && (metadata.Types[memOwner].Flags & 0x18) != 0x10)
+                                RecordInlineFloatLiteral(i.IP, immBits);
+                        }
+                        else if (types.IsFloatStructComponentAt(memOwner, i.MemoryDisplacement64, isStaticMem))
+                        {
+                            RecordInlineFloatLiteral(i.IP, immBits);
+                        }
+                    }
+                    else if (frame.TryGetStackAddress(i, out long stackAddr))
+                    {
+                        stackImm32BySite[i.IP] = (stackAddr, immBits);
+                    }
+                }
                 if (frame.Value(i.MemoryBase) is not { Kind: "receiver" or "static fields" } receiver || !owners.TryGetValue(receiver.Text, out int t) || i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None) return;
                 var owner = metadata.Types[t];
                 if (owner.Container >= 0 && i.MemoryDisplacement64 == 0 || receiver.Kind == "receiver" && i.MemoryDisplacement64 == 0 && ((owner.Bits & 1) == 0 || types.ValueSize(t) is not int size || size < i.MemorySize.GetSize())) return;
@@ -648,6 +704,82 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     value = Immediate(types.StorageType(field.Type), stored.Bits, i.MemorySize.GetSize());
                 fields.Add(new(i.IP, receiver.Origin, field.Name, types.Type(field.Type), memory[0].Access, value) { DeclaringType = types.Name(t), StorageType = types.StorageType(field.Type) });
             }, method.Name == ".cctor" ? staticFields.Value : null, Abi.For(image.Format), vtableBase.Value, IsRegisterOnlyRuntimeHelper, IsKnownRuntimeHelper);
+            if (stackImm32BySite.Count != 0)
+            {
+                var rawBlockBySite = blocks.SelectMany(b => b.Instructions.Select(ins => (ins.IP, Block: b))).ToDictionary(p => p.IP, p => p.Block);
+                var rawPreds = blocks.ToDictionary(b => b.Start, _ => new List<BasicBlock>());
+                foreach (var b in blocks)
+                    foreach (var edge in b.Edges)
+                        if (edge.Kind != "tail call" && rawPreds.TryGetValue(edge.Target, out var list))
+                            list.Add(b);
+                Dictionary<ulong, List<(long BaseAddr, int Size)>> callStackBuffersBySite = [];
+                foreach (var call in calls)
+                {
+                    List<(long BaseAddr, int Size)>? bufs = null;
+                    foreach (var arg in call.Arguments)
+                    {
+                        if (arg.Value is not { Kind: "buffer" } argBuf || !CallFrame.TryParseStackAddress(argBuf.Text, out long argBase)) continue;
+                        string rawArgType = arg.Type.EndsWith('&') ? arg.Type[..^1] : arg.Type;
+                        int bufSize = RuntimeTypes.FloatStructSize(rawArgType);
+                        if (bufSize == 0) bufSize = 32;
+                        (bufs ??= []).Add((argBase, bufSize));
+                    }
+                    if (bufs != null) callStackBuffersBySite[call.Site] = bufs;
+                }
+                foreach (var call in calls)
+                {
+                    if (call.Candidates.Length != 1 || !rawBlockBySite.TryGetValue(call.Site, out var callBlock)) continue;
+                    int callIdx = Array.FindIndex(callBlock.Instructions, ins => ins.IP == call.Site);
+                    if (callIdx < 0) continue;
+                    foreach (var arg in call.Arguments)
+                    {
+                        if (arg.Role == "result") continue;
+                        string argType = arg.Type.EndsWith('&') ? arg.Type[..^1] : arg.Type;
+                        int structSize = RuntimeTypes.FloatStructSize(argType);
+                        if (structSize <= 0 || arg.Value is not { Kind: "buffer" } buf || !CallFrame.TryParseStackAddress(buf.Text, out long baseAddr))
+                            continue;
+                        for (int laneOffset = 0; laneOffset < structSize; laneOffset += 4)
+                        {
+                            long laneAddr = baseAddr + laneOffset;
+                            Queue<(BasicBlock Block, int Index)> work = [];
+                            HashSet<ulong> seenBlocks = [];
+                            work.Enqueue((callBlock, callIdx - 1));
+                            int steps = 0;
+                            while (work.TryDequeue(out var item) && ++steps <= 32)
+                            {
+                                var (curBlock, startIdx) = item;
+                                bool killed = false;
+                                for (int k = startIdx; k >= 0; k--)
+                                {
+                                    var ins = curBlock.Instructions[k];
+                                    if (stackImm32BySite.TryGetValue(ins.IP, out var immWrite) && immWrite.Address == laneAddr)
+                                    {
+                                        RecordInlineFloatLiteral(ins.IP, immWrite.Bits);
+                                        killed = true;
+                                        break;
+                                    }
+                                    if (stackWritesBySite.TryGetValue(ins.IP, out var sw) && sw.Address < laneAddr + 4 && sw.Address + sw.Width > laneAddr)
+                                    {
+                                        killed = true;
+                                        break;
+                                    }
+                                    if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall &&
+                                        callStackBuffersBySite.TryGetValue(ins.IP, out var callBufs) &&
+                                        callBufs.Any(cb => cb.BaseAddr < laneAddr + 4 && cb.BaseAddr + cb.Size > laneAddr))
+                                    {
+                                        killed = true;
+                                        break;
+                                    }
+                                }
+                                if (killed) continue;
+                                foreach (var pred in rawPreds[curBlock.Start])
+                                    if (seenBlocks.Add(pred.Start))
+                                        work.Enqueue((pred, pred.Instructions.Length - 1));
+                            }
+                        }
+                    }
+                }
+            }
             bool VectorResult(CallSite call)
             {
                 if (call.Result is not { Type: var result, Indirect: true, Buffer.Kind: "buffer" } || !owners.TryGetValue(result, out int vector) || types.ValueSize(vector) != 12) return false;
@@ -926,7 +1058,10 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 calls,
                 info,
                 completeNonOpaque,
-                methodReturnsRax);
+                methodReturnsRax,
+                nullTrapBlocks,
+                firstArgReg,
+                entries);
             contracts.Add(new(Key(metadata, m), types.Method(m), entry, identity)
             {
                 Flow = contractFlow,
@@ -1858,7 +1993,10 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         CallSite[] calls,
         InstructionInfoFactory info,
         bool completeNonOpaque,
-        bool methodReturnsRax)
+        bool methodReturnsRax,
+        HashSet<ulong> nullTrapBlocks,
+        Register firstArgReg,
+        HashSet<ulong> entries)
     {
         if (!completeNonOpaque || calls.Length == 0)
             return [];
@@ -1866,7 +2004,38 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         var byStart = projected.ToDictionary(b => b.Start);
         var blockBySite = projected.SelectMany(b => b.Instructions.Select(i => (i.IP, Block: b))).ToDictionary(p => p.IP, p => p.Block);
 
-        static bool IsRaxConsumed(BasicBlock startBlock, int startIndex, Dictionary<ulong, BasicBlock> byStart, InstructionInfoFactory info, bool methodReturnsRax)
+        static bool IsNullCheckGuard(BasicBlock block, int testIndex, Dictionary<ulong, BasicBlock> byStart, HashSet<ulong> nullTrapBlocks, Register firstArgReg, HashSet<ulong> entries, InstructionInfoFactory info, out ulong nonNullTarget)
+        {
+            nonNullTarget = 0;
+            var test = block.Instructions[testIndex];
+            if (!RuntimeGuards.IsNullTest(test, out var testedReg) || testedReg != Register.RAX)
+                return false;
+            var branch = block.Instructions[^1];
+            if (testIndex >= block.Instructions.Length - 1 || branch.Mnemonic is not (Mnemonic.Je or Mnemonic.Jne))
+                return false;
+            for (int m = testIndex + 1; m < block.Instructions.Length - 1; m++)
+            {
+                var mid = block.Instructions[m];
+                if (mid.FlowControl != FlowControl.Next || mid.RflagsModified != 0 || mid.RflagsRead != 0)
+                    return false;
+                if (info.GetInfo(mid).GetUsedRegisters().Any(r => r.Register.GetFullRegister() == Register.RAX))
+                    return false;
+            }
+            ulong nullTarget = branch.Mnemonic == Mnemonic.Je ? branch.NearBranchTarget : branch.NextIP;
+            nonNullTarget = branch.Mnemonic == Mnemonic.Je ? branch.NextIP : branch.NearBranchTarget;
+            if (nullTrapBlocks.Contains(nullTarget))
+                return true;
+            if (!byStart.TryGetValue(nullTarget, out var trapBlock) || trapBlock.Edges.Length != 0)
+                return false;
+            if (trapBlock.Instructions is [var raise2, { Mnemonic: Mnemonic.Int3 or Mnemonic.Ud2 }])
+                return raise2.FlowControl == FlowControl.Call && !entries.Contains(raise2.NearBranchTarget);
+            if (trapBlock.Instructions is [{ Mnemonic: Mnemonic.Xor, Op0Kind: OpKind.Register, Op1Kind: OpKind.Register } zero, var raise3, { Mnemonic: Mnemonic.Int3 or Mnemonic.Ud2 }])
+                return zero.Op0Register == zero.Op1Register && zero.Op0Register.GetFullRegister() == firstArgReg.GetFullRegister() &&
+                    raise3.FlowControl == FlowControl.Call && !entries.Contains(raise3.NearBranchTarget);
+            return false;
+        }
+
+        static bool IsRaxConsumed(BasicBlock startBlock, int startIndex, Dictionary<ulong, BasicBlock> byStart, HashSet<ulong> nullTrapBlocks, Register firstArgReg, HashSet<ulong> entries, InstructionInfoFactory info, bool methodReturnsRax)
         {
             Queue<(BasicBlock Block, int Index)> work = [];
             HashSet<ulong> visited = [];
@@ -1882,6 +2051,13 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     if (ins.FlowControl == FlowControl.Return)
                     {
                         if (methodReturnsRax) return true;
+                        clobbered = true;
+                        break;
+                    }
+                    if (IsNullCheckGuard(block, k, byStart, nullTrapBlocks, firstArgReg, entries, info, out ulong nonNullTarget))
+                    {
+                        if (byStart.TryGetValue(nonNullTarget, out var next) && visited.Add(next.Start))
+                            work.Enqueue((next, 0));
                         clobbered = true;
                         break;
                     }
@@ -1941,7 +2117,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             if (callIndex < 0)
                 continue;
 
-            if (IsRaxConsumed(callBlock, callIndex + 1, byStart, info, methodReturnsRax))
+            if (IsRaxConsumed(callBlock, callIndex + 1, byStart, nullTrapBlocks, firstArgReg, entries, info, methodReturnsRax))
                 results.Add(new(call.Site, callee));
         }
 
