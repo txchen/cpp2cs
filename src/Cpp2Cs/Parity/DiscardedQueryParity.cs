@@ -10,7 +10,8 @@ static class DiscardedQueryParity
         if (openParen <= sep + 2) return false;
         int arrow = callee.IndexOf("->", openParen + 1, StringComparison.Ordinal);
         if (arrow < 0) return false;
-        if (callee.AsSpan(arrow + 2).SequenceEqual("System.Void")) return false;
+        ReadOnlySpan<char> returnType = callee.AsSpan(arrow + 2);
+        if (returnType.SequenceEqual("System.Void")) return false;
         if (callee.AsSpan(openParen + 1, arrow - openParen - 1).Contains('&')) return false;
 
         ReadOnlySpan<char> name = callee.AsSpan(sep + 2, openParen - sep - 2);
@@ -23,7 +24,8 @@ static class DiscardedQueryParity
         return HasQueryPrefix(name, "Is")
             || HasQueryPrefix(name, "Has")
             || HasQueryPrefix(name, "Can")
-            || HasQueryPrefix(name, "Get");
+            || HasQueryPrefix(name, "Get")
+            || (HasQueryPrefix(name, "Try") && returnType.SequenceEqual("System.Boolean"));
     }
 
     static bool HasQueryPrefix(ReadOnlySpan<char> name, string prefix)

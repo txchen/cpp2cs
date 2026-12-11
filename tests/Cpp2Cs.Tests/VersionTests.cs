@@ -17,7 +17,7 @@ public class VersionTests
         {
             Console.SetOut(output);
             Assert.Equal(0, Program.Main(["--version"]));
-            Assert.Equal("0.6.17" + Environment.NewLine, output.ToString());
+            Assert.Equal("0.6.18" + Environment.NewLine, output.ToString());
         }
         finally
         {

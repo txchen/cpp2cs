@@ -92,6 +92,11 @@ sealed class CallNames(MetadataReader reader, ImmutableArray<string> methodArgum
             owner = member.Parent; name = reader.GetString(member.Name); signature = member.DecodeMethodSignature(this, (TypeInstance(owner).Arguments, args));
         }
         else return null;
+        string image = TypeImage(owner);
+        return $"{image}!{Owner(owner)}::{name}{(args.Length == 0 ? "" : "<" + string.Join(',', args) + ">")}({string.Join(',', signature.ParameterTypes)})->{signature.ReturnType}";
+    }
+    public string TypeImage(EntityHandle owner)
+    {
         string image = Image;
         var reference = TypeInstance(owner).Type;
         for (int depth = 0; reference.Kind == HandleKind.TypeReference && reader.GetTypeReference((TypeReferenceHandle)reference).ResolutionScope.Kind == HandleKind.TypeReference; depth++)
@@ -100,7 +105,7 @@ sealed class CallNames(MetadataReader reader, ImmutableArray<string> methodArgum
             reference = reader.GetTypeReference((TypeReferenceHandle)reference).ResolutionScope;
         }
         if (reference.Kind == HandleKind.TypeReference && reader.GetTypeReference((TypeReferenceHandle)reference).ResolutionScope is { Kind: HandleKind.AssemblyReference } scope) image = reader.GetString(reader.GetAssemblyReference((AssemblyReferenceHandle)scope).Name) + ".dll";
-        return $"{image}!{Owner(owner)}::{name}{(args.Length == 0 ? "" : "<" + string.Join(',', args) + ">")}({string.Join(',', signature.ParameterTypes)})->{signature.ReturnType}";
+        return image;
     }
     public string GetTypeFromDefinition(MetadataReader r, TypeDefinitionHandle h, byte kind)
     {

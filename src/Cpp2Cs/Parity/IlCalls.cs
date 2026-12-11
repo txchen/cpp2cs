@@ -73,15 +73,22 @@ static class IlCalls
                 }
             }
             calls.UnionWith(paths.Select(p => ParentingCall.Normalize(p.Call.Candidates[0])));
+            foreach (var part in expanded.Where(Complete))
+                CalleeEquivalence.AddConstrainedCalls(part.Decoded, reader, new CallNames(reader, [.. part.MethodArguments], [.. part.TypeArguments]), calls);
         }
         var il = StraightLine(decoded);
         List<Finding> findings = [.. completeCoverage ? ComponentParity.Compare(contract, direct, calls, imageBase) : [], .. AlignedCallParity.Compare(contract, aligned, imageBase, options), .. stringFindings];
         void Add(string code, string severity, ulong ip, string expected, string actual) => findings.Add(new(code, severity, $"0x{ip - imageBase:X8}", expected, actual, Reports.Fingerprint(new[] { contract.Key, code, expected, actual }), false));
         var names = new CallNames(reader);
+        CalleeEquivalence.AddConstrainedCalls(decoded, reader, names, calls);
         var bclCalls = calls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
-        bool Matches(IGrouping<string, CallSite> group) =>
-            calls.Contains(group.Key) || bclCalls.Contains(NormalizeBcl(group.Key)) ||
-            group.Any(c => c.Slot.HasValue) && MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot);
+        bool Matches(IGrouping<string, CallSite> group)
+        {
+            string expectedBcl = NormalizeBcl(group.Key);
+            return calls.Contains(group.Key) || bclCalls.Contains(expectedBcl) ||
+                CalleeEquivalence.Matches(group.Key, expectedBcl, calls) ||
+                group.Any(c => c.Slot.HasValue) && MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot);
+        }
         if (!contract.CompleteExtent)
         {
             if (completeCoverage && required.Length != 0) compared?.Invoke("TRUNCATED_CALLEE_MISSING");
@@ -194,15 +201,7 @@ static class IlCalls
         return false;
     }
 
-    static string NormalizeBcl(string name)
-    {
-        if (name.StartsWith("netstandard.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[16..];
-        if (name.StartsWith("System.Core.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[16..];
-        if (name.StartsWith("System.IO.FileSystem.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[25..];
-        if (name.StartsWith("System.Private.CoreLib.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[27..];
-        if (name.StartsWith("System.Runtime.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[19..];
-        return name;
-    }
+    static string NormalizeBcl(string name) => CalleeEquivalence.NormalizeBcl(name);
 
     static Finding[] CompareOpaqueVirtualCalls(MethodContract contract, ulong imageBase, PEReader pe, MethodDefinitionHandle root, CilBody decoded, IGrouping<string, CallSite>[] required, ParityOptions? options, Func<string, string, bool>? sameVirtualSlot)
     {
