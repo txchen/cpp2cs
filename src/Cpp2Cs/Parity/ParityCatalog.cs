@@ -19,6 +19,7 @@ static class ParityCatalog
         new("META_FORMERLY_SERIALIZED", "LOW", "A former serialized name is missing from the field's attributes."),
         new("META_METHOD_OVERRIDE_MISMATCH", "HIGH/MEDIUM", "A reused base slot becomes a new slot (H), or an open virtual becomes sealed/nonvirtual (M)."),
         new("FIELD_MISSING", "HIGH/MEDIUM", "A proven user field access vanishes. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field."),
+        new("FIELD_WRITE_MISSING", "HIGH", "A non-constructor bounded native method writes a user field (direct, RMW, coalesced or write-barrier store) and candidate CIL never writes it."),
         new("FIELD_MULTIPLICITY_MISMATCH", "HIGH", "Repeated foreign component/object dereferences collapse to one with no explained local reuse."),
         new("BOOL_FIELD_WRITE_MISMATCH", "HIGH", "A bool store flips or a required true initializer disappears."),
         new("INT_FIELD_WRITE_MISMATCH", "HIGH", "A determined integer/enum field store changes after width/sign normalization."),

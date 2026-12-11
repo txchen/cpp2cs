@@ -58,6 +58,26 @@ static class CilContract
         Dictionary<int, DelegateBinding> delegates = [];
         Dictionary<int, StringSink> stringSinks = [];
         HashSet<FrameValue> ambiguousArrays = [];
+        Dictionary<string, List<int>> fieldAddressSites = new(StringComparer.Ordinal);
+        Dictionary<string, string> parentAddressPath = new(StringComparer.Ordinal);
+        HashSet<int> mutatedFieldAddresses = [];
+        bool writesReceiver = false;
+        void MarkReceiverWritten(FrameValue? v)
+        {
+            if (v is { Kind: "receiver", Origin: "this" }) writesReceiver = true;
+        }
+        void MarkFieldAddressMutated(FrameValue? v)
+        {
+            if (v is not { Kind: "receiver", Bits: 1, Origin.Length: > 0 }) return;
+            string? path = v.Origin;
+            HashSet<string> visited = new(StringComparer.Ordinal);
+            while (path != null && visited.Add(path))
+            {
+                if (fieldAddressSites.TryGetValue(path, out var sites))
+                    foreach (int s in sites) mutatedFieldAddresses.Add(s);
+                parentAddressPath.TryGetValue(path, out path);
+            }
+        }
         void Merge(int n, State state)
         {
             if (inputs.TryGetValue(n, out var old))
@@ -270,8 +290,22 @@ static class CilContract
                 var indirect = metadata.GetStandaloneSignature((StandaloneSignatureHandle)i.Member).DecodeMethodSignature(names, default);
                 var pointer = Pop();
                 List<BoundArgument> bound = [];
-                for (int p = indirect.ParameterTypes.Length - 1; p >= 0; p--) bound.Add(new(p + (indirect.Header.IsInstance ? 1 : 0), $"arg{p}", indirect.ParameterTypes[p], Pop()));
-                if (indirect.Header.IsInstance) bound.Add(new(0, "receiver", "?", Pop()) { IsImplicit = true });
+                for (int p = indirect.ParameterTypes.Length - 1; p >= 0; p--)
+                {
+                    var argVal = Pop();
+                    if (indirect.ParameterTypes[p].EndsWith('&'))
+                    {
+                        MarkFieldAddressMutated(argVal);
+                        MarkReceiverWritten(argVal);
+                    }
+                    bound.Add(new(p + (indirect.Header.IsInstance ? 1 : 0), $"arg{p}", indirect.ParameterTypes[p], argVal));
+                }
+                if (indirect.Header.IsInstance)
+                {
+                    var received = Pop();
+                    MarkFieldAddressMutated(received);
+                    bound.Add(new(0, "receiver", "?", received) { IsImplicit = true });
+                }
                 bound.Reverse();
                 calls[at] = new(site, pointer is { Kind: "method pointer" } ? [pointer.Text] : []) { Arguments = [.. bound], Result = new(indirect.ReturnType, Iced.Intel.Register.None, false, null) };
                 if (pointer?.Kind != "method pointer") unknowns[at] = new(site, "Unknown indirect CIL target.");
@@ -280,16 +314,29 @@ static class CilContract
             else if (op == OpCodes.Call || op == OpCodes.Callvirt || op == OpCodes.Newobj)
             {
                 var target = names.Signature(i.Member) ?? throw new BadImageFormatException("Invalid CIL call signature.");
+                string callee = names.Method(i.Member)!;
                 List<BoundArgument> args = [];
                 bool receiver = target.Header.IsInstance && op != OpCodes.Newobj;
-                for (int p = target.ParameterTypes.Length - 1; p >= 0; p--) args.Add(new(p + (receiver ? 1 : 0), $"arg{p}", target.ParameterTypes[p], Pop()));
+                for (int p = target.ParameterTypes.Length - 1; p >= 0; p--)
+                {
+                    var argVal = Pop();
+                    if (target.ParameterTypes[p].EndsWith('&'))
+                    {
+                        MarkFieldAddressMutated(argVal);
+                        MarkReceiverWritten(argVal);
+                    }
+                    args.Add(new(p + (receiver ? 1 : 0), $"arg{p}", target.ParameterTypes[p], argVal));
+                }
                 if (receiver)
                 {
                     var received = Pop();
+                    if ((op == OpCodes.Call || n > 0 && body.Instructions[n - 1].Op == OpCodes.Constrained) && CanMutateStructReceiver(callee))
+                        MarkFieldAddressMutated(received);
+                    if (op == OpCodes.Call && callee.Contains("::.ctor(", StringComparison.Ordinal))
+                        MarkReceiverWritten(received);
                     args.Add(new(0, "receiver", received is { Kind: "receiver" } ? received.Text : "?", received) { IsImplicit = true });
                 }
                 args.Reverse();
-                string callee = names.Method(i.Member)!;
                 int? virtualSlot = op == OpCodes.Callvirt ? slot?.Invoke(callee) : null;
                 calls[at] = new(site, [callee]) { Arguments = [.. args], Result = new(target.ReturnType, Iced.Intel.Register.None, false, null), Slot = virtualSlot, Callvirt = op == OpCodes.Callvirt, Dispatch = virtualSlot is int number && args.FirstOrDefault(a => a.Role == "receiver")?.Value is { } instance ? new(callee[(callee.IndexOf('!') + 1)..callee.IndexOf("::", StringComparison.Ordinal)], number, instance, null, null, null) : null, GenericArguments = i.Member.Kind == HandleKind.MethodSpecification ? [.. metadata.GetMethodSpecification((MethodSpecificationHandle)i.Member).DecodeSignature(names, default)] : [] };
                 if (op == OpCodes.Newobj && args is [var instanceArg, { Value.Kind: "method pointer" } pointer]) delegates[at] = new(site, callee, instanceArg.Value, pointer.Value!.Text);
@@ -302,6 +349,7 @@ static class CilContract
                 bool write = name.StartsWith("st", StringComparison.Ordinal);
                 var value = write ? Pop() : null;
                 var receiver = name.Contains("sfld", StringComparison.Ordinal) ? new FrameValue("receiver", "static") : Pop();
+                if (write && name == "stfld") MarkFieldAddressMutated(receiver);
                 string field, fieldType, declaringType;
                 bool fieldIsReference;
                 if (i.Member.Kind == HandleKind.FieldDefinition)
@@ -323,6 +371,14 @@ static class CilContract
                 fields[at] = new(site, origin, field, fieldType, write ? OpAccess.Write : OpAccess.Read, stored) { DeclaringType = declaringType };
                 if (!write)
                 {
+                    if (name.EndsWith('a'))
+                    {
+                        string addressPath = origin + "." + field;
+                        if (!fieldAddressSites.TryGetValue(addressPath, out var sites)) fieldAddressSites[addressPath] = sites = [];
+                        if (!sites.Contains(at)) sites.Add(at);
+                        if (receiver is { Kind: "receiver", Bits: 1, Origin.Length: > 0 })
+                            parentAddressPath[addressPath] = receiver.Origin;
+                    }
                     if (!name.EndsWith('a') && fieldIsReference && receiver != null && TrackedNullOrigin(origin + "." + field))
                         referenceOrigins.Add(origin + "." + field);
                     if (!name.EndsWith('a') && fieldType == "System.Single" && declaringType is "UnityEngine.Vector2" or "UnityEngine.Vector3" && field is "x" or "y" or "z")
@@ -330,7 +386,7 @@ static class CilContract
                         string vecSource = ResolveCilVectorSource(receiver, origin, locals, calls);
                         if (vecSource.Length != 0 && vecSource != "?") vectorReads[site] = (vecSource, field);
                     }
-                    stack.Add(receiver == null ? null : !name.EndsWith('a') && fieldType is "System.Single" or "System.Double" or "System.Int32" ? new("scalar field", fieldType, site, origin + "." + field) : new("receiver", fieldType, Origin: origin + "." + field));
+                    stack.Add(receiver == null ? null : !name.EndsWith('a') && fieldType is "System.Single" or "System.Double" or "System.Int32" ? new("scalar field", fieldType, site, origin + "." + field) : new("receiver", fieldType, Bits: name.EndsWith('a') ? 1UL : 0UL, Origin: origin + "." + field));
                 }
             }
             else if (operations.ContainsKey(at))
@@ -452,6 +508,19 @@ static class CilContract
                 var array = Pop();
                 elementWrites[at] = new(site, array?.Origin is { Length: > 0 } origin ? origin : null);
             }
+            else if (op == OpCodes.Initobj)
+            {
+                var dest = Pop();
+                MarkFieldAddressMutated(dest);
+                MarkReceiverWritten(dest);
+            }
+            else if (op == OpCodes.Stobj || op == OpCodes.Cpobj || name.StartsWith("stind.", StringComparison.Ordinal))
+            {
+                Pop();
+                var dest = Pop();
+                MarkFieldAddressMutated(dest);
+                MarkReceiverWritten(dest);
+            }
             else
             {
                 if (op.StackBehaviourPop == StackBehaviour.Varpop || op.StackBehaviourPush == StackBehaviour.Varpush)
@@ -498,6 +567,9 @@ static class CilContract
             foreach (var value in state.Stack.TakeLast(count))
                 if (value?.Kind is "usage" or "formal" or "string choice" or "call term" or "result") stringReads.Add(value);
         }
+        foreach (int s in mutatedFieldAddresses)
+            if (fields.TryGetValue(s, out var fa) && fa.Access == OpAccess.Read)
+                fields[s] = fa with { Access = OpAccess.ReadWrite };
         var contractFlow = body.Blocks();
         var contractFields = fields.OrderBy(p => p.Key).Select(p => p.Value).ToArray();
         var contractCalls = calls.OrderBy(p => p.Key).Select(p => p.Value).ToArray();
@@ -543,7 +615,7 @@ static class CilContract
 
         var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, callArgLiterals, unresolvedCallArgSlots, returnConstants, returnConstantsPartial, guardReturnChoices, discardedQueryCalls) = ExtractCilCallLiterals(metadata, names, body, indices, contractCalls, calls, signature.ReturnType, retValues, inputs, body.Regions.Length == 0 && unknowns.Count == 0);
 
-        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
     }
 
     enum LocalTypeKind { External, NonEnum, Int32Enum, OtherEnum }
@@ -1156,5 +1228,23 @@ static class CilContract
             }
         }
         return null;
+    }
+
+    static bool CanMutateStructReceiver(string callee)
+    {
+        int bang = callee.IndexOf('!');
+        int sep = callee.IndexOf("::", StringComparison.Ordinal);
+        if (bang < 0 || sep <= bang) return true;
+        int paren = callee.IndexOf('(', sep + 2);
+        string name = paren > sep + 2 ? callee[(sep + 2)..paren] : callee[(sep + 2)..];
+        if (name == ".ctor") return true;
+        string owner = callee[(bang + 1)..sep];
+        if (owner is "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" or
+            "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.Single" or
+            "System.Double" or "System.Char" or "System.Decimal" or "System.IntPtr" or "System.UIntPtr" or
+            "System.Enum" or "System.Object" or "System.ValueType")
+            return false;
+        return name is not ("ToString" or "GetHashCode" or "Equals" or "CompareTo" or "GetType" or "HasFlag") &&
+               !name.StartsWith("get_", StringComparison.Ordinal);
     }
 }

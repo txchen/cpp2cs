@@ -28,7 +28,7 @@ static class FieldParity
         return new("FIELD_MISSING", "HIGH", $"0x{rva:X8}", before, after, Reports.Fingerprint(new[] { key, "FIELD_MISSING", before, after }), false);
     }
 
-    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, IReadOnlyDictionary<(string Type, string Field), string>? captureTypes = null)
+    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, IReadOnlyDictionary<(string Type, string Field), string>? captureTypes = null, Func<string, MethodContract?>? resolveOriginal = null)
     {
         if (!contract.CompleteExtent || contract.OpaqueHandler) return [];
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
@@ -37,6 +37,7 @@ static class FieldParity
         var names = new CallNames(reader);
         string owner = names.Owner(method.GetDeclaringType());
         var sig = method.DecodeSignature(names, default);
+        bool constructor = reader.StringComparer.Equals(method.Name, ".ctor") || reader.StringComparer.Equals(method.Name, ".cctor");
         bool lifecycle = sig.Header.IsInstance && sig.ReturnType == "System.Void" && sig.ParameterTypes.Length == 0 && reader.GetString(method.Name) is "Awake" or "Start" or "OnEnable" or "OnDisable" or "OnDestroy";
         IEnumerable<FieldAccess> CandidateFields()
         {
@@ -50,21 +51,77 @@ static class FieldParity
             }
         }
         var reads = CandidateFields().Where(f => f.Access == Iced.Intel.OpAccess.Read && f.DeclaringType != null && (f.Receiver is "this" or "static" || f.Receiver.StartsWith("arg", StringComparison.Ordinal))).DistinctBy(f => (f.Field, f.DeclaringType, f.Receiver)).ToArray();
+        var writes = constructor ? [] : CandidateFields()
+            .Where(f => f.IsWrite && f.DeclaringType != null &&
+                (f.Receiver is "this" or "static" || f.Receiver.StartsWith("this.", StringComparison.Ordinal) || f.Receiver.StartsWith("arg", StringComparison.Ordinal)) &&
+                !IsCompilerGeneratedField(f.DeclaringType, f.Field))
+            .GroupBy(f => (f.Field, f.DeclaringType, IsStatic: f.Receiver == "static"))
+            .Select(g => g.OrderByDescending(f => f.Access == Iced.Intel.OpAccess.ReadWrite || f.Coalesced).ThenBy(f => f.Site).First())
+            .ToArray();
         List<Finding> findings = [];
-        if (reads.Length != 0 && pe.GetMetadataReader().GetMethodDefinition(handle).RelativeVirtualAddress != 0)
+        if ((reads.Length != 0 || writes.Length != 0) && method.RelativeVirtualAddress != 0)
         {
-            var expanded = CilClosure.Read(pe, handle, contract.Calls.SelectMany(c => c.Candidates).Select(s => s.Split(" slot ")[0]).ToHashSet()).ToArray();
+            var nativeCalls = contract.Calls.SelectMany(c => c.Candidates).Select(s => ParentingCall.Normalize(s.Split(" slot ")[0])).ToHashSet(StringComparer.Ordinal);
+            var expanded = CilClosure.Read(pe, handle, nativeCalls).ToArray();
             if (expanded.All(b => b.Contract.CompleteExtent))
+            {
                 foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r)))
                 {
                     string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
-                    findings.Add(new("FIELD_MISSING", reads.Length > 1 || lifecycle || pe.GetMethodBody(reader.GetMethodDefinition(handle).RelativeVirtualAddress).GetILReader().Length <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM", $"0x{read.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }), false));
+                    findings.Add(new("FIELD_MISSING", reads.Length > 1 || lifecycle || pe.GetMethodBody(method.RelativeVirtualAddress).GetILReader().Length <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM", $"0x{read.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }), false));
                 }
+                if (writes.Length != 0)
+                {
+                    var expandedCalls = expanded.SelectMany(b => b.Path).Select(p => (p.Caller.Key, p.Offset)).ToHashSet();
+                    var unexpandedNonNative = expanded
+                        .SelectMany(b => b.Contract.Calls
+                            .Where(c => !expandedCalls.Contains((b.Contract.Key, (int)c.Site)))
+                            .SelectMany(c => c.Candidates)
+                            .Select(s => ParentingCall.Normalize(s.Split(" slot ")[0])))
+                        .Where(t => !nativeCalls.Contains(t))
+                        .Distinct(StringComparer.Ordinal)
+                        .ToArray();
+                    foreach (var write in writes)
+                    {
+                        if (CilClosure.ExplainsWrite(expanded, write)) continue;
+                        if (ExplainedByInlinedHelper(write, unexpandedNonNative, resolveOriginal)) continue;
+                        string expected = $"{write.Receiver}: {write.DeclaringType}::{write.Field}";
+                        findings.Add(new("FIELD_WRITE_MISSING", "HIGH", $"0x{write.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_WRITE_MISSING", expected }), false));
+                    }
+                }
+            }
         }
-        if (contract.Predicates.Any(p => p.BoolCall != null) && contract.Fields.Any(f => f.Access == Iced.Intel.OpAccess.Write) && reader.GetMethodDefinition(handle).RelativeVirtualAddress != 0)
+        if (contract.Predicates.Any(p => p.BoolCall != null) && contract.Fields.Any(f => f.Access == Iced.Intel.OpAccess.Write) && method.RelativeVirtualAddress != 0)
             findings.AddRange(BranchWrites.Compare(contract, CilContract.Read(pe, handle), imageBase));
         if (contract.Blocks.Length == 1) findings.AddRange(CompareStores(contract, imageBase, pe, token));
         return [.. findings];
+    }
+
+    static bool IsCompilerGeneratedField(string declaringType, string field) =>
+        field.Length == 0 || field.StartsWith('<') || field.Contains('$') ||
+        declaringType.StartsWith('<') || declaringType.Contains("+<", StringComparison.Ordinal) || declaringType.Contains('$');
+
+    static bool ExplainedByInlinedHelper(FieldAccess write, string[] unexpandedNonNative, Func<string, MethodContract?>? resolveOriginal)
+    {
+        if (unexpandedNonNative.Length == 0) return false;
+        bool writeStatic = write.Receiver == "static";
+        foreach (var target in unexpandedNonNative)
+        {
+            if (resolveOriginal?.Invoke(target) is { } helper)
+            {
+                if (!helper.CompleteExtent || helper.OpaqueHandler) return true;
+                if (helper.Fields.Any(hf => hf.IsWrite && (hf.Receiver == "static") == writeStatic && hf.Field == write.Field && (write.DeclaringType == null || hf.DeclaringType == null || hf.DeclaringType == write.DeclaringType)))
+                    return true;
+            }
+            else if (write.DeclaringType != null)
+            {
+                int bang = target.IndexOf('!');
+                int sep = target.IndexOf("::", StringComparison.Ordinal);
+                if (bang >= 0 && sep > bang && target[(bang + 1)..sep] == write.DeclaringType)
+                    return true;
+            }
+        }
+        return false;
     }
 
     static Finding[] CompareStores(MethodContract contract, ulong imageBase, PEReader pe, int token)
@@ -110,6 +167,7 @@ static class FieldParity
             var actual = stores.GetValueOrDefault(group.Key) ?? [];
             var expected = group.OrderBy(f => f.Site).ToArray();
             if (expected.Length != actual.Count && actual.Count != 0) continue;
+            if (!constructor && actual.Count == 0) continue;
             for (int n = 0; n < expected.Length; n++)
             {
                 var field = expected[n];

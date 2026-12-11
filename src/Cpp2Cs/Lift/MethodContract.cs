@@ -25,6 +25,8 @@ record FieldAccess(ulong Site, string Receiver, string Field, string Type, OpAcc
 {
     public string? DeclaringType { get; init; }
     public string? StorageType { get; init; }
+    public bool Coalesced { get; init; }
+    public bool IsWrite => Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite;
 }
 record ReturnSite(ulong Site, string Type, string? Value)
 {
@@ -115,5 +117,6 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public EhCallSite[] CallSites { get; init; } = [];
     public bool CompleteExtent { get; init; }
     public bool OpaqueHandler { get; init; }
+    public bool WritesReceiver { get; init; }
     public StateTransition[] Transitions { get; init; } = [];
 }

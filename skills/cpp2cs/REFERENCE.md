@@ -87,7 +87,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 68 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 69 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -102,6 +102,7 @@ The tables list 68 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | Fields and writes | Severity | Report when |
 |---|---|---|
 | `FIELD_MISSING` | H/M | A proven user field access vanishes. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field. |
+| `FIELD_WRITE_MISSING` | H | A non-constructor bounded native method writes a user field (direct, RMW, coalesced or write-barrier store) and candidate CIL never writes it. |
 | `FIELD_MULTIPLICITY_MISMATCH` | H | Repeated foreign component/object dereferences collapse to one with no explained local reuse. |
 | `BOOL_FIELD_WRITE_MISMATCH` | H | A bool store flips or a required true initializer disappears. |
 | `INT_FIELD_WRITE_MISMATCH` | H | A determined integer/enum field store changes after width/sign normalization. |

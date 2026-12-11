@@ -13,7 +13,14 @@ record ExpandedBody(ExpansionSite[] Path, MethodContract Contract, CopiedField[]
 
 static class CilClosure
 {
-    public static bool ExplainsRead(IEnumerable<ExpandedBody> bodies, FieldAccess field) => bodies.Any(b => b.Contract.Fields.Any(f => f.Access == Iced.Intel.OpAccess.Read && f.Receiver == field.Receiver && f.Field == field.Field && (field.DeclaringType == null || f.DeclaringType == field.DeclaringType)) || b.CopiedFields.Any(f => f.Field == field.Field && f.StructType == field.DeclaringType && f.Parameter == field.Receiver && f.Parameter != "?"));
+    public static bool ExplainsRead(IEnumerable<ExpandedBody> bodies, FieldAccess field) => bodies.Any(b => b.Contract.Fields.Any(f => f.Access is Iced.Intel.OpAccess.Read or Iced.Intel.OpAccess.ReadWrite && f.Receiver == field.Receiver && f.Field == field.Field && (field.DeclaringType == null || f.DeclaringType == field.DeclaringType)) || b.CopiedFields.Any(f => f.Field == field.Field && f.StructType == field.DeclaringType && f.Parameter == field.Receiver && f.Parameter != "?"));
+
+    public static bool ExplainsWrite(IEnumerable<ExpandedBody> bodies, FieldAccess field)
+    {
+        bool isStatic = field.Receiver == "static";
+        return bodies.Any(b => b.Contract.Fields.Any(f => f.IsWrite && (f.Receiver == "static") == isStatic && f.Field == field.Field && (field.DeclaringType == null || f.DeclaringType == field.DeclaringType))) ||
+            !isStatic && field.Receiver == "this" && bodies.Any(b => b.Contract.WritesReceiver && (field.DeclaringType == null || b.Contract.Identity.DeclaringType == field.DeclaringType));
+    }
 
     public static IEnumerable<ExpandedBody> Read(PEReader pe, MethodDefinitionHandle root, IReadOnlySet<string> nativeCalls, int initialDepth = 0, string[]? methodArguments = null, string[]? typeArguments = null)
     {

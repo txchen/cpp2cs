@@ -693,15 +693,53 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 }
                 if (frame.Value(i.MemoryBase) is not { Kind: "receiver" or "static fields" } receiver || !owners.TryGetValue(receiver.Text, out int t) || i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None) return;
                 var owner = metadata.Types[t];
-                if (owner.Container >= 0 && i.MemoryDisplacement64 == 0 || receiver.Kind == "receiver" && i.MemoryDisplacement64 == 0 && ((owner.Bits & 1) == 0 || types.ValueSize(t) is not int size || size < i.MemorySize.GetSize())) return;
-                if (types.FieldAt(t, i.MemoryDisplacement64, receiver.Kind == "static fields") is not { } field) return;
+                int memWidth = i.MemorySize.GetSize();
+                if (owner.Container >= 0 && i.MemoryDisplacement64 == 0 || receiver.Kind == "receiver" && i.MemoryDisplacement64 == 0 && ((owner.Bits & 1) == 0 || types.ValueSize(t) is not int size || size < memWidth)) return;
                 var memory = info.GetInfo(i).GetUsedMemory().ToArray();
                 if (memory.Length != 1) return;
+                bool isStaticField = receiver.Kind == "static fields";
+                if (i.Op0Kind == OpKind.Memory && memory[0].Access == OpAccess.Write && memWidth >= 2)
+                {
+                    var ranged = types.FieldsInRange(t, i.MemoryDisplacement64, memWidth, isStaticField);
+                    if (ranged.Length >= 2 || ranged.Length == 1 && ranged[0].RelativeOffset > 0)
+                    {
+                        ulong? rawBits = null;
+                        if (i.Mnemonic == Mnemonic.Mov && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate32to64)
+                            rawBits = i.GetImmediate(1);
+                        else if (i.Mnemonic == Mnemonic.Mov && i.Op1Kind == OpKind.Register && frame.Value(i.Op1Register) is { Kind: "integer" } storedInt)
+                            rawBits = storedInt.Bits;
+                        string ownerName = types.Name(t);
+                        foreach (var (rangedField, relOff) in ranged)
+                        {
+                            string fieldStorage = types.StorageType(rangedField.Type);
+                            string? subValue = null;
+                            if (rawBits is ulong bits)
+                            {
+                                int fw = fieldStorage switch
+                                {
+                                    "System.Boolean" or "System.Byte" or "System.SByte" => 1,
+                                    "System.Int16" or "System.UInt16" or "System.Char" => 2,
+                                    "System.Int32" or "System.UInt32" or "System.Single" => 4,
+                                    "System.Int64" or "System.UInt64" or "System.Double" => 8,
+                                    _ => 0
+                                };
+                                if (fw > 0 && relOff + fw <= memWidth && relOff * 8 < 64)
+                                {
+                                    ulong mask = fw == 8 ? ulong.MaxValue : (1UL << (fw * 8)) - 1;
+                                    subValue = Immediate(fieldStorage, (bits >> (relOff * 8)) & mask, fw);
+                                }
+                            }
+                            fields.Add(new(i.IP, receiver.Origin, rangedField.Name, types.Type(rangedField.Type), OpAccess.Write, subValue) { DeclaringType = ownerName, StorageType = fieldStorage, Coalesced = true });
+                        }
+                        return;
+                    }
+                }
+                if (types.FieldAt(t, i.MemoryDisplacement64, isStaticField) is not { } field) return;
                 string? value = null;
                 if (i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Memory && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate32to64)
-                    value = Immediate(types.StorageType(field.Type), i.GetImmediate(1), i.MemorySize.GetSize());
+                    value = Immediate(types.StorageType(field.Type), i.GetImmediate(1), memWidth);
                 else if (i.Op0Kind == OpKind.Memory && i.Op1Kind == OpKind.Register && frame.Value(i.Op1Register) is { Kind: "integer" or "scalar" } stored && i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd)
-                    value = Immediate(types.StorageType(field.Type), stored.Bits, i.MemorySize.GetSize());
+                    value = Immediate(types.StorageType(field.Type), stored.Bits, memWidth);
                 fields.Add(new(i.IP, receiver.Origin, field.Name, types.Type(field.Type), memory[0].Access, value) { DeclaringType = types.Name(t), StorageType = types.StorageType(field.Type) });
             }, method.Name == ".cctor" ? staticFields.Value : null, Abi.For(image.Format), vtableBase.Value, IsRegisterOnlyRuntimeHelper, IsKnownRuntimeHelper);
             if (stackImm32BySite.Count != 0)

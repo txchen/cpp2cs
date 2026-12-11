@@ -46,7 +46,7 @@ record ConstructorBody(string Initializer, string Body)
                 continue;
             }
             if (op.IP < call.Site && op.Op0Kind == OpKind.Register && op.Op0Register is Register.EDX or Register.R8D or Register.R9D && op.Mnemonic == Mnemonic.Mov && op.Op1Kind is OpKind.Immediate32 or OpKind.Register) continue;
-            if (op.IP > call.Site && op.Mnemonic == Mnemonic.Mov && op.Op0Kind == OpKind.Memory && contract.Fields.SingleOrDefault(f => f.Site == op.IP) is { Receiver: "this", Value: not null } field && method.ContainingType.GetMembers(field.Field).OfType<IFieldSymbol>().SingleOrDefault() is { IsStatic: false } storage && Name(storage.Type) == field.Type)
+            if (op.IP > call.Site && op.Mnemonic == Mnemonic.Mov && op.Op0Kind == OpKind.Memory && contract.Fields.Where(f => f.Site == op.IP).Take(2).ToArray() is [{ Coalesced: false, Receiver: "this", Value: not null } field] && method.ContainingType.GetMembers(field.Field).OfType<IFieldSymbol>().SingleOrDefault() is { IsStatic: false } storage && Name(storage.Type) == field.Type)
                 statements.Add("this.@" + storage.Name + " = " + field.Value + ";");
             else return null;
         }

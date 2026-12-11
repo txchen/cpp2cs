@@ -3193,4 +3193,344 @@ public partial class ParityTests
         };
         Assert.Empty(LiteralParity.Floats(partialInlinedNative, twiceCil, 0, false));
     }
+
+    [CatalogTheory]
+    [InlineData("FIELD_WRITE_MISSING")]
+    public void DetectMissingFieldWritesIncludingCoalescedAndRmwStoresWithoutFalsePositives(string code)
+    {
+        var s = new BinarySample();
+        int trackerName = s.Name("Tracker");
+        int unionName = s.Name("UnionBox");
+        int pairName = s.Name("PairStruct");
+
+        // Type 0: Tracker (normal class, 3 methods [0..2], 3 fields [0..2]: First @+10, Second @+11, Counter @+14)
+        s.Set(19, 0, trackerName);
+        s.Set(19, 28, 0x181); // Public | AutoLayout
+        s.Set(19, 32, 0);     // FieldStart = 0
+        s.Set(19, 36, 0);     // MethodStart = 0
+        s.Tables[19][64] = 3; // MethodCount = 3
+        s.Tables[19][68] = 3; // FieldCount = 3
+
+        // Type 1: UnionBox (ExplicitLayout 0x10, 1 method [3], 2 fields [3..4]: FlagA @+10, FlagB @+11)
+        int[] unionType = new int[22];
+        unionType[0] = unionName;
+        unionType[2] = 6;  // Self type index
+        unionType[3] = -1;
+        unionType[4] = -1;
+        unionType[5] = -1;
+        unionType[6] = -1;
+        unionType[7] = 0x191; // Public | ExplicitLayout (0x10)
+        unionType[8] = 3;  // FieldStart
+        unionType[9] = 3;  // MethodStart
+        unionType[16] = 1; // MethodCount (short at byte 64)
+        unionType[17] = 2; // FieldCount (short at byte 68)
+        unionType[21] = 0x02000002;
+        foreach (int w in unionType) s.Tables[19].AddRange(BitConverter.GetBytes(w));
+
+        // Type 2: PairStruct (valuetype, bits=1, 0 methods, 3 fields [5..7]: A @+0, B @+1, N @+4)
+        int[] pairType = new int[22];
+        pairType[0] = pairName;
+        pairType[2] = 7;  // Self type index
+        pairType[3] = -1;
+        pairType[4] = -1;
+        pairType[5] = -1;
+        pairType[6] = -1;
+        pairType[7] = 0x189; // Public | SequentialLayout
+        pairType[8] = 5;  // FieldStart
+        pairType[9] = 4;  // MethodStart
+        pairType[17] = 3; // FieldCount
+        pairType[20] = 1; // ValueType bit
+        pairType[21] = 0x02000003;
+        foreach (int w in pairType) s.Tables[19].AddRange(BitConverter.GetBytes(w));
+        s.Set(20, 12, 3); // Image type count = 3
+
+        // Fields: 0=First(bool), 1=Second(bool), 2=Counter(int), 3=FlagA(bool), 4=FlagB(bool), 5=A(bool), 6=B(bool), 7=N(int)
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("First"), 4, 0x04000001));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("Second"), 4, 0x04000002));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("Counter"), 5, 0x04000003));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("FlagA"), 4, 0x04000004));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("FlagB"), 4, 0x04000005));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("A"), 4, 0x04000006));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("B"), 4, 0x04000007));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("N"), 5, 0x04000008));
+
+        // Field offsets per type
+        s.Word(208, 3); s.Pointer(216, 2300);
+        s.Pointer(2300, 2328);
+        s.Pointer(2308, 2344);
+        s.Pointer(2316, 2356);
+        s.Data(2328, 0x10, 0x11, 0x14);
+        s.Data(2344, 0x10, 0x11);
+        s.Data(2356, 16, 17, 20); // boxed offsets for PairStruct (value type subtracts 16 -> 0, 1, 4)
+
+        // Type definition sizes (PairStruct boxed size = 28 -> value size = 12 -> hidden RCX return buffer)
+        s.Word(224, 3); s.Pointer(232, 2380);
+        s.Pointer(2380, 2408);
+        s.Pointer(2388, 2424);
+        s.Pointer(2396, 2440);
+        s.Data(2408, 32, 0, 0, 0);
+        s.Data(2424, 32, 0, 0, 0);
+        s.Data(2440, 28, 0, 0, 0);
+
+        // Methods:
+        // 0: Tracker.SetPair() -> void at 0x1000
+        // 1: Tracker.BumpCounter() -> void at 0x1020
+        // 2: Tracker.BuildPair() -> PairStruct at 0x1040 (hidden return buffer in RCX)
+        // 3: UnionBox.WriteUnion() -> void at 0x1060
+        s.Set(5, 0, s.Name("SetPair")); s.Set(5, 8, 3); s.Set(5, 12, 0); s.Set(5, 24, 0x86); s.Tables[5][30] = 0;
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("BumpCounter"), 0, 3, 0, -1, 0x06000002, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("BuildPair"), 0, 7, 0, -1, 0x06000003, 0x86, 65535));
+        s.Tables[5].AddRange(BinarySample.Words(s.Name("WriteUnion"), 1, 3, 0, -1, 0x06000004, 0x86, 65535));
+
+        // Runtime type descriptors: 0..2 default, 3=void, 4=bool, 5=int, 6=UnionBox(class), 7=PairStruct(valuetype)
+        s.Word(176, 8); s.Pointer(184, 1840);
+        foreach (var (n, off) in new[] { 264, 368, 384, 1904, 1920, 1936, 1952, 1968 }.Index()) s.Pointer(1840 + 8 * n, off);
+        s.Data(1904, 0, 0, 1 << 16);    // System.Void
+        s.Data(1920, 0, 0, 2 << 16);    // System.Boolean
+        s.Data(1936, 0, 0, 8 << 16);    // System.Int32
+        s.Data(1952, 1, 0, 0x12 << 16); // UnionBox (class, type 1)
+        s.Data(1968, 2, 0, 0x11 << 16); // PairStruct (valuetype, type 2)
+
+        s.Word(48, 4); s.Pointer(56, 2100);
+        s.Word(2100, BinarySample.Base + 0x1000);
+        s.Word(2108, BinarySample.Base + 0x1020);
+        s.Word(2116, BinarySample.Base + 0x1040);
+        s.Word(2124, BinarySample.Base + 0x1060);
+
+        // Method 0 (0x1000): mov word ptr [rcx+10h], 1; ret
+        byte[] m0 = [0x66, 0xc7, 0x41, 0x10, 0x01, 0x00, 0xc3];
+        m0.CopyTo(s.Image, 512);
+
+        // Method 1 (0x1020): inc dword ptr [rcx+14h]; ret
+        byte[] m1 = [0xff, 0x41, 0x14, 0xc3];
+        m1.CopyTo(s.Image, 512 + 0x20);
+
+        // Method 2 (0x1040): mov word ptr [rcx], 1; mov rax, rcx; ret (hidden struct-return buffer in RCX)
+        byte[] m2 = [0x66, 0xc7, 0x01, 0x01, 0x00, 0x48, 0x89, 0xc8, 0xc3];
+        m2.CopyTo(s.Image, 512 + 0x40);
+
+        // Method 3 (0x1060): mov word ptr [rcx+10h], 1; ret (ExplicitLayout union)
+        byte[] m3 = [0x66, 0xc7, 0x41, 0x10, 0x01, 0x00, 0xc3];
+        m3.CopyTo(s.Image, 512 + 0x60);
+
+        var (setPair, bumpCounter, buildPair, writeUnion) = s.Read((binPe, meta) =>
+        {
+            var reg = Registrations.Find(binPe, meta);
+            var rt = new RuntimeTypes(binPe, meta, reg);
+            return (
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000001")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000002")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000003")[0],
+                Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000004")[0]);
+        });
+
+        // (a) Coalesced mov word ptr [rcx+10h], 1 expands to both First=true and Second=false
+        Assert.Equal(2, setPair.Fields.Length);
+        Assert.All(setPair.Fields, f => { Assert.True(f.Coalesced); Assert.Equal(OpAccess.Write, f.Access); });
+        Assert.Contains(setPair.Fields, f => f.Field == "First" && f.Value == "true");
+        Assert.Contains(setPair.Fields, f => f.Field == "Second" && f.Value == "false");
+
+        // (b) RMW inc dword ptr [rcx+14h] records OpAccess.ReadWrite
+        var rmw = Assert.Single(bumpCounter.Fields);
+        Assert.Equal("Counter", rmw.Field);
+        Assert.Equal(OpAccess.ReadWrite, rmw.Access);
+
+        // (d) Hidden struct-return buffer & ExplicitLayout union must NOT produce coalesced writes
+        Assert.Empty(buildPair.Fields);
+        Assert.DoesNotContain(writeUnion.Fields, f => f.Coalesced);
+        Assert.DoesNotContain(writeUnion.Fields, f => f.Field == "FlagB");
+
+        const string source = """
+            public struct PairStruct { public bool A; public bool B; public int N; }
+            public class Tracker
+            {
+                public bool First;
+                public bool Second;
+                public int Counter;
+                public void SetPairDropped() { First = true; }
+                public void SetPairComplete() { First = true; Second = false; }
+                public int ReadOnlyCounter() => Counter;
+                public string ReadCounterToString() => Counter.ToString();
+                public void BumpDirect() { Counter++; }
+                public void BumpViaRef() { Increment(ref Counter); }
+                public void BumpViaHelper() { HelperBump(); }
+                public void BumpViaExternal() { ExternalBump(); }
+                void HelperBump() { Counter++; }
+                public virtual void ExternalBump() {}
+                static void Increment(ref int value) { value++; }
+                public PairStruct BuildPair() => new PairStruct { A = true, B = false };
+            }
+            """;
+        using var pe = Compile(source, "Sample");
+
+        // (a) Dropped 2nd bool write caught by FIELD_WRITE_MISSING
+        var droppedPair = Assert.Single(FieldParity.Compare(setPair, BinarySample.Base, pe, Token(pe, "SetPairDropped")));
+        Assert.Equal(code, droppedPair.Code);
+        Assert.Equal("HIGH", droppedPair.Severity);
+        Assert.Contains("Second", droppedPair.Expected);
+
+        // (a2) Complete coalesced write has 0 findings
+        Assert.Empty(FieldParity.Compare(setPair, BinarySample.Base, pe, Token(pe, "SetPairComplete")));
+
+        // (b) RMW counter write caught even when CIL reads Counter or calls Counter.ToString()
+        var readOnly = Assert.Single(FieldParity.Compare(bumpCounter, BinarySample.Base, pe, Token(pe, "ReadOnlyCounter")));
+        Assert.Equal(code, readOnly.Code);
+        var toStringRead = Assert.Single(FieldParity.Compare(bumpCounter, BinarySample.Base, pe, Token(pe, "ReadCounterToString")));
+        Assert.Equal(code, toStringRead.Code);
+
+        // (c) Matching direct write, ref/ldflda write, inlined CilClosure helper, and resolveOriginal helper are all non-FP
+        Assert.Empty(FieldParity.Compare(bumpCounter, BinarySample.Base, pe, Token(pe, "BumpDirect")));
+        Assert.Empty(FieldParity.Compare(bumpCounter, BinarySample.Base, pe, Token(pe, "BumpViaRef")));
+        Assert.Empty(FieldParity.Compare(bumpCounter, BinarySample.Base, pe, Token(pe, "BumpViaHelper")));
+        Assert.Empty(FieldParity.Compare(bumpCounter, BinarySample.Base, pe, Token(pe, "BumpViaExternal"),
+            resolveOriginal: target => target.Contains("ExternalBump", StringComparison.Ordinal) ? bumpCounter : null));
+
+        // (d) Hidden struct-return buffer is non-FP
+        Assert.Empty(FieldParity.Compare(buildPair, BinarySample.Base, pe, Token(pe, "BuildPair")));
+    }
+
+    [Fact]
+    public void HandleCoalescedConstructorStoresWholeStructThisWritesAndNestedLdfldReads()
+    {
+        // 1. Coalesced post-base() store in constructor must not crash ConstructorBody.Prove
+        var s = new BinarySample();
+        int baseName = s.Name("BaseType");
+        int derivedName = s.Name("DerivedType");
+        int ctorName = s.Name(".ctor");
+
+        // Type 0: BaseType (1 method [0]: .ctor at 0x1000, 0 fields)
+        s.Set(19, 0, baseName);
+        s.Set(19, 28, 0x181);
+        s.Set(19, 32, 0);
+        s.Set(19, 36, 0);
+        s.Tables[19][64] = 1;
+        s.Tables[19][68] = 0;
+
+        // Type 1: DerivedType : BaseType (1 method [1]: .ctor at 0x1020, 2 fields [0..1]: First @+10, Second @+11)
+        int[] derivedType = new int[22];
+        derivedType[0] = derivedName;
+        derivedType[2] = 5; // Self
+        derivedType[3] = -1;
+        derivedType[4] = 4; // Parent = BaseType
+        derivedType[5] = -1;
+        derivedType[6] = -1;
+        derivedType[7] = 0x181;
+        derivedType[8] = 0;  // FieldStart
+        derivedType[9] = 1;  // MethodStart
+        derivedType[16] = 1; // MethodCount
+        derivedType[17] = 2; // FieldCount
+        derivedType[21] = 0x02000002;
+        foreach (int w in derivedType) s.Tables[19].AddRange(BitConverter.GetBytes(w));
+        s.Set(20, 12, 2);
+
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("First"), 6, 0x04000001));
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("Second"), 6, 0x04000002));
+
+        s.Word(208, 2); s.Pointer(216, 2300);
+        s.Pointer(2300, 2320);
+        s.Pointer(2308, 2324);
+        s.Data(2324, 0x10, 0x11);
+        s.Word(224, 2); s.Pointer(232, 2360);
+        s.Pointer(2360, 2376); s.Pointer(2368, 2392);
+        s.Data(2376, 16, 0, 0, 0);
+        s.Data(2392, 32, 0, 0, 0);
+
+        s.Set(5, 0, ctorName); s.Set(5, 8, 3); s.Set(5, 12, 0); s.Set(5, 24, 0x1886); s.Tables[5][30] = 0;
+        s.Tables[5].AddRange(BinarySample.Words(ctorName, 1, 3, 0, -1, 0x06000002, 0x1886, 65535));
+
+        s.Word(176, 7); s.Pointer(184, 1840);
+        foreach (var (n, off) in new[] { 264, 368, 384, 1904, 1920, 1936, 1952 }.Index()) s.Pointer(1840 + 8 * n, off);
+        s.Data(1904, 0, 0, 1 << 16);    // 3: System.Void
+        s.Data(1920, 0, 0, 0x12 << 16); // 4: BaseType (type 0)
+        s.Data(1936, 1, 0, 0x12 << 16); // 5: DerivedType (type 1)
+        s.Data(1952, 0, 0, 2 << 16);    // 6: System.Boolean
+
+        s.Word(48, 2); s.Pointer(56, 2100);
+        s.Word(2100, BinarySample.Base + 0x1000);
+        s.Word(2108, BinarySample.Base + 0x1020);
+
+        // Method 0 (0x1000): ret
+        s.Image[512] = 0xc3;
+        // Method 1 (0x1020): push rbx; sub rsp,20h; mov rbx,rcx; call 0x1000; mov word ptr [rbx+10h],1; add rsp,20h; pop rbx; ret
+        // call at +8 (0x1028), next IP = 0x102D, rel = 0x1000 - 0x102D = -0x2D = 0xFFFFFFD3
+        byte[] derivedCtorCode = [0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xcb, 0xe8, 0xd3, 0xff, 0xff, 0xff, 0x66, 0xc7, 0x43, 0x10, 0x01, 0x00, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3];
+        derivedCtorCode.CopyTo(s.Image, 512 + 0x20);
+
+        var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+            "Sample",
+            [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText("public class BaseType { public BaseType() {} } public class DerivedType : BaseType { public bool First; public bool Second; public DerivedType() {} }")],
+            [Core],
+            Options);
+        var derivedSymbol = compilation.GetTypeByMetadataName("DerivedType")!;
+        var ctorSymbol = derivedSymbol.InstanceConstructors.Single();
+
+        s.Read((binPe, meta) =>
+        {
+            var reg = Registrations.Find(binPe, meta);
+            var rt = new RuntimeTypes(binPe, meta, reg);
+            var contract = Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000002")[0];
+            Assert.Equal(2, contract.Fields.Length);
+            Assert.Equal(contract.Fields[0].Site, contract.Fields[1].Site);
+            Assert.Null(ConstructorBody.Prove(contract, ctorSymbol, meta, rt));
+            return 0;
+        });
+
+        // 2. Whole-struct `this` mutation in value-type instance methods must not FP
+        const string structSource = """
+            public struct PairStruct
+            {
+                public bool A;
+                public bool B;
+                public int N;
+                public PairStruct(bool a, bool b, int n) { A = a; B = b; N = n; }
+                public void ResetTo(int n) { this = new PairStruct { A = true, N = n }; }
+                public void ClearAll() { this = default; }
+                public void CopyFrom(PairStruct other) { this = other; }
+                public void ResetViaCtor(int n) { this = new PairStruct(true, false, n); }
+            }
+            """;
+        using var structPe = Compile(structSource, "Sample");
+        var structNative = Body(1) with
+        {
+            Identity = new("Sample.dll", "PairStruct", 1, 0, null),
+            Fields =
+            [
+                new(128, "this", "A", "System.Boolean", OpAccess.Write, "true") { DeclaringType = "PairStruct", Coalesced = true },
+                new(128, "this", "B", "System.Boolean", OpAccess.Write, "false") { DeclaringType = "PairStruct", Coalesced = true },
+            ]
+        };
+        Assert.Empty(FieldParity.Compare(structNative, 128, structPe, Token(structPe, "ResetTo")));
+        Assert.Empty(FieldParity.Compare(structNative, 128, structPe, Token(structPe, "ClearAll")));
+        Assert.Empty(FieldParity.Compare(structNative, 128, structPe, Token(structPe, "CopyFrom")));
+        Assert.Empty(FieldParity.Compare(structNative, 128, structPe, Token(structPe, "ResetViaCtor")));
+
+        // 3. ldflda -> ldfld -> callvirt/stfld must NOT falsely mark outer struct field as ReadWrite,
+        //    while in-place Decimal..ctor MUST mark the Decimal field as ReadWrite.
+        const string nestedSource = """
+            public class SubNode { public int Value; public void Ping() {} }
+            public struct Slot { public SubNode Node; }
+            public class Holder
+            {
+                public Slot CurrentSlot;
+                public decimal Amount;
+                public void ReadAndPing() { CurrentSlot.Node.Ping(); }
+                public void MutateNestedRefField() { CurrentSlot.Node.Value = 5; }
+                public void SetAmount() { Amount = new decimal(5); }
+            }
+            """;
+        using var nestedPe = Compile(nestedSource, "Sample");
+        var slotWriteNative = Body(1) with
+        {
+            Identity = new("Sample.dll", "Holder", 1, 0, null),
+            Fields = [new(128, "this", "CurrentSlot", "Slot", OpAccess.Write, null) { DeclaringType = "Holder" }]
+        };
+        var amountWriteNative = Body(2) with
+        {
+            Identity = new("Sample.dll", "Holder", 2, 0, null),
+            Fields = [new(128, "this", "Amount", "System.Decimal", OpAccess.Write, null) { DeclaringType = "Holder" }]
+        };
+        Assert.Equal("FIELD_WRITE_MISSING", Assert.Single(FieldParity.Compare(slotWriteNative, 128, nestedPe, Token(nestedPe, "ReadAndPing"))).Code);
+        Assert.Equal("FIELD_WRITE_MISSING", Assert.Single(FieldParity.Compare(slotWriteNative, 128, nestedPe, Token(nestedPe, "MutateNestedRefField"))).Code);
+        Assert.Empty(FieldParity.Compare(amountWriteNative, 128, nestedPe, Token(nestedPe, "SetAmount")));
+    }
 }

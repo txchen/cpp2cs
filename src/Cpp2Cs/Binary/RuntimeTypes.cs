@@ -320,6 +320,30 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
         return match;
     }
 
+    public (MemberRow Field, int RelativeOffset)[] FieldsInRange(int owner, ulong offset, int width, bool isStatic)
+    {
+        if (width <= 1 || offset > int.MaxValue || offset + (ulong)width > int.MaxValue) return [];
+        var type = metadata.Types[owner];
+        if ((type.Flags & 0x18) == 0x10 || type.Container >= 0) return [];
+        if (offset == 0 && !isStatic && (type.Bits & 1) == 0) return [];
+        int start = (int)offset;
+        int end = (int)(offset + (ulong)width);
+        List<(MemberRow Field, int RelativeOffset)> matches = [];
+        HashSet<int> seenOffsets = [];
+        for (int i = 0; i < type.Fields.Count; i++)
+        {
+            var field = metadata.Fields[type.Fields.Start + i];
+            if (IsStaticField(field.Type) != isStatic) continue;
+            if (isStatic && (Attributes(field.Type) & 0x40) != 0) continue;
+            int fieldOff = FieldOffset(owner, i);
+            if (fieldOff < start || fieldOff >= end) continue;
+            if (!seenOffsets.Add(fieldOff)) return [];
+            matches.Add((field, fieldOff - start));
+        }
+        matches.Sort((a, b) => a.RelativeOffset.CompareTo(b.RelativeOffset));
+        return [.. matches];
+    }
+
     public (string? FieldName, string Axis)? VectorComponentAt(int owner, ulong offset, bool isStatic)
     {
         if (offset > int.MaxValue) return null;
