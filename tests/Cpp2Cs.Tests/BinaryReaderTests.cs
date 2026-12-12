@@ -513,4 +513,408 @@ public class BinaryReaderTests
             return 0;
         });
     }
+
+    static void EmitLeaRip(Iced.Intel.Assembler a, Iced.Intel.Register reg, ulong address) =>
+        a.AddInstruction(Iced.Intel.Instruction.Create(Iced.Intel.Code.Lea_r64_m, reg, new Iced.Intel.MemoryOperand(Iced.Intel.Register.RIP, (long)address)));
+
+    [Fact]
+    public void ResolveMsvcImageBaseRelativeJumpTable()
+    {
+        var sample = new BinarySample();
+        const ulong start = BinarySample.Base + 0x1000;
+        const uint tableRva = 0x1060;
+        var a = new Iced.Intel.Assembler(64);
+        var def = a.CreateLabel();
+        var c0 = a.CreateLabel();
+        var c1 = a.CreateLabel();
+        var c2 = a.CreateLabel();
+        var c3 = a.CreateLabel();
+
+        a.cmp(Iced.Intel.AssemblerRegisters.ecx, 3);
+        a.ja(def);
+        EmitLeaRip(a, Iced.Intel.Register.RDX, BinarySample.Base);
+        a.mov(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.__dword_ptr[Iced.Intel.AssemblerRegisters.rdx + Iced.Intel.AssemblerRegisters.rcx * 4 + (int)tableRva]);
+        a.add(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.rdx);
+        a.jmp(Iced.Intel.AssemblerRegisters.rax);
+
+        a.Label(ref c0); a.mov(Iced.Intel.AssemblerRegisters.eax, 10); a.ret();
+        a.Label(ref c1); a.mov(Iced.Intel.AssemblerRegisters.eax, 20); a.ret();
+        a.Label(ref c2); a.mov(Iced.Intel.AssemblerRegisters.eax, 30); a.ret();
+        a.Label(ref c3); a.mov(Iced.Intel.AssemblerRegisters.eax, 40); a.ret();
+        a.Label(ref def); a.xor(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.eax); a.ret();
+
+        using var ms = new MemoryStream();
+        var result = a.Assemble(new Iced.Intel.StreamCodeWriter(ms), start, Iced.Intel.BlockEncoderOptions.ReturnNewInstructionOffsets);
+        byte[] code = ms.ToArray();
+        Assert.True(code.Length <= 0x60);
+        code.CopyTo(sample.Image, 512);
+
+        ulong[] expected = [result.GetLabelRIP(c0), result.GetLabelRIP(c1), result.GetLabelRIP(c2), result.GetLabelRIP(c3)];
+        for (int i = 0; i < 4; i++)
+            BinarySample.Put(sample.Image, 512 + 0x60 + i * 4, (int)(expected[i] - BinarySample.Base));
+
+        sample.Read((pe, _) =>
+        {
+            var method = PhysicalMethods.Trace(pe, start, [start]);
+            Assert.True(method.Complete);
+            var table = Assert.Single(method.Tables);
+            Assert.Equal(expected, table.Targets);
+            Assert.Equal(result.GetLabelRIP(def), table.Default);
+            var blocks = ControlFlow.Split(method, start, new HashSet<ulong> { start });
+            var jmpBlock = Assert.Single(blocks, b => b.Instructions[^1].FlowControl == Iced.Intel.FlowControl.IndirectBranch);
+            Assert.Equal(4, jmpBlock.Edges.Length);
+            Assert.All(jmpBlock.Edges, e => Assert.Equal("case", e.Kind));
+            Assert.Equal(expected.Order(), jmpBlock.Edges.Select(e => e.Target).Order());
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void ResolveMsvcByteIndexIndirectJumpTable()
+    {
+        var sample = new BinarySample();
+        const ulong start = BinarySample.Base + 0x1000;
+        const uint indexTableRva = 0x1070;
+        const uint jumpTableRva = 0x1080;
+        var a = new Iced.Intel.Assembler(64);
+        var def = a.CreateLabel();
+        var arm0 = a.CreateLabel();
+        var arm1 = a.CreateLabel();
+        var arm2 = a.CreateLabel();
+
+        a.cmp(Iced.Intel.AssemblerRegisters.ecx, 5);
+        a.ja(def);
+        EmitLeaRip(a, Iced.Intel.Register.RDX, BinarySample.Base);
+        a.movzx(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.__byte_ptr[Iced.Intel.AssemblerRegisters.rdx + Iced.Intel.AssemblerRegisters.rcx + (int)indexTableRva]);
+        a.mov(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.__dword_ptr[Iced.Intel.AssemblerRegisters.rdx + Iced.Intel.AssemblerRegisters.rax * 4 + (int)jumpTableRva]);
+        a.add(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.rdx);
+        a.jmp(Iced.Intel.AssemblerRegisters.rax);
+
+        a.Label(ref arm0); a.mov(Iced.Intel.AssemblerRegisters.eax, 1); a.ret();
+        a.Label(ref arm1); a.mov(Iced.Intel.AssemblerRegisters.eax, 2); a.ret();
+        a.Label(ref arm2); a.mov(Iced.Intel.AssemblerRegisters.eax, 3); a.ret();
+        a.Label(ref def); a.xor(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.eax); a.ret();
+
+        using var ms = new MemoryStream();
+        var result = a.Assemble(new Iced.Intel.StreamCodeWriter(ms), start, Iced.Intel.BlockEncoderOptions.ReturnNewInstructionOffsets);
+        byte[] code = ms.ToArray();
+        Assert.True(code.Length <= 0x70);
+        code.CopyTo(sample.Image, 512);
+
+        // Cases 0..5 map through byte index table [0, 1, 0, 2, 1, 2] to 3 unique jump-table arms.
+        new byte[] { 0, 1, 0, 2, 1, 2 }.CopyTo(sample.Image, 512 + 0x70);
+        ulong[] arms = [result.GetLabelRIP(arm0), result.GetLabelRIP(arm1), result.GetLabelRIP(arm2)];
+        for (int i = 0; i < 3; i++)
+            BinarySample.Put(sample.Image, 512 + 0x80 + i * 4, (int)(arms[i] - BinarySample.Base));
+
+        sample.Read((pe, _) =>
+        {
+            var method = PhysicalMethods.Trace(pe, start, [start]);
+            Assert.True(method.Complete);
+            var table = Assert.Single(method.Tables);
+            Assert.Equal([arms[0], arms[1], arms[0], arms[2], arms[1], arms[2]], table.Targets);
+            var blocks = ControlFlow.Split(method, start, new HashSet<ulong> { start });
+            var jmpBlock = Assert.Single(blocks, b => b.Instructions[^1].FlowControl == Iced.Intel.FlowControl.IndirectBranch);
+            Assert.Equal(3, jmpBlock.Edges.Length);
+            Assert.Equal(new long[] { 0, 2 }, Assert.Single(jmpBlock.Edges, e => e.Target == arms[0]).Cases);
+            Assert.Equal(new long[] { 1, 4 }, Assert.Single(jmpBlock.Edges, e => e.Target == arms[1]).Cases);
+            Assert.Equal(new long[] { 3, 5 }, Assert.Single(jmpBlock.Edges, e => e.Target == arms[2]).Cases);
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void ResolveTableRelativeSignedOffsetJumpTable()
+    {
+        var sample = new BinarySample();
+        const ulong start = BinarySample.Base + 0x1000;
+        const ulong tableAddr = BinarySample.Base + 0x1060;
+        var a = new Iced.Intel.Assembler(64);
+        var def = a.CreateLabel();
+        var c0 = a.CreateLabel();
+        var c1 = a.CreateLabel();
+        var c2 = a.CreateLabel();
+        var c3 = a.CreateLabel();
+
+        a.cmp(Iced.Intel.AssemblerRegisters.ecx, 3);
+        a.ja(def);
+        EmitLeaRip(a, Iced.Intel.Register.RDX, tableAddr);
+        a.movsxd(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.__dword_ptr[Iced.Intel.AssemblerRegisters.rdx + Iced.Intel.AssemblerRegisters.rcx * 4]);
+        a.add(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.rdx);
+        a.jmp(Iced.Intel.AssemblerRegisters.rax);
+
+        a.Label(ref c0); a.mov(Iced.Intel.AssemblerRegisters.eax, 11); a.ret();
+        a.Label(ref c1); a.mov(Iced.Intel.AssemblerRegisters.eax, 22); a.ret();
+        a.Label(ref c2); a.mov(Iced.Intel.AssemblerRegisters.eax, 33); a.ret();
+        a.Label(ref c3); a.mov(Iced.Intel.AssemblerRegisters.eax, 44); a.ret();
+        a.Label(ref def); a.xor(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.eax); a.ret();
+
+        using var ms = new MemoryStream();
+        var result = a.Assemble(new Iced.Intel.StreamCodeWriter(ms), start, Iced.Intel.BlockEncoderOptions.ReturnNewInstructionOffsets);
+        byte[] code = ms.ToArray();
+        Assert.True(code.Length <= 0x60);
+        code.CopyTo(sample.Image, 512);
+
+        ulong[] expected = [result.GetLabelRIP(c0), result.GetLabelRIP(c1), result.GetLabelRIP(c2), result.GetLabelRIP(c3)];
+        for (int i = 0; i < 4; i++)
+            BinarySample.Put(sample.Image, 512 + 0x60 + i * 4, checked((int)((long)expected[i] - (long)tableAddr)));
+
+        sample.Read((pe, _) =>
+        {
+            var method = PhysicalMethods.Trace(pe, start, [start]);
+            Assert.True(method.Complete);
+            var table = Assert.Single(method.Tables);
+            Assert.Equal(expected, table.Targets);
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void RejectOutOfBoundsJumpTableTarget()
+    {
+        var sample = new BinarySample();
+        const ulong start = BinarySample.Base + 0x1000;
+        const ulong sibling = BinarySample.Base + 0x1080;
+        const uint tableRva = 0x1060;
+        var a = new Iced.Intel.Assembler(64);
+        var def = a.CreateLabel();
+        var c0 = a.CreateLabel();
+
+        a.cmp(Iced.Intel.AssemblerRegisters.ecx, 1);
+        a.ja(def);
+        EmitLeaRip(a, Iced.Intel.Register.RDX, BinarySample.Base);
+        a.mov(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.__dword_ptr[Iced.Intel.AssemblerRegisters.rdx + Iced.Intel.AssemblerRegisters.rcx * 4 + (int)tableRva]);
+        a.add(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.rdx);
+        a.jmp(Iced.Intel.AssemblerRegisters.rax);
+
+        a.Label(ref c0); a.mov(Iced.Intel.AssemblerRegisters.eax, 1); a.ret();
+        a.Label(ref def); a.xor(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.eax); a.ret();
+
+        using var ms = new MemoryStream();
+        var result = a.Assemble(new Iced.Intel.StreamCodeWriter(ms), start, Iced.Intel.BlockEncoderOptions.ReturnNewInstructionOffsets);
+        ms.ToArray().CopyTo(sample.Image, 512);
+
+        // Case 1 points into another method entry at sibling (outside this method's extent).
+        BinarySample.Put(sample.Image, 512 + 0x60, (int)(result.GetLabelRIP(c0) - BinarySample.Base));
+        BinarySample.Put(sample.Image, 512 + 0x64, (int)(sibling - BinarySample.Base));
+        sample.Image[512 + 0x80] = 0xc3;
+
+        sample.Read((pe, _) =>
+        {
+            var method = PhysicalMethods.Trace(pe, start, [start, sibling]);
+            Assert.False(method.Complete);
+            Assert.Empty(method.Tables);
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void RejectHoistedVolatileBaseClobberedByCall()
+    {
+        var sample = new BinarySample();
+        const ulong start = BinarySample.Base + 0x1000;
+        const ulong helper = BinarySample.Base + 0x1090;
+        const uint tableRva = 0x1070;
+        var a = new Iced.Intel.Assembler(64);
+        var def = a.CreateLabel();
+        var c0 = a.CreateLabel();
+        var c1 = a.CreateLabel();
+
+        // Entry loads image base into volatile RDX, then calls helper (clobbering RDX under Win64 ABI).
+        EmitLeaRip(a, Iced.Intel.Register.RDX, BinarySample.Base);
+        a.call(helper);
+        a.cmp(Iced.Intel.AssemblerRegisters.eax, 1);
+        a.ja(def);
+        a.mov(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.__dword_ptr[Iced.Intel.AssemblerRegisters.rdx + Iced.Intel.AssemblerRegisters.rax * 4 + (int)tableRva]);
+        a.add(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.rdx);
+        a.jmp(Iced.Intel.AssemblerRegisters.rax);
+
+        a.Label(ref c0); a.mov(Iced.Intel.AssemblerRegisters.eax, 1); a.ret();
+        a.Label(ref c1); a.mov(Iced.Intel.AssemblerRegisters.eax, 2); a.ret();
+        a.Label(ref def); a.xor(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.eax); a.ret();
+
+        using var ms = new MemoryStream();
+        var result = a.Assemble(new Iced.Intel.StreamCodeWriter(ms), start, Iced.Intel.BlockEncoderOptions.ReturnNewInstructionOffsets);
+        ms.ToArray().CopyTo(sample.Image, 512);
+        BinarySample.Put(sample.Image, 512 + 0x70, (int)(result.GetLabelRIP(c0) - BinarySample.Base));
+        BinarySample.Put(sample.Image, 512 + 0x74, (int)(result.GetLabelRIP(c1) - BinarySample.Base));
+        sample.Image[512 + 0x90] = 0xc3;
+
+        sample.Read((pe, _) =>
+        {
+            var method = PhysicalMethods.Trace(pe, start, [start, helper]);
+            Assert.False(method.Complete);
+            Assert.Empty(method.Tables);
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void RejectHoistedBaseWithNonEpiloguePop()
+    {
+        var sample = new BinarySample();
+        const ulong start = BinarySample.Base + 0x1000;
+        const uint tableRva = 0x1070;
+        var a = new Iced.Intel.Assembler(64);
+        var def = a.CreateLabel();
+        var c0 = a.CreateLabel();
+        var c1 = a.CreateLabel();
+        var after = a.CreateLabel();
+
+        // Entry loads image base into callee-saved R12, but a non-epilogue pop overwrites R12 before the switch.
+        EmitLeaRip(a, Iced.Intel.Register.R12, BinarySample.Base);
+        a.jmp(after);
+        a.Label(ref after);
+        a.pop(Iced.Intel.AssemblerRegisters.r12);
+        a.cmp(Iced.Intel.AssemblerRegisters.ecx, 1);
+        a.ja(def);
+        a.mov(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.__dword_ptr[Iced.Intel.AssemblerRegisters.r12 + Iced.Intel.AssemblerRegisters.rcx * 4 + (int)tableRva]);
+        a.add(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.r12);
+        a.jmp(Iced.Intel.AssemblerRegisters.rax);
+
+        a.Label(ref c0); a.mov(Iced.Intel.AssemblerRegisters.eax, 1); a.ret();
+        a.Label(ref c1); a.mov(Iced.Intel.AssemblerRegisters.eax, 2); a.ret();
+        a.Label(ref def); a.xor(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.eax); a.ret();
+
+        using var ms = new MemoryStream();
+        var result = a.Assemble(new Iced.Intel.StreamCodeWriter(ms), start, Iced.Intel.BlockEncoderOptions.ReturnNewInstructionOffsets);
+        ms.ToArray().CopyTo(sample.Image, 512);
+        BinarySample.Put(sample.Image, 512 + 0x70, (int)(result.GetLabelRIP(c0) - BinarySample.Base));
+        BinarySample.Put(sample.Image, 512 + 0x74, (int)(result.GetLabelRIP(c1) - BinarySample.Base));
+
+        sample.Read((pe, _) =>
+        {
+            var method = PhysicalMethods.Trace(pe, start, [start]);
+            Assert.False(method.Complete);
+            Assert.Empty(method.Tables);
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void RejectSwitchWithBranchBypassingLocalShift()
+    {
+        var sample = new BinarySample();
+        const ulong start = BinarySample.Base + 0x1000;
+        const uint tableRva = 0x1070;
+        var a = new Iced.Intel.Assembler(64);
+        var atCmp = a.CreateLabel();
+        var def = a.CreateLabel();
+        var c0 = a.CreateLabel();
+        var c1 = a.CreateLabel();
+
+        // Conditional branch jumps directly to cmp, bypassing `sub ecx, 10`.
+        a.test(Iced.Intel.AssemblerRegisters.edx, Iced.Intel.AssemblerRegisters.edx);
+        a.je(atCmp);
+        a.sub(Iced.Intel.AssemblerRegisters.ecx, 10);
+        a.Label(ref atCmp);
+        a.cmp(Iced.Intel.AssemblerRegisters.ecx, 1);
+        a.ja(def);
+        EmitLeaRip(a, Iced.Intel.Register.RDX, BinarySample.Base);
+        a.mov(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.__dword_ptr[Iced.Intel.AssemblerRegisters.rdx + Iced.Intel.AssemblerRegisters.rcx * 4 + (int)tableRva]);
+        a.add(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.rdx);
+        a.jmp(Iced.Intel.AssemblerRegisters.rax);
+
+        a.Label(ref c0); a.mov(Iced.Intel.AssemblerRegisters.eax, 1); a.ret();
+        a.Label(ref c1); a.mov(Iced.Intel.AssemblerRegisters.eax, 2); a.ret();
+        a.Label(ref def); a.xor(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.eax); a.ret();
+
+        using var ms = new MemoryStream();
+        var result = a.Assemble(new Iced.Intel.StreamCodeWriter(ms), start, Iced.Intel.BlockEncoderOptions.ReturnNewInstructionOffsets);
+        ms.ToArray().CopyTo(sample.Image, 512);
+        BinarySample.Put(sample.Image, 512 + 0x70, (int)(result.GetLabelRIP(c0) - BinarySample.Base));
+        BinarySample.Put(sample.Image, 512 + 0x74, (int)(result.GetLabelRIP(c1) - BinarySample.Base));
+
+        sample.Read((pe, _) =>
+        {
+            var method = PhysicalMethods.Trace(pe, start, [start]);
+            Assert.False(method.Complete);
+            Assert.Empty(method.Tables);
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void RollbackPartialSpeculativeJumpTableOnMidInstructionTarget()
+    {
+        var sample = new BinarySample();
+        const ulong start = BinarySample.Base + 0x1000;
+        const uint tableRva = 0x1070;
+        var a = new Iced.Intel.Assembler(64);
+        var def = a.CreateLabel();
+        var c0 = a.CreateLabel();
+
+        a.cmp(Iced.Intel.AssemblerRegisters.ecx, 1);
+        a.ja(def);
+        EmitLeaRip(a, Iced.Intel.Register.RDX, BinarySample.Base);
+        a.mov(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.__dword_ptr[Iced.Intel.AssemblerRegisters.rdx + Iced.Intel.AssemblerRegisters.rcx * 4 + (int)tableRva]);
+        a.add(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.rdx);
+        a.jmp(Iced.Intel.AssemblerRegisters.rax);
+
+        a.Label(ref c0); a.mov(Iced.Intel.AssemblerRegisters.eax, 0x12345678); a.ret();
+        a.Label(ref def); a.xor(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.eax); a.ret();
+
+        using var ms = new MemoryStream();
+        var result = a.Assemble(new Iced.Intel.StreamCodeWriter(ms), start, Iced.Intel.BlockEncoderOptions.ReturnNewInstructionOffsets);
+        ms.ToArray().CopyTo(sample.Image, 512);
+        ulong c0Rip = result.GetLabelRIP(c0);
+        // Case 0 is valid; case 1 lands 1 byte into the 5-byte `mov eax, imm32` instruction.
+        BinarySample.Put(sample.Image, 512 + 0x70, (int)(c0Rip - BinarySample.Base));
+        BinarySample.Put(sample.Image, 512 + 0x74, (int)(c0Rip + 1 - BinarySample.Base));
+
+        sample.Read((pe, _) =>
+        {
+            var method = PhysicalMethods.Trace(pe, start, [start]);
+            Assert.False(method.Complete);
+            Assert.Empty(method.Tables);
+            Assert.DoesNotContain(method.Instructions, i => i.IP == c0Rip);
+            return 0;
+        });
+    }
+
+    [Theory]
+    [InlineData("high-byte")]
+    [InlineData("narrow-overflow")]
+    [InlineData("sub32-dest")]
+    public void RejectUnsafePostGuardIndexMoves(string mode)
+    {
+        var sample = new BinarySample();
+        const ulong start = BinarySample.Base + 0x1000;
+        const uint tableRva = 0x1070;
+        var a = new Iced.Intel.Assembler(64);
+        var def = a.CreateLabel();
+        var c0 = a.CreateLabel();
+        var c1 = a.CreateLabel();
+
+        a.cmp(Iced.Intel.AssemblerRegisters.ecx, mode == "narrow-overflow" ? 300 : 1);
+        a.ja(def);
+        if (mode == "high-byte")
+            a.movzx(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.ch);
+        else if (mode == "narrow-overflow")
+            a.movzx(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.cl);
+        else
+            a.mov(Iced.Intel.AssemblerRegisters.al, Iced.Intel.AssemblerRegisters.cl);
+        EmitLeaRip(a, Iced.Intel.Register.RDX, BinarySample.Base);
+        a.mov(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.__dword_ptr[Iced.Intel.AssemblerRegisters.rdx + Iced.Intel.AssemblerRegisters.rax * 4 + (int)tableRva]);
+        a.add(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.rdx);
+        a.jmp(Iced.Intel.AssemblerRegisters.rax);
+
+        a.Label(ref c0); a.mov(Iced.Intel.AssemblerRegisters.eax, 1); a.ret();
+        a.Label(ref c1); a.mov(Iced.Intel.AssemblerRegisters.eax, 2); a.ret();
+        a.Label(ref def); a.xor(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.eax); a.ret();
+
+        using var ms = new MemoryStream();
+        var result = a.Assemble(new Iced.Intel.StreamCodeWriter(ms), start, Iced.Intel.BlockEncoderOptions.ReturnNewInstructionOffsets);
+        ms.ToArray().CopyTo(sample.Image, 512);
+        BinarySample.Put(sample.Image, 512 + 0x70, (int)(result.GetLabelRIP(c0) - BinarySample.Base));
+        BinarySample.Put(sample.Image, 512 + 0x74, (int)(result.GetLabelRIP(c1) - BinarySample.Base));
+
+        sample.Read((pe, _) =>
+        {
+            var method = PhysicalMethods.Trace(pe, start, [start]);
+            Assert.False(method.Complete);
+            Assert.Empty(method.Tables);
+            return 0;
+        });
+    }
 }

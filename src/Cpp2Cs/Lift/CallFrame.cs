@@ -271,9 +271,53 @@ sealed class CallFrame
             value = new("index offset", i.Mnemonic == Mnemonic.Inc ? "+1" : "-1", Origin: stepBase.Origin.Length != 0 ? stepBase.Origin : stepBase.Text);
         else if (i.Mnemonic is Mnemonic.Add or Mnemonic.Sub && i.Op0Kind == OpKind.Register && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 && Value(i.Op0Register) is { Kind: "parameter" or "scalar field" } arithBase)
         {
-            long delta = (i.Mnemonic == Mnemonic.Sub ? -1L : 1L) * unchecked((long)i.GetImmediate(1));
+            long imm = i.Op0Register.GetSize() == 4 ? unchecked((int)i.GetImmediate(1)) : unchecked((long)i.GetImmediate(1));
+            long delta = (i.Mnemonic == Mnemonic.Sub ? -1L : 1L) * imm;
             if (delta is 1 or -1) value = new("index offset", delta > 0 ? "+1" : "-1", Origin: arithBase.Origin.Length != 0 ? arithBase.Origin : arithBase.Text);
+            else if (arithBase.Kind == "scalar field" && Slice.NormalizeSignedDelta(i.GetImmediate(1), arithBase.Text == "System.Int32" ? 4 : i.Op0Register.GetSize(), i.Mnemonic == Mnemonic.Add) is { } dir)
+                value = new("field rmw", dir, Origin: arithBase.Origin);
         }
+        else if (i.Mnemonic is Mnemonic.Add or Mnemonic.Sub && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && Value(i.Op0Register) is { Kind: "scalar field" } regField)
+        {
+            var rhs = Value(i.Op1Register);
+            if (rhs is { Kind: "integer" })
+            {
+                long signed = i.Op0Register.GetSize() == 4 ? unchecked((int)rhs.Bits) : unchecked((long)rhs.Bits);
+                if (signed != 0 && signed != int.MinValue && signed != long.MinValue)
+                    value = new("field rmw", (signed > 0) == (i.Mnemonic == Mnemonic.Add) ? "add" : "sub", Origin: regField.Origin);
+            }
+            else if (rhs?.Kind != "negated")
+                value = new("field rmw", i.Mnemonic == Mnemonic.Add ? "add" : "sub", Origin: regField.Origin);
+        }
+        else if (i.Mnemonic is Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Addsd or Mnemonic.Subsd && i.Op0Kind == OpKind.Register && Value(i.Op0Register) is { Kind: "scalar field" } sseField)
+        {
+            bool isAdd = i.Mnemonic is Mnemonic.Addss or Mnemonic.Addsd;
+            bool isSingle = i.Mnemonic is Mnemonic.Addss or Mnemonic.Subss;
+            if (literal != null)
+            {
+                double d = isSingle ? BitConverter.UInt32BitsToSingle((uint)literal.Bits) : BitConverter.UInt64BitsToDouble(literal.Bits);
+                if (!double.IsNaN(d) && d != 0.0)
+                    value = new("field rmw", (d > 0) == isAdd ? "add" : "sub", Origin: sseField.Origin);
+            }
+            else if (i.Op1Kind == OpKind.Register)
+            {
+                var rhs = Value(i.Op1Register);
+                if (rhs is { Kind: "scalar" })
+                {
+                    double d = isSingle ? BitConverter.UInt32BitsToSingle((uint)rhs.Bits) : BitConverter.UInt64BitsToDouble(rhs.Bits);
+                    if (!double.IsNaN(d) && d != 0.0)
+                        value = new("field rmw", (d > 0) == isAdd ? "add" : "sub", Origin: sseField.Origin);
+                }
+                else if (rhs?.Kind != "negated")
+                    value = new("field rmw", isAdd ? "add" : "sub", Origin: sseField.Origin);
+            }
+        }
+        else if (i.Mnemonic == Mnemonic.Neg && i.Op0Kind == OpKind.Register && i.Op0Register.GetSize() >= 4)
+            value = new("negated", "");
+        else if (i.Mnemonic == Mnemonic.Sub && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && i.Op0Register.GetSize() >= 4 && Value(i.Op0Register) is { Kind: "integer", Bits: 0 })
+            value = new("negated", "");
+        else if (i.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && i.Op0Kind == OpKind.Register && !(i.Op1Kind == OpKind.Register && i.Op0Register == i.Op1Register))
+            value = new("negated", "");
         else if (i.Mnemonic == Mnemonic.Xor && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && i.Op0Register == i.Op1Register && (i.Op0Register.GetSize() >= 4 || IsTrackedLowByteArgRegister(i.Op0Register))) value = new("integer", "0");
         foreach (var r in info.GetInfo(i).GetUsedRegisters())
         {
@@ -323,13 +367,13 @@ sealed class CallFrame
                 byteRegisters[i.Op0Register.GetFullRegister()] = new("integer", value.Bits == 0 ? "0" : "1", value.Bits);
             return;
         }
-        if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 4 && value.Kind != "integer" && !(i.Mnemonic == Mnemonic.Movsxd && value.Kind is "parameter" or "scalar field" or "index offset")) return;
+        if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 4 && value.Kind is not ("integer" or "field rmw" or "negated") && !(i.Mnemonic == Mnemonic.Movsxd && value.Kind is "parameter" or "scalar field" or "index offset")) return;
         if (i.Op0Register.GetSize() == 4 && value.Kind == "integer")
         {
             uint bits = (uint)value.Bits;
             value = new("integer", bits.ToString(System.Globalization.CultureInfo.InvariantCulture), bits);
         }
-        else if (i.Op0Register.GetSize() < 8 && !(i.Op0Register.GetSize() == 4 && value.Kind == "index offset")) return;
+        else if (i.Op0Register.GetSize() < 8 && !(i.Op0Register.GetSize() == 4 && value.Kind is "index offset" or "field rmw" or "negated")) return;
         Assign(i.Op0Register, value);
     }
 

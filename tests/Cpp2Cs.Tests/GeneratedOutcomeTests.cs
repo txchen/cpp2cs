@@ -249,4 +249,187 @@ public class GeneratedOutcomeTests
         }
         finally { Directory.Delete(root, true); }
     }
+
+    [Fact]
+    public void LambdaAndDisplayClassAliasMatching()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "cpp2cs-lambda-alias-" + Guid.NewGuid().ToString("N"));
+        string refs = Path.Combine(root, "refs");
+        Directory.CreateDirectory(refs);
+        try
+        {
+            string[] refPaths = [typeof(object).Assembly.Location, typeof(System.Runtime.AssemblyTargetedPatchBandAttribute).Assembly.Location];
+            foreach (string path in refPaths.Distinct())
+                File.Copy(path, Path.Combine(refs, Path.GetFileName(path)), overwrite: true);
+            var metadataRefs = Directory.GetFiles(refs, "*.dll").Select(p => MetadataReference.CreateFromFile(p)).ToArray();
+
+            // Helper to emit a synthetic assembly with Runner + nested <>c or <>c__DisplayClass* types.
+            static void EmitLambdaAssembly(string outputPath, string nestedTypeName, (string Name, bool ReturnValue)[] methods)
+            {
+                var ab = new PersistedAssemblyBuilder(new AssemblyName("Sample"), typeof(object).Assembly);
+                var mod = ab.DefineDynamicModule("Sample.dll");
+                var runner = mod.DefineType("Runner", TypeAttributes.Public | TypeAttributes.Class | TypeAttributes.Abstract | TypeAttributes.Sealed);
+                var nested = runner.DefineNestedType(nestedTypeName, TypeAttributes.NestedPublic | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.Class);
+                foreach (var (name, returnValue) in methods)
+                {
+                    var m = nested.DefineMethod(name, MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig, typeof(bool), Type.EmptyTypes);
+                    var il = m.GetILGenerator();
+                    il.Emit(returnValue ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Ret);
+                }
+                nested.CreateType();
+                runner.CreateType();
+                ab.Save(outputPath);
+            }
+
+            // Unit check: ResolveDisplayClassAliases + ResolveLambdaMethodAliases + multi-lambda non-mispairing.
+            string origUnitDll = Path.Combine(root, "orig-unit.dll");
+            string candUnitDll = Path.Combine(root, "cand-unit.dll");
+            EmitLambdaAssembly(origUnitDll, "<>c", [("<Run>b__12_0", true), ("<Multi>b__1_0", true), ("<Multi>b__1_1", false)]);
+            EmitLambdaAssembly(candUnitDll, "<>c", [("<Run>b__19_0", false), ("<Multi>b__5_0", false), ("<Multi>b__5_1", true)]);
+
+            var origRef = MetadataReference.CreateFromFile(origUnitDll);
+            var candRef = MetadataReference.CreateFromFile(candUnitDll);
+            var origComp = CSharpCompilation.Create("OrigReader", references: [.. metadataRefs, origRef]);
+            var candComp = CSharpCompilation.Create("CandReader", references: [.. metadataRefs, candRef]);
+            var origAsm = (IAssemblySymbol)origComp.GetAssemblyOrModuleSymbol(origRef)!;
+            var candAsm = (IAssemblySymbol)candComp.GetAssemblyOrModuleSymbol(candRef)!;
+
+            var origNested = origAsm.GetTypeByMetadataName("Runner+<>c")!;
+            var boolSig = new MethodSignature("Sample.dll!Runner+<>c::M", [], "System.Boolean", []);
+            var nativeMethods = origNested.GetMembers().OfType<IMethodSymbol>()
+                .Select((m, idx) => (idx, "Runner+<>c", m, boolSig))
+                .ToArray();
+
+            var lambdaAliases = AssemblyRecovery.ResolveLambdaMethodAliases(nativeMethods, candAsm, new Dictionary<string, string>(StringComparer.Ordinal));
+            var matchedEntry = Assert.Single(lambdaAliases);
+            Assert.Equal("<Run>b__12_0", nativeMethods[matchedEntry.Key].m.Name);
+            Assert.Equal("<Run>b__19_0", matchedEntry.Value.MetadataName);
+
+            // Methods with 2+ lambdas (<Multi>b__1_0, <Multi>b__1_1) must NOT mispair.
+            Assert.DoesNotContain(lambdaAliases.Values, m => m.MetadataName.StartsWith("<Multi>b__", StringComparison.Ordinal));
+
+            // Multi-lambda display classes (<Run>b__0 and <Run>b__1) must NOT be matched by ResolveDisplayClassAliases.
+            string multiDcCandDll = Path.Combine(root, "multi-dc-cand.dll");
+            EmitLambdaAssembly(multiDcCandDll, "<>c__DisplayClass20_0", [("<Run>b__0", true), ("<Run>b__1", false)]);
+            var multiDcRef = MetadataReference.CreateFromFile(multiDcCandDll);
+            var multiDcComp = CSharpCompilation.Create("MultiDcReader", references: [.. metadataRefs, multiDcRef]);
+            var multiDcAsm = (IAssemblySymbol)multiDcComp.GetAssemblyOrModuleSymbol(multiDcRef)!;
+            Dictionary<string, string> multiDcAliases = new(StringComparer.Ordinal);
+            var resolvedMultiDc = AssemblyRecovery.ResolveDisplayClassAliases(
+                [("Runner", Array.Empty<string>()), ("Runner+<>c__DisplayClass12_0", new[] { "<Run>b__0", "<Run>b__1" })],
+                multiDcAsm,
+                multiDcAliases);
+            Assert.Empty(resolvedMultiDc);
+            Assert.Empty(multiDcAliases);
+
+            // AlignMembers + AlignTypes check for display classes, drifted lambdas, generic containers, and generic lambda methods.
+            var unaligned = new MethodContract("Sample.dll!0x06000010", "Sample.dll!Runner::Run()->System.Void", 0, new("Sample.dll", "Runner", 0x06000010, 0, null))
+            {
+                Delegates =
+                [
+                    new(0x10, "System.Func`1", null, "Sample.dll!Runner+<>c::<Run>b__12_0()->System.Boolean"),
+                    new(0x20, "System.Func`1", null, "Sample.dll!Runner+<>c__DisplayClass12_0::<Run>b__0()->System.Boolean"),
+                    new(0x30, "System.Func`1", null, "Sample.dll!GenericRunner`1+<>c<System.Int32>::<Run>b__12_0<System.String>(System.String)->System.Boolean")
+                ]
+            };
+            var alignedMembers = FamilyComparison.AlignMembers(unaligned, new Dictionary<(string Owner, string Method), (string Owner, string Method)>
+            {
+                [("Sample.dll!Runner+<>c", "<Run>b__12_0")] = ("Sample.dll!Runner+<>c", "<Run>b__19_0"),
+                [("Sample.dll!GenericRunner`1+<>c", "<Run>b__12_0")] = ("Sample.dll!GenericRunner`1+<>c", "<Run>b__21_0")
+            });
+            var alignedBoth = FamilyComparison.AlignTypes(alignedMembers, new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["Runner+<>c__DisplayClass12_0"] = "Runner+<>c__DisplayClass20_0"
+            });
+            Assert.Equal("Sample.dll!Runner+<>c::<Run>b__19_0()->System.Boolean", alignedBoth.Delegates[0].Method);
+            Assert.Equal("Sample.dll!Runner+<>c__DisplayClass20_0::<Run>b__0()->System.Boolean", alignedBoth.Delegates[1].Method);
+            Assert.Equal("Sample.dll!GenericRunner`1+<>c<System.Int32>::<Run>b__21_0<System.String>(System.String)->System.Boolean", alignedBoth.Delegates[2].Method);
+
+            // End-to-end verify check helper: verifies a single bool-returning lambda on nestedTypeName
+            // where native returns true (1) and drifted candidate returns false (0) -> catches BOOL_RETURN_MISMATCH.
+            void VerifyDriftedCase(string tag, string origNestedName, string origMethodName, string candNestedName, string candMethodName)
+            {
+                string dummyDir = Path.Combine(root, $"dummy-{tag}");
+                string candDir = Path.Combine(root, $"cand-{tag}");
+                Directory.CreateDirectory(dummyDir);
+                Directory.CreateDirectory(candDir);
+                EmitLambdaAssembly(Path.Combine(dummyDir, "Sample.dll"), origNestedName, [(origMethodName, true)]);
+                EmitLambdaAssembly(Path.Combine(candDir, "Sample.dll"), candNestedName, [(candMethodName, false)]);
+
+                using var smallPe = new PEReader(File.OpenRead(Path.Combine(dummyDir, "Sample.dll")));
+                var smr = smallPe.GetMetadataReader();
+                var sRunner = smr.TypeDefinitions.Single(h => smr.GetString(smr.GetTypeDefinition(h).Name) == "Runner");
+                var sNested = smr.TypeDefinitions.Single(h => smr.GetString(smr.GetTypeDefinition(h).Name) == origNestedName);
+                var sLambda = smr.GetTypeDefinition(sNested).GetMethods().Single(h => smr.GetString(smr.GetMethodDefinition(h).Name) == origMethodName);
+                var lambdaDef = smr.GetMethodDefinition(sLambda);
+                string lambdaKey = $"Sample.dll!0x{MetadataTokens.GetToken(sLambda):X8}";
+
+                var s = new BinarySample();
+                s.Set(19, 0, s.Name("Runner"));
+                s.Set(19, 28, (int)smr.GetTypeDefinition(sRunner).Attributes);
+                s.Set(19, 36, 0);
+                s.Tables[19][64] = 0;
+                s.Set(19, 84, MetadataTokens.GetToken(sRunner));
+
+                byte[] nestedRow = new byte[88];
+                s.Tables[19].AddRange(nestedRow);
+                s.Set(19, 88, s.Name(origNestedName));
+                s.Set(19, 88 + 4, s.Name(""));
+                s.Set(19, 88 + 8, 5);
+                s.Set(19, 88 + 12, 0);
+                s.Set(19, 88 + 16, 2);
+                s.Set(19, 88 + 20, -1);
+                s.Set(19, 88 + 24, -1);
+                s.Set(19, 88 + 28, (int)smr.GetTypeDefinition(sNested).Attributes);
+                s.Set(19, 88 + 36, 0);
+                s.Tables[19][88 + 64] = 1;
+                s.Set(19, 88 + 84, MetadataTokens.GetToken(sNested));
+                s.Set(20, 12, 2);
+
+                s.Word(176, 6); s.Pointer(184, 1840);
+                foreach (var (n, off) in new[] { 264, 368, 384, 1904, 1952, 1984 }.Index()) s.Pointer(1840 + 8 * n, off);
+                s.Data(1904, 0, 0, 2 << 16);
+                s.Data(1952, 0, 0, 1 << 16);
+                s.Data(1984, 1, 0, 0x12 << 16);
+
+                s.Word(208, 2); s.Pointer(216, 2016);
+                s.Pointer(2016, 2032);
+                s.Word(224, 2); s.Pointer(232, 2048);
+                s.Pointer(2048, 2064); s.Pointer(2056, 2080);
+
+                s.Tables[5].Clear();
+                s.Tables[5].AddRange(BinarySample.Words(
+                    s.Name(origMethodName),
+                    1,
+                    3,
+                    -1,
+                    -1,
+                    MetadataTokens.GetToken(sLambda),
+                    (int)lambdaDef.Attributes,
+                    65535));
+                int methodSlot = (MetadataTokens.GetToken(sLambda) & 0xffffff) - 1;
+                s.Word(48, (ulong)(methodSlot + 1)); s.Pointer(56, 2100);
+                for (int k = 0; k <= methodSlot; k++) s.Word(2100 + k * 8, BinarySample.Base + 0x1000);
+                new byte[] { 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3 }.CopyTo(s.Image, 512);
+
+                s.Files((bin2, meta2) =>
+                {
+                    string workspace = Path.Combine(root, $"work-{tag}");
+                    int exit = Program.Main(["verify", "--method", lambdaKey, "--binary", bin2, "--metadata", meta2, "--reference", refs, "--dummy", dummyDir, "--assemblies", candDir, "--out", workspace]);
+                    Assert.Equal(2, exit);
+                    var report = Reports.Load<Report>(Path.Combine(workspace, "needs-review.json"));
+                    var item = Assert.Single(report.Items, i => i.Method == lambdaKey);
+                    Assert.Contains(item.Findings, f => f.Code == "BOOL_RETURN_MISMATCH");
+                    return 0;
+                });
+            }
+
+            // (a) Drifted <>c::<Run>b__12_0 vs <>c::<Run>b__19_0
+            VerifyDriftedCase("c-lambda", "<>c", "<Run>b__12_0", "<>c", "<Run>b__19_0");
+            // (b) Drifted <>c__DisplayClass12_0::<Run>b__0 vs <>c__DisplayClass20_0::<Run>b__0
+            VerifyDriftedCase("displayclass", "<>c__DisplayClass12_0", "<Run>b__0", "<>c__DisplayClass20_0", "<Run>b__0");
+        }
+        finally { Directory.Delete(root, true); }
+    }
 }

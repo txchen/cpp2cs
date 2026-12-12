@@ -71,7 +71,20 @@ static class CalleeEquivalence
         }
     }
 
-    public static bool Matches(string expected, string expectedBcl, IReadOnlySet<string> candidateCalls)
+    public static bool HasEmptyArrayAllocation(CilBody decoded)
+    {
+        var instructions = decoded.Instructions;
+        for (int n = 1; n < instructions.Length; n++)
+        {
+            if (instructions[n].Op != OpCodes.Newarr) continue;
+            var prev = instructions[n - 1];
+            if (prev.Op == OpCodes.Ldc_I4_0 || (prev.Op == OpCodes.Ldc_I4 || prev.Op == OpCodes.Ldc_I4_S) && prev.Bits == 0)
+                return true;
+        }
+        return false;
+    }
+
+    public static bool Matches(string expected, string expectedBcl, IReadOnlySet<string> candidateCalls, bool hasEmptyArrayAlloc = false)
     {
         if ((TryGetAsyncMoveNextKey(expected, out string? asyncKey) || TryGetAsyncBuilderStartKey(expected, out asyncKey)) &&
             candidateCalls.Any(c => TryGetAsyncBuilderStartKey(c, out string? candidateKey) && candidateKey == asyncKey))
@@ -86,6 +99,12 @@ static class CalleeEquivalence
             return true;
 
         if (IsArrayClear(expectedBcl) && candidateCalls.Any(IsArrayBackedCollectionClear))
+            return true;
+
+        if (IsSystemThrowHelper(expectedBcl) && candidateCalls.Any(IsThrowHelperSourceCall))
+            return true;
+
+        if (hasEmptyArrayAlloc && IsArrayEmpty(expectedBcl))
             return true;
 
         if (IsUnityObjectNullOp(expected) && candidateCalls.Any(IsUnityObjectNullOp))
@@ -242,6 +261,31 @@ static class CalleeEquivalence
 
     static bool IsArrayClear(string bclCallee) =>
         bclCallee.StartsWith("mscorlib.dll!System.Array::Clear(", StringComparison.Ordinal);
+
+    static bool IsSystemThrowHelper(string bclCallee) =>
+        bclCallee.StartsWith("mscorlib.dll!System.ThrowHelper::", StringComparison.Ordinal);
+
+    static bool IsThrowHelperSourceCall(string callee)
+    {
+        string bcl = NormalizeBcl(callee);
+        if (!TrySplitCallee(bcl, out var image, out var type, out _))
+            return false;
+        if (!image.SequenceEqual("mscorlib.dll"))
+            return false;
+        return type.StartsWith("System.Collections.", StringComparison.Ordinal)
+            || type.SequenceEqual("System.Array")
+            || type.SequenceEqual("System.String")
+            || type.SequenceEqual("System.Buffer")
+            || type.StartsWith("System.Span`1<", StringComparison.Ordinal)
+            || type.StartsWith("System.ReadOnlySpan`1<", StringComparison.Ordinal)
+            || type.StartsWith("System.Memory`1<", StringComparison.Ordinal)
+            || type.StartsWith("System.ReadOnlyMemory`1<", StringComparison.Ordinal)
+            || type.SequenceEqual("System.MemoryExtensions");
+    }
+
+    static bool IsArrayEmpty(string bclCallee) =>
+        bclCallee.StartsWith("mscorlib.dll!System.Array::Empty<", StringComparison.Ordinal)
+        || bclCallee.StartsWith("mscorlib.dll!System.Array::Empty(", StringComparison.Ordinal);
 
     static bool IsArrayBackedCollectionClear(string callee)
     {

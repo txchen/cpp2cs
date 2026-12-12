@@ -3533,4 +3533,177 @@ public partial class ParityTests
         Assert.Equal("FIELD_WRITE_MISSING", Assert.Single(FieldParity.Compare(slotWriteNative, 128, nestedPe, Token(nestedPe, "MutateNestedRefField"))).Code);
         Assert.Empty(FieldParity.Compare(amountWriteNative, 128, nestedPe, Token(nestedPe, "SetAmount")));
     }
+
+    [CatalogTheory]
+    [InlineData("FIELD_RMW_SIGN_MISMATCH")]
+    public void CatchOppositeFieldReadModifyWriteDirections(string code)
+    {
+        const string source = """
+            public class Counter
+            {
+                public int Value;
+                public void AddDelta(int delta) { Value += delta; }
+                public void SubDelta(int delta) { Value -= delta; }
+                public void IncOne() { Value++; }
+                public void DecOne() { Value--; }
+                public void AddNegOne() { Value += -1; }
+                public void SubNegOne() { Value -= -1; }
+                public void Mixed(bool flag) { if (flag) Value++; else Value--; }
+            }
+            """;
+        using var pe = Compile(source, "Sample");
+        MethodContract NativeRmw(string direction) => Body(1) with
+        {
+            Identity = new("Sample.dll", "Counter", 1, 0, null),
+            Fields = [new(128, "this", "Value", "System.Int32", OpAccess.ReadWrite, null) { DeclaringType = "Counter", RmwOp = direction }]
+        };
+
+        // (a) field += delta vs field -= delta caught.
+        var deltaFinding = Assert.Single(FieldParity.Compare(NativeRmw("add"), 128, pe, Token(pe, "SubDelta")));
+        Assert.Equal(code, deltaFinding.Code);
+        Assert.Equal("HIGH", deltaFinding.Severity);
+        Assert.Contains("+=", deltaFinding.Expected);
+        Assert.Contains("-=", deltaFinding.Actual);
+
+        // (b) field++ vs field-- caught.
+        var incFinding = Assert.Single(FieldParity.Compare(NativeRmw("add"), 128, pe, Token(pe, "DecOne")));
+        Assert.Equal(code, incFinding.Code);
+        var decFinding = Assert.Single(FieldParity.Compare(NativeRmw("sub"), 128, pe, Token(pe, "IncOne")));
+        Assert.Equal(code, decFinding.Code);
+
+        // (c) Matching +=, + (-1) == - 1, - (-1) == + 1, and mixed directions never false-positive.
+        Assert.Empty(FieldParity.Compare(NativeRmw("add"), 128, pe, Token(pe, "AddDelta")));
+        Assert.Empty(FieldParity.Compare(NativeRmw("sub"), 128, pe, Token(pe, "SubDelta")));
+        Assert.Empty(FieldParity.Compare(NativeRmw("sub"), 128, pe, Token(pe, "AddNegOne")));
+        Assert.Empty(FieldParity.Compare(NativeRmw("add"), 128, pe, Token(pe, "SubNegOne")));
+        Assert.Empty(FieldParity.Compare(NativeRmw("add"), 128, pe, Token(pe, "Mixed")));
+    }
+
+    [Fact]
+    public void NormalizeRmwImmediatesNegationAndReceiverIdentity()
+    {
+        static Instruction Decode(params byte[] bytes) => Decoder.Create(64, bytes, 0x1000).Decode();
+
+        // 1. 32-bit negative immediate on scalar field: add eax, -5 -> "sub"; add eax, -1 -> "-1"; add eax, int.MinValue -> null.
+        var sf = new FrameValue("scalar field", "System.Int32", 0x1000, "this.Value");
+        var fNeg5 = new CallFrame();
+        fNeg5.Assign(Register.RAX, sf);
+        fNeg5.Step(Decode(0x83, 0xC0, 0xFB), _ => null, null); // add eax, -5
+        Assert.Equal(new FrameValue("field rmw", "sub", Origin: "this.Value"), fNeg5.Value(Register.RAX));
+
+        var fNeg1 = new CallFrame();
+        fNeg1.Assign(Register.RAX, sf);
+        fNeg1.Step(Decode(0x83, 0xC0, 0xFF), _ => null, null); // add eax, -1
+        Assert.Equal(new FrameValue("index offset", "-1", Origin: "this.Value"), fNeg1.Value(Register.RAX));
+
+        var fMin = new CallFrame();
+        fMin.Assign(Register.RAX, sf);
+        fMin.Step(Decode(0x05, 0x00, 0x00, 0x00, 0x80), _ => null, null); // add eax, 0x80000000 (int.MinValue)
+        Assert.Null(fMin.Value(Register.RAX));
+
+        // 2. Negated operand abstention across 32-bit mov, 0 - reg, and non-self xorps.
+        var fNegMov = new CallFrame();
+        fNegMov.Step(Decode(0xF7, 0xDA), _ => null, null); // neg edx
+        fNegMov.Step(Decode(0x89, 0xD6), _ => null, null); // mov esi, edx
+        Assert.Equal("negated", fNegMov.Value(Register.RSI)?.Kind);
+        fNegMov.Assign(Register.RAX, sf);
+        fNegMov.Step(Decode(0x01, 0xF0), _ => null, null); // add eax, esi
+        Assert.Null(fNegMov.Value(Register.RAX));
+
+        var fZeroSub = new CallFrame();
+        fZeroSub.Step(Decode(0x31, 0xC0), _ => null, null); // xor eax, eax
+        fZeroSub.Step(Decode(0x29, 0xD0), _ => null, null); // sub eax, edx
+        Assert.Equal("negated", fZeroSub.Value(Register.RAX)?.Kind);
+        fZeroSub.Assign(Register.RCX, sf);
+        fZeroSub.Step(Decode(0x01, 0xC1), _ => null, null); // add ecx, eax
+        Assert.Null(fZeroSub.Value(Register.RCX));
+
+        var fXorps = new CallFrame();
+        fXorps.Step(Decode(0x0F, 0x57, 0xCA), _ => null, null); // xorps xmm1, xmm2
+        Assert.Equal("negated", fXorps.Value(Register.XMM1)?.Kind);
+        fXorps.Assign(Register.XMM0, new FrameValue("scalar field", "System.Single", 0x1000, "this.Timer"));
+        fXorps.Step(Decode(0xF3, 0x0F, 0x58, 0xC1), _ => null, null); // addss xmm0, xmm1
+        Assert.Null(fXorps.Value(Register.XMM0));
+
+        // 3. Sub-int32 width normalization, CIL sub(...) abstention, and per-receiver RMW grouping.
+        const string source = """
+            using System;
+            public class Account
+            {
+                public byte Alpha;
+                public ushort Code;
+                public int Balance;
+                public Account GetTarget() => new Account();
+                public void AddByte200() { Alpha += 200; }
+                public void AddByte128() { Alpha += 128; }
+                public void AddUShort40000() { Code += 40000; }
+                public void SubDiff(int a, int b) { Balance -= (b - a); }
+                public void TransferSwapped(Account other, int amount) { Balance += amount; other.Balance -= amount; }
+                public void ClampOwnAndAddTarget(int amount)
+                {
+                    var dst = GetTarget();
+                    dst.Balance += amount;
+                    Balance = Math.Max(0, Balance - amount);
+                }
+            }
+            """;
+        using var pe = Compile(source, "Sample");
+
+        // byte += 200 normalizes to "sub" (same as native add byte ptr [rcx+off], 200 -> (sbyte)200 = -56).
+        var nativeByte200 = Body(1) with
+        {
+            Identity = new("Sample.dll", "Account", 1, 0, null),
+            Fields = [new(128, "this", "Alpha", "System.Byte", OpAccess.ReadWrite, null) { DeclaringType = "Account", RmwOp = Slice.NormalizeSignedDelta(200, 1, true) }]
+        };
+        Assert.Empty(FieldParity.Compare(nativeByte200, 128, pe, Token(pe, "AddByte200")));
+
+        // byte += 128 abstains on both sides (sbyte.MinValue).
+        var nativeByte128 = Body(2) with
+        {
+            Identity = new("Sample.dll", "Account", 2, 0, null),
+            Fields = [new(128, "this", "Alpha", "System.Byte", OpAccess.ReadWrite, null) { DeclaringType = "Account", RmwOp = "add" }]
+        };
+        Assert.Empty(FieldParity.Compare(nativeByte128, 128, pe, Token(pe, "AddByte128")));
+
+        // ushort += 40000 normalizes to "sub" (same as native add word ptr [rcx+off], 40000 -> (short)40000 = -25536).
+        var nativeUShort40000 = Body(3) with
+        {
+            Identity = new("Sample.dll", "Account", 3, 0, null),
+            Fields = [new(128, "this", "Code", "System.UInt16", OpAccess.ReadWrite, null) { DeclaringType = "Account", RmwOp = Slice.NormalizeSignedDelta(40000, 2, true) }]
+        };
+        Assert.Empty(FieldParity.Compare(nativeUShort40000, 128, pe, Token(pe, "AddUShort40000")));
+
+        // Balance -= (b - a) abstains so equivalent Balance += (a - b) on native does not false-positive.
+        var nativeAddDiff = Body(4) with
+        {
+            Identity = new("Sample.dll", "Account", 4, 0, null),
+            Fields = [new(128, "this", "Balance", "System.Int32", OpAccess.ReadWrite, null) { DeclaringType = "Account", RmwOp = "add" }]
+        };
+        Assert.Empty(FieldParity.Compare(nativeAddDiff, 128, pe, Token(pe, "SubDiff")));
+
+        // Per-receiver grouping: distinct instances of Account do not conflate, and swapped this/arg0 are both caught.
+        var nativeTransfer = Body(5) with
+        {
+            Identity = new("Sample.dll", "Account", 5, 0, null),
+            Fields =
+            [
+                new(128, "this", "Balance", "System.Int32", OpAccess.ReadWrite, null) { DeclaringType = "Account", RmwOp = "sub" },
+                new(136, "arg0", "Balance", "System.Int32", OpAccess.ReadWrite, null) { DeclaringType = "Account", RmwOp = "add" }
+            ]
+        };
+        var transferFindings = FieldParity.Compare(nativeTransfer, 128, pe, Token(pe, "TransferSwapped"));
+        Assert.Equal(2, transferFindings.Length);
+        Assert.All(transferFindings, f => Assert.Equal("FIELD_RMW_SIGN_MISMATCH", f.Code));
+
+        var nativeClamp = Body(6) with
+        {
+            Identity = new("Sample.dll", "Account", 6, 0, null),
+            Fields =
+            [
+                new(128, "result:10", "Balance", "System.Int32", OpAccess.ReadWrite, null) { DeclaringType = "Account", RmwOp = "add" },
+                new(136, "this", "Balance", "System.Int32", OpAccess.ReadWrite, null) { DeclaringType = "Account", RmwOp = "sub" }
+            ]
+        };
+        Assert.Empty(FieldParity.Compare(nativeClamp, 128, pe, Token(pe, "ClampOwnAndAddTarget")));
+    }
 }

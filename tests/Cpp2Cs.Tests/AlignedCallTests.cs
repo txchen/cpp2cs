@@ -111,8 +111,7 @@ public class AlignedCallTests
         }
 
         var nativeCtorLiteral = Read("CtorLiteral");
-        var ctorBugFinding = Assert.Single(AlignedCallParity.Compare(nativeCtorLiteral, Read("CtorBug"), 0));
-        Assert.Equal("STACK_BOOL_ARG_MISMATCH", ctorBugFinding.Code);
+        var ctorBugFinding = Assert.Single(AlignedCallParity.Compare(nativeCtorLiteral, Read("CtorBug"), 0), f => f.Code == "STACK_BOOL_ARG_MISMATCH");
         Assert.Equal("HIGH", ctorBugFinding.Severity);
         Assert.Contains("false (0)", ctorBugFinding.Expected);
         Assert.Contains("UnityEngine.Object::op_Implicit(UnityEngine.Object)", ctorBugFinding.Actual);
@@ -148,16 +147,14 @@ public class AlignedCallTests
         Assert.Contains("true (1)", trueFinding.Expected);
 
         var nativeMethodLiteral = Read("MethodStackLiteral");
-        var methodBugFinding = Assert.Single(AlignedCallParity.Compare(nativeMethodLiteral, Read("MethodStackBug"), 0));
-        Assert.Equal("STACK_BOOL_ARG_MISMATCH", methodBugFinding.Code);
+        var methodBugFinding = Assert.Single(AlignedCallParity.Compare(nativeMethodLiteral, Read("MethodStackBug"), 0), f => f.Code == "STACK_BOOL_ARG_MISMATCH");
         Assert.Equal("HIGH", methodBugFinding.Severity);
         Assert.Contains("false (0)", methodBugFinding.Expected);
         Assert.Contains("UnityEngine.Object::op_Implicit(UnityEngine.Object)", methodBugFinding.Actual);
 
         Assert.Empty(AlignedCallParity.Compare(nativeMethodLiteral, Read("MethodStackLiteral"), 0));
 
-        var guardedFinding = Assert.Single(AlignedCallParity.Compare(Read("GuardedStackLiteral"), Read("GuardedStackBug"), 0));
-        Assert.Equal("STACK_BOOL_ARG_MISMATCH", guardedFinding.Code);
+        var guardedFinding = Assert.Single(AlignedCallParity.Compare(Read("GuardedStackLiteral"), Read("GuardedStackBug"), 0), f => f.Code == "STACK_BOOL_ARG_MISMATCH");
         Assert.Equal("HIGH", guardedFinding.Severity);
         Assert.Contains("false (0)", guardedFinding.Expected);
         Assert.Contains("UnityEngine.Object::op_Implicit(UnityEngine.Object)", guardedFinding.Actual);
@@ -274,5 +271,143 @@ public class AlignedCallTests
 
         // Multi-site unaligned calls abstain.
         Assert.Empty(AlignedCallParity.Compare(Read("MultiSite"), expected, 0));
+    }
+
+    [CatalogTheory]
+    [InlineData("DROPPED_NULL_REF_ARG")]
+    public void CatchDroppedNullReferenceAndSwappedDelegateArguments(string code)
+    {
+        const string source = """
+            using System;
+            public class Thing {}
+            public class Service
+            {
+                public void Run(int a, int b, Thing thing = null) {}
+                public void Hook(Action onStart, Action onDone) {}
+                public void Collect(params int[] values) {}
+                public void Label(string text = null) {}
+            }
+            public class Caller
+            {
+                void OnDone() {}
+                public void WithThing(Service s, Thing t) => s.Run(1, 2, t);
+                public void DroppedThing(Service s, Thing t) => s.Run(1, 2);
+                public void NativeNullThing(Service s) => s.Run(1, 2, null);
+                public void HookSecond(Service s) => s.Hook(null, OnDone);
+                public void HookSwapped(Service s) => s.Hook(OnDone, null);
+                public void CollectEmpty(Service s) => s.Collect(Array.Empty<int>());
+                public void CollectNull(Service s) => s.Collect(null);
+                public void LabelValue(Service s, string text) => s.Label(text);
+                public void LabelNull(Service s) => s.Label(null);
+            }
+            """;
+        var syntax = CSharpSyntaxTree.ParseText(source);
+        var refs = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
+            .Split(Path.PathSeparator)
+            .Select(p => MetadataReference.CreateFromFile(p))
+            .ToArray();
+        var compilation = CSharpCompilation.Create("Sample", [syntax], refs, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+        using var stream = new MemoryStream();
+        var emitted = compilation.Emit(stream);
+        Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+        stream.Position = 0;
+        using var pe = new PEReader(stream);
+        var reader = pe.GetMetadataReader();
+        MethodContract Read(string methodName)
+        {
+            var handle = reader.MethodDefinitions.Single(h => reader.GetString(reader.GetMethodDefinition(h).Name) == methodName);
+            return CilContract.Read(pe, handle);
+        }
+
+        // (a) Omitted optional Thing = null reference arg is caught.
+        var omitted = Assert.Single(AlignedCallParity.Compare(Read("WithThing"), Read("DroppedThing"), 0));
+        Assert.Equal(code, omitted.Code);
+        Assert.Equal("HIGH", omitted.Severity);
+        Assert.Contains("argument 2", omitted.Expected);
+        Assert.Contains("null", omitted.Actual);
+
+        // (b) Swapped (null, Action) vs (Action, null) is caught.
+        var swapped = Assert.Single(AlignedCallParity.Compare(Read("HookSecond"), Read("HookSwapped"), 0));
+        Assert.Equal(code, swapped.Code);
+        Assert.Equal("HIGH", swapped.Severity);
+        Assert.Contains("argument 1", swapped.Expected);
+        Assert.Contains("null", swapped.Actual);
+
+        // (c) params int[] (Array.Empty vs null), string = null, and native null/0/unknown never false-positive.
+        Assert.Empty(AlignedCallParity.Compare(Read("CollectEmpty"), Read("CollectNull"), 0));
+        Assert.Empty(AlignedCallParity.Compare(Read("LabelValue"), Read("LabelNull"), 0));
+        Assert.Empty(AlignedCallParity.Compare(Read("NativeNullThing"), Read("DroppedThing"), 0));
+        Assert.Empty(AlignedCallParity.Compare(Read("WithThing"), Read("WithThing"), 0));
+
+        var nativeZeroAndUnknown = Body() with
+        {
+            Calls = [new CallSite(10, ["Sample.dll!Service::Run(System.Int32,System.Int32,Thing)->System.Void"])
+            {
+                Result = new("System.Void", default, false, null),
+                Arguments =
+                [
+                    new(0, "receiver", "Service", new("receiver", "Service", Origin: "arg0")),
+                    new(1, "a", "System.Int32", new("integer", "1", 1)),
+                    new(2, "b", "System.Int32", new("integer", "2", 2)),
+                    new(3, "thing", "Thing", new("integer", "0", 0))
+                ]
+            }]
+        };
+        Assert.Empty(AlignedCallParity.Compare(nativeZeroAndUnknown, Read("DroppedThing"), 0));
+        var nativeUnknown = nativeZeroAndUnknown with
+        {
+            Calls = [nativeZeroAndUnknown.Calls[0] with
+            {
+                Arguments = [nativeZeroAndUnknown.Calls[0].Arguments[0], nativeZeroAndUnknown.Calls[0].Arguments[1], nativeZeroAndUnknown.Calls[0].Arguments[2], new(3, "thing", "Thing", new("native result", "unknown"))]
+            }]
+        };
+        Assert.Empty(AlignedCallParity.Compare(nativeUnknown, Read("DroppedThing"), 0));
+    }
+
+    [Fact]
+    public void AllowCommutativeNullEqualityOperandOrder()
+    {
+        const string source = """
+            public class Handle
+            {
+                public static bool operator ==(Handle a, Handle b) => object.ReferenceEquals(a, b);
+                public static bool operator !=(Handle a, Handle b) => !object.ReferenceEquals(a, b);
+                public override bool Equals(object obj) => object.ReferenceEquals(this, obj);
+                public override int GetHashCode() => 0;
+            }
+            public class Checks
+            {
+                public bool NullLeftEq(Handle h) => null == h;
+                public bool NullRightEq(Handle h) => h == null;
+                public bool NullLeftNeq(Handle h) => null != h;
+                public bool NullRightNeq(Handle h) => h != null;
+                public bool RefEqLeft(Handle h) => object.ReferenceEquals(null, h);
+                public bool RefEqRight(Handle h) => object.ReferenceEquals(h, null);
+                public bool ObjEqLeft(Handle h) => object.Equals(null, h);
+                public bool ObjEqRight(Handle h) => object.Equals(h, null);
+            }
+            """;
+        var syntax = CSharpSyntaxTree.ParseText(source);
+        var refs = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
+            .Split(Path.PathSeparator)
+            .Select(p => MetadataReference.CreateFromFile(p))
+            .ToArray();
+        var compilation = CSharpCompilation.Create("Sample", [syntax], refs, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+        using var stream = new MemoryStream();
+        var emitted = compilation.Emit(stream);
+        Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+        stream.Position = 0;
+        using var pe = new PEReader(stream);
+        var reader = pe.GetMetadataReader();
+        MethodContract Read(string methodName)
+        {
+            var handle = reader.MethodDefinitions.Single(h => reader.GetString(reader.GetMethodDefinition(h).Name) == methodName);
+            return CilContract.Read(pe, handle);
+        }
+
+        Assert.Empty(AlignedCallParity.Compare(Read("NullLeftEq"), Read("NullRightEq"), 0));
+        Assert.Empty(AlignedCallParity.Compare(Read("NullLeftNeq"), Read("NullRightNeq"), 0));
+        Assert.Empty(AlignedCallParity.Compare(Read("RefEqLeft"), Read("RefEqRight"), 0));
+        Assert.Empty(AlignedCallParity.Compare(Read("ObjEqLeft"), Read("ObjEqRight"), 0));
     }
 }

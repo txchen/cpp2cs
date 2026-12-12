@@ -597,7 +597,32 @@ static class AssemblyRecovery
                 bool simple = !omittedAttributes && globals && simpleOriginal.Value && SimpleScope.Matches(managedPe, catalog, image, runtime, localTokens, unselectedLocals);
                 var aliases = comparisons.Values.Distinct().SelectMany(c => c.Types).Distinct().GroupBy(p => p.Key).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().Value);
                 var stateMachineAliases = ResolveStateMachineAliases(Enumerable.Range(image.Types.Start, image.Types.Count).Select(runtime.Name), candidate, aliases);
-                var stateTypeMap = stateMachineAliases.Count == 0 ? null : stateMachineAliases.ToDictionary(n => n, n => aliases[n], StringComparer.Ordinal);
+                var displayClassAliases = ResolveDisplayClassAliases(
+                    Enumerable.Range(image.Types.Start, image.Types.Count).Select(i => (
+                        runtime.Name(i),
+                        Enumerable.Range(catalog.Types[i].Methods.Start, catalog.Types[i].Methods.Count).Select(m => catalog.Methods[m].Name))),
+                    candidate,
+                    aliases);
+                HashSet<string> resolvedTypeAliases = new(stateMachineAliases, StringComparer.Ordinal);
+                resolvedTypeAliases.UnionWith(displayClassAliases);
+                var resolvedTypeMap = resolvedTypeAliases.Count == 0 ? null : resolvedTypeAliases.ToDictionary(n => n, n => aliases[n], StringComparer.Ordinal);
+                var resolvedTypeRegex = resolvedTypeMap == null ? null : FamilyComparison.CompileTypePattern(resolvedTypeMap);
+                var lambdaMethodAliases = ResolveLambdaMethodAliases(
+                    methods.Select(m => (m.Index, runtime.Name(catalog.Methods[m.Index].Owner), m.Method, runtime.Signature(m.Index))),
+                    candidate,
+                    aliases);
+                Dictionary<(string Owner, string Method), (string Owner, string Method)>? lambdaMemberMap = null;
+                if (lambdaMethodAliases.Count != 0)
+                {
+                    lambdaMemberMap = [];
+                    foreach (var (methodIndex, candMethod) in lambdaMethodAliases)
+                    {
+                        string nativeOwner = runtime.Name(catalog.Methods[methodIndex].Owner);
+                        string candidateOwner = aliases.GetValueOrDefault(nativeOwner, nativeOwner);
+                        lambdaMemberMap[($"{image.Name}!{nativeOwner}", catalog.Methods[methodIndex].Name)] =
+                            ($"{image.Name}!{candidateOwner}", candMethod.MetadataName);
+                    }
+                }
                 for (int i = image.Types.Start; i < image.Types.Start + image.Types.Count; i++)
                 {
                     string typeName = runtime.Name(i), key = $"{image.Name}!0x{catalog.Types[i].Token:X8}";
@@ -638,6 +663,13 @@ static class AssemblyRecovery
                     string ownerName = runtime.Name(catalog.Methods[j].Owner);
                     var owner = candidate.GetTypeByMetadataName(aliases.GetValueOrDefault(ownerName, ownerName));
                     var actual = owner?.GetMembers(method.Name).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, method, runtime.Signature(j)));
+                    bool lambdaAliasMatched = false;
+                    if (actual == null && lambdaMethodAliases.TryGetValue(j, out var aliasedLambda))
+                    {
+                        actual = aliasedLambda;
+                        lambdaAliasMatched = true;
+                    }
+                    bool preserveAliasMatch = stateMachineAliases.Contains(ownerName) || displayClassAliases.Contains(ownerName) || lambdaAliasMatched;
                     if (runtime.PInvoke(j) is { } nativeImport &&
                         (PInvokeInfo.From(actual) is not { } actualImport || !nativeImport.Matches(actualImport)))
                     {
@@ -648,7 +680,7 @@ static class AssemblyRecovery
                     {
                         if (match != null)
                             actual = candidate.GetTypeByMetadataName(match.Identity.DeclaringType)?.GetMembers().OfType<IMethodSymbol>().SingleOrDefault(m => m.MetadataToken == (int)match.Identity.Token);
-                        else if (!stateMachineAliases.Contains(ownerName))
+                        else if (!preserveAliasMatch)
                             actual = null;
                     }
                     if (actual != null && plumbing.Contains(key))
@@ -656,7 +688,7 @@ static class AssemblyRecovery
                         if (!generatedMatches.ContainsKey(key))
                             foreach (var parent in linked[key].Where(p => comparisons.TryGetValue(p, out var family) && family.Pairs.Values.Any(b => b.Identity.DeclaringType == NativeName(actual.ContainingType))))
                                 pairedEdges.Add((parent, key));
-                        if (stateMachineAliases.Contains(ownerName))
+                        if (preserveAliasMatch)
                             foreach (var parent in linked[key])
                                 pairedEdges.Add((parent, key));
                     }
@@ -700,7 +732,8 @@ static class AssemblyRecovery
                         contract = Contract(key);
                         var comparison = comparisons.GetValueOrDefault(key);
                         if (comparison != null) contract = comparison.AlignCalls(contract);
-                        if (stateTypeMap != null) contract = FamilyComparison.AlignTypes(contract, stateTypeMap);
+                        if (lambdaMemberMap != null) contract = FamilyComparison.AlignMembers(contract, lambdaMemberMap);
+                        if (resolvedTypeMap != null) contract = FamilyComparison.AlignTypes(contract, resolvedTypeMap, resolvedTypeRegex);
                         if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper)];
                     }
                     if ((probe || !failures.ContainsKey(key)) && declarations && actual != null && findings.Length == 0 && (method.IsAbstract || method.IsExtern)) { passed++; continue; }
@@ -935,6 +968,177 @@ static class AssemblyRecovery
             resolved.Add(entry.Name);
         }
 
+        return resolved;
+    }
+
+    internal static bool TryParseDisplayClassTypeName(string fullMetadataName, out string enclosing, out string aritySuffix)
+    {
+        enclosing = "";
+        aritySuffix = "";
+        int plus = fullMetadataName.LastIndexOf('+');
+        if (plus <= 0 || plus + 1 >= fullMetadataName.Length) return false;
+        if (!TryParseDisplayClassNestedName(fullMetadataName[(plus + 1)..], out aritySuffix)) return false;
+        enclosing = fullMetadataName[..plus];
+        return true;
+    }
+
+    internal static bool TryParseDisplayClassNestedName(string nestedMetadataName, out string aritySuffix)
+    {
+        aritySuffix = "";
+        const string prefix = "<>c__DisplayClass";
+        if (!nestedMetadataName.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        int pos = prefix.Length;
+        int firstDigits = pos;
+        while (pos < nestedMetadataName.Length && char.IsAsciiDigit(nestedMetadataName[pos])) pos++;
+        if (pos == firstDigits || pos >= nestedMetadataName.Length || nestedMetadataName[pos] != '_') return false;
+        pos++;
+        int secondDigits = pos;
+        while (pos < nestedMetadataName.Length && char.IsAsciiDigit(nestedMetadataName[pos])) pos++;
+        if (pos == secondDigits) return false;
+        if (pos < nestedMetadataName.Length)
+        {
+            if (nestedMetadataName[pos] != '`') return false;
+            int arityStart = pos + 1;
+            int arityPos = arityStart;
+            while (arityPos < nestedMetadataName.Length && char.IsAsciiDigit(nestedMetadataName[arityPos])) arityPos++;
+            if (arityPos == arityStart || arityPos != nestedMetadataName.Length) return false;
+        }
+        aritySuffix = nestedMetadataName[pos..];
+        return true;
+    }
+
+    internal static bool TryParseLambdaMethodName(string methodName, out string prefix)
+    {
+        prefix = "";
+        if (!methodName.StartsWith('<')) return false;
+        int marker = methodName.IndexOf(">b__", StringComparison.Ordinal);
+        if (marker <= 1) return false;
+        int pos = marker + 4;
+        int firstDigits = pos;
+        while (pos < methodName.Length && char.IsAsciiDigit(methodName[pos])) pos++;
+        if (pos == firstDigits) return false;
+        if (pos < methodName.Length)
+        {
+            if (methodName[pos] != '_') return false;
+            pos++;
+            int secondDigits = pos;
+            while (pos < methodName.Length && char.IsAsciiDigit(methodName[pos])) pos++;
+            if (pos == secondDigits || pos != methodName.Length) return false;
+        }
+        prefix = methodName[..(marker + 4)];
+        return true;
+    }
+
+    internal static bool IsLambdaContainerName(string fullMetadataName)
+    {
+        int plus = fullMetadataName.LastIndexOf('+');
+        if (plus <= 0 || plus + 1 >= fullMetadataName.Length) return false;
+        string nested = fullMetadataName[(plus + 1)..];
+        if (nested == "<>c") return true;
+        if (nested.StartsWith("<>c`", StringComparison.Ordinal))
+        {
+            int pos = 4;
+            while (pos < nested.Length && char.IsAsciiDigit(nested[pos])) pos++;
+            return pos > 4 && pos == nested.Length;
+        }
+        return TryParseDisplayClassNestedName(nested, out _);
+    }
+
+    internal static bool TryGetSoleLambdaPrefix(IEnumerable<string> methodNames, out string prefix)
+    {
+        prefix = "";
+        string? found = null;
+        foreach (string name in methodNames)
+        {
+            if (!TryParseLambdaMethodName(name, out string p)) continue;
+            if (found == null) found = p;
+            else return false;
+        }
+        if (found == null) return false;
+        prefix = found;
+        return true;
+    }
+
+    internal static HashSet<string> ResolveDisplayClassAliases(
+        IEnumerable<(string TypeName, IEnumerable<string> MethodNames)> nativeTypes,
+        IAssemblySymbol candidate,
+        Dictionary<string, string> aliases)
+    {
+        HashSet<string> resolved = new(StringComparer.Ordinal);
+        var allNative = nativeTypes.ToArray();
+        HashSet<string> nativeSet = new(allNative.Select(t => t.TypeName), StringComparer.Ordinal);
+        HashSet<string> claimedTargets = new(aliases.Values, StringComparer.Ordinal);
+        var nativeGroups = allNative
+            .Select(t => TryParseDisplayClassTypeName(t.TypeName, out string enclosing, out string arity) &&
+                         TryGetSoleLambdaPrefix(t.MethodNames, out string prefix)
+                ? (Valid: true, Name: t.TypeName, Enclosing: enclosing, Prefix: prefix, Arity: arity)
+                : default)
+            .Where(x => x.Valid)
+            .GroupBy(x => (x.Enclosing, x.Prefix, x.Arity));
+
+        foreach (var group in nativeGroups.OrderBy(g => g.Key.Enclosing.Length))
+        {
+            if (group.Count() != 1) continue;
+            var entry = group.Single();
+            if (aliases.ContainsKey(entry.Name)) continue;
+            if (candidate.GetTypeByMetadataName(entry.Name) != null) continue;
+            string enclosingName = aliases.GetValueOrDefault(entry.Enclosing, entry.Enclosing);
+            var enclosingType = candidate.GetTypeByMetadataName(enclosingName);
+            if (enclosingType == null) continue;
+            var candidateMatches = enclosingType.GetTypeMembers()
+                .Where(nt => TryParseDisplayClassNestedName(nt.MetadataName, out string a) && a == entry.Arity &&
+                             TryGetSoleLambdaPrefix(nt.GetMembers().OfType<IMethodSymbol>().Select(m => m.MetadataName), out string cp) &&
+                             cp == entry.Prefix)
+                .ToArray();
+            if (candidateMatches.Length != 1) continue;
+            string candidateName = enclosingName + "+" + candidateMatches[0].MetadataName;
+            if (nativeSet.Contains(candidateName) || !claimedTargets.Add(candidateName)) continue;
+            aliases[entry.Name] = candidateName;
+            resolved.Add(entry.Name);
+        }
+
+        return resolved;
+    }
+
+    internal static Dictionary<int, IMethodSymbol> ResolveLambdaMethodAliases(
+        IEnumerable<(int MethodIndex, string OwnerName, IMethodSymbol Original, MethodSignature Signature)> nativeMethods,
+        IAssemblySymbol candidate,
+        IReadOnlyDictionary<string, string> aliases)
+    {
+        Dictionary<int, IMethodSymbol> resolved = [];
+        foreach (var ownerGroup in nativeMethods.Where(m => IsLambdaContainerName(m.OwnerName)).GroupBy(m => m.OwnerName, StringComparer.Ordinal))
+        {
+            string candidateOwnerName = aliases.GetValueOrDefault(ownerGroup.Key, ownerGroup.Key);
+            var owner = candidate.GetTypeByMetadataName(candidateOwnerName);
+            if (owner == null) continue;
+            var ownerList = ownerGroup.ToArray();
+            HashSet<string> nativeNames = new(ownerList.Select(m => m.Original.Name), StringComparer.Ordinal);
+            HashSet<int> claimed = [];
+            var candidateLambdas = owner.GetMembers().OfType<IMethodSymbol>()
+                .Select(cm => TryParseLambdaMethodName(cm.MetadataName, out string cp) ? (Valid: true, Prefix: cp, Method: cm) : default)
+                .Where(x => x.Valid)
+                .ToLookup(x => x.Prefix, x => x.Method, StringComparer.Ordinal);
+
+            var nativeLambdaGroups = ownerList
+                .Select(m => TryParseLambdaMethodName(m.Original.Name, out string np) ? (Valid: true, Prefix: np, Item: m) : default)
+                .Where(x => x.Valid)
+                .GroupBy(x => x.Prefix, StringComparer.Ordinal);
+
+            foreach (var prefixGroup in nativeLambdaGroups)
+            {
+                if (prefixGroup.Count() != 1) continue;
+                var item = prefixGroup.Single().Item;
+                if (owner.GetMembers(item.Original.Name).OfType<IMethodSymbol>().Any(m => Matches(m, item.Original, item.Signature)))
+                    continue;
+                var matches = candidateLambdas[prefixGroup.Key].ToArray();
+                if (matches.Length != 1) continue;
+                var candidateMethod = matches[0];
+                if (nativeNames.Contains(candidateMethod.MetadataName)) continue;
+                if (!Matches(candidateMethod, item.Original, item.Signature)) continue;
+                if (!claimed.Add(candidateMethod.MetadataToken)) continue;
+                resolved[item.MethodIndex] = candidateMethod;
+            }
+        }
         return resolved;
     }
 }

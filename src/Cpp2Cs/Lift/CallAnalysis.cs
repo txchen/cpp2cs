@@ -313,6 +313,11 @@ static class CallAnalysis
                             instance = frame.Value(abi.Argument(0, false).Register);
                             callback = new("delegate", pointer.Text, Origin: frame.Value(abi.Argument(1, false).Register)?.Origin ?? "unknown");
                         }
+                        else if (row.Name == ".ctor" && (row.Flags & 16) == 0 && (owner.Bits & 1) == 0 && frame.Value(abi.Argument(0, false).Register) is { Kind: "native result" } allocated)
+                        {
+                            instance = allocated;
+                            callback = new("receiver", types.Name(row.Owner), Origin: allocated.Origin);
+                        }
                     }
                     if (!outgoingStackBytes.HasValue)
                     {

@@ -735,12 +735,28 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     }
                 }
                 if (types.FieldAt(t, i.MemoryDisplacement64, isStaticField) is not { } field) return;
+                string fieldStorageType = types.StorageType(field.Type);
                 string? value = null;
                 if (i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Memory && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate32to64)
-                    value = Immediate(types.StorageType(field.Type), i.GetImmediate(1), memWidth);
+                    value = Immediate(fieldStorageType, i.GetImmediate(1), memWidth);
                 else if (i.Op0Kind == OpKind.Memory && i.Op1Kind == OpKind.Register && frame.Value(i.Op1Register) is { Kind: "integer" or "scalar" } stored && i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd)
-                    value = Immediate(types.StorageType(field.Type), stored.Bits, memWidth);
-                fields.Add(new(i.IP, receiver.Origin, field.Name, types.Type(field.Type), memory[0].Access, value) { DeclaringType = types.Name(t), StorageType = types.StorageType(field.Type) });
+                    value = Immediate(fieldStorageType, stored.Bits, memWidth);
+                string? rmwOp = null;
+                if (i.Op0Kind == OpKind.Memory && IsNumericRmwType(fieldStorageType))
+                {
+                    if (memory[0].Access == OpAccess.ReadWrite)
+                        rmwOp = NativeRmwDirection(i, frame, memWidth);
+                    else if (memory[0].Access == OpAccess.Write && i.Op1Kind == OpKind.Register && i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd)
+                    {
+                        string fieldOrigin = receiver.Origin + "." + field.Name;
+                        var srcVal = frame.Value(i.Op1Register);
+                        if (srcVal is { Kind: "index offset" } idx && idx.Origin == fieldOrigin)
+                            rmwOp = idx.Text == "+1" ? "add" : "sub";
+                        else if (srcVal is { Kind: "field rmw" } rmw && rmw.Origin == fieldOrigin)
+                            rmwOp = rmw.Text;
+                    }
+                }
+                fields.Add(new(i.IP, receiver.Origin, field.Name, types.Type(field.Type), memory[0].Access, value) { DeclaringType = types.Name(t), StorageType = fieldStorageType, RmwOp = rmwOp });
             }, method.Name == ".cctor" ? staticFields.Value : null, Abi.For(image.Format), vtableBase.Value, IsRegisterOnlyRuntimeHelper, IsKnownRuntimeHelper);
             if (stackImm32BySite.Count != 0)
             {
@@ -2384,5 +2400,59 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             foreach (var u in c.Unknowns) output.AppendLine($"unknown: {u.Reason}" + (u.Site == 0 ? "" : $" at {Site(u.Site)}"));
         }
         return output.ToString();
+    }
+
+    internal static bool IsNumericRmwType(string type) => type is
+        "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" or
+        "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or
+        "System.Single" or "System.Double";
+
+    static string? NativeRmwDirection(Instruction i, CallFrame frame, int memWidth)
+    {
+        if (i.Mnemonic == Mnemonic.Inc) return "add";
+        if (i.Mnemonic == Mnemonic.Dec) return "sub";
+        if (i.Mnemonic is not (Mnemonic.Add or Mnemonic.Sub)) return null;
+        bool isAdd = i.Mnemonic == Mnemonic.Add;
+        if (i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64
+            or OpKind.Immediate8to16 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32to64)
+        {
+            return NormalizeSignedDelta(i.GetImmediate(1), memWidth, isAdd);
+        }
+        if (i.Op1Kind == OpKind.Register)
+        {
+            var rhs = frame.Value(i.Op1Register);
+            if (rhs is { Kind: "integer" })
+                return NormalizeSignedDelta(rhs.Bits, memWidth, isAdd);
+            if (rhs?.Kind == "negated")
+                return null;
+            return isAdd ? "add" : "sub";
+        }
+        return null;
+    }
+
+    internal static int RmwIntegerWidth(string type) => type switch
+    {
+        "System.Byte" or "System.SByte" => 1,
+        "System.Int16" or "System.UInt16" => 2,
+        "System.Int32" or "System.UInt32" => 4,
+        "System.Int64" or "System.UInt64" => 8,
+        _ => 0
+    };
+
+    internal static string? NormalizeSignedDelta(ulong raw, int width, bool isAdd)
+    {
+        long signed = width switch
+        {
+            1 => unchecked((sbyte)raw),
+            2 => unchecked((short)raw),
+            4 => unchecked((int)raw),
+            8 => unchecked((long)raw),
+            _ => 0
+        };
+        if (signed == 0) return null;
+        if (width == 1 && signed == sbyte.MinValue || width == 2 && signed == short.MinValue ||
+            width == 4 && signed == int.MinValue || width == 8 && signed == long.MinValue)
+            return null;
+        return (signed > 0) == isAdd ? "add" : "sub";
     }
 }

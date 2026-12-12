@@ -58,8 +58,16 @@ static class FieldParity
             .GroupBy(f => (f.Field, f.DeclaringType, IsStatic: f.Receiver == "static"))
             .Select(g => g.OrderByDescending(f => f.Access == Iced.Intel.OpAccess.ReadWrite || f.Coalesced).ThenBy(f => f.Site).First())
             .ToArray();
+        var rmwWrites = CandidateFields()
+            .Where(f => f.RmwOp != null && f.DeclaringType != null &&
+                (f.Receiver is "this" or "static" || f.Receiver.StartsWith("this.", StringComparison.Ordinal) || f.Receiver.StartsWith("arg", StringComparison.Ordinal)) &&
+                !IsCompilerGeneratedField(f.DeclaringType, f.Field))
+            .GroupBy(f => (f.Field, DeclaringType: f.DeclaringType!, f.Receiver))
+            .Select(g => (Key: g.Key, Directions: g.Select(f => f.RmwOp!).Distinct(StringComparer.Ordinal).ToArray(), Sample: g.OrderBy(f => f.Site).First()))
+            .Where(g => g.Directions.Length == 1)
+            .ToArray();
         List<Finding> findings = [];
-        if ((reads.Length != 0 || writes.Length != 0) && method.RelativeVirtualAddress != 0)
+        if ((reads.Length != 0 || writes.Length != 0 || rmwWrites.Length != 0) && method.RelativeVirtualAddress != 0)
         {
             var nativeCalls = contract.Calls.SelectMany(c => c.Candidates).Select(s => ParentingCall.Normalize(s.Split(" slot ")[0])).ToHashSet(StringComparer.Ordinal);
             var expanded = CilClosure.Read(pe, handle, nativeCalls).ToArray();
@@ -87,6 +95,25 @@ static class FieldParity
                         if (ExplainedByInlinedHelper(write, unexpandedNonNative, resolveOriginal)) continue;
                         string expected = $"{write.Receiver}: {write.DeclaringType}::{write.Field}";
                         findings.Add(new("FIELD_WRITE_MISSING", "HIGH", $"0x{write.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_WRITE_MISSING", expected }), false));
+                    }
+                }
+                if (rmwWrites.Length != 0)
+                {
+                    var candidateRmw = expanded
+                        .SelectMany(b => b.Contract.Fields)
+                        .Where(f => f.RmwOp != null && f.DeclaringType != null)
+                        .GroupBy(f => (f.Field, DeclaringType: f.DeclaringType!, f.Receiver))
+                        .ToDictionary(g => g.Key, g => g.Select(f => f.RmwOp!).Distinct(StringComparer.Ordinal).ToArray());
+                    foreach (var (key, nativeDirs, sample) in rmwWrites)
+                    {
+                        if (!candidateRmw.TryGetValue(key, out var candDirs) || candDirs.Length != 1) continue;
+                        string nativeDir = nativeDirs[0];
+                        string candDir = candDirs[0];
+                        if (nativeDir == candDir) continue;
+                        string expectedOp = nativeDir == "add" ? "+=" : "-=";
+                        string actualOp = candDir == "add" ? "+=" : "-=";
+                        string fieldRef = $"{sample.Receiver}: {sample.DeclaringType}::{sample.Field}";
+                        findings.Add(new("FIELD_RMW_SIGN_MISMATCH", "HIGH", $"0x{sample.Site - imageBase:X8}", $"{fieldRef} ({expectedOp})", $"{fieldRef} ({actualOp})", Reports.Fingerprint(new[] { contract.Key, "FIELD_RMW_SIGN_MISMATCH", sample.Receiver, $"{sample.DeclaringType}::{sample.Field}", nativeDir, candDir }), false));
                     }
                 }
             }

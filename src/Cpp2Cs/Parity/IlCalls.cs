@@ -44,6 +44,7 @@ static class IlCalls
         bool CandidateOnly(string name) => name.StartsWith(direct.Identity.Image + "!", StringComparison.Ordinal) && !nativeTargets.Contains(ParentingCall.Normalize(name)) && originalMethod?.Invoke(name) != true;
         bool checkStrings = LiteralParity.NeedsStrings(contract, originalPe != null);
         bool completeCoverage = true;
+        bool hasEmptyArrayAlloc = CalleeEquivalence.HasEmptyArrayAllocation(decoded);
         bool Local(string name) => name.StartsWith(direct.Identity.Image + "!", StringComparison.Ordinal);
         if (checkStrings && !calls.Any(Local) && !nativeTargets.Any(Local))
             stringFindings = LiteralParity.Strings(contract, direct, imageBase, options, diagnosticSlot);
@@ -74,7 +75,11 @@ static class IlCalls
             }
             calls.UnionWith(paths.Select(p => ParentingCall.Normalize(p.Call.Candidates[0])));
             foreach (var part in expanded.Where(Complete))
+            {
                 CalleeEquivalence.AddConstrainedCalls(part.Decoded, reader, new CallNames(reader, [.. part.MethodArguments], [.. part.TypeArguments]), calls);
+                if (!hasEmptyArrayAlloc && CalleeEquivalence.HasEmptyArrayAllocation(part.Decoded))
+                    hasEmptyArrayAlloc = true;
+            }
         }
         var il = StraightLine(decoded);
         List<Finding> findings = [.. completeCoverage ? ComponentParity.Compare(contract, direct, calls, imageBase) : [], .. AlignedCallParity.Compare(contract, aligned, imageBase, options), .. stringFindings];
@@ -86,7 +91,7 @@ static class IlCalls
         {
             string expectedBcl = NormalizeBcl(group.Key);
             return calls.Contains(group.Key) || bclCalls.Contains(expectedBcl) ||
-                CalleeEquivalence.Matches(group.Key, expectedBcl, calls) ||
+                CalleeEquivalence.Matches(group.Key, expectedBcl, calls, hasEmptyArrayAlloc) ||
                 group.Any(c => c.Slot.HasValue) && MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot);
         }
         if (!contract.CompleteExtent)

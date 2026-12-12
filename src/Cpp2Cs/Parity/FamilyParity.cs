@@ -2,14 +2,69 @@ namespace Cpp2Cs;
 
 record FamilyComparison(Dictionary<string, MethodContract> Pairs, ILookup<string, Finding> Findings, ILookup<string, string> Obligations, IReadOnlyDictionary<(string Type, string Field), string> CaptureTypes, Dictionary<string, string> Members, Dictionary<string, string> Types)
 {
-    public static MethodContract AlignTypes(MethodContract body, IReadOnlyDictionary<string, string> types)
+    public static System.Text.RegularExpressions.Regex? CompileTypePattern(IReadOnlyDictionary<string, string> types) =>
+        types.Count == 0
+            ? null
+            : new System.Text.RegularExpressions.Regex(
+                @"(?<![\w.+`])(?:" + string.Join('|', types.Keys.OrderByDescending(k => k.Length).Select(System.Text.RegularExpressions.Regex.Escape)) + @")(?![\w+`])",
+                System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    public static MethodContract AlignTypes(MethodContract body, IReadOnlyDictionary<string, string> types, System.Text.RegularExpressions.Regex? compiled = null)
     {
         if (types.Count == 0) return body;
-        string pattern = @"(?<![\w.+`])(?:" + string.Join('|', types.Keys.Select(System.Text.RegularExpressions.Regex.Escape)) + @")(?![\w+`])";
+        var regex = compiled ?? CompileTypePattern(types)!;
+        bool requireNestedGenerated = types.Keys.All(k => k.Contains("+<", StringComparison.Ordinal));
+        string Align(string signature)
+        {
+            if (requireNestedGenerated && !signature.Contains("+<", StringComparison.Ordinal)) return signature;
+            string[] parts = signature.Split(" slot ", 2);
+            parts[0] = regex.Replace(parts[0], m => types[m.Value]);
+            return string.Join(" slot ", parts);
+        }
+        return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })], GuardReturnChoices = [.. body.GuardReturnChoices.Select(g => g with { Callee = Align(g.Callee) })], ConsumedQueryCalls = [.. body.ConsumedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })], DiscardedQueryCalls = [.. body.DiscardedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })] };
+    }
+
+    public static MethodContract AlignMembers(MethodContract body, IReadOnlyDictionary<(string Owner, string Method), (string Owner, string Method)> members)
+    {
+        if (members.Count == 0) return body;
         string Align(string signature)
         {
             string[] parts = signature.Split(" slot ", 2);
-            parts[0] = System.Text.RegularExpressions.Regex.Replace(parts[0], pattern, m => types[m.Value]);
+            string head = parts[0];
+            int sep = head.IndexOf("::", StringComparison.Ordinal);
+            if (sep > 0)
+            {
+                string left = head[..sep];
+                string classArgs = "";
+                if (left.EndsWith('>'))
+                {
+                    int depth = 0;
+                    for (int i = left.Length - 1; i >= 0; i--)
+                    {
+                        if (left[i] == '>') depth++;
+                        else if (left[i] == '<' && --depth == 0)
+                        {
+                            classArgs = left[i..];
+                            left = left[..i];
+                            break;
+                        }
+                    }
+                }
+                int nameStart = sep + 2;
+                int scan = nameStart;
+                if (scan < head.Length && head[scan] == '<')
+                {
+                    int close = head.IndexOf('>', scan + 1);
+                    if (close > scan) scan = close + 1;
+                }
+                int nameEnd = head.IndexOfAny(['(', '<'], scan);
+                if (nameEnd > nameStart)
+                {
+                    string methodName = head[nameStart..nameEnd];
+                    if (members.TryGetValue((left, methodName), out var target))
+                        parts[0] = $"{target.Owner}{classArgs}::{target.Method}{head[nameEnd..]}";
+                }
+            }
             return string.Join(" slot ", parts);
         }
         return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })], GuardReturnChoices = [.. body.GuardReturnChoices.Select(g => g with { Callee = Align(g.Callee) })], ConsumedQueryCalls = [.. body.ConsumedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })], DiscardedQueryCalls = [.. body.DiscardedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })] };

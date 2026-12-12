@@ -12,79 +12,270 @@ record PhysicalMethod(Instruction[] Instructions, RuntimeFunction[] Fragments, b
 
 static class PhysicalMethods
 {
-    static TableDispatch? SwitchTargets(IBinaryImage image, Instruction jump, SortedDictionary<ulong, Instruction> decoded, out ulong first)
+    static TableDispatch? SwitchTargets(IBinaryImage image, ulong entry, Instruction jump, SortedDictionary<ulong, Instruction> decoded, out ulong first, List<(ulong LeaIp, Register Reg, ulong JumpIp)> hoistedBases)
     {
         first = 0;
         if (jump.Mnemonic != Mnemonic.Jmp || jump.Op0Kind != OpKind.Register) return null;
-        var ops = decoded.Values.Where(i => i.IP < jump.IP).TakeLast(16).ToArray();
+        var ops = decoded.Values.Where(i => i.IP < jump.IP).TakeLast(32).ToArray();
         int begin = ops.Length;
         ulong next = jump.IP;
-        while (begin > 0 && ops[begin-1].NextIP == next && ops[begin-1].FlowControl is FlowControl.Next or FlowControl.ConditionalBranch)
+        while (begin > 0 && ops[begin - 1].NextIP == next && ops[begin - 1].FlowControl is FlowControl.Next or FlowControl.ConditionalBranch)
             next = ops[--begin].IP;
         ops = ops[begin..];
         var info = new InstructionInfoFactory();
-        int Writer(Register register,int before)
+        int Writer(Register register, int before)
         {
-            for (int n = before-1; n >= 0; n--)
+            for (int n = before - 1; n >= 0; n--)
                 if (info.GetInfo(ops[n]).GetUsedRegisters().Any(r => r.Register.GetFullRegister() == register.GetFullRegister() && r.Access is not (OpAccess.Read or OpAccess.CondRead))) return n;
             return -1;
         }
-        int addAt = Writer(jump.Op0Register,ops.Length);
+        List<(ulong LeaIp, Register Reg, ulong JumpIp)> pendingHoisted = [];
+        bool ResolveBaseAddress(Register reg, int beforeLoad, int beforeAdd, out int localAt, out ulong baseAddress)
+        {
+            baseAddress = 0;
+            localAt = Writer(reg, beforeLoad);
+            if (localAt >= 0)
+            {
+                if (Writer(reg, beforeAdd) != localAt) return false;
+                var address = ops[localAt];
+                if (address.Mnemonic != Mnemonic.Lea || address.Op0Register != reg || !address.IsIPRelativeMemoryOperand) return false;
+                baseAddress = address.IPRelativeMemoryAddress;
+                return true;
+            }
+            if (Writer(reg, beforeAdd) >= 0) return false;
+            ulong cur = entry;
+            ulong leaIp = 0;
+            for (int step = 0; step < 32 && decoded.TryGetValue(cur, out var ins); step++)
+            {
+                if (ins.Mnemonic == Mnemonic.Lea && ins.Op0Register == reg && ins.IsIPRelativeMemoryOperand && ins.IPRelativeMemoryAddress == image.Base)
+                {
+                    leaIp = ins.IP;
+                    break;
+                }
+                if (ins.FlowControl != FlowControl.Next) break;
+                cur = ins.NextIP;
+            }
+            if (leaIp == 0) return false;
+            pendingHoisted.Add((leaIp, reg.GetFullRegister(), jump.IP));
+            baseAddress = image.Base;
+            return true;
+        }
+        static bool IsTableLoad(Instruction ins, Register dstReg, Register baseReg) =>
+            ins.Code is Code.Mov_r32_rm32 or Code.Movsxd_r64_rm32 &&
+            ins.Op1Kind == OpKind.Memory &&
+            ins.Op0Register.GetFullRegister() == dstReg.GetFullRegister() &&
+            ins.MemoryIndex != Register.None &&
+            ins.MemoryIndexScale == 4 &&
+            ins.MemoryBase == baseReg &&
+            ins.MemoryBase != ins.MemoryIndex &&
+            ins.SegmentPrefix == Register.None;
+
+        int addAt = Writer(jump.Op0Register, ops.Length);
         if (addAt < 1) return null;
         var add = ops[addAt];
         if (add.Code is not (Code.Add_rm64_r64 or Code.Add_r64_rm64) || add.Op0Register != jump.Op0Register || add.Op1Kind != OpKind.Register) return null;
-        int loadAt = Writer(jump.Op0Register,addAt);
-        if (loadAt < 0 || ops.Length-loadAt > 6) return null;
+        Register offReg = add.Op0Register, baseReg = add.Op1Register;
+        int loadAt = Writer(offReg, addAt);
+        if (loadAt < 0 || !IsTableLoad(ops[loadAt], offReg, baseReg))
+        {
+            offReg = add.Op1Register;
+            baseReg = add.Op0Register;
+            loadAt = Writer(offReg, addAt);
+            if (loadAt < 0 || !IsTableLoad(ops[loadAt], offReg, baseReg)) return null;
+        }
+        if (ops.Length - loadAt > 8 || baseReg == offReg) return null;
         var load = ops[loadAt];
-        if (load.Code is not (Code.Mov_r32_rm32 or Code.Movsxd_r64_rm32) || load.Op1Kind != OpKind.Memory || load.Op0Register.GetFullRegister() != jump.Op0Register
-            || load.MemoryIndex == Register.None || load.MemoryIndexScale != 4 || load.MemoryBase != add.Op1Register || load.MemoryBase == load.MemoryIndex
-            || load.MemoryBase == jump.Op0Register || load.SegmentPrefix != Register.None) return null;
-        int baseAt = Writer(load.MemoryBase,loadAt);
-        if (baseAt < 0 || Writer(load.MemoryBase,addAt) != baseAt) return null;
-        var address = ops[baseAt];
-        if (address.Mnemonic != Mnemonic.Lea || address.Op0Register != load.MemoryBase || !address.IsIPRelativeMemoryOperand || address.IPRelativeMemoryAddress != image.Base) return null;
-        int guardAt = Array.FindLastIndex(ops,loadAt,i => i.FlowControl == FlowControl.ConditionalBranch);
-        if (guardAt < 1 || ops[guardAt].Mnemonic != Mnemonic.Ja || loadAt-guardAt > 12) return null;
-        int compareAt = guardAt-1;
+        if (!ResolveBaseAddress(baseReg, loadAt, addAt, out int baseAt, out ulong baseAddr)) return null;
+        int guardAt = Array.FindLastIndex(ops, loadAt, i => i.FlowControl == FlowControl.ConditionalBranch);
+        if (guardAt < 1 || ops[guardAt].Mnemonic is not (Mnemonic.Ja or Mnemonic.Jae) || loadAt - guardAt > 20) return null;
+
+        Register curIdxReg = load.MemoryIndex;
+        int idxUseAt = loadAt;
+        Instruction? indexLoad = null;
+        ulong indexBaseAddr = 0;
+        int indexBaseAt = -1;
+        ulong maxAllowed = 2047;
+        for (int step = 0; step < 4; step++)
+        {
+            int w = Writer(curIdxReg, idxUseAt);
+            if (w <= guardAt) break;
+            var ins = ops[w];
+            if (ins.Code == Code.Cdqe && curIdxReg == Register.RAX)
+            {
+                idxUseAt = w;
+                continue;
+            }
+            if (ins.Op0Kind == OpKind.Register && ins.Op0Register.GetFullRegister() == curIdxReg &&
+                ins.Op0Register.GetSize() >= 4 &&
+                ins.Op1Kind == OpKind.Register &&
+                ins.Op1Register is not (Register.AH or Register.BH or Register.CH or Register.DH))
+            {
+                if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Register.GetSize() >= 4 ||
+                    ins.Mnemonic == Mnemonic.Movsxd && ins.Op1Register.GetSize() == 4)
+                {
+                    curIdxReg = ins.Op1Register.GetFullRegister();
+                    idxUseAt = w;
+                    continue;
+                }
+                if (ins.Mnemonic == Mnemonic.Movzx && ins.Op1Register.GetSize() is 1 or 2)
+                {
+                    if (ins.Op1Register.GetSize() == 1) maxAllowed = Math.Min(maxAllowed, 255);
+                    curIdxReg = ins.Op1Register.GetFullRegister();
+                    idxUseAt = w;
+                    continue;
+                }
+            }
+            if (indexLoad == null &&
+                ins.Mnemonic == Mnemonic.Movzx &&
+                ins.Op0Kind == OpKind.Register &&
+                ins.Op0Register.GetFullRegister() == curIdxReg &&
+                ins.Op0Register.GetSize() >= 4 &&
+                ins.Op1Kind == OpKind.Memory &&
+                ins.SegmentPrefix == Register.None &&
+                ins.MemoryIndexScale == 1 &&
+                ins.MemorySize is MemorySize.UInt8 or MemorySize.Int8 &&
+                ins.MemoryBase != Register.None &&
+                ins.MemoryIndex != Register.None &&
+                ins.MemoryBase != ins.MemoryIndex)
+            {
+                if (ResolveBaseAddress(ins.MemoryBase, w, w, out int idxBaseLocalAt, out ulong candidateBase))
+                {
+                    indexLoad = ins;
+                    indexBaseAddr = candidateBase;
+                    indexBaseAt = idxBaseLocalAt;
+                    curIdxReg = ins.MemoryIndex;
+                    idxUseAt = w;
+                    continue;
+                }
+                if (ResolveBaseAddress(ins.MemoryIndex, w, w, out idxBaseLocalAt, out candidateBase))
+                {
+                    indexLoad = ins;
+                    indexBaseAddr = candidateBase;
+                    indexBaseAt = idxBaseLocalAt;
+                    curIdxReg = ins.MemoryBase;
+                    idxUseAt = w;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        int compareAt = guardAt - 1;
         while (compareAt >= 0 && ops[compareAt].RflagsModified == 0) compareAt--;
         if (compareAt < 0) return null;
         var compare = ops[compareAt];
-        if (compare.Mnemonic != Mnemonic.Cmp || compare.Op0Kind != OpKind.Register || compare.Op0Register.GetFullRegister() != load.MemoryIndex
+        if (compare.Mnemonic != Mnemonic.Cmp || compare.Op0Kind != OpKind.Register || compare.Op0Register.GetFullRegister() != curIdxReg
             || compare.Op1Kind is not (OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate8to64 or OpKind.Immediate32to64)) return null;
-        int normAt = Writer(load.MemoryIndex,compareAt);
-        if (Writer(load.MemoryIndex,loadAt) != normAt) return null;
+        if (Writer(curIdxReg, idxUseAt) != Writer(curIdxReg, compareAt)) return null;
         long low = 0;
-        int proof = Math.Min(baseAt,compareAt);
+        int earliest = compareAt;
+        if (baseAt >= 0) earliest = Math.Min(earliest, baseAt);
+        if (indexBaseAt >= 0) earliest = Math.Min(earliest, indexBaseAt);
+        int normAt = Writer(curIdxReg, compareAt);
         if (normAt >= 0)
         {
             var norm = ops[normAt];
-            if (norm.Op0Kind != OpKind.Register || norm.Op0Register != compare.Op0Register || norm.Mnemonic is not (Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Lea or Mnemonic.Sub or Mnemonic.Add or Mnemonic.And)) return null;
-            if (norm.Mnemonic is Mnemonic.Sub or Mnemonic.Add)
+            if (norm.Op0Kind == OpKind.Register && norm.Op0Register.GetFullRegister() == curIdxReg)
             {
-                if (norm.Op1Kind is not (OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate8to64 or OpKind.Immediate32to64)) return null;
-                low = (norm.Mnemonic == Mnemonic.Sub ? 1L : -1L) * (int)norm.GetImmediate(1);
+                if (norm.Mnemonic is Mnemonic.Sub or Mnemonic.Add &&
+                    norm.Op1Kind is OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate8to64 or OpKind.Immediate32to64)
+                {
+                    low = (norm.Mnemonic == Mnemonic.Sub ? 1L : -1L) * (int)norm.GetImmediate(1);
+                    earliest = Math.Min(earliest, normAt);
+                }
+                else if (norm.Mnemonic == Mnemonic.Lea && norm.MemoryIndex == Register.None)
+                {
+                    low = -(long)(int)norm.MemoryDisplacement64;
+                    earliest = Math.Min(earliest, normAt);
+                }
             }
-            else if (norm.Mnemonic == Mnemonic.Lea && norm.MemoryIndex == Register.None) low = -(long)(int)norm.MemoryDisplacement64;
-            proof = Math.Min(proof,normAt);
         }
-        else if (compare.Op0Register.GetSize() != 8) return null;
-        if (ops.Skip(proof).Count(i => i.FlowControl != FlowControl.Next) != 1) return null;
-        first = ops[proof].IP;
+        if (ops.Skip(compareAt).Count(i => i.FlowControl != FlowControl.Next) != 1) return null;
+        first = ops[earliest].IP;
         ulong highest = compare.GetImmediate(1);
-        if (highest >= 65536) return null;
-        var targets = new ulong[highest+1];
+        if (ops[guardAt].Mnemonic == Mnemonic.Jae)
+        {
+            if (highest == 0) return null;
+            highest--;
+        }
+        if (highest > maxAllowed) return null;
+        int count = (int)highest + 1;
+        var targets = new ulong[count];
+        ReadOnlySpan<byte> ReadTable(ulong tableAddress, int byteCount)
+        {
+            if (byteCount <= 0 || image.IsWritableRange(tableAddress, byteCount))
+                throw new InvalidDataException("Jump table outside read-only section.");
+            return image.Read(tableAddress, byteCount, SectionCharacteristics.MemRead, false);
+        }
         try
         {
-            var rows = image.Read(image.Base + load.MemoryDisplacement64,targets.Length*4,SectionCharacteristics.MemRead,true);
-            for (int n = 0; n < targets.Length; n++)
+            ulong jumpTableAddr = unchecked(baseAddr + load.MemoryDisplacement64);
+            if (indexLoad is { } ind)
             {
-                uint rva = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(rows[(4*n)..]);
-                if (load.Code == Code.Movsxd_r64_rm32 && rva > int.MaxValue) return null;
-                targets[n] = image.Base + rva;
+                ulong indexTableAddr = unchecked(indexBaseAddr + ind.MemoryDisplacement64);
+                var indexBytes = ReadTable(indexTableAddr, count);
+                int maxSlot = 0;
+                for (int n = 0; n < count; n++)
+                    if (indexBytes[n] > maxSlot) maxSlot = indexBytes[n];
+                var rows = ReadTable(jumpTableAddr, (maxSlot + 1) * 4);
+                for (int n = 0; n < count; n++)
+                {
+                    uint word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(rows[(4 * indexBytes[n])..]);
+                    targets[n] = load.Code == Code.Movsxd_r64_rm32
+                        ? unchecked(baseAddr + (ulong)(long)(int)word)
+                        : unchecked(baseAddr + word);
+                }
+            }
+            else
+            {
+                var rows = ReadTable(jumpTableAddr, count * 4);
+                for (int n = 0; n < count; n++)
+                {
+                    uint word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(rows[(4 * n)..]);
+                    targets[n] = load.Code == Code.Movsxd_r64_rm32
+                        ? unchecked(baseAddr + (ulong)(long)(int)word)
+                        : unchecked(baseAddr + word);
+                }
             }
         }
         catch (InvalidDataException) { return null; }
-        return new(jump.IP,targets,low,ops[guardAt].NearBranchTarget);
+        hoistedBases.AddRange(pendingHoisted);
+        return new(jump.IP, targets, low, ops[guardAt].NearBranchTarget);
+    }
+
+    static bool ValidateHoistedBases(IBinaryImage image, SortedDictionary<ulong, Instruction> decoded, List<(ulong LeaIp, Register Reg, ulong JumpIp)> hoistedBases, ulong[] sortedEntries)
+    {
+        var volatileRegs = Abi.For(image.Format).VolatileRegisters.Select(r => r.GetFullRegister()).ToHashSet();
+        bool hasCall = decoded.Values.Any(i => i.FlowControl is FlowControl.Call or FlowControl.IndirectCall);
+        var info = new InstructionInfoFactory();
+
+        bool IsEpilogueWithoutReaching(ulong popIp, ulong jumpIp)
+        {
+            ulong cur = decoded[popIp].NextIP;
+            for (int step = 0; step < 32 && decoded.TryGetValue(cur, out var ins); step++)
+            {
+                if (ins.IP == jumpIp) return false;
+                if (ins.FlowControl == FlowControl.Return) return true;
+                if (ins.FlowControl == FlowControl.UnconditionalBranch && Array.BinarySearch(sortedEntries, ins.NearBranchTarget) >= 0) return true;
+                if (ins.FlowControl != FlowControl.Next) return false;
+                cur = ins.NextIP;
+            }
+            return false;
+        }
+
+        foreach (var (leaIp, reg, jumpIp) in hoistedBases)
+        {
+            if (hasCall && volatileRegs.Contains(reg)) return false;
+            foreach (var ins in decoded.Values)
+            {
+                if (ins.IP == leaIp) continue;
+                if (!info.GetInfo(ins).GetUsedRegisters().Any(r => r.Register.GetFullRegister() == reg && r.Access is not (OpAccess.Read or OpAccess.CondRead)))
+                    continue;
+                if (ins.Mnemonic != Mnemonic.Pop || !IsEpilogueWithoutReaching(ins.IP, jumpIp))
+                    return false;
+            }
+        }
+        return true;
     }
     static ulong TailTarget(IBinaryImage image, ulong entry, Instruction jump, SortedDictionary<ulong, Instruction> decoded)
     {
@@ -131,6 +322,7 @@ static class PhysicalMethods
     {
         HashSet<ulong> branchTargets = [entry];
         List<(ulong First, ulong Jump)> guards = [];
+        List<(ulong LeaIp, Register Reg, ulong JumpIp)> hoistedBases = [];
         List<TableDispatch> tables = [];
         Dictionary<ulong, ulong> tails = [];
         HashSet<ulong> callEnds = [];
@@ -238,11 +430,15 @@ static class PhysicalMethods
                     break;
                 case FlowControl.IndirectBranch:
                     ulong first = 0;
-                    var table = allowSwitch ? SwitchTargets(image,instruction,decoded,out first) : null;
+                    List<(ulong LeaIp, Register Reg, ulong JumpIp)> tableHoisted = [];
+                    var table = allowSwitch ? SwitchTargets(image, entry, instruction, decoded, out first, tableHoisted) : null;
+                    if (table != null && table.Targets.Any(t => End(t) == 0 || t != entry && Array.BinarySearch(sortedEntries, t) >= 0))
+                        table = null;
                     var targets = table?.Targets ?? [];
                     if (table != null)
                     {
                         guards.Add((first, ip));
+                        hoistedBases.AddRange(tableHoisted);
                         tables.Add(table);
                     }
                     if (targets.Length == 0)
@@ -261,7 +457,9 @@ static class PhysicalMethods
             }
         }
         if (traps.Any(ip => !callEnds.Contains(ip) || branchTargets.Contains(ip))) complete = false;
-        if (guards.Any(g => branchTargets.Any(t => t > g.First && t <= g.Jump)))
+        if (allowSwitch && (guards.Any(g => branchTargets.Any(t => t > g.First && t <= g.Jump))
+            || tables.Any(t => !t.Targets.All(decoded.ContainsKey) || !decoded.ContainsKey(t.Default))
+            || hoistedBases.Count != 0 && !ValidateHoistedBases(image, decoded, hoistedBases, sortedEntries)))
             return Trace(image, entry, sortedEntries, false);
         List<RuntimeFunction> leaf = [];
         if (owning == null)

@@ -26,6 +26,7 @@ record FieldAccess(ulong Site, string Receiver, string Field, string Type, OpAcc
     public string? DeclaringType { get; init; }
     public string? StorageType { get; init; }
     public bool Coalesced { get; init; }
+    public string? RmwOp { get; init; }
     public bool IsWrite => Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite;
 }
 record ReturnSite(ulong Site, string Type, string? Value)

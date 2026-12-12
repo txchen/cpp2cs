@@ -836,4 +836,49 @@ public partial class ParityTests
         Assert.DoesNotContain(IlCalls.Compare(callerContract, 128, pe, Token(pe, "WithInlinedField"), options: enabled, resolveOriginal: Resolve), f => f.Code == "EXTRA_CRITICAL_CALL");
         Assert.DoesNotContain(IlCalls.Compare(callerContract, 128, pe, Token(pe, "WithGetterAndArray"), options: enabled, resolveOriginal: Resolve), f => f.Code == "EXTRA_CRITICAL_CALL");
     }
+
+    [Fact]
+    public void DenoiseCompilerGeneratedBclThrowHelperAndEmptyArrayAllocation()
+    {
+        const string source = """
+            using System;
+            using System.Collections.Generic;
+            class Sample
+            {
+                public int ReadItem(List<int> items, int index) => items[index];
+                public int Stub(List<int> items, int index) => 0;
+                public int[] EmptyNew() => new int[0];
+                public int[] NonEmptyNew() => new int[2];
+                public int[] EmptyStub() => null;
+            }
+            """;
+        using var pe = Compile(source);
+
+        var throwHelperNative = Body(Token(pe, "ReadItem")) with
+        {
+            Calls =
+            [
+                new CallSite(128, ["mscorlib.dll!System.ThrowHelper::ThrowArgumentOutOfRangeException()->System.Void"])
+                {
+                    Result = new("System.Void", Register.None, false, null)
+                }
+            ]
+        };
+        Assert.DoesNotContain(IlCalls.Compare(throwHelperNative, 128, pe, Token(pe, "ReadItem")), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(throwHelperNative, 128, pe, Token(pe, "Stub")), f => f.Code == "CALLEE_MISSING");
+
+        var arrayEmptyNative = Body(Token(pe, "EmptyNew")) with
+        {
+            Calls =
+            [
+                new CallSite(128, ["mscorlib.dll!System.Array::Empty<System.Int32>()->System.Int32[]"])
+                {
+                    Result = new("System.Int32[]", Register.None, false, null)
+                }
+            ]
+        };
+        Assert.DoesNotContain(IlCalls.Compare(arrayEmptyNative, 128, pe, Token(pe, "EmptyNew")), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(arrayEmptyNative, 128, pe, Token(pe, "NonEmptyNew")), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(arrayEmptyNative, 128, pe, Token(pe, "EmptyStub")), f => f.Code == "CALLEE_MISSING");
+    }
 }

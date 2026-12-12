@@ -6,6 +6,32 @@ static class AlignedCallParity
     static string? Name(CallSite site) => site.Candidates is [var name] ? ParentingCall.Normalize(name.Split(" slot ", 2)[0]) : null;
     static bool IsUnityObjectImplicitBool(FrameValue value) =>
         value.Kind == "result" && value.Text.EndsWith(UnityObjectImplicitBool, StringComparison.Ordinal);
+    static bool IsEligibleRefArgType(BoundArgument arg) =>
+        !arg.IsEnum &&
+        arg.Type.Length != 0 &&
+        arg.Type != "System.String" &&
+        !arg.Type.Contains('[', StringComparison.Ordinal) &&
+        !arg.Type.EndsWith('&') &&
+        !arg.Type.EndsWith('*') &&
+        arg.Type is not (
+            "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" or
+            "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.Single" or
+            "System.Double" or "System.Char" or "System.IntPtr" or "System.UIntPtr" or "System.Decimal" or "System.Void") &&
+        !arg.Type.StartsWith("System.Nullable`1<", StringComparison.Ordinal);
+    static bool IsProvenNonNullRef(FrameValue value) =>
+        value.Kind is "receiver" or "delegate" or "result" or "parameter" or "new" or "field" or "this" &&
+        !string.Equals(value.Text, "unknown", StringComparison.Ordinal) &&
+        !string.Equals(value.Text, "null", StringComparison.Ordinal);
+    static bool IsSymmetricNullEquality(string callee, BoundArgument[] parameters)
+    {
+        if (parameters.Length != 2 || parameters[0].Type != parameters[1].Type) return false;
+        if (callee.Contains("::op_Equality(", StringComparison.Ordinal) ||
+            callee.Contains("::op_Inequality(", StringComparison.Ordinal))
+            return true;
+        string bcl = CalleeEquivalence.NormalizeBcl(callee);
+        return bcl == "mscorlib.dll!System.Object::Equals(System.Object,System.Object)->System.Boolean" ||
+               bcl == "mscorlib.dll!System.Object::ReferenceEquals(System.Object,System.Object)->System.Boolean";
+    }
 
     public static IEnumerable<Finding> Compare(MethodContract original, MethodContract candidate, ulong imageBase, ParityOptions? options = null)
     {
@@ -69,6 +95,16 @@ static class AlignedCallParity
                 if (a[i].Type == "System.Boolean" && x.Kind == "integer" && x.Bits <= 1 && IsInlineImplicitBoolArg(y))
                 {
                     yield return Difference("STACK_BOOL_ARG_MISMATCH", $"argument {i}", $"{(x.Bits == 0 ? "false" : "true")} ({x.Bits})", "UnityEngine.Object::op_Implicit(UnityEngine.Object)");
+                    continue;
+                }
+                if (IsEligibleRefArgType(a[i]) && y.Kind == "null" && IsProvenNonNullRef(x))
+                {
+                    if (IsSymmetricNullEquality(group.Key, a) &&
+                        a[1 - i].Value is { Kind: "null" } or { Kind: "integer", Bits: 0 } &&
+                        b[1 - i].Value is { } other && IsProvenNonNullRef(other))
+                        continue;
+                    string expectedRef = x.Origin.Length != 0 ? $"{x.Text} ({x.Origin})" : x.Text;
+                    yield return Difference("DROPPED_NULL_REF_ARG", $"argument {i}", expectedRef, "null");
                     continue;
                 }
                 string? code = a[i].Type switch

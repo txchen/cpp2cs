@@ -61,6 +61,7 @@ static class CilContract
         Dictionary<string, List<int>> fieldAddressSites = new(StringComparer.Ordinal);
         Dictionary<string, string> parentAddressPath = new(StringComparer.Ordinal);
         HashSet<int> mutatedFieldAddresses = [];
+        Dictionary<ulong, (string FieldOrigin, string Direction)> fieldRmwExprs = [];
         bool writesReceiver = false;
         void MarkReceiverWritten(FrameValue? v)
         {
@@ -368,7 +369,11 @@ static class CilContract
                 }
                 string origin = receiver is { Origin.Length: > 0 } ? receiver.Origin : receiver?.Text ?? "?";
                 string? stored = fieldType == "System.Boolean" && value is { Kind: "integer", Bits: <= 1 } ? (value.Bits == 0 ? "false" : "true") : value?.Text;
-                fields[at] = new(site, origin, field, fieldType, write ? OpAccess.Write : OpAccess.Read, stored) { DeclaringType = declaringType };
+                string? rmwOp = null;
+                if (write && Slice.IsNumericRmwType(fieldType) && value is { Kind: "expression", Bits: > 0 } &&
+                    fieldRmwExprs.TryGetValue(value.Bits, out var rmw) && rmw.FieldOrigin == origin + "." + field)
+                    rmwOp = rmw.Direction;
+                fields[at] = new(site, origin, field, fieldType, write ? OpAccess.Write : OpAccess.Read, stored) { DeclaringType = declaringType, RmwOp = rmwOp };
                 if (!write)
                 {
                     if (name.EndsWith('a'))
@@ -398,6 +403,7 @@ static class CilContract
                 scalarOperations.Remove(at);
                 floatThresholdCompares.Remove(at);
                 vectorExprCompares.Remove(site);
+                fieldRmwExprs.Remove(site);
                 ulong exprBits = 0;
                 if (name is "clt" or "clt.un" or "cgt" or "cgt.un" or "ceq")
                 {
@@ -435,6 +441,20 @@ static class CilContract
                         if (typeName is "System.Single" or "System.Double") scalarOperations[at] = new(site, name, operand, typeName == "System.Single" ? 4 : 8, 0) { RightOperand = Text(rhs) };
                     }
                 }
+                if (name is "add" or "add.ovf" or "add.ovf.un" or "sub" or "sub.ovf" or "sub.ovf.un")
+                {
+                    bool isAdd = name.StartsWith("add", StringComparison.Ordinal);
+                    static bool IsNumericFieldLoad(FrameValue? v) =>
+                        v is { Kind: "scalar field", Origin.Length: > 0 } ||
+                        v is { Kind: "receiver", Bits: 0, Origin.Length: > 0 } && Slice.IsNumericRmwType(v.Text);
+                    var (fieldVal, otherVal) = IsNumericFieldLoad(lhs) ? (lhs, rhs)
+                        : isAdd && IsNumericFieldLoad(rhs) ? (rhs, lhs) : (null, null);
+                    if (fieldVal != null && otherVal != null && CilRmwDirection(isAdd, fieldVal.Text, otherVal) is { } dir)
+                    {
+                        fieldRmwExprs[site] = (fieldVal.Origin, dir);
+                        exprBits = site;
+                    }
+                }
                 string? right = Text(rhs);
                 string? left = unary ? "" : Text(lhs);
                 stack.Add(left == null || right == null || left.Length + right.Length > 256 ? null : new("expression", unary ? $"{name}({right})" : $"{name}({left},{right})", exprBits));
@@ -459,6 +479,10 @@ static class CilContract
                 {
                     stack.Add(val);
                 }
+                else if (val is { Kind: "expression", Bits: > 0 } && fieldRmwExprs.ContainsKey(val.Bits))
+                {
+                    stack.Add(val);
+                }
                 else
                 {
                     stack.Add(null);
@@ -471,8 +495,15 @@ static class CilContract
                     stack.Add(val);
                 else if (val is { Kind: "scalar field", Text: "System.Single" })
                     stack.Add(val);
+                else if (val is { Kind: "expression", Bits: > 0 } && fieldRmwExprs.ContainsKey(val.Bits))
+                    stack.Add(val);
                 else
                     stack.Add(null);
+            }
+            else if (name is "conv.i1" or "conv.u1" or "conv.i2" or "conv.u2" or "conv.i4" or "conv.u4" or "conv.i8" or "conv.u8")
+            {
+                var val = Pop();
+                stack.Add(val is { Kind: "expression", Bits: > 0 } && fieldRmwExprs.ContainsKey(val.Bits) ? val : null);
             }
             else if (op == OpCodes.Ret)
             {
@@ -1246,5 +1277,29 @@ static class CilContract
             return false;
         return name is not ("ToString" or "GetHashCode" or "Equals" or "CompareTo" or "GetType" or "HasFlag") &&
                !name.StartsWith("get_", StringComparison.Ordinal);
+    }
+
+    static string? CilRmwDirection(bool isAdd, string fieldType, FrameValue other)
+    {
+        if (other.Kind == "expression" &&
+            (other.Text.StartsWith("neg(", StringComparison.Ordinal) ||
+             other.Text.StartsWith("sub(", StringComparison.Ordinal) ||
+             other.Text.Contains(",-", StringComparison.Ordinal) ||
+             other.Text.Contains("(-", StringComparison.Ordinal)))
+            return null;
+        if (other.Kind == "integer")
+        {
+            int width = Slice.RmwIntegerWidth(fieldType);
+            return Slice.NormalizeSignedDelta(other.Bits, width != 0 ? width : 8, isAdd);
+        }
+        if (other.Kind == "scalar")
+        {
+            double d = other.Text.EndsWith('f')
+                ? BitConverter.UInt32BitsToSingle((uint)other.Bits)
+                : BitConverter.UInt64BitsToDouble(other.Bits);
+            if (double.IsNaN(d) || d == 0.0) return null;
+            return (d > 0) == isAdd ? "add" : "sub";
+        }
+        return isAdd ? "add" : "sub";
     }
 }
