@@ -407,6 +407,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             }
             var blockStarts = blocks.Select(b => b.Start).ToHashSet();
             Dictionary<ulong, Dictionary<Register, int>> blockEntryInts = [];
+            List<(ulong Site, string Origin, string DelegateType)> rawDelegateInvokes = [];
             var calls = CallAnalysis.Analyze(metadata, types, reg, m, blocks, literalBySite, targets, owners, InterfaceMethods, (i, frame) =>
             {
                 if (blockStarts.Contains(i.IP) && !blockEntryInts.ContainsKey(i.IP))
@@ -690,6 +691,19 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     {
                         stackImm32BySite[i.IP] = (stackAddr, immBits);
                     }
+                }
+                if (i.FlowControl is FlowControl.IndirectCall or FlowControl.IndirectBranch && i.Op0Kind == OpKind.Register &&
+                    frame.Value(i.Op0Register) is { Kind: "delegate invoke", Origin.Length: > 0 } delInv)
+                {
+                    rawDelegateInvokes.Add((i.IP, delInv.Origin, delInv.Text));
+                }
+                else if (i.FlowControl is FlowControl.IndirectCall or FlowControl.IndirectBranch && i.Op0Kind == OpKind.Memory &&
+                    i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None &&
+                    i.MemoryDisplacement64 is 0x10 or 0x18 &&
+                    frame.Value(i.MemoryBase) is { Kind: "receiver", Origin.Length: > 0 } delRecv &&
+                    CallAnalysis.IsDelegateType(metadata, types, owners, delRecv.Text))
+                {
+                    rawDelegateInvokes.Add((i.IP, delRecv.Origin, delRecv.Text));
                 }
                 if (frame.Value(i.MemoryBase) is not { Kind: "receiver" or "static fields" } receiver || !owners.TryGetValue(receiver.Text, out int t) || i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None) return;
                 var owner = metadata.Types[t];
@@ -1134,6 +1148,13 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 Fields = contractFields,
                 Calls = calls,
                 Delegates = delegates,
+                DelegateInvokes = rawDelegateInvokes.Count == 0 ? [] : rawDelegateInvokes
+                    .Where(d => live.Contains(d.Site))
+                    .SelectMany(d => fields.Where(f => f.Access == OpAccess.Read && f.DeclaringType != null && f.Receiver + "." + f.Field == d.Origin)
+                        .Take(1)
+                        .Select(f => new DelegateInvokeSite(d.Site, f.DeclaringType!, f.Field, d.DelegateType)))
+                    .DistinctBy(d => (d.Site, d.DeclaringType, d.Field))
+                    .ToArray(),
                 Predicates = predicates.ToArray(),
                 NullTraps = unresolvedNullTraps,
                 FieldTests = [.. tests.Where(t => live.Contains(t.Site) && live.Contains(t.Read))],

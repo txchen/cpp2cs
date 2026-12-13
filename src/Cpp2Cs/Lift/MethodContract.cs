@@ -59,6 +59,7 @@ record StringSink(ulong Store, ulong Call, string Target, int Parameter, FrameVa
 record SlotUse(ulong Site, Usage Usage);
 record Obligation(ulong Site, string Reason);
 record DelegateBinding(ulong Site, string Constructor, FrameValue? Target, string Method);
+record DelegateInvokeSite(ulong Site, string DeclaringType, string Field, string DelegateType);
 record VectorUse(ulong Site, string Axis);
 record BodyIdentity(string Image, string DeclaringType, uint Token, int GenericArity, string? OwnerKey);
 record ValueSwitch(ulong Site, Register Destination, long[] Cases, bool CaseValue);
@@ -90,6 +91,7 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public FieldAccess[] Fields { get; init; } = [];
     public CallSite[] Calls { get; init; } = [];
     public DelegateBinding[] Delegates { get; init; } = [];
+    public DelegateInvokeSite[] DelegateInvokes { get; init; } = [];
     public FieldTest[] FieldTests { get; init; } = [];
     public FloatThresholdCompare[] FloatThresholdCompares { get; init; } = [];
     public Predicate[] Predicates { get; init; } = [];

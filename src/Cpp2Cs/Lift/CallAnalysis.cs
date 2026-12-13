@@ -6,6 +6,22 @@ record NativeTarget(int Method, int ClassInstance = -1, int MethodInstance = -1,
 
 static class CallAnalysis
 {
+    internal static bool IsDelegateType(Metadata metadata, RuntimeTypes types, IReadOnlyDictionary<string, int> typeNames, string typeName)
+    {
+        int lt = typeName.IndexOf('<');
+        string defName = lt > 0 ? typeName[..lt] : typeName;
+        if (typeNames.TryGetValue(defName, out int idx))
+        {
+            int parent = metadata.Types[idx].Parent;
+            if (parent >= 0 && types.Type(parent) is "System.MulticastDelegate" or "System.Delegate")
+                return true;
+        }
+        return defName is "System.Delegate" or "System.MulticastDelegate" or "System.Action" or "System.EventHandler" ||
+            defName.StartsWith("System.Action`", StringComparison.Ordinal) ||
+            defName.StartsWith("System.Func`", StringComparison.Ordinal) ||
+            defName.StartsWith("System.EventHandler`", StringComparison.Ordinal);
+    }
+
     public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null, IAbiLowering? abi = null, ulong? vtableBase = null, Func<ulong, bool>? isRegisterOnlyHelper = null, Func<ulong, bool>? isKnownRuntimeHelper = null)
     {
         if (blocks.Length == 0) return [];
@@ -343,7 +359,11 @@ static class CallAnalysis
             if (op.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Mov or Mnemonic.Movsxd && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None)
             {
                 var memBase = frame.Value(op.MemoryBase);
-                if (memBase is { Kind: "receiver" or "static fields" } source && typeNames.TryGetValue(source.Text, out int declaring) && metadata.Types[declaring].Container < 0)
+                if (op.Code == Code.Mov_r64_rm64 && op.MemoryDisplacement64 is 0x10 or 0x18 && memBase is { Kind: "receiver", Origin.Length: > 0 } delSource && IsDelegateType(metadata, types, typeNames, delSource.Text))
+                {
+                    fieldReceiver = new("delegate invoke", delSource.Text, Origin: delSource.Origin);
+                }
+                else if (memBase is { Kind: "receiver" or "static fields" } source && typeNames.TryGetValue(source.Text, out int declaring) && metadata.Types[declaring].Container < 0)
                 {
                     if (types.FieldAt(declaring, op.MemoryDisplacement64, source.Kind == "static fields") is { } field)
                     {

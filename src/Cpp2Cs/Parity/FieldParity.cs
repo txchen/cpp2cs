@@ -30,7 +30,7 @@ static class FieldParity
 
     public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, IReadOnlyDictionary<(string Type, string Field), string>? captureTypes = null, Func<string, MethodContract?>? resolveOriginal = null)
     {
-        if (!contract.CompleteExtent || contract.OpaqueHandler) return [];
+        if (!contract.CompleteExtent) return [];
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
         var reader = pe.GetMetadataReader();
         var method = reader.GetMethodDefinition(handle);
@@ -50,6 +50,8 @@ static class FieldParity
                 else yield return f.DeclaringType == contract.Identity.DeclaringType ? f with { DeclaringType = owner } : f;
             }
         }
+        if (contract.OpaqueHandler)
+            return method.RelativeVirtualAddress == 0 ? [] : CompareOpaqueReads(contract, imageBase, pe, handle, reader, names, lifecycle, CandidateFields(), resolveOriginal);
         var reads = CandidateFields().Where(f => f.Access == Iced.Intel.OpAccess.Read && f.DeclaringType != null && (f.Receiver is "this" or "static" || f.Receiver.StartsWith("arg", StringComparison.Ordinal))).DistinctBy(f => (f.Field, f.DeclaringType, f.Receiver)).ToArray();
         var writes = constructor ? [] : CandidateFields()
             .Where(f => f.IsWrite && f.DeclaringType != null &&
@@ -122,6 +124,115 @@ static class FieldParity
             findings.AddRange(BranchWrites.Compare(contract, CilContract.Read(pe, handle), imageBase));
         if (contract.Blocks.Length == 1) findings.AddRange(CompareStores(contract, imageBase, pe, token));
         return [.. findings];
+    }
+
+    static Finding[] CompareOpaqueReads(
+        MethodContract contract,
+        ulong imageBase,
+        PEReader pe,
+        MethodDefinitionHandle handle,
+        MetadataReader reader,
+        CallNames names,
+        bool lifecycle,
+        IEnumerable<FieldAccess> candidateFields,
+        Func<string, MethodContract?>? resolveOriginal)
+    {
+        var reads = candidateFields
+            .Where(f => f.Access == Iced.Intel.OpAccess.Read && f.DeclaringType != null &&
+                !IsCompilerGeneratedField(f.DeclaringType, f.Field) &&
+                (f.Receiver is "this" or "static" || f.Receiver.StartsWith("this.", StringComparison.Ordinal) || f.Receiver.StartsWith("arg", StringComparison.Ordinal)))
+            .DistinctBy(f => (f.DeclaringType, f.Field))
+            .ToArray();
+        if (reads.Length == 0) return [];
+
+        var method = reader.GetMethodDefinition(handle);
+        var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+        var decoded = CilBody.Read(body, reader);
+        string image = reader.GetString(reader.GetModuleDefinition().Name);
+        var nativeCalls = contract.Calls
+            .SelectMany(c => c.Candidates)
+            .Select(s => ParentingCall.Normalize(s.Split(" slot ", 2)[0]))
+            .ToHashSet(StringComparer.Ordinal);
+
+        HashSet<(string DeclaringType, string Field)> candidateReads = [];
+        List<string> unexpandedNonNative = [];
+        foreach (var ins in decoded.Instructions)
+        {
+            if (ins.Op == System.Reflection.Emit.OpCodes.Calli) return [];
+            string opName = ins.Op.Name ?? "";
+            if (opName is "ldfld" or "ldflda" or "ldsfld" or "ldsflda")
+            {
+                if (ins.Member.Kind == HandleKind.FieldDefinition)
+                {
+                    var f = reader.GetFieldDefinition((FieldDefinitionHandle)ins.Member);
+                    candidateReads.Add((names.GetTypeFromDefinition(reader, f.GetDeclaringType(), 0), reader.GetString(f.Name)));
+                }
+                else if (ins.Member.Kind == HandleKind.MemberReference)
+                {
+                    var f = reader.GetMemberReference((MemberReferenceHandle)ins.Member);
+                    candidateReads.Add((names.Owner(f.Parent), reader.GetString(f.Name)));
+                }
+            }
+            else if (ins.Op == System.Reflection.Emit.OpCodes.Call || ins.Op == System.Reflection.Emit.OpCodes.Callvirt || ins.Op == System.Reflection.Emit.OpCodes.Newobj)
+            {
+                if (names.Method(ins.Member) is not { } target) return [];
+                string normalized = ParentingCall.Normalize(target);
+                if (nativeCalls.Contains(normalized) || IlCalls.IsArrayIntrinsic(normalized)) continue;
+                if (ins.Member.Kind == HandleKind.MethodDefinition && (MethodDefinitionHandle)ins.Member != handle)
+                {
+                    var expanded = CilClosure.Read(pe, (MethodDefinitionHandle)ins.Member, nativeCalls, initialDepth: 1).ToArray();
+                    if (expanded.Length != 0 && expanded.All(b => b.Contract.CompleteExtent))
+                    {
+                        foreach (var part in expanded)
+                            foreach (var f in part.Contract.Fields)
+                                if (f.Access is Iced.Intel.OpAccess.Read or Iced.Intel.OpAccess.ReadWrite && f.DeclaringType != null)
+                                    candidateReads.Add((f.DeclaringType, f.Field));
+                        continue;
+                    }
+                }
+                unexpandedNonNative.Add(normalized);
+            }
+        }
+
+        string[] nonNative = unexpandedNonNative.Distinct(StringComparer.Ordinal).ToArray();
+        int ilLen = body.GetILReader().Length;
+        List<Finding> findings = [];
+        foreach (var read in reads)
+        {
+            if (candidateReads.Contains((read.DeclaringType!, read.Field))) continue;
+            if (ExplainedByInlinedReadHelper(read, nonNative, resolveOriginal)) continue;
+            string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
+            findings.Add(new(
+                "FIELD_MISSING",
+                reads.Length > 1 || lifecycle || ilLen <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM",
+                $"0x{read.Site - imageBase:X8}",
+                expected,
+                "absent",
+                Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }),
+                false));
+        }
+        return [.. findings];
+    }
+
+    static bool ExplainedByInlinedReadHelper(FieldAccess read, string[] unexpandedNonNative, Func<string, MethodContract?>? resolveOriginal)
+    {
+        foreach (var target in unexpandedNonNative)
+        {
+            if (resolveOriginal?.Invoke(target) is { } helper)
+            {
+                if (!helper.CompleteExtent) return true;
+                if (helper.Fields.Any(hf => hf.Access is Iced.Intel.OpAccess.Read or Iced.Intel.OpAccess.ReadWrite && hf.Field == read.Field && (read.DeclaringType == null || hf.DeclaringType == null || hf.DeclaringType == read.DeclaringType)))
+                    return true;
+            }
+            else if (read.DeclaringType != null)
+            {
+                int bang = target.IndexOf('!');
+                int sep = target.IndexOf("::", StringComparison.Ordinal);
+                if (bang >= 0 && sep > bang && target[(bang + 1)..sep] == read.DeclaringType)
+                    return true;
+            }
+        }
+        return false;
     }
 
     static bool IsCompilerGeneratedField(string declaringType, string field) =>

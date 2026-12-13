@@ -43,6 +43,7 @@ static class ParityCatalog
         new("EXTRA_CRITICAL_CALL", "HIGH", "A bounded native body with resolved callees has no counterpart to a fabricated base call, critical mutation, or opted-in same-assembly game call."),
         new("OVERLOAD_PARITY", "HIGH", "An individually signature-matched overload lacks its own fields or calls despite aggregate coverage."),
         new("DELEGATE_MISSING", "HIGH", "A bound MethodInfo target has no matching ldftn/ldvirtftn target or proved wrapper lambda."),
+        new("DELEGATE_INVOKE_MISSING", "HIGH", "A bounded native body invokes a proven delegate/event field (`method_ptr`/`invoke_impl` indirect call or tail jump) and candidate CIL never invokes that delegate field directly or through a called helper."),
         new("DELEGATE_ORDER_MISMATCH", "HIGH", "Delegate registrations swap straight-line order or change the key-to-target binding."),
         new("GENERIC_COMP_MISMATCH", "HIGH", "A closed generic component call uses a different proven type argument."),
         new("UNITY_LIFECYCLE_OVERLOAD_MISMATCH", "HIGH", "A component lookup scope, parenting overload/default, or instantiate-with-parent overload changes."),

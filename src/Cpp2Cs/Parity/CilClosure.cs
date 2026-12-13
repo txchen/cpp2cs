@@ -51,13 +51,13 @@ static class CilClosure
                 if (!field.Attributes.HasFlag(System.Reflection.FieldAttributes.Static)) yield return new(parameter, type, metadata.GetString(field.Name));
             }
         }
-        return Visit(root, [], null, methodArguments ?? [], typeArguments ?? []);
+        return Visit(root, [], null, methodArguments ?? [], typeArguments ?? [], null);
 
-        IEnumerable<ExpandedBody> Visit(MethodDefinitionHandle method, ExpansionSite[] path, BoundArgument[]? arguments, string[] genericArguments, string[] classArguments)
+        IEnumerable<ExpandedBody> Visit(MethodDefinitionHandle method, ExpansionSite[] path, BoundArgument[]? arguments, string[] genericArguments, string[] classArguments, IReadOnlyDictionary<string, (string DeclaringType, string Field, string FieldType)>? inheritedFieldReads)
         {
             var body = Decode(method);
             var boundNames = new CallNames(metadata, [.. genericArguments], [.. classArguments]);
-            var contract = CilContract.Read(pe, method, arguments: arguments, methodArguments: genericArguments, typeArguments: classArguments, decoded: body);
+            var contract = CilContract.Read(pe, method, arguments: arguments, methodArguments: genericArguments, typeArguments: classArguments, decoded: body, inheritedFieldReads: inheritedFieldReads);
             var signature = metadata.GetMethodDefinition(method).DecodeSignature(boundNames, default);
             string Origin(int n)
             {
@@ -104,8 +104,17 @@ static class CilClosure
                 if (!Fits(target, initialDepth + path.Length + 1, absent, definition.GetDeclaringType() == metadata.GetMethodDefinition(method).GetDeclaringType())) continue;
                 var call = contract.Calls.FirstOrDefault(c => c.Site == (ulong)instruction.Offset);
                 if (call == null) continue;
+                Dictionary<string, (string DeclaringType, string Field, string FieldType)>? childFieldReads = inheritedFieldReads == null ? null : new(inheritedFieldReads, StringComparer.Ordinal);
+                foreach (var f in contract.Fields)
+                {
+                    if (f.Access == Iced.Intel.OpAccess.Read && f.DeclaringType != null)
+                    {
+                        childFieldReads ??= new(StringComparer.Ordinal);
+                        childFieldReads[f.Receiver + "." + f.Field] = (f.DeclaringType, f.Field, f.Type);
+                    }
+                }
                 BoundArgument[] bound = instruction.Op == OpCodes.Newobj ? [ new(0, "receiver", "", new("receiver", names.GetTypeFromDefinition(metadata, definition.GetDeclaringType(), 0), Origin: $"new:{method}:{instruction.Offset}")), .. call.Arguments.Select(a => a with { Position = a.Position + 1 }) ] : call.Arguments;
-                foreach (var child in Visit(target, [.. path, new(contract, instruction.Offset, target, call.Candidates.Single())], bound, call.GenericArguments, ownerArguments)) yield return child;
+                foreach (var child in Visit(target, [.. path, new(contract, instruction.Offset, target, call.Candidates.Single())], bound, call.GenericArguments, ownerArguments, childFieldReads)) yield return child;
             }
         }
     }

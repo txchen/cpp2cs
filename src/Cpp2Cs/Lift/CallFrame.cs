@@ -196,7 +196,13 @@ sealed class CallFrame
             escapedStack.Remove(address);
     }
 
-    bool IsEscaped(long slot) => escapedStack.Any(e => e.Key <= slot && slot - e.Key < e.Value);
+    bool IsStackAlias(Register reg) =>
+        reg is Register.RSP or Register.RBP ||
+        reg != Register.None && Value(reg) is { Kind: "buffer" } buf && TryParseStackAddress(buf.Text, out _);
+
+    bool IsEscaped(long slot) =>
+        stack.TryGetValue(slot, out var saved) &&
+        escapedStack.Any(e => e.Key < slot + saved.Width && slot < e.Key + e.Value);
 
     void PruneEscaped()
     {
@@ -226,13 +232,13 @@ sealed class CallFrame
             Flags = null;
             if (outgoingStackBytes is int knownOutgoing && depth is long d)
             {
-                foreach (var k in stack.Keys.Where(k => k >= 0 || k < d + knownOutgoing || IsEscaped(k)).ToArray()) stack.Remove(k);
+                foreach (var k in stack.Keys.Where(k => k == 0 || k < d + knownOutgoing || IsEscaped(k)).ToArray()) stack.Remove(k);
                 PruneEscaped();
             }
             else
             {
-                stack.Clear();
-                escapedStack.Clear();
+                foreach (var k in stack.Keys.Where(k => k < 8 || IsEscaped(k)).ToArray()) stack.Remove(k);
+                PruneEscaped();
             }
             return;
         }
@@ -240,9 +246,8 @@ sealed class CallFrame
         bool push = i.Code is Code.Push_r64 or Code.Pushq_imm8 or Code.Pushq_imm32;
         FrameValue? pushed = push && i.Op0Kind == OpKind.Register ? Value(i.Op0Register) : null;
         bool rspOperand = depth.HasValue && i.MemoryBase == Register.RSP && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None;
-        bool rbpOperand = frameOffset.HasValue && i.MemoryBase == Register.RBP && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None;
-        bool stackOperand = rspOperand || rbpOperand;
-        long address = (rspOperand ? depth.GetValueOrDefault() : frameOffset.GetValueOrDefault()) + (long)i.MemoryDisplacement64;
+        bool stackOperand = TryGetStackAddress(i, out long address);
+        bool stackAliasMemory = IsStackAlias(i.MemoryBase) || IsStackAlias(i.MemoryIndex);
         long? nextFrameOffset = frameOffset;
         if (i.Op0Kind == OpKind.Register && i.Op0Register.GetFullRegister() == Register.RBP)
         {
@@ -254,6 +259,7 @@ sealed class CallFrame
         if (i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Movaps)
         {
             if (literal != null) value = new("scalar", literal.Text, literal.Bits, LiteralSite: literal.Site);
+            else if (i.Mnemonic == Mnemonic.Mov && i.Op1Kind == OpKind.Register && i.Op1Register == Register.RSP && depth.HasValue && i.Op0Kind == OpKind.Register && i.Op0Register.GetFullRegister() != Register.RBP) value = new("buffer", $"stack[{depth.Value}]");
             else if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() >= 4) value = Value(i.Op1Register);
             else if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 1 && i.Op1Register is not (Register.AH or Register.BH or Register.CH or Register.DH)) value = LowByteBoolValue(i.Op1Register);
             else if (i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate32to64) value = new("integer", i.GetImmediate(1).ToString(System.Globalization.CultureInfo.InvariantCulture), i.GetImmediate(1));
@@ -343,7 +349,7 @@ sealed class CallFrame
             }
             else if (!stackOperand)
             {
-                if (!depth.HasValue || i.MemoryBase is Register.RSP or Register.RBP || i.MemoryIndex is Register.RSP or Register.RBP)
+                if (!depth.HasValue || stackAliasMemory)
                 {
                     stack.Clear();
                     escapedStack.Clear();

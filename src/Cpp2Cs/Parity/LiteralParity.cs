@@ -16,6 +16,17 @@ static class LiteralParity
         name.Contains("!UnityEngine.Quaternion::.ctor(", StringComparison.Ordinal) ||
         name.Contains("!UnityEngine.Color::.ctor(", StringComparison.Ordinal));
 
+    static bool IsOpaqueCollectionPlumbing(string key)
+    {
+        string normalized = CalleeEquivalence.NormalizeBcl(key);
+        return normalized.StartsWith("UnityEngine.CoreModule.dll!UnityEngine.Pool.CollectionPool`", StringComparison.Ordinal) ||
+            normalized.StartsWith("UnityEngine.CoreModule.dll!UnityEngine.Pool.PooledObject`", StringComparison.Ordinal) ||
+            normalized.StartsWith("mscorlib.dll!System.Collections.Generic.List`1", StringComparison.Ordinal) ||
+            normalized.StartsWith("mscorlib.dll!System.Collections.Generic.HashSet`1", StringComparison.Ordinal) ||
+            normalized.StartsWith("mscorlib.dll!System.Collections.Generic.Queue`1", StringComparison.Ordinal) ||
+            normalized.StartsWith("mscorlib.dll!System.Collections.Generic.Dictionary`2", StringComparison.Ordinal);
+    }
+
     static (bool AddSub, bool MulDiv) ClassifySseUse(BasicBlock[] blocks, ulong site)
     {
         foreach (var block in blocks)
@@ -56,19 +67,21 @@ static class LiteralParity
 
     public static IEnumerable<Finding> Floats(MethodContract original, MethodContract candidate, ulong imageBase, bool multiplicity)
     {
-        if (original.OpaqueHandler || !candidate.CompleteExtent || candidate.OpaqueHandler) yield break;
+        bool opaque = original.OpaqueHandler || candidate.OpaqueHandler;
+        if (!candidate.CompleteExtent && (!candidate.OpaqueHandler || candidate.Unknowns.Any(u => u.Reason != "Check the exception handler paths."))) yield break;
         if (candidate.Calls.Length != 0)
         {
             var originalCounts = original.Calls
                 .Where(c => c.Candidates.Length == 1)
-                .GroupBy(c => c.Candidates[0].Split(" slot ", 2)[0], StringComparer.Ordinal)
+                .GroupBy(c => CalleeEquivalence.NormalizeBcl(c.Candidates[0].Split(" slot ", 2)[0]), StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
             Dictionary<string, int> candidateCounts = new(StringComparer.Ordinal);
             foreach (var c in candidate.Calls)
             {
                 if (IsPureFloatStructCtor(c)) continue;
                 if (c.Candidates is not [var name]) yield break;
-                string key = name.Split(" slot ", 2)[0];
+                string key = CalleeEquivalence.NormalizeBcl(name.Split(" slot ", 2)[0]);
+                if (opaque && IsOpaqueCollectionPlumbing(key)) continue;
                 int count = candidateCounts.GetValueOrDefault(key) + 1;
                 candidateCounts[key] = count;
                 if (count > originalCounts.GetValueOrDefault(key)) yield break;

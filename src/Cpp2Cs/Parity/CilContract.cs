@@ -12,7 +12,7 @@ static class CilContract
 {
     record State(FrameValue?[] Stack, FrameValue?[] Locals);
 
-    public static MethodContract Read(PEReader pe, MethodDefinitionHandle handle, string? owner = null, BoundArgument[]? arguments = null, Func<string, int?>? slot = null, string[]? methodArguments = null, string[]? typeArguments = null, CilBody? decoded = null, Func<CallSite, FrameValue?>? stringResult = null, Func<FrameValue?, FrameValue?, FrameValue?>? stringJoin = null, Func<CallSite, bool>? stops = null)
+    public static MethodContract Read(PEReader pe, MethodDefinitionHandle handle, string? owner = null, BoundArgument[]? arguments = null, Func<string, int?>? slot = null, string[]? methodArguments = null, string[]? typeArguments = null, CilBody? decoded = null, Func<CallSite, FrameValue?>? stringResult = null, Func<FrameValue?, FrameValue?, FrameValue?>? stringJoin = null, Func<CallSite, bool>? stops = null, IReadOnlyDictionary<string, (string DeclaringType, string Field, string FieldType)>? inheritedFieldReads = null)
     {
         var metadata = pe.GetMetadataReader();
         var names = new CallNames(metadata, [.. methodArguments ?? []], [.. typeArguments ?? []]);
@@ -56,6 +56,8 @@ static class CilContract
         Dictionary<int, (ulong Site, string LeftSource, string LeftAxis, string RightSource, string RightAxis, string Relation, ulong Taken, ulong Fallthrough)> vectorBranches = [];
         Dictionary<int, (ulong Site, string LeftSource, string LeftAxis, string RightSource, string RightAxis, string Relation)> vectorReturns = [];
         Dictionary<int, DelegateBinding> delegates = [];
+        Dictionary<int, DelegateInvokeSite> delegateInvokes = [];
+        Dictionary<string, (string DeclaringType, string Field, string FieldType)> fieldReadMeta = inheritedFieldReads == null ? [] : new(inheritedFieldReads, StringComparer.Ordinal);
         Dictionary<int, StringSink> stringSinks = [];
         HashSet<FrameValue> ambiguousArrays = [];
         Dictionary<string, List<int>> fieldAddressSites = new(StringComparer.Ordinal);
@@ -342,6 +344,11 @@ static class CilContract
                 calls[at] = new(site, [callee]) { Arguments = [.. args], Result = new(target.ReturnType, Iced.Intel.Register.None, false, null), Slot = virtualSlot, Callvirt = op == OpCodes.Callvirt, Dispatch = virtualSlot is int number && args.FirstOrDefault(a => a.Role == "receiver")?.Value is { } instance ? new(callee[(callee.IndexOf('!') + 1)..callee.IndexOf("::", StringComparison.Ordinal)], number, instance, null, null, null) : null, GenericArguments = i.Member.Kind == HandleKind.MethodSpecification ? [.. metadata.GetMethodSpecification((MethodSpecificationHandle)i.Member).DecodeSignature(names, default)] : [] };
                 if (op == OpCodes.Newobj && args is [var instanceArg, { Value.Kind: "method pointer" } pointer]) delegates[at] = new(site, callee, instanceArg.Value, pointer.Value!.Text);
                 else delegates.Remove(at);
+                if (receiver && callee.Contains("::Invoke(", StringComparison.Ordinal) &&
+                    args.FirstOrDefault(a => a.Role == "receiver")?.Value is { Origin.Length: > 0 } delRecv &&
+                    fieldReadMeta.TryGetValue(delRecv.Origin, out var delMeta))
+                    delegateInvokes[at] = new(site, delMeta.DeclaringType, delMeta.Field, delMeta.FieldType);
+                else delegateInvokes.Remove(at);
                 if (target.ReturnType != "System.Void" || op == OpCodes.Newobj)
                     stack.Add(stringResult?.Invoke(calls[at]) ?? new("result", callee, Origin: $"call:{at}"));
             }
@@ -384,6 +391,8 @@ static class CilContract
                         if (receiver is { Kind: "receiver", Bits: 1, Origin.Length: > 0 })
                             parentAddressPath[addressPath] = receiver.Origin;
                     }
+                    if (!name.EndsWith('a'))
+                        fieldReadMeta[origin + "." + field] = (declaringType, field, fieldType);
                     if (!name.EndsWith('a') && fieldIsReference && receiver != null && TrackedNullOrigin(origin + "." + field))
                         referenceOrigins.Add(origin + "." + field);
                     if (!name.EndsWith('a') && fieldType == "System.Single" && declaringType is "UnityEngine.Vector2" or "UnityEngine.Vector3" && field is "x" or "y" or "z")
@@ -646,7 +655,7 @@ static class CilContract
 
         var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, callArgLiterals, unresolvedCallArgSlots, returnConstants, returnConstantsPartial, guardReturnChoices, discardedQueryCalls) = ExtractCilCallLiterals(metadata, names, body, indices, contractCalls, calls, signature.ReturnType, retValues, inputs, body.Regions.Length == 0 && unknowns.Count == 0);
 
-        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
     }
 
     enum LocalTypeKind { External, NonEnum, Int32Enum, OtherEnum }

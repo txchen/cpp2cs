@@ -881,4 +881,362 @@ public partial class ParityTests
         Assert.Contains(IlCalls.Compare(arrayEmptyNative, 128, pe, Token(pe, "NonEmptyNew")), f => f.Code == "CALLEE_MISSING");
         Assert.Contains(IlCalls.Compare(arrayEmptyNative, 128, pe, Token(pe, "EmptyStub")), f => f.Code == "CALLEE_MISSING");
     }
+
+    [CatalogTheory]
+    [InlineData("DELEGATE_INVOKE_MISSING")]
+    public void DetectOmittedDelegateFieldInvocation(string code)
+    {
+        const string source = """
+            using System;
+            class Notifier
+            {
+                public Action<int> Started;
+                public int Current;
+                public void MarkDone() { Current++; }
+                public void FireStarted() { MarkDone(); Started?.Invoke(Current); }
+                public void StubHelper() { throw new NotImplementedException(); }
+            }
+            class Runner
+            {
+                Notifier _notifier;
+                int _state;
+                public void BrokenMarkOnly() { _notifier.MarkDone(); _state = 1; }
+                public void FixedDirect() { _notifier.MarkDone(); _notifier.Started?.Invoke(_notifier.Current); _state = 1; }
+                public void FixedViaHelper() { _notifier.FireStarted(); _state = 1; }
+                public void FixedViaForwardedArg() { _notifier.MarkDone(); Fire(_notifier.Started, _notifier.Current); _state = 1; }
+                public void FixedViaForwardedArgInTryFinally() { try { _notifier.MarkDone(); Fire(_notifier.Started, _notifier.Current); } finally { Cleanup(); } _state = 1; }
+                public void FixedViaStubHelper() { _notifier.StubHelper(); _state = 1; }
+                static void Fire(Action<int> callback, int value) { callback?.Invoke(value); }
+                static void Cleanup() {}
+            }
+            """;
+        using var pe = Compile(source);
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        var native = Body(Token(pe, "BrokenMarkOnly")) with
+        {
+            Calls =
+            [
+                new CallSite(0x130, ["Example.dll!Notifier::MarkDone()->System.Void"])
+                {
+                    Result = new("System.Void", Register.None, false, null)
+                }
+            ],
+            DelegateInvokes =
+            [
+                new DelegateInvokeSite(0x140, "Notifier", "Started", "System.Action`1<System.Int32>")
+            ]
+        };
+
+        MethodContract? ResolveOriginal(string sig) => sig switch
+        {
+            "Example.dll!Notifier::MarkDone()->System.Void" => Body(Token(pe, "MarkDone")),
+            "Example.dll!Notifier::StubHelper()->System.Void" => Body(Token(pe, "StubHelper")) with
+            {
+                DelegateInvokes = [new DelegateInvokeSite(0x200, "Notifier", "Started", "System.Action`1<System.Int32>")]
+            },
+            _ => null
+        };
+
+        var brokenFinding = Assert.Single(DelegateInvokeParity.Compare(native, Read("BrokenMarkOnly"), 0, pe, Token(pe, "BrokenMarkOnly"), ResolveOriginal));
+        Assert.Equal(code, brokenFinding.Code);
+        Assert.Equal("HIGH", brokenFinding.Severity);
+        Assert.Equal("Notifier::Started.Invoke", brokenFinding.Expected);
+
+        Assert.Empty(DelegateInvokeParity.Compare(native, Read("FixedDirect"), 0, pe, Token(pe, "FixedDirect"), ResolveOriginal));
+        Assert.Empty(DelegateInvokeParity.Compare(native, Read("FixedViaHelper"), 0, pe, Token(pe, "FixedViaHelper"), ResolveOriginal));
+        Assert.Empty(DelegateInvokeParity.Compare(native, Read("FixedViaForwardedArg"), 0, pe, Token(pe, "FixedViaForwardedArg"), ResolveOriginal));
+        Assert.Empty(DelegateInvokeParity.Compare(native, Read("FixedViaForwardedArgInTryFinally"), 0, pe, Token(pe, "FixedViaForwardedArgInTryFinally"), ResolveOriginal));
+
+        var stubNative = native with
+        {
+            Calls = []
+        };
+        var stubHelperContract = Read("FixedViaStubHelper") with
+        {
+            Calls = [new CallSite(0x10, ["Example.dll!Notifier::StubHelper()->System.Void"]) { Result = new("System.Void", Register.None, false, null) }]
+        };
+        Assert.Empty(DelegateInvokeParity.Compare(stubNative, stubHelperContract, 0, pe, Token(pe, "FixedViaStubHelper"), ResolveOriginal));
+    }
+
+    [Fact]
+    public void MultidimensionalArrayIntrinsicsDoNotDisableCalleeMissing()
+    {
+        const string source = """
+            class Sink { public static void Record() {} }
+            class GridLoader
+            {
+                int[,] _grid;
+                public void Broken(int r, int c) { var g = new int[r, c]; g[0, 0] = 1; _grid = g; }
+                public void Fixed(int r, int c) { var g = new int[r, c]; g[0, 0] = 1; Sink.Record(); _grid = g; }
+            }
+            """;
+        using var pe = Compile(source);
+        var native = Body(Token(pe, "Broken")) with
+        {
+            Calls =
+            [
+                new CallSite(0x120, ["Example.dll!Sink::Record()->System.Void"])
+                {
+                    Result = new("System.Void", Register.None, false, null)
+                }
+            ]
+        };
+
+        Assert.Contains(IlCalls.Compare(native, 0, pe, Token(pe, "Broken")), f => f.Code == "CALLEE_MISSING" && f.Expected.Contains("Sink::Record", StringComparison.Ordinal));
+        Assert.DoesNotContain(IlCalls.Compare(native, 0, pe, Token(pe, "Fixed")), f => f.Code == "CALLEE_MISSING");
+    }
+
+    [Fact]
+    public void OpaqueHandlerChecksDirectCallsFloatLiteralsAndChainedFieldReads()
+    {
+        const string source = """
+            using System;
+            using System.Collections.Generic;
+            class BoundsData { public float Limit; }
+            class Worker
+            {
+                BoundsData _data;
+                static void Notify() {}
+                public float Broken(List<int> items, float x)
+                {
+                    using (var e = items.GetEnumerator())
+                    {
+                        return x;
+                    }
+                }
+                public float Fixed(List<int> items, float x)
+                {
+                    using (var e = items.GetEnumerator())
+                    {
+                        Notify();
+                        return x * 0.5f + _data.Limit;
+                    }
+                }
+            }
+            """;
+        using var pe = Compile(source);
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        var native = Body(Token(pe, "Broken")) with
+        {
+            OpaqueHandler = true,
+            Calls =
+            [
+                new CallSite(0x110, ["Example.dll!Worker::Notify()->System.Void"]) { Result = new("System.Void", Register.None, false, null) },
+                new CallSite(0x120, ["mscorlib.dll!System.IDisposable::Dispose()->System.Void"]) { Result = new("System.Void", Register.None, false, null) }
+            ],
+            Literals =
+            [
+                new LiteralUse(0x130, 4, BitConverter.SingleToUInt32Bits(0.5f), "0.5f")
+            ],
+            Fields =
+            [
+                new FieldAccess(0x140, "this._data", "Limit", "System.Single", OpAccess.Read, null) { DeclaringType = "BoundsData" },
+                new FieldAccess(0x144, "this", "<>1__state", "System.Int32", OpAccess.Read, null) { DeclaringType = "Worker" }
+            ]
+        };
+
+        Assert.Contains(IlCalls.Compare(native, 0, pe, Token(pe, "Broken")), f => f.Code == "CALLEE_MISSING" && f.Expected.Contains("Worker::Notify", StringComparison.Ordinal));
+        Assert.Contains(LiteralParity.Floats(native, Read("Broken"), 0, false), f => f.Code == "CONST_FLOAT_MISSING");
+        Assert.Contains(FieldParity.Compare(native, 0, pe, Token(pe, "Broken")), f => f.Code == "FIELD_MISSING" && f.Expected.Contains("BoundsData::Limit", StringComparison.Ordinal));
+
+        Assert.DoesNotContain(IlCalls.Compare(native, 0, pe, Token(pe, "Fixed")), f => f.Code == "CALLEE_MISSING");
+        Assert.Empty(LiteralParity.Floats(native, Read("Fixed"), 0, false));
+        Assert.Empty(FieldParity.Compare(native, 0, pe, Token(pe, "Fixed")));
+    }
+
+    [Fact]
+    public void CallFramePreservesMsvcFrameAliasAndCallerHomeAreaAcrossCalls()
+    {
+        // mov rax, rsp; mov [rax+8], rcx; push rbx; sub rsp, 0x20; call +0; mov rcx, [rsp+0x30]
+        byte[] code = Convert.FromHexString("4889E048894808534883EC20E800000000488B4C2430");
+        var decoder = Decoder.Create(64, code, 0x1000);
+        var frame = new CallFrame();
+        var thisVal = new FrameValue("receiver", "SampleStateMachine", Origin: "this");
+        frame.Assign(Register.RCX, thisVal);
+        while (decoder.IP < 0x1000UL + (ulong)code.Length)
+        {
+            decoder.Decode(out var ins);
+            frame.Step(ins, _ => null, null);
+        }
+        Assert.Equal(thisVal, frame.Value(Register.RCX));
+    }
+
+    [Fact]
+    public void CallFrameInvalidatesHomeSlotOnIndexedStackAliasWriteAndPartialOverlapEscape()
+    {
+        // (1) Indexed write through mov rax, rsp alias:
+        // mov rax, rsp; mov [rax+8], rcx; mov [rax+rdx*8+8], r8; mov rcx, [rsp+8]
+        byte[] indexedCode = Convert.FromHexString("4889E0488948084C8944D008488B4C2408");
+        var indexedDecoder = Decoder.Create(64, indexedCode, 0x1000);
+        var indexedFrame = new CallFrame();
+        var thisVal = new FrameValue("receiver", "SampleStateMachine", Origin: "this");
+        indexedFrame.Assign(Register.RCX, thisVal);
+        while (indexedDecoder.IP < 0x1000UL + (ulong)indexedCode.Length)
+        {
+            indexedDecoder.Decode(out var ins);
+            indexedFrame.Step(ins, _ => null, null);
+        }
+        Assert.Null(indexedFrame.Value(Register.RCX));
+
+        // (2) Partial-slot overlap escape: [rsp+8] is 8-byte [8,16), lea rdx, [rsp+12] escapes [12,44):
+        // mov [rsp+8], rcx; lea rdx, [rsp+12]; call +0; mov rcx, [rsp+8]
+        byte[] overlapCode = Convert.FromHexString("48894C2408488D54240CE800000000488B4C2408");
+        var overlapDecoder = Decoder.Create(64, overlapCode, 0x2000);
+        var overlapFrame = new CallFrame();
+        overlapFrame.Assign(Register.RCX, thisVal);
+        while (overlapDecoder.IP < 0x2000UL + (ulong)overlapCode.Length)
+        {
+            overlapDecoder.Decode(out var ins);
+            overlapFrame.Step(ins, _ => null, null);
+        }
+        Assert.Null(overlapFrame.Value(Register.RCX));
+    }
+
+    [Fact]
+    public void SliceRecognizesRegisterAndMemoryOperandDelegateInvocations()
+    {
+        static MethodContract DelegateSlice(string hex)
+        {
+            var s = new BinarySample();
+            s.Set(19, 0, s.Name("Notifier"));
+            s.Set(19, 28, 1);
+            s.Tables[19][68] = 1;
+            // Add a second type definition: System.Action (index 1), cloning valid sentinel fields from Type 0
+            byte[] actionType = [.. s.Tables[19].GetRange(0, 88)];
+            s.Tables[19].AddRange(actionType);
+            s.Set(19, 88 + 0, s.Name("Action"));
+            s.Set(19, 88 + 4, s.Name("System"));
+            s.Set(19, 88 + 8, 3); // Self = type-ref 3
+            s.Set(19, 88 + 16, -1); // Parent = none
+            s.Set(19, 88 + 32, -1); // FieldsStart
+            s.Set(19, 88 + 36, -1); // MethodsStart
+            s.Set(19, 88 + 84, 0x02000002); // Token
+            s.Tables[19][88 + 64] = 0; // method count = 0
+            s.Tables[19][88 + 68] = 0; // field count = 0
+            s.Set(20, 12, 2); // image has 2 types
+            s.Set(5, 0, s.Name("Run"));
+            s.Set(5, 24, 0x86); // instance method
+            s.Data(272, 1 << 16); // void return
+            s.Tables[11].AddRange(BinarySample.Words(s.Name("Started"), 3, 0x04000001));
+            s.Word(176, 4);
+            s.Pointer(184, 800);
+            foreach (var (n, offset) in new[] { 264, 368, 384, 900 }.Index())
+                s.Pointer(800 + 8 * n, offset);
+            // Type-ref 3 = CLASS (0x12) pointing to TypeDef 1 (System.Action)
+            s.Data(900, 1, 0, 0x12 << 16);
+            s.Word(208, 2);
+            s.Pointer(216, 2256);
+            s.Pointer(2256, 920);
+            s.Data(920, 16); // Started at offset 0x10
+            s.Word(224, 2);
+            s.Pointer(232, 2296);
+            for (int n = 0; n < 2; n++) s.Pointer(2296 + 8 * n, 2344 + 16 * n);
+            Convert.FromHexString(hex).CopyTo(s.Image, 512);
+            return s.Root();
+        }
+
+        // Register-indirect: mov rcx, [rcx+10h]; mov rax, [rcx+18h]; call rax; ret
+        var regNative = DelegateSlice("488B4910488B4118FFD0C3");
+        var regInvoke = Assert.Single(regNative.DelegateInvokes);
+        Assert.Equal("Notifier", regInvoke.DeclaringType);
+        Assert.Equal("Started", regInvoke.Field);
+        Assert.Equal("System.Action", regInvoke.DelegateType);
+
+        // Memory-indirect call: mov rcx, [rcx+10h]; call qword ptr [rcx+18h]; ret
+        var memCallNative = DelegateSlice("488B4910FF5118C3");
+        var memCallInvoke = Assert.Single(memCallNative.DelegateInvokes);
+        Assert.Equal("Notifier", memCallInvoke.DeclaringType);
+        Assert.Equal("Started", memCallInvoke.Field);
+
+        // Memory-indirect tail jmp: mov rcx, [rcx+10h]; jmp qword ptr [rcx+18h]
+        var memJmpNative = DelegateSlice("488B4910FF6118");
+        var memJmpInvoke = Assert.Single(memJmpNative.DelegateInvokes);
+        Assert.Equal("Notifier", memJmpInvoke.DeclaringType);
+        Assert.Equal("Started", memJmpInvoke.Field);
+    }
+
+    [Fact]
+    public void OpaqueHandlerAbstainsOnUnexpandedExternalHelperAndUserDisposeFloat()
+    {
+        const string helperSource = """
+            using System;
+            public static class ExternalHelper { public static void Run() {} }
+            public sealed class ExternalResource : IDisposable { public void Dispose() {} }
+            """;
+        var helperComp = CSharpCompilation.Create("ExternalLib", [CSharpSyntaxTree.ParseText(helperSource)], [Core], Options);
+        using var helperStream = new MemoryStream();
+        Assert.True(helperComp.Emit(helperStream).Success);
+        var helperRef = MetadataReference.CreateFromImage(helperStream.ToArray());
+
+        const string source = """
+            using System;
+            struct UserScope : IDisposable
+            {
+                public float Scale;
+                public void Dispose() { Scale *= 0.5f; }
+            }
+            class Sink { public static void Record() {} }
+            class Caller
+            {
+                public void CallExternal()
+                {
+                    using (new UserScope())
+                    {
+                        ExternalHelper.Run();
+                    }
+                }
+                public void DisposeExternalResource(ExternalResource res)
+                {
+                    try { } finally { res.Dispose(); }
+                }
+                public float UseUserDispose(float x)
+                {
+                    using (new UserScope())
+                    {
+                        return x;
+                    }
+                }
+            }
+            """;
+        var comp = CSharpCompilation.Create("Example", [CSharpSyntaxTree.ParseText(source)], [Core, helperRef], Options);
+        using var buf = new MemoryStream();
+        Assert.True(comp.Emit(buf).Success);
+        using var pe = new PEReader(new MemoryStream(buf.ToArray()));
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        // Cross-assembly unexpanded helper in opaque handler must NOT emit false CALLEE_MISSING
+        var externalNative = Body(Token(pe, "CallExternal")) with
+        {
+            OpaqueHandler = true,
+            Calls =
+            [
+                new CallSite(0x110, ["Example.dll!Sink::Record()->System.Void"]) { Result = new("System.Void", Register.None, false, null) }
+            ]
+        };
+        Assert.DoesNotContain(IlCalls.Compare(externalNative, 0, pe, Token(pe, "CallExternal")), f => f.Code == "CALLEE_MISSING");
+
+        // External user-defined Resource.Dispose() in try/finally must NOT bypass directCoverage and emit false CALLEE_MISSING
+        var externalDisposeNative = Body(Token(pe, "DisposeExternalResource")) with
+        {
+            OpaqueHandler = true,
+            Calls =
+            [
+                new CallSite(0x110, ["Example.dll!Sink::Record()->System.Void"]) { Result = new("System.Void", Register.None, false, null) }
+            ]
+        };
+        Assert.DoesNotContain(IlCalls.Compare(externalDisposeNative, 0, pe, Token(pe, "DisposeExternalResource")), f => f.Code == "CALLEE_MISSING");
+
+        // User Dispose() inlining 0.5f must NOT emit false CONST_FLOAT_MISSING
+        var disposeFloatNative = Body(Token(pe, "UseUserDispose")) with
+        {
+            OpaqueHandler = true,
+            Literals =
+            [
+                new LiteralUse(0x130, 4, BitConverter.SingleToUInt32Bits(0.5f), "0.5f")
+            ]
+        };
+        Assert.Empty(LiteralParity.Floats(disposeFloatNative, Read("UseUserDispose"), 0, false));
+    }
 }

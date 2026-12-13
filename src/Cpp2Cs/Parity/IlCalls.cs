@@ -9,6 +9,42 @@ record IlTokens(OpCode Op, EntityHandle Member, string? Text, int Integer);
 
 static class IlCalls
 {
+    internal static bool IsArrayIntrinsic(string name)
+    {
+        int sep = name.IndexOf("::", StringComparison.Ordinal);
+        return sep > 0 && name[sep - 1] == ']';
+    }
+
+    static bool IsKnownOpaqueFrameworkCall(string name)
+    {
+        string normalized = NormalizeBcl(name);
+        return normalized.StartsWith("UnityEngine.CoreModule.dll!UnityEngine.Pool.CollectionPool`", StringComparison.Ordinal) ||
+            normalized.StartsWith("UnityEngine.CoreModule.dll!UnityEngine.Pool.PooledObject`", StringComparison.Ordinal) ||
+            normalized.StartsWith("mscorlib.dll!System.Collections.Generic.List`1", StringComparison.Ordinal) ||
+            normalized.StartsWith("mscorlib.dll!System.Collections.Generic.HashSet`1", StringComparison.Ordinal) ||
+            normalized.StartsWith("mscorlib.dll!System.Collections.Generic.Queue`1", StringComparison.Ordinal) ||
+            normalized.StartsWith("mscorlib.dll!System.Collections.Generic.Dictionary`2", StringComparison.Ordinal) ||
+            normalized.StartsWith("mscorlib.dll!System.Threading.Monitor::", StringComparison.Ordinal) ||
+            normalized.EndsWith("!System.Object::.ctor()->System.Void", StringComparison.Ordinal) ||
+            normalized.Contains(".CompilerServices.", StringComparison.Ordinal) ||
+            normalized.Contains("::AwaitUnsafeOnCompleted", StringComparison.Ordinal) ||
+            normalized.Contains("::AwaitOnCompleted", StringComparison.Ordinal);
+    }
+
+    static bool IsOpaquePlumbingCall(string name) =>
+        name.EndsWith("::Dispose()->System.Void", StringComparison.Ordinal) ||
+        name.EndsWith(".Dispose()->System.Void", StringComparison.Ordinal) ||
+        name.Contains("::GetEnumerator()->", StringComparison.Ordinal) ||
+        name.Contains("+Enumerator<", StringComparison.Ordinal) ||
+        name.Contains("+Enumerator::", StringComparison.Ordinal) ||
+        name.Contains("::AddWithResize(", StringComparison.Ordinal) ||
+        name.Contains(".CompilerServices.", StringComparison.Ordinal) ||
+        name.Contains("::AwaitUnsafeOnCompleted", StringComparison.Ordinal) ||
+        name.Contains("::AwaitOnCompleted", StringComparison.Ordinal) ||
+        name.EndsWith("!System.Object::.ctor()->System.Void", StringComparison.Ordinal) ||
+        name.StartsWith("mscorlib.dll!System.Threading.Monitor::", StringComparison.Ordinal) ||
+        name.Contains("+<>", StringComparison.Ordinal);
+
     static List<IlTokens>? StraightLine(CilBody decoded)
     {
         if (decoded.Regions.Length != 0) return null;
@@ -34,14 +70,14 @@ static class IlCalls
         bool Owned(CallSite c) => contract.CompleteExtent || c.Site >= imageBase && contract.Fragments.Any(f => c.Site - imageBase >= f.Begin && c.Site - imageBase < f.End);
         var required = contract.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null && Owned(c)).GroupBy(c => ParentingCall.Normalize(c.Candidates[0].Split(" slot ", StringSplitOptions.None)[0])).ToArray();
         if (contract.OpaqueHandler || !direct.CompleteExtent || direct.Calls.Any(c => c.Candidates.Length != 1))
-            return CompareOpaqueVirtualCalls(contract, imageBase, pe, handle, decoded, required, options, sameVirtualSlot);
+            return CompareOpaqueVirtualCalls(contract, imageBase, pe, handle, decoded, required, options, sameVirtualSlot, resolveOriginal);
         var calls = direct.Calls.SelectMany(c => c.Candidates).Select(ParentingCall.Normalize).ToHashSet();
         var aligned = direct;
         var effects = direct.Calls.Select(c => c.Candidates[0]).ToHashSet();
         bool completeEffects = true;
         IEnumerable<Finding> stringFindings = [];
         var nativeTargets = required.Select(g => g.Key).ToHashSet();
-        bool CandidateOnly(string name) => name.StartsWith(direct.Identity.Image + "!", StringComparison.Ordinal) && !nativeTargets.Contains(ParentingCall.Normalize(name)) && originalMethod?.Invoke(name) != true;
+        bool CandidateOnly(string name) => name.StartsWith(direct.Identity.Image + "!", StringComparison.Ordinal) && !IsArrayIntrinsic(name) && !nativeTargets.Contains(ParentingCall.Normalize(name)) && originalMethod?.Invoke(name) != true;
         bool checkStrings = LiteralParity.NeedsStrings(contract, originalPe != null);
         bool completeCoverage = true;
         bool hasEmptyArrayAlloc = CalleeEquivalence.HasEmptyArrayAllocation(decoded);
@@ -208,17 +244,43 @@ static class IlCalls
 
     static string NormalizeBcl(string name) => CalleeEquivalence.NormalizeBcl(name);
 
-    static Finding[] CompareOpaqueVirtualCalls(MethodContract contract, ulong imageBase, PEReader pe, MethodDefinitionHandle root, CilBody decoded, IGrouping<string, CallSite>[] required, ParityOptions? options, Func<string, string, bool>? sameVirtualSlot)
+    static Finding[] CompareOpaqueVirtualCalls(MethodContract contract, ulong imageBase, PEReader pe, MethodDefinitionHandle root, CilBody decoded, IGrouping<string, CallSite>[] required, ParityOptions? options, Func<string, string, bool>? sameVirtualSlot, Func<string, MethodContract?>? resolveOriginal = null)
     {
-        var virtualRequired = required.Where(g => g.Any(c => c.Slot.HasValue && c.Dispatch != null)).ToArray();
-        if (virtualRequired.Length == 0) return [];
+        var checkedRequired = contract.CompleteExtent
+            ? required.Where(g => g.Any(c => c.Slot.HasValue && c.Dispatch != null) || !IsOpaquePlumbingCall(g.Key)).ToArray()
+            : required.Where(g => g.Any(c => c.Slot.HasValue && c.Dispatch != null)).ToArray();
+        if (checkedRequired.Length == 0) return [];
         var reader = pe.GetMetadataReader();
         var names = new CallNames(reader);
         string image = reader.GetString(reader.GetModuleDefinition().Name);
         var nativeTargets = required.Select(g => g.Key).ToHashSet(StringComparer.Ordinal);
+        var nativeTargetsBcl = nativeTargets.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
         HashSet<string> calls = new(StringComparer.Ordinal);
         List<(MethodDefinitionHandle Target, string[] MethodArgs, string[] TypeArgs)> localHelpers = [];
         bool completeCoverage = true;
+        bool directCoverage = true;
+        bool hasEmptyArrayAlloc = CalleeEquivalence.HasEmptyArrayAllocation(decoded);
+
+        void AccountExternalCall(string normalized)
+        {
+            if (IsArrayIntrinsic(normalized) || nativeTargets.Contains(normalized) || nativeTargetsBcl.Contains(NormalizeBcl(normalized)) || IsKnownOpaqueFrameworkCall(normalized))
+                return;
+            if (resolveOriginal?.Invoke(normalized) is { } helper)
+            {
+                if (!helper.CompleteExtent || helper.OpaqueHandler || helper.Calls.Any(c => !c.IsRuntimeHelper && (c.Candidates.Length != 1 || c.Result == null)))
+                {
+                    directCoverage = false;
+                    return;
+                }
+                foreach (var hc in helper.Calls)
+                    if (!hc.IsRuntimeHelper && hc.Candidates is [var hTarget])
+                        calls.Add(ParentingCall.Normalize(hTarget.Split(" slot ", 2)[0]));
+            }
+            else if (!IsKnownOpaqueFrameworkCall(normalized))
+            {
+                directCoverage = false;
+            }
+        }
 
         foreach (var ins in decoded.Instructions)
         {
@@ -227,7 +289,12 @@ static class IlCalls
             if (names.Method(ins.Member) is not { } target) return [];
             string normalized = ParentingCall.Normalize(target);
             calls.Add(normalized);
-            if (!normalized.StartsWith(image + "!", StringComparison.Ordinal) || nativeTargets.Contains(normalized)) continue;
+            if (!normalized.StartsWith(image + "!", StringComparison.Ordinal))
+            {
+                AccountExternalCall(normalized);
+                continue;
+            }
+            if (IsArrayIntrinsic(normalized) || nativeTargets.Contains(normalized)) continue;
             var member = ins.Member;
             string[] methodArgs = [];
             string[] typeArgs = [];
@@ -279,12 +346,18 @@ static class IlCalls
             localHelpers.Add((defHandle, methodArgs, typeArgs));
         }
 
-        bool OpaqueMatches(IGrouping<string, CallSite> group, HashSet<string> bclSet) =>
-            calls.Contains(group.Key) || bclSet.Contains(NormalizeBcl(group.Key)) ||
-            MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot);
+        CalleeEquivalence.AddConstrainedCalls(decoded, reader, names, calls);
+
+        bool OpaqueMatches(IGrouping<string, CallSite> group, HashSet<string> bclSet)
+        {
+            string expectedBcl = NormalizeBcl(group.Key);
+            return calls.Contains(group.Key) || bclSet.Contains(expectedBcl) ||
+                CalleeEquivalence.Matches(group.Key, expectedBcl, calls, hasEmptyArrayAlloc) ||
+                group.Any(c => c.Slot.HasValue) && MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot);
+        }
 
         var initialBcl = calls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
-        if (virtualRequired.All(g => OpaqueMatches(g, initialBcl)))
+        if (checkedRequired.All(g => OpaqueMatches(g, initialBcl)))
             return [];
 
         foreach (var (helper, methodArgs, typeArgs) in localHelpers)
@@ -303,9 +376,14 @@ static class IlCalls
                 {
                     string name = ParentingCall.Normalize(c.Candidates[0]);
                     calls.Add(name);
-                    if (name.StartsWith(image + "!", StringComparison.Ordinal) && !nativeTargets.Contains(name) && !edges.Contains((part.Contract, c.Site)))
+                    if (!name.StartsWith(image + "!", StringComparison.Ordinal))
+                        AccountExternalCall(name);
+                    else if (!IsArrayIntrinsic(name) && !nativeTargets.Contains(name) && !edges.Contains((part.Contract, c.Site)))
                         completeCoverage = false;
                 }
+                CalleeEquivalence.AddConstrainedCalls(part.Decoded, reader, new CallNames(reader, [.. part.MethodArguments], [.. part.TypeArguments]), calls);
+                if (!hasEmptyArrayAlloc && CalleeEquivalence.HasEmptyArrayAllocation(part.Decoded))
+                    hasEmptyArrayAlloc = true;
             }
         }
 
@@ -313,8 +391,10 @@ static class IlCalls
         var finalBcl = calls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
         List<Finding> findings = [];
         string code = contract.CompleteExtent ? "CALLEE_MISSING" : "TRUNCATED_CALLEE_MISSING";
-        foreach (var group in virtualRequired)
+        foreach (var group in checkedRequired)
         {
+            bool isVirtual = group.Any(c => c.Slot.HasValue && c.Dispatch != null);
+            if (!isVirtual && !directCoverage) continue;
             if (OpaqueMatches(group, finalBcl)) continue;
             string severity = !contract.CompleteExtent || EngineEffects.Observable(group.Key) || options?.CriticalCalls.Contains(group.Key) == true ? "HIGH" : "MEDIUM";
             findings.Add(new(code, severity, $"0x{group.First().Site - imageBase:X8}", group.Key, "absent",
