@@ -38,9 +38,799 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
     public PhysicalMethod Trace(int method)
     {
         if (!InScope(metadata, method, assemblies)) throw new InvalidDataException("Method outside selected images.");
-        ulong entry = reg.Entries[method];
+        return TraceEntry(reg.Entries[method]);
+    }
+
+    PhysicalMethod TraceEntry(ulong entry)
+    {
         if (!traces.TryGetValue(entry, out var trace)) traces.Add(entry, trace = PhysicalMethods.Trace(image, entry, sorted));
         return trace;
+    }
+
+    readonly Lazy<ILookup<int, int>> specsByMethod = new(() => Enumerable.Range(0, reg.Specs.Length)
+        .Where(n => reg.SpecEntries[n] != 0)
+        .ToLookup(n => reg.Specs[n].Method));
+    readonly Lazy<Dictionary<ulong, int>> specEntryCounts = new(() => reg.SpecEntries
+        .Where(a => a != 0)
+        .GroupBy(a => a)
+        .ToDictionary(g => g.Key, g => g.Count()));
+    readonly Lazy<HashSet<ulong>> cxxThrowSlots = new(() => image.ImportSlots("_CxxThrowException", _ => true));
+    HashSet<ulong>? rethrowExportSet;
+    HashSet<ulong> RethrowExports() => rethrowExportSet ??= new[]
+    {
+        "il2cpp_codegen_rethrow_exception",
+        "il2cpp_raise_exception"
+    }.Select(name => RuntimeExports.Entry(image, name))
+        .OfType<ulong>()
+        .SelectMany(e => new[] { e, RuntimeExports.ResolveThunk(image, e, sorted) })
+        .ToHashSet();
+
+    int? ResolveSharedGenericSpec(int m)
+    {
+        var candidates = specsByMethod.Value[m].ToArray();
+        if (candidates.Length == 0) return null;
+        int best = -1;
+        (bool AllObj, int Obj, bool AllRef, int Refs, int Shared, string Sig, int Index) bestKey = default;
+        foreach (int n in candidates)
+        {
+            var spec = reg.Specs[n];
+            var (obj, refs, total) = types.InstantiationRank(spec.ClassInst, spec.MethodInst);
+            bool allObj = total > 0 && obj == total;
+            bool allRef = total > 0 && refs == total;
+            int shared = specEntryCounts.Value.GetValueOrDefault(reg.SpecEntries[n]);
+            string sig = types.Method(m, spec.ClassInst, spec.MethodInst);
+            var key = (allObj, obj, allRef, refs, shared, sig, n);
+            if (best < 0 || CompareSpecKey(key, bestKey) < 0)
+            {
+                best = n;
+                bestKey = key;
+            }
+        }
+        return best;
+    }
+
+    static int CompareSpecKey(
+        (bool AllObj, int Obj, bool AllRef, int Refs, int Shared, string Sig, int Index) left,
+        (bool AllObj, int Obj, bool AllRef, int Refs, int Shared, string Sig, int Index) right)
+    {
+        int c = right.AllObj.CompareTo(left.AllObj);
+        if (c != 0) return c;
+        c = right.Obj.CompareTo(left.Obj);
+        if (c != 0) return c;
+        c = right.AllRef.CompareTo(left.AllRef);
+        if (c != 0) return c;
+        c = right.Refs.CompareTo(left.Refs);
+        if (c != 0) return c;
+        c = right.Shared.CompareTo(left.Shared);
+        if (c != 0) return c;
+        c = string.CompareOrdinal(left.Sig, right.Sig);
+        return c != 0 ? c : left.Index.CompareTo(right.Index);
+    }
+
+    readonly Dictionary<ulong, bool> rethrowCache = [];
+
+    bool IsRethrowTarget(ulong target, int depth = 0)
+    {
+        if (rethrowCache.TryGetValue(target, out bool cached)) return cached;
+        rethrowCache[target] = false;
+        bool result = CheckRethrowTarget(target, depth);
+        rethrowCache[target] = result;
+        return result;
+    }
+
+    bool CheckRethrowTarget(ulong target, int depth)
+    {
+        var exports = RethrowExports();
+        if (exports.Contains(target)) return true;
+        ulong resolved = RuntimeExports.ResolveThunk(image, target, sorted);
+        if (exports.Contains(resolved)) return true;
+        if (cxxThrowSlots.Value.Count != 0)
+        {
+            foreach (ulong addr in new[] { target, resolved })
+            {
+                try
+                {
+                    var code = image.Read(addr, 6, SectionCharacteristics.MemExecute);
+                    if (code[0] == 0xFF && code[1] == 0x25)
+                    {
+                        ulong slot = unchecked(addr + 6 + (ulong)BinaryPrimitives.ReadInt32LittleEndian(code[2..]));
+                        if (cxxThrowSlots.Value.Contains(slot)) return true;
+                    }
+                }
+                catch (InvalidDataException) { }
+            }
+        }
+        if (entries.Contains(target) || entries.Contains(resolved)) return false;
+        try
+        {
+            var trace = PhysicalMethods.TraceFunclet(image, resolved, sorted);
+            var insns = trace.Instructions;
+            if (insns.Length == 0) return false;
+            // Statically-linked MSVC _CxxThrowException loads EH_MAGIC_NUMBER1 (0x19930520).
+            for (int i = 0; i < insns.Length && i < 16; i++)
+            {
+                var ins = insns[i];
+                if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind is OpKind.Immediate32 or OpKind.Immediate32to64 &&
+                    unchecked((uint)ins.GetImmediate(1)) == 0x19930520u)
+                    return true;
+            }
+            if (depth < 2 && insns.Length <= 16 && !insns.Any(i => i.FlowControl == FlowControl.Return))
+            {
+                foreach (var ins in insns)
+                {
+                    if (ins.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch &&
+                        ins.NearBranchTarget != target && ins.NearBranchTarget != resolved &&
+                        IsRethrowTarget(ins.NearBranchTarget, depth + 1))
+                        return true;
+                }
+            }
+        }
+        catch (InvalidDataException) { }
+        return false;
+    }
+
+    bool MatchesHelperExport(ulong target, ulong? exportAddress)
+    {
+        if (exportAddress is not ulong export) return false;
+        ulong resolvedTarget = RuntimeExports.ResolveThunk(image, target, sorted);
+        ulong resolvedExport = RuntimeExports.ResolveThunk(image, export, sorted);
+        return target == export || target == resolvedExport || resolvedTarget == export || resolvedTarget == resolvedExport;
+    }
+
+    string? ResolveUniqueManagedCall(ulong target)
+    {
+        if (IsKnownRuntimeHelper(target)) return null;
+        var resolved = targets[target]
+            .Select(t => types.Method(t.Method, t.ClassInstance, t.MethodInstance))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        return resolved.Length == 1 ? resolved[0] : null;
+    }
+
+    enum FuncletValKind { TypeSlotAddress, TypeInfo }
+
+    readonly Dictionary<ulong, bool> metadataSlotResolvers = [];
+    bool objectClassResolved;
+    ulong? objectClassGlobal;
+
+    ulong? ObjectClassGlobal()
+    {
+        if (!objectClassResolved)
+        {
+            objectClassResolved = true;
+            objectClassGlobal = FindObjectClassGlobal();
+        }
+        return objectClassGlobal;
+    }
+
+    bool IsMetadataSlotResolver(ulong target)
+    {
+        if (metadataSlotResolvers.TryGetValue(target, out bool cached)) return cached;
+        metadataSlotResolvers[target] = false;
+        bool result = CheckMetadataSlotResolver(target);
+        metadataSlotResolvers[target] = result;
+        return result;
+    }
+
+    bool CheckMetadataSlotResolver(ulong target)
+    {
+        if (MatchesHelperExport(target, objectNew.Value) || MatchesHelperExport(target, assignable.Value))
+            return false;
+        var abi = Abi.For(image.Format);
+        var arg0Reg = abi.Argument(0, false).Register.GetFullRegister();
+        ulong cur = target;
+        PhysicalMethod? trace = null;
+        for (int hop = 0; hop < 4; hop++)
+        {
+            cur = RuntimeExports.ResolveThunk(image, cur, sorted);
+            if (entries.Contains(cur)) return false;
+            if (ResolvesTypes(cur)) return true;
+            try { trace = PhysicalMethods.TraceFunclet(image, cur, sorted); }
+            catch (InvalidDataException) { return false; }
+            var ops = trace.Instructions;
+            if (ops.Length == 0) return false;
+            if (ops.Length <= 6 && ops[^1].FlowControl == FlowControl.UnconditionalBranch &&
+                ops[^1].NearBranchTarget != cur &&
+                !ops[..^1].Any(o => o.Op0Kind == OpKind.Register && o.Op0Register.GetFullRegister() == arg0Reg && o.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push)))
+            {
+                cur = ops[^1].NearBranchTarget;
+                continue;
+            }
+            break;
+        }
+        if (trace == null || trace.Instructions.Length == 0) return false;
+        if (ResolvesTypes(cur)) return true;
+
+        var blocks = ControlFlow.Split(trace, cur, entries).ToDictionary(b => b.Start);
+        if (!blocks.ContainsKey(cur)) return false;
+        var volatileFull = abi.VolatileRegisters.Select(r => r.GetFullRegister()).ToHashSet();
+
+        bool loadedFromSlot = false;
+        bool testedTagBit = false;
+        bool decodedSlotTag = false;
+        bool returnsLoadedSlot = false;
+
+        var queue = new Queue<(ulong Start, HashSet<Register> AddrRegs, HashSet<Register> ValRegs, HashSet<Register> TagRegs, bool Loaded, bool Tested)>();
+        var visited = new HashSet<ulong>();
+        queue.Enqueue((cur, [arg0Reg], [], [], false, false));
+
+        while (queue.TryDequeue(out var st))
+        {
+            if (!visited.Add(st.Start) || !blocks.TryGetValue(st.Start, out var blk)) continue;
+            var addrRegs = new HashSet<Register>(st.AddrRegs);
+            var valRegs = new HashSet<Register>(st.ValRegs);
+            var tagRegs = new HashSet<Register>(st.TagRegs);
+            bool loaded = st.Loaded;
+            bool tested = st.Tested;
+
+            foreach (var op in blk.Instructions)
+            {
+                if (op.Mnemonic == Mnemonic.Xadd && op.Op0Kind == OpKind.Memory &&
+                    op.MemoryIndex == Register.None && op.MemoryDisplacement64 == 0 &&
+                    addrRegs.Contains(op.MemoryBase.GetFullRegister()) &&
+                    op.Op1Kind == OpKind.Register && op.Op1Register.GetSize() == 8)
+                {
+                    var dst = op.Op1Register.GetFullRegister();
+                    valRegs.Add(dst);
+                    tagRegs.Add(dst);
+                    addrRegs.Remove(dst);
+                    loaded = true;
+                    loadedFromSlot = true;
+                    continue;
+                }
+                if (op.Mnemonic == Mnemonic.Mov && op.Op0Kind == OpKind.Register && op.Op0Register.GetSize() == 8 &&
+                    op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None && op.MemoryDisplacement64 == 0 &&
+                    addrRegs.Contains(op.MemoryBase.GetFullRegister()))
+                {
+                    var dst = op.Op0Register.GetFullRegister();
+                    valRegs.Add(dst);
+                    tagRegs.Add(dst);
+                    addrRegs.Remove(dst);
+                    loaded = true;
+                    loadedFromSlot = true;
+                    continue;
+                }
+                if (op.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Register)
+                {
+                    var dst = op.Op0Register.GetFullRegister();
+                    var src = op.Op1Register.GetFullRegister();
+                    if (op.Mnemonic == Mnemonic.Mov && op.Op0Register.GetSize() == 8 && addrRegs.Contains(src)) addrRegs.Add(dst); else addrRegs.Remove(dst);
+                    if (op.Mnemonic == Mnemonic.Mov && op.Op0Register.GetSize() == 8 && valRegs.Contains(src)) valRegs.Add(dst); else valRegs.Remove(dst);
+                    if (tagRegs.Contains(src)) tagRegs.Add(dst); else tagRegs.Remove(dst);
+                    continue;
+                }
+                if (op.Mnemonic == Mnemonic.Not && op.Op0Kind == OpKind.Register)
+                {
+                    var dst = op.Op0Register.GetFullRegister();
+                    addrRegs.Remove(dst);
+                    valRegs.Remove(dst);
+                    continue;
+                }
+                if (op.Mnemonic == Mnemonic.Shr && op.Op0Kind == OpKind.Register && tagRegs.Contains(op.Op0Register.GetFullRegister()))
+                {
+                    var dst = op.Op0Register.GetFullRegister();
+                    if (op.Op1Kind == OpKind.Immediate8 && op.Immediate8 == 29)
+                        decodedSlotTag = true;
+                    addrRegs.Remove(dst);
+                    valRegs.Remove(dst);
+                    if (!(op.Op1Kind == OpKind.Immediate8 && op.Immediate8 == 1))
+                        tagRegs.Remove(dst);
+                    continue;
+                }
+                if (op.Mnemonic == Mnemonic.And && op.Op0Kind == OpKind.Register && tagRegs.Contains(op.Op0Register.GetFullRegister()) &&
+                    op.Op1Kind is OpKind.Immediate32 or OpKind.Immediate32to64 && unchecked((uint)op.GetImmediate(1)) == 0x0FFFFFFFu)
+                {
+                    var dst = op.Op0Register.GetFullRegister();
+                    decodedSlotTag = true;
+                    addrRegs.Remove(dst);
+                    valRegs.Remove(dst);
+                    tagRegs.Remove(dst);
+                    continue;
+                }
+                if ((op.Mnemonic == Mnemonic.Test && op.Op0Kind == OpKind.Register && tagRegs.Contains(op.Op0Register.GetFullRegister()) &&
+                        op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate32 or OpKind.Immediate32to64 && (op.GetImmediate(1) & 1UL) == 1UL) ||
+                    (op.Mnemonic == Mnemonic.Bt && op.Op0Kind == OpKind.Register && tagRegs.Contains(op.Op0Register.GetFullRegister()) &&
+                        op.Op1Kind == OpKind.Immediate8 && op.Immediate8 == 0))
+                {
+                    tested = true;
+                    testedTagBit = true;
+                    continue;
+                }
+                if (op.FlowControl == FlowControl.Return)
+                {
+                    if (loaded && valRegs.Contains(Register.RAX))
+                        returnsLoadedSlot = true;
+                    continue;
+                }
+                if (op.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                {
+                    foreach (var vr in volatileFull) { addrRegs.Remove(vr); valRegs.Remove(vr); tagRegs.Remove(vr); }
+                    continue;
+                }
+                if (op.Op0Kind == OpKind.Register && op.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push))
+                {
+                    var dst = op.Op0Register.GetFullRegister();
+                    addrRegs.Remove(dst);
+                    valRegs.Remove(dst);
+                    tagRegs.Remove(dst);
+                }
+            }
+
+            foreach (var edge in blk.Edges)
+                if (edge.Kind != "tail call" && blocks.ContainsKey(edge.Target))
+                    queue.Enqueue((edge.Target, addrRegs, valRegs, tagRegs, loaded, tested));
+        }
+
+        return loadedFromSlot && testedTagBit && decodedSlotTag && returnsLoadedSlot;
+    }
+
+    ulong? FindObjectClassGlobal()
+    {
+        if (assignable.Value is not ulong exportAddr) return null;
+        ulong impl = RuntimeExports.ResolveThunk(image, exportAddr, sorted);
+        if (entries.Contains(impl)) return null;
+        PhysicalMethod trace;
+        try { trace = PhysicalMethods.TraceFunclet(image, impl, sorted); }
+        catch (InvalidDataException) { return null; }
+        if (trace.Instructions.Length == 0) return null;
+
+        var blocks = ControlFlow.Split(trace, impl, entries).ToDictionary(b => b.Start);
+        if (!blocks.ContainsKey(impl)) return null;
+
+        bool ReturnsTrueBlock(ulong target)
+        {
+            ulong cur = target;
+            bool setOne = false;
+            HashSet<ulong> seen = [];
+            for (int step = 0; step < 4 && seen.Add(cur) && blocks.TryGetValue(cur, out var tb); step++)
+            {
+                foreach (var op in tb.Instructions)
+                {
+                    if (op.FlowControl is FlowControl.Call or FlowControl.IndirectCall) return false;
+                    if (op.Mnemonic == Mnemonic.Mov && op.Op0Kind == OpKind.Register &&
+                        op.Op0Register is Register.AL or Register.EAX or Register.RAX &&
+                        op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate32 or OpKind.Immediate32to64 &&
+                        op.GetImmediate(1) == 1)
+                    {
+                        setOne = true;
+                        continue;
+                    }
+                    if (op.FlowControl == FlowControl.Return) return setOne;
+                    if (op.Op0Kind == OpKind.Register && op.Op0Register.GetFullRegister() == Register.RAX &&
+                        op.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push))
+                        setOne = false;
+                }
+                if (tb.Edges is [{ Kind: "next" or "goto" } edge])
+                    cur = edge.Target;
+                else
+                    return false;
+            }
+            return false;
+        }
+
+        var abi = Abi.For(image.Format);
+        var arg0Reg = abi.Argument(0, false).Register.GetFullRegister();
+        var volatileFull = abi.VolatileRegisters.Select(r => r.GetFullRegister()).ToHashSet();
+        HashSet<ulong> candidates = [];
+        var queue = new Queue<(ulong Start, HashSet<Register> KlassRegs, Dictionary<Register, ulong> Globals)>();
+        var visited = new HashSet<ulong>();
+        queue.Enqueue((impl, [arg0Reg], []));
+
+        while (queue.TryDequeue(out var st))
+        {
+            if (!visited.Add(st.Start) || !blocks.TryGetValue(st.Start, out var blk)) continue;
+            var klassRegs = new HashSet<Register>(st.KlassRegs);
+            var globals = new Dictionary<Register, ulong>(st.Globals);
+            var ops = blk.Instructions;
+            for (int i = 0; i < ops.Length; i++)
+            {
+                var op = ops[i];
+                if (op.Mnemonic == Mnemonic.Mov && op.Op0Kind == OpKind.Register && op.Op0Register.GetSize() == 8)
+                {
+                    var dst = op.Op0Register.GetFullRegister();
+                    if (op.Op1Kind == OpKind.Register)
+                    {
+                        var src = op.Op1Register.GetFullRegister();
+                        if (klassRegs.Contains(src)) klassRegs.Add(dst); else klassRegs.Remove(dst);
+                        if (globals.TryGetValue(src, out ulong ga)) globals[dst] = ga; else globals.Remove(dst);
+                    }
+                    else if (op.IsIPRelativeMemoryOperand && types.Slot(op.IPRelativeMemoryAddress) == null &&
+                        image.IsWritableRange(op.IPRelativeMemoryAddress, 8))
+                    {
+                        klassRegs.Remove(dst);
+                        globals[dst] = op.IPRelativeMemoryAddress;
+                    }
+                    else
+                    {
+                        klassRegs.Remove(dst);
+                        globals.Remove(dst);
+                    }
+                    continue;
+                }
+                if (op.Mnemonic == Mnemonic.Cmp && i + 1 < ops.Length && ops[i + 1].Mnemonic == Mnemonic.Je &&
+                    ReturnsTrueBlock(ops[i + 1].NearBranchTarget))
+                {
+                    ulong? matchedAddr = null;
+                    if (op.Op0Kind == OpKind.Register && klassRegs.Contains(op.Op0Register.GetFullRegister()) &&
+                        op.IsIPRelativeMemoryOperand && types.Slot(op.IPRelativeMemoryAddress) == null &&
+                        image.IsWritableRange(op.IPRelativeMemoryAddress, 8))
+                    {
+                        matchedAddr = op.IPRelativeMemoryAddress;
+                    }
+                    else if (op.Op1Kind == OpKind.Register && klassRegs.Contains(op.Op1Register.GetFullRegister()) &&
+                        op.IsIPRelativeMemoryOperand && types.Slot(op.IPRelativeMemoryAddress) == null &&
+                        image.IsWritableRange(op.IPRelativeMemoryAddress, 8))
+                    {
+                        matchedAddr = op.IPRelativeMemoryAddress;
+                    }
+                    else if (op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Register)
+                    {
+                        var r0 = op.Op0Register.GetFullRegister();
+                        var r1 = op.Op1Register.GetFullRegister();
+                        if (klassRegs.Contains(r0) && globals.TryGetValue(r1, out ulong a1)) matchedAddr = a1;
+                        else if (klassRegs.Contains(r1) && globals.TryGetValue(r0, out ulong a0)) matchedAddr = a0;
+                    }
+                    if (matchedAddr is ulong addr)
+                        candidates.Add(addr);
+                    continue;
+                }
+                if (op.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                {
+                    foreach (var vr in volatileFull) { klassRegs.Remove(vr); globals.Remove(vr); }
+                    continue;
+                }
+                if (op.Op0Kind == OpKind.Register && op.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push))
+                {
+                    var dst = op.Op0Register.GetFullRegister();
+                    klassRegs.Remove(dst);
+                    globals.Remove(dst);
+                }
+            }
+            foreach (var edge in blk.Edges)
+                if (edge.Kind != "tail call" && blocks.ContainsKey(edge.Target))
+                    queue.Enqueue((edge.Target, klassRegs, globals));
+        }
+
+        if (candidates.Count == 1) return candidates.First();
+        if (candidates.Count > 1 && RuntimeExports.Entry(image, "il2cpp_get_corlib") is ulong corlibExport)
+        {
+            ulong corlibImpl = RuntimeExports.ResolveThunk(image, corlibExport, sorted);
+            var ops = RuntimeExports.Instructions(image, corlibImpl, sorted);
+            if (ops is [{ Code: Code.Mov_r64_rm64, Op0Register: Register.RAX, IsIPRelativeMemoryOperand: true } load, { Code: Code.Retnq }])
+            {
+                ulong corlibAddr = load.IPRelativeMemoryAddress;
+                var narrowed = candidates.Where(a => a == corlibAddr + 8 || a == corlibAddr + 16).ToArray();
+                if (narrowed.Length == 1) return narrowed[0];
+            }
+        }
+        return null;
+    }
+
+    bool ContinuationRethrowsSavedException(ulong cont, BasicBlock[] allBlocks, HashSet<ulong> savedExceptionOffsets, Register arg0Reg, Register arg1Reg, HashSet<Register> volatileFull)
+    {
+        if (savedExceptionOffsets.Count == 0 || allBlocks.Length == 0) return false;
+        Dictionary<ulong, BasicBlock> byStart = [];
+        foreach (var b in allBlocks) byStart.TryAdd(b.Start, b);
+
+        (BasicBlock Blk, int Idx)? Locate(ulong addr)
+        {
+            if (byStart.TryGetValue(addr, out var exact))
+                return (exact, 0);
+            foreach (var b in allBlocks)
+            {
+                for (int i = 0; i < b.Instructions.Length; i++)
+                    if (b.Instructions[i].IP == addr)
+                        return (b, i);
+            }
+            return null;
+        }
+
+        if (Locate(cont) is not { } startLoc) return false;
+
+        var queue = new Queue<(BasicBlock Blk, int FromIdx, HashSet<Register> SavedRegs, HashSet<Register> ZeroRegs)>();
+        var visited = new HashSet<ulong>();
+        queue.Enqueue((startLoc.Blk, startLoc.Idx, [], []));
+        visited.Add(cont);
+
+        while (queue.TryDequeue(out var st))
+        {
+            var savedRegs = new HashSet<Register>(st.SavedRegs);
+            var zeroRegs = new HashSet<Register>(st.ZeroRegs);
+            var ops = st.Blk.Instructions;
+            for (int i = st.FromIdx; i < ops.Length; i++)
+            {
+                var op = ops[i];
+                if (op.Mnemonic == Mnemonic.Xor && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Register &&
+                    op.Op0Register == op.Op1Register && op.Op0Register.GetSize() >= 4)
+                {
+                    var dst = op.Op0Register.GetFullRegister();
+                    savedRegs.Remove(dst);
+                    zeroRegs.Add(dst);
+                    continue;
+                }
+                if (op.Mnemonic == Mnemonic.Mov && op.Op0Kind == OpKind.Register)
+                {
+                    var dst = op.Op0Register.GetFullRegister();
+                    if (op.Op0Register.GetSize() >= 4 && op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64 && op.GetImmediate(1) == 0)
+                    {
+                        savedRegs.Remove(dst);
+                        zeroRegs.Add(dst);
+                    }
+                    else if (op.Op0Register.GetSize() == 8 && op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None &&
+                        op.MemoryBase.GetFullRegister() is Register.RSP or Register.RBP &&
+                        savedExceptionOffsets.Contains(op.MemoryDisplacement64))
+                    {
+                        savedRegs.Add(dst);
+                        zeroRegs.Remove(dst);
+                    }
+                    else if (op.Op0Register.GetSize() == 8 && op.Op1Kind == OpKind.Register)
+                    {
+                        var src = op.Op1Register.GetFullRegister();
+                        if (savedRegs.Contains(src)) savedRegs.Add(dst); else savedRegs.Remove(dst);
+                        if (zeroRegs.Contains(src)) zeroRegs.Add(dst); else zeroRegs.Remove(dst);
+                    }
+                    else
+                    {
+                        savedRegs.Remove(dst);
+                        zeroRegs.Remove(dst);
+                    }
+                    continue;
+                }
+                if (op.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch)
+                {
+                    if (IsRethrowTarget(op.NearBranchTarget) &&
+                        (savedRegs.Contains(arg0Reg) || (zeroRegs.Contains(arg0Reg) && zeroRegs.Contains(arg1Reg))))
+                        return true;
+                    if (op.FlowControl == FlowControl.Call)
+                        foreach (var vr in volatileFull) { savedRegs.Remove(vr); zeroRegs.Remove(vr); }
+                    continue;
+                }
+                if (op.Op0Kind == OpKind.Register && op.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push))
+                {
+                    var dst = op.Op0Register.GetFullRegister();
+                    savedRegs.Remove(dst);
+                    zeroRegs.Remove(dst);
+                }
+            }
+            foreach (var edge in st.Blk.Edges)
+            {
+                if (edge.Kind == "tail call") continue;
+                if (Locate(edge.Target) is { } sl && visited.Add(edge.Target))
+                    queue.Enqueue((sl.Blk, sl.Idx, new(savedRegs), new(zeroRegs)));
+            }
+        }
+        return false;
+    }
+
+    EhTryBlock[] EnrichTryBlocks(ulong entry, EhTryBlock[] rawTryBlocks, BasicBlock[] normalBlocks)
+    {
+        if (rawTryBlocks.Length == 0) return [];
+        var normalReachable = normalBlocks.Select(b => b.Start).ToHashSet();
+        var normalSites = normalBlocks.SelectMany(b => b.Instructions).Select(i => i.IP).ToHashSet();
+        var parentOwner = image.Region(entry).Owner;
+        var abi = Abi.For(image.Format);
+        var volatileFull = abi.VolatileRegisters.Select(r => r.GetFullRegister()).ToHashSet();
+        var arg0Reg = abi.Argument(0, false).Register.GetFullRegister();
+        var arg1Reg = abi.Argument(1, false).Register.GetFullRegister();
+        List<EhTryBlock> enriched = new(rawTryBlocks.Length);
+        foreach (var tb in rawTryBlocks)
+        {
+            List<EhHandler> handlers = new(tb.Handlers.Length);
+            foreach (var h in tb.Handlers)
+            {
+                bool invalidTypeDesc = h.HasTypeDescriptor && h.CppType == null;
+                bool isIl2CppWrapper = !invalidTypeDesc && (!h.HasTypeDescriptor || h.CppType!.Contains("Il2CppExceptionWrapper", StringComparison.Ordinal));
+                var funclet = PhysicalMethods.TraceFunclet(image, h.Funclet, sorted);
+                List<string> catchTypes = [];
+                HashSet<string> seenTypes = new(StringComparer.Ordinal);
+                List<ulong> continuations = [.. h.Continuations];
+                List<EhCall> ehCalls = [];
+                HashSet<(ulong Site, string Target)> seenCalls = [];
+                bool sawRethrow = false;
+                bool sawAssignableCheck = false;
+                bool savesExceptionToFrame = false;
+                HashSet<ulong> savedExceptionOffsets = [];
+                Dictionary<Register, (FuncletValKind Kind, string TypeName)> regVals = [];
+                Dictionary<Register, int> excRegs = [];
+                Register frameBaseReg = Register.RDX;
+                var insns = funclet.Instructions;
+                for (int k = 0; k < insns.Length; k++)
+                {
+                    var ins = insns[k];
+                    if (ins.Mnemonic == Mnemonic.Lea && ins.Op0Kind == OpKind.Register && ins.IsIPRelativeMemoryOperand)
+                    {
+                        var dst = ins.Op0Register.GetFullRegister();
+                        excRegs.Remove(dst);
+                        if (types.Slot(ins.IPRelativeMemoryAddress) is { Kind: 1 or 2 } slotUsage &&
+                            types.IsExceptionOrObjectType(slotUsage.Value))
+                        {
+                            regVals[dst] = (FuncletValKind.TypeSlotAddress, slotUsage.Value);
+                        }
+                        else
+                        {
+                            regVals.Remove(dst);
+                            if (dst == Register.RAX && parentOwner != null &&
+                                image.Region(ins.IPRelativeMemoryAddress).Owner == parentOwner)
+                            {
+                                bool beforeRet = false;
+                                for (int look = k + 1; look < insns.Length && look <= k + 8; look++)
+                                {
+                                    if (insns[look].FlowControl == FlowControl.Return) { beforeRet = true; break; }
+                                    if (insns[look].FlowControl is not FlowControl.Next) break;
+                                }
+                                if (beforeRet && !continuations.Contains(ins.IPRelativeMemoryAddress))
+                                    continuations.Add(ins.IPRelativeMemoryAddress);
+                            }
+                        }
+                        continue;
+                    }
+                    if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op0Register.GetSize() == 8)
+                    {
+                        var dst = ins.Op0Register.GetFullRegister();
+                        if (ins.Op1Kind == OpKind.Register)
+                        {
+                            var src = ins.Op1Register.GetFullRegister();
+                            if (src == frameBaseReg && dst is Register.RBP or Register.RBX or Register.RDI or Register.RSI)
+                                frameBaseReg = dst;
+                            if (regVals.TryGetValue(src, out var val)) regVals[dst] = val;
+                            else regVals.Remove(dst);
+                            if (excRegs.TryGetValue(src, out int lv)) excRegs[dst] = lv;
+                            else excRegs.Remove(dst);
+                        }
+                        else if (ins.IsIPRelativeMemoryOperand)
+                        {
+                            excRegs.Remove(dst);
+                            ulong addr = ins.IPRelativeMemoryAddress;
+                            if (types.Slot(addr) is { Kind: 1 or 2 } usage && types.IsExceptionOrObjectType(usage.Value))
+                                regVals[dst] = (FuncletValKind.TypeInfo, usage.Value);
+                            else if (ObjectClassGlobal() is ulong objAddr && addr == objAddr)
+                                regVals[dst] = (FuncletValKind.TypeInfo, "System.Object");
+                            else
+                                regVals.Remove(dst);
+                        }
+                        else if (ins.Op1Kind == OpKind.Memory && ins.MemoryIndex == Register.None)
+                        {
+                            regVals.Remove(dst);
+                            var memBase = ins.MemoryBase.GetFullRegister();
+                            if (memBase == frameBaseReg)
+                                excRegs[dst] = 1;
+                            else if (ins.MemoryDisplacement64 == 0 && excRegs.TryGetValue(memBase, out int lv) && lv >= 1)
+                                excRegs[dst] = 2;
+                            else
+                                excRegs.Remove(dst);
+                        }
+                        else
+                        {
+                            regVals.Remove(dst);
+                            excRegs.Remove(dst);
+                        }
+                        continue;
+                    }
+                    if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory &&
+                        ins.MemoryIndex == Register.None && ins.MemoryBase.GetFullRegister() == frameBaseReg &&
+                        ins.Op1Kind == OpKind.Register && ins.Op1Register.GetSize() == 8)
+                    {
+                        if (excRegs.ContainsKey(ins.Op1Register.GetFullRegister()))
+                        {
+                            savesExceptionToFrame = true;
+                            savedExceptionOffsets.Add(ins.MemoryDisplacement64);
+                        }
+                        continue;
+                    }
+                    if (ins.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch)
+                    {
+                        ulong target = ins.NearBranchTarget;
+                        if (MatchesHelperExport(target, assignable.Value))
+                        {
+                            sawAssignableCheck = true;
+                            if (isIl2CppWrapper && regVals.TryGetValue(arg0Reg, out var arg0) &&
+                                arg0.Kind == FuncletValKind.TypeInfo && seenTypes.Add(arg0.TypeName))
+                                catchTypes.Add(arg0.TypeName);
+                        }
+                        else if (IsRethrowTarget(target))
+                        {
+                            sawRethrow = true;
+                        }
+                        else if (ResolveUniqueManagedCall(target) is { } callee)
+                        {
+                            if (seenCalls.Add((ins.IP, callee)))
+                                ehCalls.Add(new(ins.IP, callee));
+                        }
+                        else if (regVals.TryGetValue(arg0Reg, out var slotArg) &&
+                            slotArg.Kind == FuncletValKind.TypeSlotAddress &&
+                            IsMetadataSlotResolver(target))
+                        {
+                            if (ins.FlowControl == FlowControl.Call)
+                                foreach (var vr in volatileFull) { regVals.Remove(vr); excRegs.Remove(vr); }
+                            regVals[Register.RAX] = (FuncletValKind.TypeInfo, slotArg.TypeName);
+                            continue;
+                        }
+                        if (ins.FlowControl == FlowControl.Call)
+                            foreach (var vr in volatileFull) { regVals.Remove(vr); excRegs.Remove(vr); }
+                        continue;
+                    }
+                    if (ins.Op0Kind == OpKind.Register && ins.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push))
+                    {
+                        var dst = ins.Op0Register.GetFullRegister();
+                        regVals.Remove(dst);
+                        excRegs.Remove(dst);
+                    }
+                }
+
+                bool contHasRethrow = false;
+                foreach (ulong cont in continuations)
+                {
+                    if (normalReachable.Contains(cont) || normalSites.Contains(cont))
+                    {
+                        if (savesExceptionToFrame && ContinuationRethrowsSavedException(cont, normalBlocks, savedExceptionOffsets, arg0Reg, arg1Reg, volatileFull))
+                            contHasRethrow = true;
+                        continue;
+                    }
+                    var contTrace = PhysicalMethods.TraceFunclet(image, cont, sorted);
+                    if (contTrace.Instructions.Length == 0) continue;
+                    var contBlockArr = ControlFlow.Split(contTrace, cont, entries);
+                    var contBlocks = contBlockArr.ToDictionary(b => b.Start);
+                    Queue<ulong> work = new();
+                    HashSet<ulong> visited = [];
+                    if (contBlocks.ContainsKey(cont) && visited.Add(cont))
+                        work.Enqueue(cont);
+                    while (work.TryDequeue(out ulong blkStart))
+                    {
+                        if (normalReachable.Contains(blkStart) || normalSites.Contains(blkStart)) continue;
+                        var blk = contBlocks[blkStart];
+                        bool stoppedAtNormal = false;
+                        foreach (var ins in blk.Instructions)
+                        {
+                            if (normalSites.Contains(ins.IP)) { stoppedAtNormal = true; break; }
+                            if (ins.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch)
+                            {
+                                ulong target = ins.NearBranchTarget;
+                                if (!IsRethrowTarget(target) && ResolveUniqueManagedCall(target) is { } callee && seenCalls.Add((ins.IP, callee)))
+                                    ehCalls.Add(new(ins.IP, callee));
+                            }
+                        }
+                        if (stoppedAtNormal) continue;
+                        foreach (var edge in blk.Edges)
+                        {
+                            if (edge.Kind == "tail call") continue;
+                            if (!normalReachable.Contains(edge.Target) && !normalSites.Contains(edge.Target) &&
+                                contBlocks.ContainsKey(edge.Target) && visited.Add(edge.Target))
+                                work.Enqueue(edge.Target);
+                        }
+                    }
+                    if (!contHasRethrow && savesExceptionToFrame &&
+                        ContinuationRethrowsSavedException(cont, [.. contBlockArr, .. normalBlocks], savedExceptionOffsets, arg0Reg, arg1Reg, volatileFull))
+                        contHasRethrow = true;
+                }
+
+                bool isCatchAll = false;
+                bool isFinallyLowering = false;
+                if (invalidTypeDesc)
+                {
+                    catchTypes.Clear();
+                    ehCalls.Clear();
+                }
+                else if (catchTypes.Count != 0)
+                {
+                    isCatchAll = catchTypes.Contains("System.Object");
+                }
+                else if (isIl2CppWrapper && !sawAssignableCheck && (sawRethrow || (savesExceptionToFrame && contHasRethrow)))
+                {
+                    isFinallyLowering = true;
+                    ehCalls.Clear();
+                }
+                handlers.Add(h with
+                {
+                    Continuations = [.. continuations],
+                    CatchTypes = [.. catchTypes],
+                    IsCatchAll = isCatchAll,
+                    IsFinallyLowering = isFinallyLowering,
+                    Calls = [.. ehCalls]
+                });
+            }
+            enriched.Add(tb with { Handlers = [.. handlers] });
+        }
+        return [.. enriched];
     }
 
     static ILookup<(int,string),int> Generated(Metadata metadata, RuntimeTypes types)
@@ -320,11 +1110,12 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         _ => null
     };
 
-    public static MethodContract[] Extract(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, string key) => new Slice(image, metadata, reg, types).Extract(key);
+    public static MethodContract[] Extract(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, string key, bool resolveGenericSpecialization = false) =>
+        new Slice(image, metadata, reg, types).Extract(key, resolveGenericSpecialization);
 
     public bool Contains(string key) => indices.ContainsKey(key);
 
-    public MethodContract[] Extract(string key)
+    public MethodContract[] Extract(string key, bool resolveGenericSpecialization = false)
     {
         if (!indices.TryGetValue(key, out int index)) throw new InvalidDataException($"Unknown method key: {key}.");
         List<MethodContract> contracts = [];
@@ -333,13 +1124,20 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             var method = metadata.Methods[m];
             var identity = new BodyIdentity(metadata.Images[metadata.TypeImages[method.Owner]].Name, types.Name(method.Owner), method.Token, method.Container < 0 ? 0 : metadata.Containers[method.Container].Parameters.Count, m == index ? null : key);
             ulong entry = reg.Entries[m];
+            GenericSpecialization? specialization = null;
+            if (entry == 0 && resolveGenericSpecialization && ResolveSharedGenericSpec(m) is int specIndex)
+            {
+                var spec = reg.Specs[specIndex];
+                entry = reg.SpecEntries[specIndex];
+                specialization = new(types.Method(m, spec.ClassInst, spec.MethodInst), entry, specIndex);
+            }
             if (entry == 0)
             {
                 contracts.Add(new(Key(metadata, m), types.Method(m), 0, identity) { Unknowns = [new(0, "no native entry")] });
                 return;
             }
-            var physical = Trace(m);
-            var import = types.PInvoke(m, physical);
+            var physical = TraceEntry(entry);
+            var import = specialization == null ? types.PInvoke(m, physical) : null;
             var rawBlocks = ControlFlow.Split(physical, entry, entries);
             var blocks = rawBlocks.ToArray();
             SparseSwitch.Annotate(blocks);
@@ -1132,6 +1930,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 entries);
             contracts.Add(new(Key(metadata, m), types.Method(m), entry, identity)
             {
+                Specialization = specialization,
                 Flow = contractFlow,
                 Operations = [.. projected.SelectMany(b => b.Instructions).Where(i => i.Mnemonic is Mnemonic.Add or Mnemonic.Sub or Mnemonic.Mul or Mnemonic.Imul or Mnemonic.Div or Mnemonic.Idiv or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor or Mnemonic.Shl or Mnemonic.Shr or Mnemonic.Sar).Select(i => new NumericOperation(i.IP, i.Mnemonic switch { Mnemonic.Imul => "mul", Mnemonic.Idiv => "div", Mnemonic.Div => "div.un", Mnemonic.Shr => "shr.un", Mnemonic.Sar => "shr", _ => i.Mnemonic.ToString().ToLowerInvariant() }))],
                 PInvoke = import,
@@ -1174,6 +1973,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 Unknowns = unknowns.ToArray(),
                 Fragments = physical.Fragments,
                 CallSites = image.LandingPads(entry),
+                TryBlocks = EnrichTryBlocks(entry, image.TryBlocks(entry), rawBlocks),
                 CompleteExtent = physical.Complete,
                 OpaqueHandler = physical.Handler,
                 Transitions = method.Name == "MoveNext" ? fields.Where(f => f.Field == "<>1__state" && f.Value != null && f.Receiver == "this").Select(f => new StateTransition(f.Site, f.Value!)).ToArray() : []
@@ -1188,7 +1988,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         {
             var child = metadata.Methods[m];
             bool state = child.Name == "MoveNext";
-            bool witnessed = root.Usages.Any(u => u.Usage.Kind == 3 && u.Usage.Index == m || state && u.Usage.Kind is 1 or 2 && u.Usage.Value == types.Name(child.Owner))
+            bool witnessed = root.Usages.Any(u => u.Usage.Kind == 3 && u.Usage.Index == m || u.Usage.Kind == 6 && reg.Specs[u.Usage.Index].Method == m || state && u.Usage.Kind is 1 or 2 && u.Usage.Value == types.Name(child.Owner))
                 || root.Calls.Any(c => c.Candidates is [var target] && target == types.Method(m)) || root.Delegates.Any(d => d.Method == types.Method(m));
             if (unique || witnessed) Body(m);
         }
@@ -2373,7 +3173,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         return $"if ({left} {relation} {right})";
     }
 
-    public static string Render(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, string key) => Render(image.Base, key, Extract(image, metadata, reg, types, key));
+    public static string Render(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, string key) => Render(image.Base, key, Extract(image, metadata, reg, types, key, resolveGenericSpecialization: true));
 
     public static string Render(ulong imageBase, string key, MethodContract[] contracts)
     {
@@ -2383,6 +3183,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         {
             if (c.Key != key) output.AppendLine("generated child");
             output.AppendLine(c.Key).AppendLine(c.Signature);
+            if (c.Specialization is { } spec) output.AppendLine($"specialization {spec.Signature} at {Site(spec.Entry)}");
             if (c.PInvoke is { } import) output.AppendLine(import.Describe());
             var notes = new Dictionary<ulong, string>();
             void Note(ulong ip, string note) => notes[ip] = notes.TryGetValue(ip, out var prior) ? prior + "; " + note : note;
@@ -2411,6 +3212,23 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             }
             foreach (var g in c.Guards) output.AppendLine($"projected {g.Reason}{(g.Reason == "cold null fault" ? " [null-trap]" : "")} {Site(g.Test)} -> {Site(g.UserPath)}");
             foreach (var eh in c.CallSites) output.AppendLine($"eh [{Site(eh.Start)}, {Site(eh.End)}) -> {(eh.LandingPad != 0 ? Site(eh.LandingPad) : "none")} action {eh.Action}");
+            foreach (var tb in c.TryBlocks)
+            {
+                string ranges = string.Join(", ", tb.Ranges.Select(r => $"[{Site(r.Start)}, {Site(r.End)})"));
+                output.AppendLine($"try {ranges} states [{tb.TryLow}..{tb.TryHigh}]:");
+                foreach (var h in tb.Handlers)
+                {
+                    string filter = h.CatchTypes.Length != 0
+                        ? string.Join(" | ", h.CatchTypes)
+                        : h.IsFinallyLowering ? "finally-cleanup" : "unknown";
+                    string conts = h.Continuations.Length != 0
+                        ? " -> cont " + string.Join(", ", h.Continuations.Select(Site))
+                        : "";
+                    output.AppendLine($"  catch ({filter}) handler {Site(h.Funclet)}{conts}");
+                    foreach (var call in h.Calls)
+                        output.AppendLine($"    {Site(call.Site)} call {call.Target}");
+                }
+            }
             foreach (var map in c.Switches)
             {
                 output.AppendLine($"switch at {Site(map.Site)} {{");

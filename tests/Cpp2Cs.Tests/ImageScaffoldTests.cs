@@ -141,6 +141,55 @@ public class ImageScaffoldTests
             Assert.Equal(0, Run("lift"));
             Assert.Equal(0, Run("verify"));
             Assert.Equal(["Dependent.dll", "Provider.dll"], Directory.EnumerateFiles(Path.Combine(workspace, "verified"), "*.dll").Select(Path.GetFileName).Order());
+
+            // Split Dependent into two partial class files and verify source-mode compiles & publishes both
+            string depDir = Path.Combine(workspace, "src", "Dependent.dll");
+            string depPrimary = Path.Combine(depDir, "Dependent.cs");
+            string depOriginal = File.ReadAllText(depPrimary);
+            Assert.Contains("public static class @Dependent", depOriginal);
+            File.WriteAllText(depPrimary, "public static partial class @Dependent\n{\n}\n");
+            string depPart = Path.Combine(depDir, "Dependent.Part2.cs");
+            File.WriteAllText(depPart, depOriginal.Replace("public static class @Dependent", "public static partial class @Dependent", StringComparison.Ordinal));
+            Assert.Equal(0, Run("verify"));
+            Assert.True(File.Exists(Path.Combine(workspace, "verified", "src", "Dependent.dll", "Dependent.cs")));
+            Assert.True(File.Exists(Path.Combine(workspace, "verified", "src", "Dependent.dll", "Dependent.Part2.cs")));
+            File.Delete(depPart);
+            File.WriteAllText(depPrimary, depOriginal);
+
+            // Symlinked directory or file inside src/<assembly>/ must be rejected by source-mode verify
+            string outsideDir = Path.Combine(root, "outside");
+            Directory.CreateDirectory(outsideDir);
+            string outsideFile = Path.Combine(outsideDir, "Outside.cs");
+            File.WriteAllText(outsideFile, "public static partial class @Dependent {}");
+            string linkedDir = Path.Combine(depDir, "linked-sub");
+            Directory.CreateSymbolicLink(linkedDir, outsideDir);
+            Assert.Equal(1, Run("verify"));
+            Directory.Delete(linkedDir);
+            string linkedFile = Path.Combine(depDir, "Dependent.Link.cs");
+            File.CreateSymbolicLink(linkedFile, outsideFile);
+            Assert.Equal(1, Run("verify"));
+            File.Delete(linkedFile);
+
+            // Symlinked primary source file must be rejected before reading
+            string outsidePrimary = Path.Combine(outsideDir, "Dependent.cs");
+            File.WriteAllText(outsidePrimary, depOriginal);
+            File.Delete(depPrimary);
+            File.CreateSymbolicLink(depPrimary, outsidePrimary);
+            Assert.Equal(1, Run("verify"));
+            File.Delete(depPrimary);
+            File.WriteAllText(depPrimary, depOriginal);
+
+            // Symlinked src root itself must be rejected before reading any primary or additional source file
+            string realSrc = Path.Combine(workspace, "src");
+            string movedSrc = Path.Combine(root, "external-src");
+            Directory.Move(realSrc, movedSrc);
+            Directory.CreateSymbolicLink(realSrc, movedSrc);
+            Assert.Equal(1, Run("verify"));
+            Directory.Delete(realSrc);
+            Directory.Move(movedSrc, realSrc);
+            Assert.Equal(0, Run("verify"));
+
+            Directory.Delete(outsideDir, true);
             Directory.Delete(workspace, true);
             string[] selected = ["--assembly", "Dependent.dll"];
             Assert.Equal(0, Run("lift", selected));

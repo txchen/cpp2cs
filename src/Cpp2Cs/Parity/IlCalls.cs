@@ -88,10 +88,13 @@ static class IlCalls
         {
             var expanded = CilClosure.Read(pe, handle, nativeTargets).ToArray();
             static bool Complete(ExpandedBody b) => b.Contract.CompleteExtent && b.Contract.Calls.All(c => c.Candidates.Length == 1);
+            bool IsStubThrowCtor(ExpandedBody b, CallSite c) =>
+                b.Path.Length != 0 && b.Decoded.IsNotImplementedStub(reader) &&
+                c.Candidates is [var cn] && cn.EndsWith("!System.NotImplementedException::.ctor()->System.Void", StringComparison.Ordinal);
             completeCoverage = expanded.All(Complete);
             completeEffects = expanded.Where(b => b.Path.All(e => CandidateOnly(e.Target))).All(Complete);
             var edges = expanded.Where(b => b.Path.Length != 0).Select(b => (b.Path[^1].Caller, (ulong)b.Path[^1].Offset)).ToHashSet();
-            var paths = expanded.Where(Complete).SelectMany(b => b.Contract.Calls.Select(c => (Body: b, Call: c))).ToArray();
+            var paths = expanded.Where(Complete).SelectMany(b => b.Contract.Calls.Where(c => !IsStubThrowCtor(b, c)).Select(c => (Body: b, Call: c))).ToArray();
             if (checkStrings) stringFindings = LiteralParity.Strings(contract, pe, handle, expanded, imageBase, options, diagnosticSlot, originalPe);
             static bool Unconditional(ExpandedBody part, CallSite call) => part.Path.All(p => p.InEntry) && part.Contract.Flow.FirstOrDefault()?.Sites.Contains(call.Site) == true;
             var unique = paths.Where(p => p.Body.Path.Length != 0 && p.Body.Path.All(e => !nativeTargets.Contains(ParentingCall.Normalize(e.Target)))).GroupBy(p => ParentingCall.Normalize(p.Call.Candidates[0]))

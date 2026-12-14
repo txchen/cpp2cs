@@ -607,6 +607,8 @@ sealed class ElfImage : IBinaryImage
     public EhCallSite[] LandingPads(ulong functionStart) =>
         landingPads.TryGetValue(functionStart, out var sites) ? sites : [];
 
+    public EhTryBlock[] TryBlocks(ulong functionStart) => [];
+
     public HashSet<ulong> ImportSlots(string name, Func<string, bool> acceptModule) =>
         importSlots.TryGetValue(name, out var slots) ? new(slots) : [];
 }

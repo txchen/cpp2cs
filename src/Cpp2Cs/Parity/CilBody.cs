@@ -41,6 +41,34 @@ record CilBody(CilInstruction[] Instructions, string[] Locals, ExceptionRegion[]
         return [.. blocks];
     }
 
+    public bool IsNotImplementedStub(MetadataReader metadata)
+    {
+        if (Regions.Length != 0 || Instructions.Length == 0) return false;
+        var ops = Instructions.Where(i => i.Op != OpCodes.Nop).ToArray();
+        if (ops.Length < 2) return false;
+        if (ops[^1].Op != OpCodes.Throw || ops[^2].Op != OpCodes.Newobj) return false;
+        var names = new CallNames(metadata);
+        string? throwCtor = names.Method(ops[^2].Member);
+        if (throwCtor == null || !throwCtor.EndsWith("!System.NotImplementedException::.ctor()->System.Void", StringComparison.Ordinal))
+            return false;
+
+        int prefixLen = ops.Length - 2;
+        if (prefixLen == 0) return true;
+        // Constructor stub with StubInitializer: ldarg.0; newobj NotImplementedException(); throw
+        if (prefixLen == 1 && ops[0].Op == OpCodes.Ldarg_0) return true;
+        // Static property stub (`_ = field; throw new NotImplementedException();`): ldsfld; pop
+        if (prefixLen == 2 && ops[0].Op == OpCodes.Ldsfld && ops[1].Op == OpCodes.Pop) return true;
+        // Instance property stub (`_ = field; throw new NotImplementedException();`): ldarg.0; ldfld; pop
+        if (prefixLen == 3 && ops[0].Op == OpCodes.Ldarg_0 && ops[1].Op == OpCodes.Ldfld && ops[2].Op == OpCodes.Pop) return true;
+        // Parameterless base constructor stub: ldarg.0; call Base::.ctor()->System.Void; newobj NotImplementedException(); throw
+        if (prefixLen == 2 && ops[0].Op == OpCodes.Ldarg_0 && ops[1].Op == OpCodes.Call)
+        {
+            string? baseCtor = names.Method(ops[1].Member);
+            return baseCtor != null && baseCtor.EndsWith("::.ctor()->System.Void", StringComparison.Ordinal);
+        }
+        return false;
+    }
+
     public static CilBody Read(MethodBodyBlock body, MetadataReader metadata)
     {
         var locals = body.LocalSignature.IsNil ? [] : metadata.GetStandaloneSignature(body.LocalSignature).DecodeLocalSignature(new CallNames(metadata), default).ToArray();

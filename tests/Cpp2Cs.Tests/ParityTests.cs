@@ -1239,4 +1239,378 @@ public partial class ParityTests
         };
         Assert.Empty(LiteralParity.Floats(disposeFloatNative, Read("UseUserDispose"), 0, false));
     }
+
+    [Fact]
+    public void KeepCodeReachableAfterUnrecoveredNotImplementedStubCall()
+    {
+        using var pe = Compile("""
+            using System;
+            public class BaseType
+            {
+                public static void InitBase() { }
+                public BaseType() { InitBase(); }
+            }
+            public class DerivedStub : BaseType
+            {
+                public DerivedStub() : base() { throw new NotImplementedException(); }
+            }
+            public class IncrementalSample
+            {
+                public static int Counter;
+                public static void PendingSibling(string tag) { throw new NotImplementedException(); }
+                public static void IntentionalThrowHelper() { Counter++; throw new NotImplementedException("intentional"); }
+                public static void RealThrowHelper() { throw new InvalidOperationException(); }
+                public static void Commit(string payload) { }
+                public static void Finish() { }
+
+                public static void NativeModel()
+                {
+                    PendingSibling("before");
+                    Commit("after");
+                    Finish();
+                }
+
+                public static void CandidateRecovered()
+                {
+                    PendingSibling("before");
+                    Commit("after");
+                    Finish();
+                }
+
+                public static void CandidateDroppedAfterStub()
+                {
+                    PendingSibling("before");
+                    Commit(null);
+                    Finish();
+                }
+
+                public static void CandidateAfterRealThrow()
+                {
+                    RealThrowHelper();
+                    Commit("after");
+                    Finish();
+                }
+
+                public static void CandidateAfterIntentionalNotImpl()
+                {
+                    IntentionalThrowHelper();
+                    Commit("after");
+                    Finish();
+                }
+
+                public static DerivedStub ConstructDerived() => new DerivedStub();
+            }
+            """);
+
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+        var native = Read("NativeModel");
+
+        // Recovered caller calling an unrecovered parameterless NotImplementedException sibling stub passes
+        Assert.Empty(IlCalls.Compare(native, 0, pe, Token(pe, "CandidateRecovered")));
+
+        // Dropping a string literal AFTER the stub call still triggers CONST_STRING_MISSING
+        var dropped = IlCalls.Compare(native, 0, pe, Token(pe, "CandidateDroppedAfterStub"));
+        Assert.Contains(dropped, f => f.Code == "CONST_STRING_MISSING" && f.Expected == "after");
+
+        // Genuine non-returning InvalidOperationException throw helper still prunes trailing code
+        var afterThrow = IlCalls.Compare(native, 0, pe, Token(pe, "CandidateAfterRealThrow"));
+        Assert.Contains(afterThrow, f => f.Code == "CONST_STRING_MISSING" && f.Expected == "after");
+
+        // Intentional throwing helper with side effect + message is NOT treated as a scaffold stub
+        var afterIntentional = IlCalls.Compare(native, 0, pe, Token(pe, "CandidateAfterIntentionalNotImpl"));
+        Assert.Contains(afterIntentional, f => f.Code == "CONST_STRING_MISSING" && f.Expected == "after");
+
+        // Intermediate constructor stub preserves its genuine BaseType::.ctor() call in IlCalls
+        var baseCtorCall = Body(Token(pe, "ConstructDerived")) with
+        {
+            Calls =
+            [
+                new CallSite(0x110, ["Example.dll!BaseType::.ctor()->System.Void"]) { Result = new("System.Void", Register.None, false, null) }
+            ]
+        };
+        Assert.DoesNotContain(IlCalls.Compare(baseCtorCall, 0, pe, Token(pe, "ConstructDerived")), f => f.Code == "CALLEE_MISSING");
+    }
+
+    [Fact]
+    public void DenoiseStringLengthFieldProfilerMarkerCtorDoubleToUInt64AndGetValueOrDefault()
+    {
+        // Compile a separate UnityEngine.CoreModule.dll reference with Unity.Profiling.ProfilerMarker
+        var unityComp = CSharpCompilation.Create(
+            "UnityEngine.CoreModule",
+            [CSharpSyntaxTree.ParseText("""
+                namespace Unity.Profiling
+                {
+                    public struct ProfilerMarker
+                    {
+                        public ProfilerMarker(string name) { }
+                    }
+                }
+                """)],
+            [Core],
+            Options);
+        using var unityBuf = new MemoryStream();
+        Assert.True(unityComp.Emit(unityBuf).Success);
+        var unityRef = MetadataReference.CreateFromImage(unityBuf.ToArray());
+
+        string source = """
+            using System;
+            using System.Collections.Generic;
+            namespace LocalFake
+            {
+                public struct ProfilerMarker
+                {
+                    public ProfilerMarker(int id) { }
+                }
+            }
+            public class DenoiseSample
+            {
+                static readonly Dictionary<string, string> Store = new();
+                public static bool Flag;
+                static int LenHelper(string s) => s.Length;
+                public static int CheckLength(string a, string b) => a.Length;
+                public static int CheckHelperA(string a, string b) => LenHelper(a);
+                public static int CheckHelperB(string a, string b) => LenHelper(b);
+                public static int CheckOtherLength(string a, string b) => b.Length;
+                public static int CheckNoLength(string a, string b) => 0;
+                public static bool CheckNullOrEmpty(string a) => string.IsNullOrEmpty(a);
+
+                public static void CreateUnityProfiler()
+                {
+                    var marker = new Unity.Profiling.ProfilerMarker("SampleWork");
+                }
+                public static void CreateFakeProfiler()
+                {
+                    var marker = new LocalFake.ProfilerMarker(123);
+                }
+                public static void OmitProfiler() { }
+
+                public static ulong ConvertDouble(double value) => (ulong)value;
+                public static ulong IgnoreDouble(double value) => 0UL;
+
+                public static T GetValueOrDefaultDual<T>(string key, T defaultValue)
+                {
+                    if (Store.TryGetValue(key, out string raw) && raw is T typed)
+                        return typed;
+                    return defaultValue;
+                }
+
+                public static T GetValueOrDefaultTernary<T>(string key, T defaultValue)
+                {
+                    return Store.TryGetValue(key, out string raw) && raw is T typed ? typed : defaultValue;
+                }
+
+                public static T GetValueOrDefaultOutLocal<T>(string key, T defaultValue)
+                {
+                    T result = default;
+                    if (!Store.TryGetValue(key, out string raw) || raw is not T typed)
+                        result = defaultValue;
+                    else
+                        result = typed;
+                    return result;
+                }
+
+                // Counterexample 7a: local overwritten via out without reading "false"
+                static void Overwrite(out string s) { s = "other"; }
+                public static bool CallOverwrittenOut()
+                {
+                    string s = "false";
+                    Overwrite(out s);
+                    return bool.Parse(s);
+                }
+
+                // Counterexample 7b: helper joins b with unknown in dead temp, returns unrelated value
+                static string UnknownStr() => Store.TryGetValue("x", out var v) ? v : "z";
+                public static string DiscardingHelper(string key, string defaultValue)
+                {
+                    string tmp = Flag ? UnknownStr() : defaultValue;
+                    _ = tmp;
+                    return UnknownStr();
+                }
+                public static bool CallDiscardingHelper() => bool.Parse(DiscardingHelper("flag_key", "false"));
+
+                public static bool CallDual() => bool.Parse(GetValueOrDefaultDual("flag_key", "false"));
+                public static bool CallTernary() => bool.Parse(GetValueOrDefaultTernary("flag_key", "false"));
+                public static bool CallOutLocal() => bool.Parse(GetValueOrDefaultOutLocal("flag_key", "false"));
+                public static bool CallDroppedDefault() => bool.Parse(GetValueOrDefaultDual("flag_key", (string)null));
+                public static void CallDiscardedReturn() { GetValueOrDefaultDual("flag_key", "false"); }
+            }
+            """;
+
+        var comp = CSharpCompilation.Create("Example", [CSharpSyntaxTree.ParseText(source)], [Core, unityRef], Options);
+        using var buf = new MemoryStream();
+        Assert.True(comp.Emit(buf).Success, string.Join('\n', comp.GetDiagnostics()));
+        using var pe = new PEReader(new MemoryStream(buf.ToArray()));
+
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+
+        // 1. System.String::_stringLength requires bound receiver identity (a.Length / LenHelper(a) pass; b.Length / LenHelper(b) fail!)
+        var stringLengthNative = Body(Token(pe, "CheckLength")) with
+        {
+            Fields =
+            [
+                new FieldAccess(0x100, "arg0", "_stringLength", "System.Int32", Iced.Intel.OpAccess.Read, null) { DeclaringType = "System.String" }
+            ]
+        };
+        Assert.Empty(FieldParity.Compare(stringLengthNative, 0, pe, Token(pe, "CheckLength")));
+        Assert.Empty(FieldParity.Compare(stringLengthNative, 0, pe, Token(pe, "CheckHelperA")));
+        Assert.Empty(FieldParity.Compare(stringLengthNative with { Key = "k2" }, 0, pe, Token(pe, "CheckNullOrEmpty")));
+        Assert.Contains(FieldParity.Compare(stringLengthNative, 0, pe, Token(pe, "CheckHelperB")), f => f.Code == "FIELD_MISSING");
+        Assert.Contains(FieldParity.Compare(stringLengthNative, 0, pe, Token(pe, "CheckOtherLength")), f => f.Code == "FIELD_MISSING");
+        Assert.Contains(FieldParity.Compare(stringLengthNative, 0, pe, Token(pe, "CheckNoLength")), f => f.Code == "FIELD_MISSING");
+
+        // 2. Unity.Profiling.ProfilerMarker::.ctor(string) requires trusted Unity module & string signature
+        var profilerNative = Body(Token(pe, "CreateUnityProfiler")) with
+        {
+            Calls =
+            [
+                new CallSite(0x120, ["UnityEngine.CoreModule.dll!Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility::CreateMarker(System.String,System.UInt16,Unity.Profiling.LowLevel.MarkerFlags,System.Int32)->System.IntPtr"])
+                {
+                    Result = new("System.IntPtr", Register.RAX, false, null)
+                }
+            ]
+        };
+        Assert.Empty(IlCalls.Compare(profilerNative, 0, pe, Token(pe, "CreateUnityProfiler")));
+        Assert.Contains(IlCalls.Compare(profilerNative, 0, pe, Token(pe, "CreateFakeProfiler")), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(profilerNative, 0, pe, Token(pe, "OmitProfiler")), f => f.Code == "CALLEE_MISSING");
+
+        // 3. Synthetic x86-64 double -> ulong 2^63 requires complete lowering (comisd/ucomisd + cond branch guarding subsd + 64-bit cvttsd2si + sign-bit 0x8000000000000000 flip)!
+        const ulong TwoTo63Bits = 0x43E0000000000000UL;
+        static BasicBlock Decode(ulong rip, byte[] code, FlowEdge[] edges)
+        {
+            var dec = Decoder.Create(64, code, rip);
+            List<Instruction> list = [];
+            while (dec.IP < rip + (ulong)code.Length) list.Add(dec.Decode());
+            return new(rip, [.. list], edges);
+        }
+        // Complete Clang-style lowering:
+        // Block 0x1000: movsd xmm1, [rip+0x100]; ucomisd xmm0, xmm1; jae 0x101C
+        // Block 0x100E: cvttsd2si rax, xmm0; ret
+        // Block 0x101C: subsd xmm0, xmm1; cvttsd2si rax, xmm0; bts rax, 63; ret
+        var b0 = Decode(0x1000, [0xF2, 0x0F, 0x10, 0x0D, 0x00, 0x01, 0x00, 0x00, 0x66, 0x0F, 0x2E, 0xC1, 0x73, 0x0E],
+            [new("taken", 0x101C, []), new("otherwise", 0x100E, [])]);
+        var b1 = Decode(0x100E, [0xF2, 0x48, 0x0F, 0x2C, 0xC0, 0xC3], []);
+        var b2 = Decode(0x101C, [0xF2, 0x0F, 0x5C, 0xC1, 0xF2, 0x48, 0x0F, 0x2C, 0xC0, 0x48, 0x0F, 0xBA, 0xE8, 0x3F, 0xC3], []);
+        var doubleToUlongNative = Body(Token(pe, "ConvertDouble")) with
+        {
+            Blocks = [b0, b1, b2],
+            Literals = [new LiteralUse(0x1000, 8, TwoTo63Bits, "9.223372036854776E+18d")]
+        };
+        Assert.Empty(LiteralParity.Floats(doubleToUlongNative, Read("ConvertDouble"), 0, false));
+        Assert.Contains(LiteralParity.Floats(doubleToUlongNative, Read("IgnoreDouble"), 0, false), f => f.Code == "CONST_FLOAT_MISSING");
+
+        // Complete MSVC-style merged lowering (comisd + jb -> subsd + comisd + jae -> mov rax, 0x8000000000000000; mov rcx, rax -> cvttsd2si rax, xmm0; add rax, rcx)
+        var m0 = Decode(0x2000, [
+            0xF2, 0x0F, 0x10, 0x0D, 0x00, 0x01, 0x00, 0x00, // movsd xmm1, [rip+0x100]
+            0x33, 0xC9,                                     // xor ecx, ecx
+            0x66, 0x0F, 0x2F, 0xC1,                         // comisd xmm0, xmm1
+            0x72, 0x19                                      // jb 0x2029
+        ], [new("taken", 0x2029, []), new("otherwise", 0x2010, [])]);
+        var m1 = Decode(0x2010, [
+            0xF2, 0x0F, 0x5C, 0xC1,                         // subsd xmm0, xmm1
+            0x66, 0x0F, 0x2F, 0xC1,                         // comisd xmm0, xmm1
+            0x73, 0x0F                                      // jae 0x2029
+        ], [new("taken", 0x2029, []), new("otherwise", 0x201A, [])]);
+        var m2 = Decode(0x201A, [
+            0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, // mov rax, 0x8000000000000000
+            0x48, 0x8B, 0xC8                                            // mov rcx, rax
+        ], [new("next", 0x2029, [])]);
+        var m3 = Decode(0x2029, [
+            0xF2, 0x48, 0x0F, 0x2C, 0xC0,                   // cvttsd2si rax, xmm0
+            0x48, 0x03, 0xC1,                               // add rax, rcx
+            0xC3                                            // ret
+        ], []);
+        var msvcDoubleToUlongNative = Body(Token(pe, "ConvertDouble")) with
+        {
+            Blocks = [m0, m1, m2, m3],
+            Literals = [new LiteralUse(0x2000, 8, TwoTo63Bits, "9.223372036854776E+18d")]
+        };
+        Assert.Empty(LiteralParity.Floats(msvcDoubleToUlongNative, Read("ConvertDouble"), 0, false));
+
+        // Counterexample 8c: genuine `mulsd xmm0, [rip+2^63]` in a method with `(ulong)value` MUST still fire CONST_FLOAT_MISSING
+        var bMul = Decode(0x1040, [0xF2, 0x0F, 0x10, 0x0D, 0x00, 0x01, 0x00, 0x00, 0xF2, 0x0F, 0x59, 0xC1, 0xC3], []);
+        var mulTwoTo63Native = doubleToUlongNative with
+        {
+            Blocks = [b0, b1, b2, bMul],
+            Literals =
+            [
+                new LiteralUse(0x1000, 8, TwoTo63Bits, "9.223372036854776E+18d"),
+                new LiteralUse(0x1040, 8, TwoTo63Bits, "9.223372036854776E+18d")
+            ]
+        };
+        Assert.Contains(LiteralParity.Floats(mulTwoTo63Native, Read("ConvertDouble"), 0, false), f => f.Code == "CONST_FLOAT_MISSING");
+
+        // Counterexample 8d: standalone unconditional `subsd xmm0, [rip+2^63]; cvttsd2si eax, xmm0` (32-bit dest) MUST fire CONST_FLOAT_MISSING
+        var bSub32 = Decode(0x3000, [
+            0xF2, 0x0F, 0x5C, 0x05, 0x00, 0x01, 0x00, 0x00, // subsd xmm0, [rip+0x100]
+            0xF2, 0x0F, 0x2C, 0xC0,                         // cvttsd2si eax, xmm0
+            0xC3
+        ], []);
+        var standaloneSub32Native = Body(Token(pe, "ConvertDouble")) with
+        {
+            Blocks = [bSub32],
+            Literals = [new LiteralUse(0x3000, 8, TwoTo63Bits, "9.223372036854776E+18d")]
+        };
+        Assert.Contains(LiteralParity.Floats(standaloneSub32Native, Read("ConvertDouble"), 0, false), f => f.Code == "CONST_FLOAT_MISSING");
+
+        // Counterexample 8e: standalone unconditional `subsd xmm0, [rip+2^63]; cvttsd2si rax, xmm0` (64-bit dest) MUST fire CONST_FLOAT_MISSING
+        var bSub64 = Decode(0x3100, [
+            0xF2, 0x0F, 0x5C, 0x05, 0x00, 0x01, 0x00, 0x00, // subsd xmm0, [rip+0x100]
+            0xF2, 0x48, 0x0F, 0x2C, 0xC0,                   // cvttsd2si rax, xmm0
+            0xC3
+        ], []);
+        var standaloneSub64Native = Body(Token(pe, "ConvertDouble")) with
+        {
+            Blocks = [bSub64],
+            Literals = [new LiteralUse(0x3100, 8, TwoTo63Bits, "9.223372036854776E+18d")]
+        };
+        Assert.Contains(LiteralParity.Floats(standaloneSub64Native, Read("ConvertDouble"), 0, false), f => f.Code == "CONST_FLOAT_MISSING");
+
+        // Counterexample 8f: guarded `subsd + cvttsd2si rax` WITHOUT sign-bit 0x8000000000000000 flip MUST fire CONST_FLOAT_MISSING
+        var b2NoFlip = Decode(0x101C, [0xF2, 0x0F, 0x5C, 0xC1, 0xF2, 0x48, 0x0F, 0x2C, 0xC0, 0xC3], []);
+        var noSignFlipNative = doubleToUlongNative with { Blocks = [b0, b1, b2NoFlip] };
+        Assert.Contains(LiteralParity.Floats(noSignFlipNative, Read("ConvertDouble"), 0, false), f => f.Code == "CONST_FLOAT_MISSING");
+
+        // Counterexample 8g: guarded `subsd + 32-bit cvttsd2si eax` MUST fire CONST_FLOAT_MISSING
+        var b2Conv32 = Decode(0x101C, [0xF2, 0x0F, 0x5C, 0xC1, 0xF2, 0x0F, 0x2C, 0xC0, 0x48, 0x0F, 0xBA, 0xE8, 0x3F, 0xC3], []);
+        var conv32Native = doubleToUlongNative with { Blocks = [b0, b1, b2Conv32] };
+        Assert.Contains(LiteralParity.Floats(conv32Native, Read("ConvertDouble"), 0, false), f => f.Code == "CONST_FLOAT_MISSING");
+
+        // Counterexample 8h: flag-clobbering instruction (`test edx, edx`) between `ucomisd` and `jae` MUST fire CONST_FLOAT_MISSING
+        var b0FlagClobber = Decode(0x1000, [
+            0xF2, 0x0F, 0x10, 0x0D, 0x00, 0x01, 0x00, 0x00, // movsd xmm1, [rip+0x100]
+            0x66, 0x0F, 0x2E, 0xC1,                         // ucomisd xmm0, xmm1
+            0x85, 0xD2,                                     // test edx, edx (clobbers RFLAGS!)
+            0x73, 0x0C                                      // jae 0x101C
+        ], [new("taken", 0x101C, []), new("otherwise", 0x1010, [])]);
+        var b1Shifted = Decode(0x1010, [0xF2, 0x48, 0x0F, 0x2C, 0xC0, 0xC3], []);
+        var flagClobberNative = doubleToUlongNative with { Blocks = [b0FlagClobber, b1Shifted, b2] };
+        Assert.Contains(LiteralParity.Floats(flagClobberNative, Read("ConvertDouble"), 0, false), f => f.Code == "CONST_FLOAT_MISSING");
+
+        // Counterexample 8i: complementary low-value arm WITHOUT 64-bit `cvttsd2si r64, xmm0` MUST fire CONST_FLOAT_MISSING
+        var b1NoCvtt = Decode(0x100E, [0x31, 0xC0, 0xC3], []); // xor eax, eax; ret
+        var lowNoCvttNative = doubleToUlongNative with { Blocks = [b0, b1NoCvtt, b2] };
+        Assert.Contains(LiteralParity.Floats(lowNoCvttNative, Read("ConvertDouble"), 0, false), f => f.Code == "CONST_FLOAT_MISSING");
+        var b1Conv32 = Decode(0x100E, [0xF2, 0x0F, 0x2C, 0xC0, 0xC3], []); // 32-bit cvttsd2si eax, xmm0; ret
+        var lowConv32Native = doubleToUlongNative with { Blocks = [b0, b1Conv32, b2] };
+        Assert.Contains(LiteralParity.Floats(lowConv32Native, Read("ConvertDouble"), 0, false), f => f.Code == "CONST_FLOAT_MISSING");
+
+        // 4. ldstr "false" passed to 2-arg generic GetValueOrDefault<string>(string, string)
+        var dualNative = Read("CallDual");
+        var ternaryNative = Read("CallTernary");
+        var outLocalNative = Read("CallOutLocal");
+        Assert.DoesNotContain(IlCalls.Compare(dualNative, 0, pe, Token(pe, "CallDual")), f => f.Code == "CONST_STRING_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(ternaryNative, 0, pe, Token(pe, "CallTernary")), f => f.Code == "CONST_STRING_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(outLocalNative, 0, pe, Token(pe, "CallOutLocal")), f => f.Code == "CONST_STRING_MISSING");
+        var mscorlibDualNative = dualNative with
+        {
+            Calls = [.. dualNative.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(CalleeEquivalence.NormalizeBcl)] })]
+        };
+        Assert.DoesNotContain(IlCalls.Compare(mscorlibDualNative, 0, pe, Token(pe, "CallDual")), f => f.Code == "CONST_STRING_MISSING");
+
+        // Counterexamples 7a & 7b + dropped/discarded default MUST still fire CONST_STRING_MISSING!
+        Assert.Contains(IlCalls.Compare(dualNative, 0, pe, Token(pe, "CallDroppedDefault")), f => f.Code == "CONST_STRING_MISSING" && f.Expected == "false");
+        Assert.Contains(IlCalls.Compare(dualNative, 0, pe, Token(pe, "CallDiscardedReturn")), f => f.Code == "CONST_STRING_MISSING" && f.Expected == "false");
+        Assert.Contains(IlCalls.Compare(dualNative, 0, pe, Token(pe, "CallOverwrittenOut")), f => f.Code == "CONST_STRING_MISSING" && f.Expected == "false");
+        Assert.Contains(IlCalls.Compare(dualNative, 0, pe, Token(pe, "CallDiscardingHelper")), f => f.Code == "CONST_STRING_MISSING" && f.Expected == "false");
+    }
 }

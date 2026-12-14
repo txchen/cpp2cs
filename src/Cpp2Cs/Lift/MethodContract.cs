@@ -70,9 +70,11 @@ record ScalarOperation(ulong Site, string Operator, string Operand, int Width, u
     public string? RightOperand { get; init; }
 }
 record NumericOperation(ulong Site, string Operator);
+record GenericSpecialization(string Signature, ulong Entry, int SpecIndex);
 record StateTransition(ulong Site, string State);
 record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Identity)
 {
+    public GenericSpecialization? Specialization { get; init; }
     public PInvokeInfo? PInvoke { get; init; }
     public ContractBlock[] Flow { get; init; } = [];
     public ScalarOperation[] ScalarOperations { get; init; } = [];
@@ -118,8 +120,10 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public Obligation[] Unknowns { get; init; } = [];
     public RuntimeFunction[] Fragments { get; init; } = [];
     public EhCallSite[] CallSites { get; init; } = [];
+    public EhTryBlock[] TryBlocks { get; init; } = [];
     public bool CompleteExtent { get; init; }
     public bool OpaqueHandler { get; init; }
     public bool WritesReceiver { get; init; }
+    public bool HasDoubleToUInt64 { get; init; }
     public StateTransition[] Transitions { get; init; } = [];
 }

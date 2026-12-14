@@ -227,7 +227,17 @@ public static class Program
             if (images.Select(FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count() != images.Length || images.Any(i => SourcePaths.Escape(i.Name) != i.Name))
                 throw new InvalidDataException("Unsafe or conflicting image file names.");
             if (images.Any(i => File.Exists(Path.Combine(directory, FileName(i))))) throw new InvalidDataException("Select an output directory without matching assembly files.");
-            var outputs = images.Select(i => (Path: Path.Combine(directory, FileName(i)), Bytes: NativeAssembly.Emit(i, catalog, runtime))).ToArray();
+            List<(string Path, byte[] Bytes)> outputs = new(images.Length);
+            List<string> unresolvedImports = [];
+            foreach (var i in images)
+            {
+                byte[] emitted = NativeAssembly.Emit(i, catalog, runtime, out string[] unresolved);
+                outputs.Add((Path.Combine(directory, FileName(i)), emitted));
+                unresolvedImports.AddRange(unresolved);
+            }
+            string unresolvedReportPath = Path.Combine(directory, "unresolved-pinvokes.json");
+            if (unresolvedImports.Count != 0 && File.Exists(unresolvedReportPath))
+                throw new InvalidDataException("Select an output directory without matching assembly files.");
             Directory.CreateDirectory(directory);
             List<string> created = [];
             try
@@ -238,6 +248,16 @@ public static class Program
                     created.Add(path);
                     file.Write(bytes);
                 }
+                if (unresolvedImports.Count != 0)
+                {
+                    string[] sortedUnresolved = [.. unresolvedImports.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+                    byte[] reportBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                        new { schemaVersion = 1, status = "unresolved-pinvoke", count = sortedUnresolved.Length, methods = sortedUnresolved },
+                        new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+                    using var reportFile = new FileStream(unresolvedReportPath, FileMode.CreateNew, FileAccess.Write);
+                    created.Add(unresolvedReportPath);
+                    reportFile.Write(reportBytes);
+                }
             }
             catch
             {
@@ -245,6 +265,13 @@ public static class Program
                 throw;
             }
             Console.WriteLine($"Emitted {images.Length} declaration assemblies.");
+            if (unresolvedImports.Count != 0)
+            {
+                string[] sortedUnresolved = [.. unresolvedImports.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+                Console.WriteLine($"Unresolved P/Invoke imports ({sortedUnresolved.Length}; emitted as declaration stubs, recorded in unresolved-pinvokes.json):");
+                foreach (string methodKey in sortedUnresolved)
+                    Console.WriteLine($"  {methodKey}");
+            }
             return 0;
         }
         var g = verb is "inspect" or "slice" ? null : Native.ProvenScalar(imageFile, catalog, registration, runtime);
@@ -288,7 +315,7 @@ public static class Program
             string[] missing = sliceMethods.Where(k => !slicer.Contains(k)).ToArray();
             if (missing.Length == 1) throw new InvalidDataException($"Unknown method key: {missing[0]}.");
             if (missing.Length > 1) throw new InvalidDataException($"Unknown method keys: {string.Join(", ", missing)}.");
-            var rendered = sliceMethods.Select(key => (Key: key, Text: Slice.Render(imageFile.Base, key, slicer.Extract(key)))).ToArray();
+            var rendered = sliceMethods.Select(key => (Key: key, Text: Slice.Render(imageFile.Base, key, slicer.Extract(key, resolveGenericSpecialization: true)))).ToArray();
             if (Arg("--out") is string sliceOut)
             {
                 var outputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

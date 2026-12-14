@@ -114,6 +114,9 @@ static class CalleeEquivalence
             candidateCalls.Any(c => IsPublicUnityMathCall(c, mathType)))
             return true;
 
+        if (IsProfilerCreateMarker(expected) && candidateCalls.Any(IsProfilerMarkerCtor))
+            return true;
+
         return false;
     }
 
@@ -340,6 +343,28 @@ static class CalleeEquivalence
             && !methodName.SequenceEqual("Equals")
             && !methodName.SequenceEqual("GetHashCode")
             && !methodName.SequenceEqual("ToString");
+    }
+
+    static bool IsUnityProfilerAssembly(ReadOnlySpan<char> image) =>
+        image.SequenceEqual("UnityEngine.CoreModule.dll") ||
+        image.SequenceEqual("UnityEngine.dll") ||
+        image.SequenceEqual("Unity.Profiling.Core.dll");
+
+    static bool IsProfilerCreateMarker(string callee) =>
+        TrySplitCallee(callee, out var image, out var type, out var methodName) &&
+        IsUnityProfilerAssembly(image) &&
+        type.SequenceEqual("Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility") &&
+        methodName.SequenceEqual("CreateMarker");
+
+    static bool IsProfilerMarkerCtor(string callee)
+    {
+        if (!TrySplitCallee(callee, out var image, out var type, out var methodName) ||
+            !IsUnityProfilerAssembly(image) ||
+            !type.SequenceEqual("Unity.Profiling.ProfilerMarker") ||
+            !methodName.SequenceEqual(".ctor"))
+            return false;
+        return callee.EndsWith("::.ctor(System.String)->System.Void", StringComparison.Ordinal) ||
+            callee.EndsWith("::.ctor(Unity.Profiling.ProfilerCategory,System.String)->System.Void", StringComparison.Ordinal);
     }
 
     static bool TrySplitCallee(string callee, out ReadOnlySpan<char> image, out ReadOnlySpan<char> type, out ReadOnlySpan<char> methodName)

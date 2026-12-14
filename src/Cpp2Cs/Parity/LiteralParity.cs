@@ -65,6 +65,354 @@ static class LiteralParity
         return (false, false);
     }
 
+    static bool IsDoubleToUInt64HelperSite(BasicBlock[] blocks, ulong site, HashSet<ulong> twoTo63Sites)
+    {
+        if (blocks.Length == 0) return false;
+        var byStart = blocks.ToDictionary(b => b.Start);
+
+        static (ulong HighTarget, ulong LowTarget)? CompareArms(BasicBlock cmpBlk, int cmpIdx, bool srcIsOp0)
+        {
+            int lastIdx = cmpBlk.Instructions.Length - 1;
+            if (cmpIdx >= lastIdx) return null;
+            var last = cmpBlk.Instructions[lastIdx];
+            if (last.FlowControl != FlowControl.ConditionalBranch) return null;
+            for (int m = cmpIdx + 1; m < lastIdx; m++)
+            {
+                var mid = cmpBlk.Instructions[m];
+                if (mid.FlowControl != FlowControl.Next || mid.RflagsModified != RflagsBits.None)
+                    return null;
+            }
+            ulong taken = cmpBlk.Edges.FirstOrDefault(e => e.Kind == "taken")?.Target ?? last.NearBranchTarget;
+            ulong fall = cmpBlk.Edges.FirstOrDefault(e => e.Kind == "otherwise")?.Target ?? last.NextIP;
+            if (srcIsOp0)
+            {
+                return last.Mnemonic switch
+                {
+                    Mnemonic.Jae or Mnemonic.Ja => (taken, fall),
+                    Mnemonic.Jb or Mnemonic.Jbe => (fall, taken),
+                    _ => null
+                };
+            }
+            return last.Mnemonic switch
+            {
+                Mnemonic.Jbe or Mnemonic.Jb => (taken, fall),
+                Mnemonic.Ja or Mnemonic.Jae => (fall, taken),
+                _ => null
+            };
+        }
+
+        bool LowArmHas64BitCvtt(ulong lowTarget, Register srcReg)
+        {
+            bool ScanLow(ulong curStart, int depth, HashSet<ulong> path)
+            {
+                if (!byStart.TryGetValue(curStart, out var curBlk)) return false;
+                for (int m = 0; m < curBlk.Instructions.Length; m++)
+                {
+                    var next = curBlk.Instructions[m];
+                    if (next.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                        return false;
+                    if (next.Mnemonic == Mnemonic.Cvttsd2si &&
+                        next.Op0Kind == OpKind.Register && next.Op0Register.GetSize() == 8 &&
+                        next.Op1Kind == OpKind.Register && next.Op1Register.GetFullRegister() == srcReg)
+                        return true;
+                    if (next.Op0Kind == OpKind.Register && next.Op0Register.GetFullRegister() == srcReg &&
+                        next.Mnemonic is not (Mnemonic.Comisd or Mnemonic.Ucomisd))
+                        return false;
+                }
+                if (depth >= 2) return false;
+                foreach (var edge in curBlk.Edges)
+                {
+                    if (edge.Kind == "tail call" || !path.Add(edge.Target))
+                        continue;
+                    bool found = ScanLow(edge.Target, depth + 1, path);
+                    path.Remove(edge.Target);
+                    if (found) return true;
+                }
+                return false;
+            }
+            return ScanLow(lowTarget, 0, [lowTarget]);
+        }
+
+        static bool HasSignBitFlipAfterCvtt(
+            Dictionary<ulong, BasicBlock> byStart,
+            BasicBlock startBlk,
+            int startIdx,
+            Register dstReg,
+            HashSet<Register> initialSignBitRegs)
+        {
+            bool ScanFlip(BasicBlock blk, int fromIdx, int depth, HashSet<Register> signBitRegs, HashSet<ulong> path)
+            {
+                var regs = new HashSet<Register>(signBitRegs);
+                for (int m = fromIdx; m < blk.Instructions.Length; m++)
+                {
+                    var next = blk.Instructions[m];
+                    if (next.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                        return false;
+
+                    if (next.Mnemonic is Mnemonic.Bts or Mnemonic.Btc &&
+                        next.Op0Kind == OpKind.Register && next.Op0Register.GetSize() == 8 &&
+                        next.Op0Register.GetFullRegister() == dstReg &&
+                        next.Op1Kind == OpKind.Immediate8 && next.Immediate8 == 63)
+                        return true;
+
+                    if (next.Mnemonic is Mnemonic.Xor or Mnemonic.Or or Mnemonic.Add &&
+                        next.Op0Kind == OpKind.Register && next.Op0Register.GetSize() == 8 &&
+                        next.Op1Kind == OpKind.Register && next.Op1Register.GetSize() == 8)
+                    {
+                        var r0 = next.Op0Register.GetFullRegister();
+                        var r1 = next.Op1Register.GetFullRegister();
+                        if ((r0 == dstReg && regs.Contains(r1)) || (r1 == dstReg && regs.Contains(r0)))
+                            return true;
+                    }
+
+                    UpdateSignBitRegs(next, regs);
+
+                    if (next.Op0Kind == OpKind.Register && next.Op0Register.GetFullRegister() == dstReg &&
+                        next.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push))
+                        return false;
+                }
+                if (depth >= 1) return false;
+                foreach (var edge in blk.Edges)
+                {
+                    if (edge.Kind == "tail call" || !byStart.TryGetValue(edge.Target, out var succ) || !path.Add(succ.Start))
+                        continue;
+                    bool found = ScanFlip(succ, 0, depth + 1, regs, path);
+                    path.Remove(succ.Start);
+                    if (found) return true;
+                }
+                return false;
+            }
+            return ScanFlip(startBlk, startIdx, 0, initialSignBitRegs, [startBlk.Start]);
+        }
+
+        static void UpdateSignBitRegs(Instruction ins, HashSet<Register> signBitRegs)
+        {
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op0Register.GetSize() == 8)
+            {
+                var dst = ins.Op0Register.GetFullRegister();
+                if (ins.Op1Kind == OpKind.Immediate64 && ins.Immediate64 == 0x8000000000000000UL)
+                    signBitRegs.Add(dst);
+                else if (ins.Op1Kind == OpKind.Register && ins.Op1Register.GetSize() == 8 && signBitRegs.Contains(ins.Op1Register.GetFullRegister()))
+                    signBitRegs.Add(dst);
+                else
+                    signBitRegs.Remove(dst);
+                return;
+            }
+            if (ins.Op0Kind == OpKind.Register && ins.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push))
+                signBitRegs.Remove(ins.Op0Register.GetFullRegister());
+        }
+
+        static bool Has64BitCvttAndSignFlip(
+            Dictionary<ulong, BasicBlock> byStart,
+            BasicBlock startBlk,
+            int startIdx,
+            Register srcReg)
+        {
+            bool ScanCvtt(BasicBlock blk, int fromIdx, int depth, HashSet<Register> signBitRegs, HashSet<ulong> path)
+            {
+                var regs = new HashSet<Register>(signBitRegs);
+                for (int m = fromIdx; m < blk.Instructions.Length; m++)
+                {
+                    var next = blk.Instructions[m];
+                    if (next.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                        return false;
+                    if (next.Mnemonic == Mnemonic.Cvttsd2si &&
+                        next.Op0Kind == OpKind.Register && next.Op0Register.GetSize() == 8 &&
+                        next.Op1Kind == OpKind.Register && next.Op1Register.GetFullRegister() == srcReg)
+                    {
+                        var dstReg = next.Op0Register.GetFullRegister();
+                        var afterRegs = new HashSet<Register>(regs);
+                        afterRegs.Remove(dstReg);
+                        if (HasSignBitFlipAfterCvtt(byStart, blk, m + 1, dstReg, afterRegs))
+                            return true;
+                        return false;
+                    }
+                    UpdateSignBitRegs(next, regs);
+                    if (next.Op0Kind == OpKind.Register && next.Op0Register.GetFullRegister() == srcReg &&
+                        next.Mnemonic is not (Mnemonic.Comisd or Mnemonic.Ucomisd))
+                        return false;
+                }
+                if (depth >= 3) return false;
+                foreach (var edge in blk.Edges)
+                {
+                    if (edge.Kind == "tail call" || !byStart.TryGetValue(edge.Target, out var succ) || !path.Add(succ.Start))
+                        continue;
+                    bool found = ScanCvtt(succ, 0, depth + 1, regs, path);
+                    path.Remove(succ.Start);
+                    if (found) return true;
+                }
+                return false;
+            }
+            return ScanCvtt(startBlk, startIdx, 0, [], [startBlk.Start]);
+        }
+
+        bool HighArmHasGuardedSubsdAndCvtt(ulong highTarget, Register srcReg, Register? constReg)
+        {
+            if (!byStart.TryGetValue(highTarget, out var highBlk)) return false;
+            for (int m = 0; m < highBlk.Instructions.Length; m++)
+            {
+                var next = highBlk.Instructions[m];
+                if (next.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                    return false;
+                if (next.Mnemonic == Mnemonic.Subsd &&
+                    next.Op0Kind == OpKind.Register && next.Op0Register.GetFullRegister() == srcReg)
+                {
+                    bool matchesConst =
+                        (constReg is Register cr && next.Op1Kind == OpKind.Register && next.Op1Register.GetFullRegister() == cr) ||
+                        (next.Op1Kind == OpKind.Memory && twoTo63Sites.Contains(next.IP));
+                    if (matchesConst)
+                        return Has64BitCvttAndSignFlip(byStart, highBlk, m + 1, srcReg);
+                    return false;
+                }
+                if (next.Op0Kind == OpKind.Register && next.Op0Register.GetFullRegister() == srcReg &&
+                    next.Mnemonic is not (Mnemonic.Comisd or Mnemonic.Ucomisd))
+                    return false;
+                if (constReg is Register c && next.Op0Kind == OpKind.Register && next.Op0Register.GetFullRegister() == c &&
+                    next.Mnemonic is not (Mnemonic.Comisd or Mnemonic.Ucomisd))
+                    return false;
+            }
+            return false;
+        }
+
+        bool BlockHasGuardingCompareTo(BasicBlock subBlk, Register srcReg)
+        {
+            foreach (var candBlk in blocks)
+            {
+                if (!candBlk.Edges.Any(e => e.Target == subBlk.Start)) continue;
+                Register? loadedConstReg = null;
+                for (int i = 0; i < candBlk.Instructions.Length; i++)
+                {
+                    var op = candBlk.Instructions[i];
+                    if (op.Mnemonic == Mnemonic.Movsd && op.Op0Kind == OpKind.Register && twoTo63Sites.Contains(op.IP))
+                    {
+                        loadedConstReg = op.Op0Register.GetFullRegister();
+                        continue;
+                    }
+                    if (op.Mnemonic is Mnemonic.Comisd or Mnemonic.Ucomisd)
+                    {
+                        bool matchDirect = op.Op0Kind == OpKind.Register && op.Op0Register.GetFullRegister() == srcReg &&
+                            op.Op1Kind == OpKind.Memory && twoTo63Sites.Contains(op.IP);
+                        bool matchReg0 = loadedConstReg is Register cr0 && op.Op0Kind == OpKind.Register && op.Op0Register.GetFullRegister() == srcReg &&
+                            op.Op1Kind == OpKind.Register && op.Op1Register.GetFullRegister() == cr0;
+                        bool matchReg1 = loadedConstReg is Register cr1 && op.Op0Kind == OpKind.Register && op.Op0Register.GetFullRegister() == cr1 &&
+                            op.Op1Kind == OpKind.Register && op.Op1Register.GetFullRegister() == srcReg;
+                        if (matchDirect || matchReg0 || matchReg1)
+                        {
+                            bool srcIsOp0 = matchDirect || matchReg0;
+                            if (CompareArms(candBlk, i, srcIsOp0) is { } arms &&
+                                arms.HighTarget == subBlk.Start &&
+                                LowArmHas64BitCvtt(arms.LowTarget, srcReg))
+                                return true;
+                        }
+                    }
+                    if (loadedConstReg is Register lr && op.Op0Kind == OpKind.Register && op.Op0Register.GetFullRegister() == lr &&
+                        op.Mnemonic is not (Mnemonic.Comisd or Mnemonic.Ucomisd))
+                        loadedConstReg = null;
+                }
+            }
+            return false;
+        }
+
+        for (int bi = 0; bi < blocks.Length; bi++)
+        {
+            var blk = blocks[bi];
+            for (int k = 0; k < blk.Instructions.Length; k++)
+            {
+                var ins = blk.Instructions[k];
+                if (ins.IP != site) continue;
+
+                // Direct memory compare: comisd/ucomisd xmmSrc, [rip+2^63] + cond branch -> guarded subsd + 64-bit cvttsd2si + sign flip & low-arm 64-bit cvttsd2si
+                if (ins.Mnemonic is Mnemonic.Comisd or Mnemonic.Ucomisd &&
+                    ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory)
+                {
+                    var srcReg = ins.Op0Register.GetFullRegister();
+                    return CompareArms(blk, k, srcIsOp0: true) is { } arms &&
+                        HighArmHasGuardedSubsdAndCvtt(arms.HighTarget, srcReg, null) &&
+                        LowArmHas64BitCvtt(arms.LowTarget, srcReg);
+                }
+
+                // Direct memory subsd: subsd xmmSrc, [rip+2^63] MUST be guarded by a predecessor comisd/ucomisd + cond branch!
+                if (ins.Mnemonic == Mnemonic.Subsd &&
+                    ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory)
+                {
+                    var srcReg = ins.Op0Register.GetFullRegister();
+                    return BlockHasGuardingCompareTo(blk, srcReg) &&
+                        Has64BitCvttAndSignFlip(byStart, blk, k + 1, srcReg);
+                }
+
+                // Loaded into register: movsd xmmConst, [rip+2^63]
+                if (ins.Mnemonic != Mnemonic.Movsd || ins.Op0Kind != OpKind.Register)
+                    return false;
+                var constReg = ins.Op0Register.GetFullRegister();
+                bool invalidUse = false;
+                List<(BasicBlock CmpBlk, int CmpIdx, Register SrcReg, bool SrcIsOp0)> compares = [];
+
+                void InspectRegisterUse(BasicBlock curBlk, int startIdx, int depth)
+                {
+                    if (invalidUse) return;
+                    bool overwritten = false;
+                    for (int m = startIdx; m < curBlk.Instructions.Length; m++)
+                    {
+                        var next = curBlk.Instructions[m];
+                        bool op0IsConst = next.Op0Kind == OpKind.Register && next.Op0Register.GetFullRegister() == constReg;
+                        bool op1IsConst = next.Op1Kind == OpKind.Register && next.Op1Register.GetFullRegister() == constReg;
+                        if (op0IsConst || op1IsConst)
+                        {
+                            if (next.Mnemonic is Mnemonic.Comisd or Mnemonic.Ucomisd)
+                            {
+                                if (op1IsConst && next.Op0Kind == OpKind.Register)
+                                    compares.Add((curBlk, m, next.Op0Register.GetFullRegister(), true));
+                                else if (op0IsConst && next.Op1Kind == OpKind.Register)
+                                    compares.Add((curBlk, m, next.Op1Register.GetFullRegister(), false));
+                                else
+                                { invalidUse = true; return; }
+                            }
+                            else if (next.Mnemonic == Mnemonic.Subsd && op1IsConst && next.Op0Kind == OpKind.Register)
+                            {
+                                // Allowed only as the guarded subsd verified below.
+                            }
+                            else if (op0IsConst && next.Mnemonic == Mnemonic.Movsd && !op1IsConst)
+                            {
+                                overwritten = true;
+                                break;
+                            }
+                            else
+                            {
+                                invalidUse = true;
+                                return;
+                            }
+                        }
+                        if (next.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                        {
+                            overwritten = true;
+                            break;
+                        }
+                        if (op0IsConst && next.Mnemonic is not (Mnemonic.Comisd or Mnemonic.Ucomisd))
+                        {
+                            overwritten = true;
+                            break;
+                        }
+                    }
+                    if (!overwritten && depth < 1 && curBlk.Edges.Length != 0)
+                    {
+                        foreach (var edge in curBlk.Edges)
+                            if (byStart.TryGetValue(edge.Target, out var succ))
+                                InspectRegisterUse(succ, 0, depth + 1);
+                    }
+                }
+
+                InspectRegisterUse(blk, k + 1, 0);
+                if (invalidUse || compares.Count == 0)
+                    return false;
+                return compares.Any(c =>
+                    CompareArms(c.CmpBlk, c.CmpIdx, c.SrcIsOp0) is { } arms &&
+                    HighArmHasGuardedSubsdAndCvtt(arms.HighTarget, c.SrcReg, constReg) &&
+                    LowArmHas64BitCvtt(arms.LowTarget, c.SrcReg));
+            }
+        }
+        return false;
+    }
+
     public static IEnumerable<Finding> Floats(MethodContract original, MethodContract candidate, ulong imageBase, bool multiplicity)
     {
         bool opaque = original.OpaqueHandler || candidate.OpaqueHandler;
@@ -90,7 +438,16 @@ static class LiteralParity
         var available = candidate.Literals.Where(l => l.Width is 4 or 8 && (l.Text.EndsWith('f') || l.Text.EndsWith('d'))).ToList();
         static double Value(LiteralUse l) => l.Width == 4 ? BitConverter.UInt32BitsToSingle((uint)l.Bits) : BitConverter.UInt64BitsToDouble(l.Bits);
         static bool Near(LiteralUse left, LiteralUse right) => left.Width == right.Width && Math.Abs(Value(left) - Value(right)) <= Math.Abs(Value(left)) * 0.0001;
-        var required = original.Literals.Where(l => l.Width is 4 or 8 && (l.Text.EndsWith('f') || l.Text.EndsWith('d')) && double.IsFinite(Value(l)) && Value(l) is not (0 or 1 or -1)).Where(l => original.CompleteExtent || l.Site >= imageBase && original.Fragments.Any(f => l.Site - imageBase >= f.Begin && l.Site - imageBase < f.End)).ToArray();
+        const ulong DoubleTwoTo63Bits = 0x43E0000000000000UL;
+        var twoTo63Sites = original.Literals
+            .Where(l => l.Width == 8 && l.Bits == DoubleTwoTo63Bits)
+            .Select(l => l.Site)
+            .ToHashSet();
+        var required = original.Literals
+            .Where(l => l.Width is 4 or 8 && (l.Text.EndsWith('f') || l.Text.EndsWith('d')) && double.IsFinite(Value(l)) && Value(l) is not (0 or 1 or -1))
+            .Where(l => !(candidate.HasDoubleToUInt64 && l.Width == 8 && l.Bits == DoubleTwoTo63Bits && IsDoubleToUInt64HelperSite(original.Blocks, l.Site, twoTo63Sites)))
+            .Where(l => original.CompleteExtent || l.Site >= imageBase && original.Fragments.Any(f => l.Site - imageBase >= f.Begin && l.Site - imageBase < f.End))
+            .ToArray();
         HashSet<ulong> matchedSites = [];
         void Match(Func<LiteralUse, LiteralUse, bool> agrees)
         {
@@ -137,7 +494,9 @@ static class LiteralParity
     sealed record Summary(FrameValue? Return, Dictionary<FrameValue, ulong> Functional, Dictionary<FrameValue, ulong> Diagnostic, bool Complete, bool ReturnComplete)
     {
         public HashSet<int> Unaccounted { get; } = [];
+        public HashSet<int> PartialReturnFormals { get; } = [];
         public bool DoesNotReturn { get; init; }
+        public bool IsStub { get; init; }
         public static readonly Summary Unresolved = new(null, [], [], false, false);
     }
 
@@ -146,8 +505,31 @@ static class LiteralParity
         static readonly FrameValue Unknown = new("unknown", "");
         readonly List<HashSet<FrameValue>> choices = [];
         readonly Dictionary<HashSet<FrameValue>, FrameValue> ids = new(HashSet<FrameValue>.CreateSetComparer());
+        readonly List<HashSet<int>> partialSets = [];
+        readonly Dictionary<HashSet<int>, FrameValue> partialIds = new(HashSet<int>.CreateSetComparer());
 
         readonly List<(string Target, FrameValue?[] Arguments, int Depth)> terms = [];
+
+        public IEnumerable<int> PartialFormalsOf(FrameValue? value)
+        {
+            if (value == null) return [];
+            if (value.Kind == "partial formals") return partialSets[(int)value.Bits];
+            return Alternatives(value).Where(v => v.Kind == "formal").Select(v => (int)v.Bits);
+        }
+
+        public FrameValue? MergePartial(FrameValue? left, FrameValue? right)
+        {
+            if (Merge([left, right]) is { } exact) return exact;
+            HashSet<int> formals = [.. PartialFormalsOf(left), .. PartialFormalsOf(right)];
+            if (formals.Count == 0) return null;
+            if (!partialIds.TryGetValue(formals, out var id))
+            {
+                id = new("partial formals", "", (ulong)partialSets.Count);
+                partialSets.Add(formals);
+                partialIds.Add(formals, id);
+            }
+            return id;
+        }
 
         public FrameValue? Call(string target, BoundArgument[] arguments)
         {
@@ -244,12 +626,16 @@ static class LiteralParity
 
     sealed record Sink(string Target, int Parameter, bool ArrayElement, FrameValue Expression);
 
+    static string NormalizeSinkTarget(string name) =>
+        CalleeEquivalence.NormalizeBcl(ParentingCall.Normalize(name));
+
     static Summary Summarize(MethodContract body, Sources sources, Func<CallSite, Summary?> callee, IReadOnlySet<string> nativeTargets,
         Func<string, int, bool> log, bool root, Func<FrameValue?, FrameValue?>? originalValue = null, ulong imageBase = 0, Func<Sink, bool>? terminal = null, HashSet<ulong>? consumed = null, BoundArgument[]? referenceFormals = null)
     {
         FrameValue? Resolve(FrameValue? v) => originalValue == null ? v : originalValue(v);
         bool complete = body.CompleteExtent && !body.OpaqueHandler;
         var summary = new Summary(sources.Merge(body.Returns.Select(r => Resolve(r.StringValue))), [], [], complete, complete && body.Returns.Length != 0);
+        var bodyConsumed = consumed ?? ConsumedResults(body);
         bool Deferred(CallSite c) => terminal != null && c.Result?.Type is "System.String" or "System.Object" && consumed?.Contains(c.Site) == true;
         void Record(FrameValue? value, Use use, ulong site)
         {
@@ -261,7 +647,7 @@ static class LiteralParity
             }
         }
         bool Matched(string target, int parameter, FrameValue value, bool arrayElement = false) =>
-            terminal != null && sources.Merge([value]) is { } expression && terminal(new(target, parameter, arrayElement, expression));
+            terminal != null && sources.Merge([value]) is { } expression && terminal(new(NormalizeSinkTarget(target), parameter, arrayElement, expression));
         foreach (var value in body.StringReads) Record(Resolve(value), Use.Functional, body.Entry);
         if (root)
             foreach (var exit in body.Returns)
@@ -282,12 +668,16 @@ static class LiteralParity
             {
                 var value = Resolve(args[i].Value);
                 bool diagnostic = log(name, i);
-                bool unaccounted = child != null && (child.Unaccounted.Contains(i) || referenceFormals != null &&
-                    (child.DoesNotReturn || !child.Complete) && ParameterUse(child, i, sources) == Use.None);
+                bool unaccounted = child != null && (child.Unaccounted.Contains(i) ||
+                    (child.IsStub || referenceFormals != null && (child.DoesNotReturn || !child.Complete)) && ParameterUse(child, i, sources) == Use.None);
+                bool partialReturn = child != null && child.PartialReturnFormals.Contains(i) && bodyConsumed.Contains(call.Site);
                 if (unaccounted && !diagnostic && referenceFormals != null)
                     foreach (var formal in sources.Alternatives(value).Where(v => v.Kind == "formal" && StringParameter(referenceFormals[(int)v.Bits].Type)))
                         summary.Unaccounted.Add((int)formal.Bits);
-                if (value != null && (diagnostic || unaccounted && referenceFormals == null || child == null && !Deferred(call)) &&
+                if (partialReturn && !diagnostic && referenceFormals != null)
+                    foreach (var formal in sources.Alternatives(value).Where(v => v.Kind == "formal"))
+                        summary.PartialReturnFormals.Add((int)formal.Bits);
+                if (value != null && (diagnostic || (unaccounted || partialReturn) && referenceFormals == null || child == null && !Deferred(call)) &&
                     !Matched(name, i, value)) Record(value, diagnostic ? Use.Diagnostic : Use.Functional, call.Site);
                 args[i] = args[i] with { Value = diagnostic ? null : value };
             }
@@ -328,24 +718,47 @@ static class LiteralParity
             Summary? Callee(CallSite call)
             {
                 if (call.Candidates is not [var name] || Diagnostic(name, options)) return null;
-                if (children.TryGetValue((part.Contract, call.Site), out var child)) return summaries[child];
+                if (children.TryGetValue((part.Contract, call.Site), out var child))
+                {
+                    var childSummary = summaries[child];
+                    if (caller && childSummary.IsStub && nativeTargets.Contains(ParentingCall.Normalize(name)))
+                        return null;
+                    return childSummary;
+                }
                 return name.StartsWith(part.Contract.Identity.Image + "!", StringComparison.Ordinal) ? Summary.Unresolved : null;
             }
             FrameValue? Result(CallSite call) => Callee(call) is { ReturnComplete: true } child ? sources.Bind(child.Return, Parameters(call)) : null;
             bool Stops(CallSite call) => Callee(call) is { DoesNotReturn: true };
+            bool isCallee = !caller || part.Path.Length != 0;
+            Func<FrameValue?, FrameValue?, FrameValue?> join = isCallee
+                ? sources.MergePartial
+                : (left, right) => sources.Merge([left, right]);
             var body = CilContract.Read(pe, method, arguments: bound, methodArguments: part.MethodArguments, typeArguments: part.TypeArguments, decoded: part.Decoded,
-                stringResult: Result, stringJoin: (left, right) => sources.Merge([left, right]), stops: Stops);
+                stringResult: Result, stringJoin: join, stops: Stops);
             var summary = Summarize(body, sources, Callee, nativeTargets, log, caller && part.Path.Length == 0, referenceFormals: caller ? null : bound);
+            if (isCallee && summary.Return == null && signature.ReturnType != "System.Void" && body.Returns.Length != 0)
+            {
+                foreach (var ret in body.Returns)
+                    foreach (int formalIdx in sources.PartialFormalsOf(ret.StringValue))
+                        summary.PartialReturnFormals.Add(formalIdx);
+            }
             if (summary.Return == null && signature.ReturnType is "System.String" or "System.Object" &&
                 body.Returns.Any(r => r.SourceCall is ulong site && body.Calls.Any(c => c.Site == site && Callee(c) is { ReturnComplete: false })))
                 summary = summary with { ReturnComplete = false };
-            if (body.Returns.Length == 0 && body.CompleteExtent && !body.OpaqueHandler)
+            bool isStub = part.Decoded.IsNotImplementedStub(metadata);
+            if (isStub)
+            {
+                summary = summary with { IsStub = true };
+            }
+            else if (body.Returns.Length == 0 && body.CompleteExtent && !body.OpaqueHandler)
             {
                 summary = summary with { DoesNotReturn = true };
             }
             summaries.Add(part, summary);
         }
-        return (summaries[bodies[0]], bodies.Where(b => b.Path.Length == 1).ToDictionary(b => (ulong)b.Path[0].Offset, b => summaries[b]));
+        return (summaries[bodies[0]], bodies
+            .Where(b => b.Path.Length == 1 && !(caller && summaries[b].IsStub && nativeTargets.Contains(ParentingCall.Normalize(b.Path[0].Target))))
+            .ToDictionary(b => (ulong)b.Path[0].Offset, b => summaries[b]));
     }
 
     public static IEnumerable<Finding> Strings(MethodContract original, PEReader pe, MethodDefinitionHandle root, ExpandedBody[] expanded, ulong imageBase,
@@ -395,7 +808,7 @@ static class LiteralParity
             return definitions.Values.All(s => s != null && s.Complete == first.Complete && s.ReturnComplete == first.ReturnComplete && s.Return == first.Return &&
                 first.Unaccounted.SetEquals(s.Unaccounted) && Agree(first.Functional, s.Functional) && Agree(first.Diagnostic, s.Diagnostic)) ? first : null;
         }
-        static string Target(CallSite call) => call.Candidates[0].Split(" slot ", 2)[0];
+        static string Target(CallSite call) => NormalizeSinkTarget(call.Candidates[0].Split(" slot ", 2)[0]);
         FrameValue? Result(CallSite call, BoundArgument[] args, Summary? child, bool symbolic)
         {
             if (call.Candidates.Length != 1 || call.Result?.Type is null or "System.Void") return null;

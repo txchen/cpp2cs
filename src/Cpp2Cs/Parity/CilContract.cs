@@ -65,6 +65,7 @@ static class CilContract
         HashSet<int> mutatedFieldAddresses = [];
         Dictionary<ulong, (string FieldOrigin, string Direction)> fieldRmwExprs = [];
         bool writesReceiver = false;
+        bool hasDoubleToUInt64 = false;
         void MarkReceiverWritten(FrameValue? v)
         {
             if (v is { Kind: "receiver", Origin: "this" }) writesReceiver = true;
@@ -284,8 +285,13 @@ static class CilContract
             }
             else if (op == OpCodes.Newarr && names.Owner(i.Member) == "System.Object") { Pop(); stack.Add(new("object array", "System.Object[]", site)); }
             else if (op == OpCodes.Ldnull) stack.Add(new("null", "null"));
-            else if (name.StartsWith("ldloca", StringComparison.Ordinal)) stack.Add(new("buffer", body.Locals[Index()], Origin: $"local{Index()}"));
-            else if (name.StartsWith("ldloc", StringComparison.Ordinal)) stack.Add(addressed.Contains(Index()) ? null : locals[Index()]);
+            else if (name.StartsWith("ldloca", StringComparison.Ordinal))
+            {
+                int localIdx = Index();
+                locals[localIdx] = null;
+                stack.Add(new("buffer", body.Locals[localIdx], Origin: $"local{localIdx}"));
+            }
+            else if (name.StartsWith("ldloc", StringComparison.Ordinal)) stack.Add(locals[Index()]);
             else if (name.StartsWith("stloc", StringComparison.Ordinal)) locals[Index()] = Pop();
             else if (op == OpCodes.Dup) stack.Add(stack[^1]);
             else if (op == OpCodes.Calli)
@@ -311,6 +317,7 @@ static class CilContract
                 }
                 bound.Reverse();
                 calls[at] = new(site, pointer is { Kind: "method pointer" } ? [pointer.Text] : []) { Arguments = [.. bound], Result = new(indirect.ReturnType, Iced.Intel.Register.None, false, null) };
+                foreach (int addrIdx in addressed) locals[addrIdx] = null;
                 if (pointer?.Kind != "method pointer") unknowns[at] = new(site, "Unknown indirect CIL target.");
                 if (indirect.ReturnType != "System.Void") stack.Add(null);
             }
@@ -351,6 +358,7 @@ static class CilContract
                 else delegateInvokes.Remove(at);
                 if (target.ReturnType != "System.Void" || op == OpCodes.Newobj)
                     stack.Add(stringResult?.Invoke(calls[at]) ?? new("result", callee, Origin: $"call:{at}"));
+                foreach (int addrIdx in addressed) locals[addrIdx] = null;
             }
             else if (name is "ldfld" or "ldflda" or "ldsfld" or "ldsflda" or "stfld" or "stsfld")
             {
@@ -509,10 +517,20 @@ static class CilContract
                 else
                     stack.Add(null);
             }
-            else if (name is "conv.i1" or "conv.u1" or "conv.i2" or "conv.u2" or "conv.i4" or "conv.u4" or "conv.i8" or "conv.u8")
+            else if (name is "conv.i1" or "conv.u1" or "conv.i2" or "conv.u2" or "conv.i4" or "conv.u4" or "conv.i8" or "conv.u8" or "conv.ovf.u8" or "conv.ovf.u8.un")
             {
                 var val = Pop();
+                if (name is "conv.u8" or "conv.ovf.u8" or "conv.ovf.u8.un" && CouldBeDouble(val, signature))
+                    hasDoubleToUInt64 = true;
                 stack.Add(val is { Kind: "expression", Bits: > 0 } && fieldRmwExprs.ContainsKey(val.Bits) ? val : null);
+            }
+            else if (op == OpCodes.Box || op == OpCodes.Castclass || op == OpCodes.Unbox_Any)
+            {
+                var val = Pop();
+                string targetType = names.Owner(i.Member);
+                bool keepString = val?.Kind is "usage" or "formal" or "string choice" or "call term" or "partial formals" &&
+                    (targetType is "System.String" or "System.Object" || targetType.StartsWith('!'));
+                stack.Add(keepString ? val : null);
             }
             else if (op == OpCodes.Ret)
             {
@@ -553,6 +571,7 @@ static class CilContract
                 var dest = Pop();
                 MarkFieldAddressMutated(dest);
                 MarkReceiverWritten(dest);
+                foreach (int addrIdx in addressed) locals[addrIdx] = null;
             }
             else if (op == OpCodes.Stobj || op == OpCodes.Cpobj || name.StartsWith("stind.", StringComparison.Ordinal))
             {
@@ -560,6 +579,7 @@ static class CilContract
                 var dest = Pop();
                 MarkFieldAddressMutated(dest);
                 MarkReceiverWritten(dest);
+                foreach (int addrIdx in addressed) locals[addrIdx] = null;
             }
             else
             {
@@ -655,7 +675,22 @@ static class CilContract
 
         var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, callArgLiterals, unresolvedCallArgSlots, returnConstants, returnConstantsPartial, guardReturnChoices, discardedQueryCalls) = ExtractCilCallLiterals(metadata, names, body, indices, contractCalls, calls, signature.ReturnType, retValues, inputs, body.Regions.Length == 0 && unknowns.Count == 0);
 
-        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, HasDoubleToUInt64 = hasDoubleToUInt64, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+    }
+
+    static bool CouldBeDouble(FrameValue? val, MethodSignature<string> signature)
+    {
+        if (val == null) return true;
+        if (val.Kind == "integer") return false;
+        if (val.Kind == "scalar") return val.Text.EndsWith('d');
+        if (val.Kind == "scalar field") return val.Text == "System.Double";
+        if (val.Kind == "parameter" && val.Text.StartsWith("arg", StringComparison.Ordinal) &&
+            int.TryParse(val.Text.AsSpan(3), CultureInfo.InvariantCulture, out int idx) &&
+            (uint)idx < signature.ParameterTypes.Length)
+            return signature.ParameterTypes[idx] == "System.Double";
+        if (val.Kind == "result")
+            return val.Text.EndsWith("->System.Double", StringComparison.Ordinal);
+        return true;
     }
 
     enum LocalTypeKind { External, NonEnum, Int32Enum, OtherEnum }

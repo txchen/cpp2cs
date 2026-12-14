@@ -28,6 +28,7 @@ interface IBinaryImage
     IEnumerable<ulong> DataWords();
     ulong? TryResolveSymbol(string name);
     EhCallSite[] LandingPads(ulong functionStart);
+    EhTryBlock[] TryBlocks(ulong functionStart);
     HashSet<ulong> ImportSlots(string name, Func<string, bool> acceptModule);
 }
 
@@ -48,11 +49,15 @@ sealed class PeImage : IBinaryImage
     readonly (RuntimeFunction Part, FunctionExtent Owner)[] parts;
     readonly uint[] starts;
     readonly Dictionary<ulong, EhCallSite[]> landingPads;
+    readonly Dictionary<ulong, EhTryBlock[]> tryBlocks;
     public ulong Base => headers.PEHeader!.ImageBase;
     public DirectoryEntry Exports => headers.PEHeader!.ExportTableDirectory;
 
     public EhCallSite[] LandingPads(ulong functionStart) =>
         landingPads.TryGetValue(functionStart, out var sites) ? sites : [];
+
+    public EhTryBlock[] TryBlocks(ulong functionStart) =>
+        tryBlocks.TryGetValue(functionStart, out var blocks) ? blocks : [];
 
     public ulong? TryResolveSymbol(string exportName)
     {
@@ -158,6 +163,30 @@ sealed class PeImage : IBinaryImage
         parts = Extents.SelectMany(e => e.Fragments.Select(f => (Part: f, Owner: e))).OrderBy(p => p.Part.Begin).ToArray();
         starts = parts.Select(p => p.Part.Begin).ToArray();
         landingPads = Extents.Where(e => e.CallSites.Length != 0).ToDictionary(e => Base + e.Root.Begin, e => e.CallSites);
+        tryBlocks = Extents.Where(e => e.TryBlocks.Length != 0).ToDictionary(e => Base + e.Root.Begin, e => e.TryBlocks);
+    }
+
+    internal ReadOnlySpan<byte> ReadAvailable(ulong address, int maxSize, SectionCharacteristics required, bool readOnly = false)
+    {
+        if (maxSize <= 0) return [];
+        foreach (var section in headers.SectionHeaders)
+        {
+            if (readOnly && (section.SectionCharacteristics & SectionCharacteristics.MemWrite) != 0)
+                continue;
+            ulong start = Base + (uint)section.VirtualAddress;
+            if (address < start || (section.SectionCharacteristics & required) != required)
+                continue;
+            ulong offset = address - start;
+            if (section.SizeOfRawData < 0 || offset > int.MaxValue || (long)offset >= section.VirtualSize)
+                continue;
+            int rawAvailable = section.SizeOfRawData - (int)offset;
+            if (rawAvailable <= 0) continue;
+            int length = Math.Min(maxSize, Math.Min(rawAvailable, section.VirtualSize - (int)offset));
+            long file = section.PointerToRawData + (long)offset;
+            if (file >= 0 && file + length <= bytes.Length)
+                return bytes.Bytes.Slice((int)file, length);
+        }
+        return [];
     }
 
     public (FunctionExtent? Owner, ulong End) Region(ulong address)

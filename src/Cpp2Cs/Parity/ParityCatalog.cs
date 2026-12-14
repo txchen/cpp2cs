@@ -78,6 +78,7 @@ static class ParityCatalog
         new("NUMERIC_CMP_OP_MISMATCH", "HIGH", "Relational strictness, signedness or floating unordered/NaN behavior changes."),
         new("TEST_BITAND_VS_CMP_MISMATCH", "HIGH", "A boolean bit test becomes an equality comparison."),
         new("RECURSIVE_OPERATOR_CYCLE", "HIGH", "Equality/inequality operators recurse for a null, identical or distinct reference pair. Trace call cycles with symbolic reference identities."),
+        new("CATCH_HANDLER_MISMATCH", "HIGH", "A decoded PE64 FH4 managed catch handler is omitted in candidate CIL, catches a mismatched exception type, or drops a proven call inside the catch handler or exclusive continuation."),
         new("TRUNCATED_CALLEE_MISSING", "HIGH", "A known managed call in an owned fragment of a partial body is absent."),
         new("ISIL_TRUNCATED_SIZE_GAP", "HIGH", "A partial native body occupies at least 600 owned bytes and at least 20 times the emitted IL size. Count discontiguous bytes once."),
         new("TRUNCATED_STRING_MISSING", "HIGH", "A proven functional literal from fragment scanning is missing."),

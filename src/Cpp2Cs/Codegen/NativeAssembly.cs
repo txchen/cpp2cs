@@ -21,7 +21,15 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
     StringHandle Text(string value) => builder.GetOrAddString(value);
     static IEnumerable<int> Indices(Rows rows) => Enumerable.Range(Math.Max(0, rows.Start), rows.Count);
     static InvalidDataException Invalid(string part) => new($"Cannot emit declaration metadata: {part}.");
-    public static byte[] Emit(ImageRow image, Metadata catalog, RuntimeTypes runtime) => new NativeAssembly(image, catalog, runtime).Build();
+    public static byte[] Emit(ImageRow image, Metadata catalog, RuntimeTypes runtime) =>
+        Emit(image, catalog, runtime, out _);
+    public static byte[] Emit(ImageRow image, Metadata catalog, RuntimeTypes runtime, out string[] unresolvedImports)
+    {
+        List<string> unresolved = [];
+        byte[] bytes = new NativeAssembly(image, catalog, runtime).Build(allowUnresolvedImports: true, unresolvedImports: unresolved);
+        unresolvedImports = [.. unresolved];
+        return bytes;
+    }
     public static byte[] EmitDeclarationView(ImageRow image, Metadata catalog, RuntimeTypes runtime, bool allowOmittedAttributes = false) =>
         new NativeAssembly(image, catalog, runtime).Build(allowUnresolvedImports: true, allowOmittedAttributes: allowOmittedAttributes);
 
@@ -63,7 +71,7 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
         return methods[index] = MemberReference(Definition(m.Owner), Text(m.Name), MethodSignature(m));
     }
 
-    byte[] Build(bool compilerContracts = false, bool attributeGetters = false, bool allowUnresolvedImports = false, bool allowOmittedAttributes = false)
+    byte[] Build(bool compilerContracts = false, bool attributeGetters = false, bool allowUnresolvedImports = false, bool allowOmittedAttributes = false, List<string>? unresolvedImports = null)
     {
         var a = catalog.Assemblies[image.Assembly];
         var mvid = builder.ReserveGuid();
@@ -141,6 +149,7 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
                 if ((flags & MethodAttributes.PinvokeImpl) != 0 && import?.SetLastError == null)
                 {
                     if (!allowUnresolvedImports) throw Invalid($"unresolved P/Invoke import for {image.Name}!0x{m.Token:X8}");
+                    unresolvedImports?.Add($"{image.Name}!0x{m.Token:X8}");
                     (flags, implementation) = UnresolvedImport(m);
                 }
                 bool noBody = (flags & (MethodAttributes.PinvokeImpl | MethodAttributes.Abstract)) != 0 || ((int)implementation & 0x1003) != 0;

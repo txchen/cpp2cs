@@ -75,7 +75,7 @@ static class FieldParity
             var expanded = CilClosure.Read(pe, handle, nativeCalls).ToArray();
             if (expanded.All(b => b.Contract.CompleteExtent))
             {
-                foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r)))
+                foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r) && !ExplainedByStringLengthCall(expanded, r)))
                 {
                     string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
                     findings.Add(new("FIELD_MISSING", reads.Length > 1 || lifecycle || pe.GetMethodBody(method.RelativeVirtualAddress).GetILReader().Length <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM", $"0x{read.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }), false));
@@ -156,6 +156,8 @@ static class FieldParity
 
         HashSet<(string DeclaringType, string Field)> candidateReads = [];
         List<string> unexpandedNonNative = [];
+        var directOpaque = CilContract.Read(pe, handle, decoded: decoded);
+        List<ExpandedBody> opaqueBodies = [new([], directOpaque, [], decoded, [], [])];
         foreach (var ins in decoded.Instructions)
         {
             if (ins.Op == System.Reflection.Emit.OpCodes.Calli) return [];
@@ -180,13 +182,21 @@ static class FieldParity
                 if (nativeCalls.Contains(normalized) || IlCalls.IsArrayIntrinsic(normalized)) continue;
                 if (ins.Member.Kind == HandleKind.MethodDefinition && (MethodDefinitionHandle)ins.Member != handle)
                 {
+                    var callSite = directOpaque.Calls.FirstOrDefault(c => c.Site == (ulong)ins.Offset);
                     var expanded = CilClosure.Read(pe, (MethodDefinitionHandle)ins.Member, nativeCalls, initialDepth: 1).ToArray();
                     if (expanded.Length != 0 && expanded.All(b => b.Contract.CompleteExtent))
                     {
                         foreach (var part in expanded)
+                        {
                             foreach (var f in part.Contract.Fields)
                                 if (f.Access is Iced.Intel.OpAccess.Read or Iced.Intel.OpAccess.ReadWrite && f.DeclaringType != null)
                                     candidateReads.Add((f.DeclaringType, f.Field));
+                        }
+                        if (callSite != null)
+                        {
+                            var rebound = CilContract.Read(pe, (MethodDefinitionHandle)ins.Member, arguments: callSite.Arguments, decoded: expanded[0].Decoded);
+                            opaqueBodies.Add(expanded[0] with { Contract = rebound });
+                        }
                         continue;
                     }
                 }
@@ -200,6 +210,7 @@ static class FieldParity
         foreach (var read in reads)
         {
             if (candidateReads.Contains((read.DeclaringType!, read.Field))) continue;
+            if (ExplainedByStringLengthCall(opaqueBodies, read)) continue;
             if (ExplainedByInlinedReadHelper(read, nonNative, resolveOriginal)) continue;
             string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
             findings.Add(new(
@@ -229,6 +240,34 @@ static class FieldParity
                 int bang = target.IndexOf('!');
                 int sep = target.IndexOf("::", StringComparison.Ordinal);
                 if (bang >= 0 && sep > bang && target[(bang + 1)..sep] == read.DeclaringType)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    static bool IsStringLengthField(FieldAccess read) =>
+        read.DeclaringType == "System.String" && read.Field is "_stringLength" or "m_stringLength";
+
+    static bool IsStringLengthCallee(string bclCallee) => bclCallee is
+        "mscorlib.dll!System.String::get_Length()->System.Int32" or
+        "mscorlib.dll!System.String::IsNullOrEmpty(System.String)->System.Boolean" or
+        "mscorlib.dll!System.String::IsNullOrWhiteSpace(System.String)->System.Boolean";
+
+    static bool ExplainedByStringLengthCall(IEnumerable<ExpandedBody> bodies, FieldAccess read)
+    {
+        if (!IsStringLengthField(read) || read.Receiver is "" or "?") return false;
+        foreach (var b in bodies)
+        {
+            foreach (var c in b.Contract.Calls)
+            {
+                if (c.Candidates is not [var raw]) continue;
+                string norm = CalleeEquivalence.NormalizeBcl(raw.Split(" slot ", 2)[0]);
+                if (!IsStringLengthCallee(norm)) continue;
+                string role = norm.Contains("::get_Length(", StringComparison.Ordinal) ? "receiver" : "arg0";
+                var arg = c.Arguments.FirstOrDefault(a => a.Role == role)?.Value;
+                string? origin = arg is { Origin.Length: > 0 } ? arg.Origin : arg?.Text;
+                if (origin == read.Receiver)
                     return true;
             }
         }

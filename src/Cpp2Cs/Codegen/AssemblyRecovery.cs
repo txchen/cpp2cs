@@ -386,11 +386,18 @@ static class AssemblyRecovery
             var compilerContext = CSharpCompilation.Create(name, references: deps.Select(r => compilerContracts.GetValueOrDefault(r, r)), options: options);
             var scaffoldTrees = top.Select(t => Declarations.Source(t.Symbol, initializers: initializers, imports: imports)).ToArray();
             var attributeContext = compilerContext.AddSyntaxTrees(scaffoldTrees);
+            if (verb == "verify" && supplied == null)
+            {
+                RejectSymlinkChain(dir, Path.Combine(dir, "src"), isFile: false);
+                RejectSymlinkChain(dir, Path.Combine(dir, "src", folder), isFile: false);
+            }
             HashSet<string> omissions = [];
             foreach (var ((nativeToken, symbol), template) in top.Zip(scaffoldTrees))
             {
                 string leaf = SourcePaths.TypeStem(used, symbol.MetadataName, nativeToken);
                 string path = Path.Combine(dir, "src", folder, leaf + ".cs");
+                if (verb == "verify" && supplied == null)
+                    RejectSymlinkChain(dir, path, isFile: true);
                 SyntaxTree Source(IReadOnlyDictionary<int, string>? bodySet)
                 {
                     var source = bodySet == null ? template : Declarations.Source(symbol, bodySet, initializers, imports);
@@ -432,6 +439,39 @@ static class AssemblyRecovery
                 originals.Add(verb == "lift" ? initial : tree);
                 trees.Add(tree);
                 paths.Add(path);
+            }
+            if (verb == "verify" && supplied == null)
+            {
+                string assemblySourceDir = Path.Combine(dir, "src", folder);
+                RejectSymlinkChain(dir, assemblySourceDir, isFile: false);
+                if (Directory.Exists(assemblySourceDir))
+                {
+                    var loadedExact = paths.Select(Path.GetFullPath).ToHashSet(StringComparer.Ordinal);
+                    var seenCaseInsensitive = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string primary in paths)
+                    {
+                        string rel = Path.GetRelativePath(dir, primary);
+                        if (!seenCaseInsensitive.Add(rel))
+                            throw new InvalidDataException($"Ambiguous case-insensitive source file collision: {rel}.");
+                    }
+
+                    foreach (string extraPath in EnumerateVerifiedSourceFiles(dir, assemblySourceDir).OrderBy(p => p, StringComparer.Ordinal))
+                    {
+                        string full = Path.GetFullPath(extraPath);
+                        if (loadedExact.Contains(full)) continue;
+                        string rel = Path.GetRelativePath(dir, extraPath);
+                        if (!seenCaseInsensitive.Add(rel))
+                            throw new InvalidDataException($"Ambiguous case-insensitive source file collision: {rel}.");
+                        loadedExact.Add(full);
+                        var content = File.ReadAllBytes(extraPath);
+                        snapshot.Add(rel, content);
+                        using var stream = new MemoryStream(content);
+                        var extraTree = CSharpSyntaxTree.ParseText(Microsoft.CodeAnalysis.Text.SourceText.From(stream, Encoding.UTF8));
+                        originals.Add(extraTree);
+                        trees.Add(extraTree);
+                        paths.Add(extraPath);
+                    }
+                }
             }
             var baselineCompilation = compilerContext.AddSyntaxTrees(originals).WithOptions(options.WithAllowUnsafe(original.Modules.Any(m => m.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Security.UnverifiableCodeAttribute")) || trees.Any(t => t.GetRoot().DescendantTokens().Any(n => n.IsKind(SyntaxKind.UnsafeKeyword)))));
             var edits = supplied == null ? AssemblyEdits.Emit(baselineCompilation, trees) : new AssemblyEditResult(baselineCompilation, [], []);
@@ -865,7 +905,7 @@ static class AssemblyRecovery
         }
         if (scope != null && count == 0) throw new InvalidDataException("Unknown method key.");
         string sourceRoot = Path.Combine(dir, "src");
-        if (supplied == null && Directory.Exists(sourceRoot) && Directory.EnumerateFiles(sourceRoot, "*.cs", SearchOption.AllDirectories).Any(p => !snapshot.ContainsKey(Path.GetRelativePath(dir, p)))) throw new InvalidDataException("Unexpected source file.");
+        if (supplied == null && Directory.Exists(sourceRoot) && EnumerateVerifiedSourceFiles(dir, sourceRoot).Any(p => !snapshot.ContainsKey(Path.GetRelativePath(dir, p)))) throw new InvalidDataException("Unexpected source file.");
         Directory.CreateDirectory(dir);
         repair?.Cancellation.ThrowIfCancellationRequested();
         repair?.Provider.Dispose();
@@ -898,6 +938,65 @@ static class AssemblyRecovery
             return keepEdits && acceptedCandidates.Count == submission.Count && !items.Any(r => candidateMethods!.Contains(r.Method)) ? 0 : 2;
         }
         return verb == "scaffold" || items.Count == 0 ? 0 : 2;
+    }
+
+    static bool IsSymlink(FileSystemInfo info) =>
+        (info.Attributes != (FileAttributes)(-1) && (info.Attributes & FileAttributes.ReparsePoint) != 0) ||
+        info.LinkTarget != null;
+
+    static void RejectSymlinkChain(string workspaceRoot, string targetPath, bool isFile)
+    {
+        string fullRoot = Path.GetFullPath(workspaceRoot);
+        if (IsSymlink(new DirectoryInfo(fullRoot)))
+            throw new InvalidDataException($"Symlinked workspace directory is not allowed: {workspaceRoot}.");
+
+        string fullTarget = Path.GetFullPath(targetPath);
+        string rel = Path.GetRelativePath(fullRoot, fullTarget);
+        if (rel == "." || rel == ".." || rel.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) || Path.IsPathRooted(rel))
+            throw new InvalidDataException($"Source path escapes workspace root: {rel}.");
+
+        string[] parts = rel.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        string cur = fullRoot;
+        for (int i = 0; i < parts.Length; i++)
+        {
+            cur = Path.Combine(cur, parts[i]);
+            bool last = i == parts.Length - 1;
+            if (last && isFile)
+            {
+                if (IsSymlink(new FileInfo(cur)))
+                    throw new InvalidDataException($"Symlinked source file is not allowed: {Path.GetRelativePath(fullRoot, cur)}.");
+            }
+            else
+            {
+                if (IsSymlink(new DirectoryInfo(cur)))
+                    throw new InvalidDataException($"Symlinked source directory is not allowed: {Path.GetRelativePath(fullRoot, cur)}.");
+            }
+        }
+    }
+
+    static List<string> EnumerateVerifiedSourceFiles(string workspaceRoot, string startDir)
+    {
+        RejectSymlinkChain(workspaceRoot, startDir, isFile: false);
+        List<string> files = [];
+        if (!Directory.Exists(startDir)) return files;
+        Stack<string> pendingDirs = new();
+        pendingDirs.Push(startDir);
+        while (pendingDirs.TryPop(out string? currentDir))
+        {
+            foreach (string subDir in Directory.EnumerateDirectories(currentDir).OrderBy(p => p, StringComparer.Ordinal))
+            {
+                if (IsSymlink(new DirectoryInfo(subDir)))
+                    throw new InvalidDataException($"Symlinked source directory is not allowed: {Path.GetRelativePath(workspaceRoot, subDir)}.");
+                pendingDirs.Push(subDir);
+            }
+            foreach (string sourceFile in Directory.EnumerateFiles(currentDir, "*.cs").OrderBy(p => p, StringComparer.Ordinal))
+            {
+                if (IsSymlink(new FileInfo(sourceFile)))
+                    throw new InvalidDataException($"Symlinked source file is not allowed: {Path.GetRelativePath(workspaceRoot, sourceFile)}.");
+                files.Add(sourceFile);
+            }
+        }
+        return files;
     }
 
     internal static bool TryParseStateMachineTypeName(string fullMetadataName, out string enclosing, out string prefix, out string aritySuffix)

@@ -56,6 +56,59 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
         return true;
     }
 
+    public bool IsExceptionOrObjectType(string typeName)
+    {
+        if (typeName is "System.Object" or "System.Exception") return true;
+        int exceptionIdx = -1;
+        for (int t = 0; t < metadata.Types.Length; t++)
+        {
+            var row = metadata.Types[t];
+            if (row.Namespace == "System" && row.Name == "Exception" && row.Declaring < 0)
+            {
+                exceptionIdx = t;
+                break;
+            }
+        }
+        if (exceptionIdx < 0) return false;
+        for (int t = 0; t < metadata.Types.Length; t++)
+            if (Name(t) == typeName && InheritsType(t, exceptionIdx))
+                return true;
+        return false;
+    }
+
+    public (int ObjectArgs, int RefArgs, int TotalArgs) InstantiationRank(int classInst, int methodInst)
+    {
+        int obj = 0, refs = 0, total = 0;
+        void Inspect(int inst)
+        {
+            if (inst < 0 || (uint)inst >= registration.InstanceCount) return;
+            ulong p = pe.Word(registration.Instances + 8UL * (uint)inst);
+            int count = Integer(p);
+            if (count <= 0 || count > 65535) return;
+            ulong array = pe.Word(p + 8);
+            for (int i = 0; i < count; i++)
+            {
+                total++;
+                ulong desc = pe.Word(array + 8u * (uint)i);
+                uint bits = (uint)Integer(desc + 8);
+                if ((bits & (1u << registration.ByRefBit)) != 0) continue;
+                uint kind = (bits >> 16) & 255;
+                if (kind == 0x1c)
+                {
+                    obj++;
+                    refs++;
+                }
+                else if (kind is 0x0e or 0x12 or 0x14 or 0x1d || kind == 0x15 && (metadata.Types[Definition(desc)].Bits & 1) == 0)
+                {
+                    refs++;
+                }
+            }
+        }
+        Inspect(classInst);
+        Inspect(methodInst);
+        return (obj, refs, total);
+    }
+
     bool InheritsType(int derived, int ancestor)
     {
         if (derived == ancestor) return true;

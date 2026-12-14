@@ -31,7 +31,13 @@ public sealed class PInvokeTests
             {
                 Assert.Null(import);
                 Assert.Contains("P/Invoke metadata is unresolved", Slice.Render(image, metadata, registration, runtime, Small.Key));
-                Assert.Throws<InvalidDataException>(() => NativeAssembly.Emit(metadata.Images[0], metadata, runtime));
+                byte[] emitted = NativeAssembly.Emit(metadata.Images[0], metadata, runtime, out string[] unresolved);
+                Assert.Equal([Small.Key], unresolved);
+                using var emittedPe = new PEReader(new MemoryStream(emitted));
+                var emittedReader = emittedPe.GetMetadataReader();
+                var emittedMethod = emittedReader.GetMethodDefinition(Assert.Single(emittedReader.MethodDefinitions));
+                Assert.False(emittedMethod.Attributes.HasFlag(MethodAttributes.PinvokeImpl));
+                Assert.NotEqual(0, emittedMethod.RelativeVirtualAddress);
             }
             else Assert.Equal(new PInvokeInfo(Module, Entry, CallingConvention.Cdecl, CharSet.Unicode, lastError) { ExactSpelling = true }, import);
             return 0;
@@ -92,14 +98,30 @@ public sealed class PInvokeTests
     }
 
     [Fact]
-    public void RejectPublicDummyForAnUnresolvedImportBeforeWritingAnyAssembly()
+    public void EmitDummyWithUnresolvedImportAndRecordExplicitStatus()
     {
         Stub(true, false, variant: "unknown-helper").Files((image, metadata) =>
         {
             string folder = Path.GetDirectoryName(image)!;
             string output = Path.Combine(folder, "dummy");
-            Assert.Equal(1, Program.Main(["dummy", "--binary", image, "--metadata", metadata, "--out", output]));
-            Assert.False(Directory.Exists(output));
+            Assert.Equal(0, Program.Main(["dummy", "--binary", image, "--metadata", metadata, "--out", output]));
+            Assert.True(File.Exists(Path.Combine(output, "Sample.dll")));
+            string unresolvedPath = Path.Combine(output, "unresolved-pinvokes.json");
+            Assert.True(File.Exists(unresolvedPath));
+            using (var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(unresolvedPath)))
+            {
+                Assert.Equal(1, doc.RootElement.GetProperty("schemaVersion").GetInt32());
+                Assert.Equal("unresolved-pinvoke", doc.RootElement.GetProperty("status").GetString());
+                Assert.Equal(1, doc.RootElement.GetProperty("count").GetInt32());
+                Assert.Equal([Small.Key], doc.RootElement.GetProperty("methods").EnumerateArray().Select(e => e.GetString()!).ToArray());
+            }
+            using (var dummyFile = new PEReader(File.OpenRead(Path.Combine(output, "Sample.dll"))))
+            {
+                var dummyReader = dummyFile.GetMetadataReader();
+                var dummyMethod = dummyReader.GetMethodDefinition(Assert.Single(dummyReader.MethodDefinitions));
+                Assert.False(dummyMethod.Attributes.HasFlag(MethodAttributes.PinvokeImpl));
+                Assert.NotEqual(0, dummyMethod.RelativeVirtualAddress);
+            }
             string workspace = Path.Combine(folder, "scaffold");
             Assert.Equal(0, Program.Main(["scaffold", "--binary", image, "--metadata", metadata, "--assembly", "Sample.dll",
                 "--reference", References(folder), "--out", workspace]));
