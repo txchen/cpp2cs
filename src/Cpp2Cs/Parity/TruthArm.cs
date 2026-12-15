@@ -6,6 +6,33 @@ record TruthArm(string Predicate, bool Value);
 
 static class TruthArms
 {
+    public static CallSite[]? NormalOrder(MethodContract body, CallSite[] calls, ulong entry)
+    {
+        var blocks = body.Flow.ToDictionary(b => b.Start);
+        if (ControlFlow.HasCycle(body.Flow) || body.Flow.SelectMany(b => b.Edges).Any(e => !blocks.ContainsKey(e.Target))) return null;
+        if (!blocks.ContainsKey(entry)) return null;
+        HashSet<ulong> reached = [];
+        Stack<ulong> pending = new([entry]);
+        while (pending.TryPop(out ulong start))
+            if (reached.Add(start))
+                foreach (var edge in blocks[start].Edges) pending.Push(edge.Target);
+
+        // A terminal trap cannot contribute a call to a normally returning path.
+        foreach (var block in body.Blocks.Where(b => reached.Contains(b.Start) && b.Edges.Length == 0))
+        {
+            if (block.Instructions is not [.., var last]) return null;
+            if (last.FlowControl == FlowControl.Return) pending.Push(block.Start);
+            else if (last.Code is not (Code.Int3 or Code.Ud2)) return null;
+        }
+        var predecessors = body.Flow.SelectMany(b => b.Edges.Select(e => (e.Target, b.Start))).ToLookup(p => p.Target, p => p.Start);
+        HashSet<ulong> live = [];
+        while (pending.TryPop(out ulong current))
+            if (reached.Contains(current) && live.Add(current))
+                foreach (ulong parent in predecessors[current]) pending.Push(parent);
+        var flow = body.Flow.Where(b => live.Contains(b.Start)).Select(b => b with { Edges = [.. b.Edges.Where(e => live.Contains(e.Target))] });
+        return UnavoidableOrder(body with { Entry = entry, Flow = [.. flow] }, calls);
+    }
+
     public static CallSite[]? UnavoidableOrder(MethodContract body, CallSite[] calls)
     {
         var blocks = body.Flow.ToDictionary(b => b.Start);

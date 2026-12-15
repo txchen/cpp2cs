@@ -58,7 +58,7 @@ static class IlCalls
         return result;
     }
 
-    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, RegistrationTable? table = null, ParityOptions? options = null, CilBody? decoded = null, MethodContract? direct = null, Func<string, int, bool>? diagnosticSlot = null, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null)
+    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, RegistrationTable? table = null, ParityOptions? options = null, CilBody? decoded = null, MethodContract? direct = null, Func<string, int, bool>? diagnosticSlot = null, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null, Func<MethodContract, FieldAccess[]>? staticRootedFields = null)
     {
         var reader = pe.GetMetadataReader();
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
@@ -67,10 +67,11 @@ static class IlCalls
         var body = pe.GetMethodBody(method.RelativeVirtualAddress);
         decoded ??= CilBody.Read(body, reader);
         direct ??= CilContract.Read(pe, handle, decoded: decoded);
+        var repeated = CallMultiplicity.Compare(contract, imageBase, direct, decoded, new CallNames(reader), options);
         bool Owned(CallSite c) => contract.CompleteExtent || c.Site >= imageBase && contract.Fragments.Any(f => c.Site - imageBase >= f.Begin && c.Site - imageBase < f.End);
         var required = contract.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null && Owned(c)).GroupBy(c => ParentingCall.Normalize(c.Candidates[0].Split(" slot ", StringSplitOptions.None)[0])).ToArray();
         if (contract.OpaqueHandler || !direct.CompleteExtent || direct.Calls.Any(c => c.Candidates.Length != 1))
-            return CompareOpaqueVirtualCalls(contract, imageBase, pe, handle, decoded, required, options, sameVirtualSlot, resolveOriginal);
+            return [.. repeated, .. CompareOpaqueVirtualCalls(contract, imageBase, pe, handle, decoded, required, options, sameVirtualSlot, resolveOriginal)];
         var calls = direct.Calls.SelectMany(c => c.Candidates).Select(ParentingCall.Normalize).ToHashSet();
         var aligned = direct;
         var effects = direct.Calls.Select(c => c.Candidates[0]).ToHashSet();
@@ -121,7 +122,7 @@ static class IlCalls
             }
         }
         var il = StraightLine(decoded);
-        List<Finding> findings = [.. completeCoverage ? ComponentParity.Compare(contract, direct, calls, imageBase) : [], .. AlignedCallParity.Compare(contract, aligned, imageBase, options), .. stringFindings];
+        List<Finding> findings = [.. repeated, .. completeCoverage ? ComponentParity.Compare(contract, direct, calls, imageBase) : [], .. AlignedCallParity.Compare(contract, aligned, imageBase, options), .. stringFindings];
         void Add(string code, string severity, ulong ip, string expected, string actual) => findings.Add(new(code, severity, $"0x{ip - imageBase:X8}", expected, actual, Reports.Fingerprint(new[] { contract.Key, code, expected, actual }), false));
         var names = new CallNames(reader);
         CalleeEquivalence.AddConstrainedCalls(decoded, reader, names, calls);
@@ -130,6 +131,7 @@ static class IlCalls
         {
             string expectedBcl = NormalizeBcl(group.Key);
             return calls.Contains(group.Key) || bclCalls.Contains(expectedBcl) ||
+                group.All(c => c.EquivalentGetter != null && calls.Contains(c.EquivalentGetter)) ||
                 CalleeEquivalence.Matches(group.Key, expectedBcl, calls, hasEmptyArrayAlloc) ||
                 group.Any(c => c.Slot.HasValue) && MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot);
         }
@@ -167,6 +169,8 @@ static class IlCalls
                 (!isBaseCall && virtualKnown.Count != 0 && MatchesVirtualOverride(name, virtualKnown, reader, names, sameVirtualSlot));
             HashSet<(string? DeclaringType, string Field)>? callerFields = null;
             HashSet<string> emitted = new(StringComparer.Ordinal);
+            FieldAccess[]? staticFields = null;
+            FieldAccess[] StaticFields() => staticFields ??= staticRootedFields?.Invoke(contract) ?? [];
             bool checkExtraGameCalls = options?.ExtraGameCalls == true;
             foreach (var raw in effects)
             {
@@ -175,6 +179,7 @@ static class IlCalls
                 if (!core && !game) continue;
                 string extra = ParentingCall.Normalize(raw);
                 if (!emitted.Add(extra) || KnownCall(extra, baseCalls.Contains(raw))) continue;
+                if (game && MatchesFieldHelper(extra, contract, direct, pe, decoded, reader, StaticFields)) continue;
                 if (game && WasInlined(extra, contract, knownCalls, knownBcl, ref callerFields, resolveOriginal)) continue;
                 Add(ParentingCall.IsMutation(extra) && knownCalls.Any(ParentingCall.IsMutation) ? "UNITY_LIFECYCLE_OVERLOAD_MISMATCH" : "EXTRA_CRITICAL_CALL", "HIGH", contract.Entry, "absent", extra);
             }
@@ -222,6 +227,35 @@ static class IlCalls
             else if (c == '>' && depth > 0) depth--;
         }
         return false;
+    }
+
+    static bool MatchesFieldHelper(string target, MethodContract native, MethodContract caller, PEReader pe, CilBody body, MetadataReader reader, Func<FieldAccess[]> staticFields)
+    {
+        var sites = caller.Calls.Where(c => c.Candidates is [var name] && name == target).ToArray();
+        if (sites.Length == 0) return false;
+        foreach (var site in sites)
+        {
+            var instruction = body.Instructions.FirstOrDefault(i => (ulong)i.Offset == site.Site);
+            if (instruction is not { Op.Name: "call" or "callvirt", Member.Kind: HandleKind.MethodDefinition }) return false;
+            var handle = (MethodDefinitionHandle)instruction.Member;
+            var method = reader.GetMethodDefinition(handle);
+            if (method.RelativeVirtualAddress == 0 || method.GetGenericParameters().Count != 0 ||
+                method.Attributes.HasFlag(System.Reflection.MethodAttributes.Virtual) &&
+                !method.Attributes.HasFlag(System.Reflection.MethodAttributes.Final) &&
+                !reader.GetTypeDefinition(method.GetDeclaringType()).Attributes.HasFlag(System.Reflection.TypeAttributes.Sealed)) return false;
+            var helper = CilBody.Read(pe.GetMethodBody(method.RelativeVirtualAddress), reader);
+            if (helper.Regions.Length != 0) return false;
+            var ops = helper.Instructions.Where(i => i.Op != OpCodes.Nop).Select(i => i.Op.Name).ToArray();
+            if (ops is not (["ldarg.0", "ldfld", "ret"] or ["ldarg.0", "ldarg.1", "stfld", "ret"] or
+                ["ldsfld", "ret"] or ["ldarg.0", "stsfld", "ret"])) return false;
+            var bound = CilContract.Read(pe, handle, arguments: site.Arguments, decoded: helper);
+            if (bound.Fields is not [var field] || field.Receiver is "?" or "") return false;
+            bool Matches(FieldAccess f) => f.DeclaringType == field.DeclaringType && f.Field == field.Field &&
+                f.Type == field.Type && f.Access == field.Access && f.Receiver == field.Receiver;
+            if (!native.Fields.Any(Matches) && !((field.Receiver == "static" || field.Receiver.StartsWith("static.", StringComparison.Ordinal)) &&
+                staticFields().Any(Matches))) return false;
+        }
+        return true;
     }
 
     static bool WasInlined(string helperName, MethodContract caller, HashSet<string> callerCalls, HashSet<string> callerBclCalls, ref HashSet<(string? DeclaringType, string Field)>? callerFields, Func<string, MethodContract?>? resolveOriginal)
@@ -355,6 +389,7 @@ static class IlCalls
         {
             string expectedBcl = NormalizeBcl(group.Key);
             return calls.Contains(group.Key) || bclSet.Contains(expectedBcl) ||
+                group.All(c => c.EquivalentGetter != null && calls.Contains(c.EquivalentGetter)) ||
                 CalleeEquivalence.Matches(group.Key, expectedBcl, calls, hasEmptyArrayAlloc) ||
                 group.Any(c => c.Slot.HasValue) && MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot);
         }

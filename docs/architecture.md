@@ -1,6 +1,6 @@
 # cpp2cs architecture
 
-cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.8.0 covers PE32+ x86-64 (including MSVC FH4 `__CxxFrameHandler4` try/catch decoding), Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
+cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.8.1 covers PE32+ x86-64 (including MSVC FH4 `__CxxFrameHandler4` try/catch decoding), Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
 
 **Verified** means the selected scope compiled against the declared references, all required bodies were accounted for, the enabled parity checks passed and every required native contract fact was discharged. This is an evidence-based claim about a particular input, configuration and output. Compilation alone establishes syntax, types and accessibility. Missing evidence, an unsupported instruction with observable effects, an unpaired required body or an opaque exception region leaves the body in review. Behavioral equivalence for arbitrary machine code is beyond this verifier.
 
@@ -190,6 +190,8 @@ For a normalized positive base and 32-bit `test` mask from `0xFFFF0000` through 
 
 **Call frames.** Classify IL2CPP's generated native function signature, including receiver and any trailing runtime MethodInfo argument. Win64 physical positions 0–3 use RCX, RDX, R8, R9 for integer/pointer values and XMM0–3 at the **same positions** for scalar floats. At the caller just before `call`, position `k >= 4` lives at `[rsp+0x20+8*(k-4)]`. On callee entry the return address adds 8 to that displacement. Normalize stack adjustments before binding a store. A normal instance receiver occupies slot 0. For an indirect aggregate return such as Vector3 or a 24-byte struct, the hidden buffer in RCX shifts the receiver and all explicit parameters one position right. The result address returns in RAX. A plain eligible eight-byte struct returns in RAX. Classify from concrete layout and signature. Unknown external layout makes dependent slots unknown.
 
+For an integer `lea`, require a known integer for each base and index register. Apply the scale and displacement before truncation. Honor the address size and the destination width. Keep stack addresses and RIP-relative references separate. Only usage kind 5 supplies a string literal. Kind 2 supplies a type handle.
+
 **Interface calls.** Build a zero-based table per declaring interface in ECMA TypeDef.MethodList order, counting non-static virtual methods and retaining overload signatures. Cross-check explicit implementations, inherited interface identity and metadata slots. Match an unregistered helper target with live slot/interface/receiver writes in the calling block. Ordinary invokers bind RCX=slot, RDX=interface type, R8=receiver, then managed args. For `sret` bind RCX=buffer, RDX=slot, R8=type, R9=receiver. Reject inconsistent receiver, layout, or slot range.
 
 **Virtual calls.** A 64-bit VirtualInvokeData pair holds the function at +0 and MethodInfo at +8 with stride 16. Treat `0x138` as an observed candidate Il2CppClass vtable base. Calibrate from a known metadata slot and independently identified member load: `base = displacement - memberOffset - 16*knownSlot`. Require alignment and consistent witnesses before resolving unknown slots. Compute `slot = (displacement-base-memberOffset)/16` exactly. Run a forward must-analysis, joining receiver classes only to a proved common base and connecting switch arms by CFG edges. At direct-memory or register-indirect calls require the pointer, its same-owner/same-slot MethodInfo and compatible live receiver simultaneously. Use metadata slots and reference signatures, including overloads. Permit a reconstructed base-class table only along an interface-free chain with proven inherited slots. Otherwise abstain.
@@ -248,6 +250,16 @@ For `MoveNext`, lambdas and local functions, group by enclosing type and origina
 2. Repeatedly match remaining siblings on one-to-one distinguishing witnesses: callee, property (accessor and backing-field aliases), user field, functional string, non-trivial float rounded to four decimals for pairing only, local-function name or parameter count. Require compatible kind/signature and consistent witnesses. Ignore compiler ordinals. If candidates tie, abstain.
 3. For still-unpaired siblings, compare sorted argument-literal bags per callee and slot only with equal site counts and complete literal proof at every site. A bag mismatch can report a defect. Individual certification still requires body pairing. Alias captured fields across renamed display classes only when enclosing owner, scope and captured field identify a unique match.
 
+Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
+
+### Comparison evidence in policy cpp2cs.m4.11
+
+- For a scalar float comparison, keep four outcomes: less, equal, greater and unordered. Align the operands and the two exits before comparing outcome masks. Show the unordered path in the draft. Render `andps` or `andpd` as an absolute value only if every lane clears only the sign bit. For a direct scalar return, preserve the operand order of `minss` and `maxss`.
+- A signed bitwise AND can produce a negative value. Compare a nonzero test with a positive test only when the operands match and the sign bit can survive.
+- For repeated effects, require distinct sites in an acyclic flow. Check unavoidable calls against the direct CIL count. Abstain on a loop or an unexplained helper. For separate decoded cleanup regions, require matching factories and a chain of dominating interface calls. An identical invoker, interface and slot can confirm a repeated target after a spill. This evidence does not resolve missing arguments or certify the exception regions.
+- For the optional extra call check, inspect one level of same-assembly CIL. Match a nonvirtual or sealed field helper to the receiver, field type and access direction. Use the exported static field offset for chains that start at a static field. Match an external engine getter to its backing read on the same receiver.
+- For a constant vector or quaternion getter, compare bounded native instructions. Allow a different local initialization flag and a relocated guard branch. Require the same data and helper targets. A return type alone does not establish an alias.
+
 ### Parity catalog
 
 The inventory describes 73 invariants and enumerates **74 distinct reporting codes**. Keep all 74 IDs. This design groups 73 as semantic or metadata checks and keeps `ISIL_TRUNCATED_SIZE_GAP` as a separate completeness diagnostic. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
@@ -291,7 +303,7 @@ The inventory describes 73 invariants and enumerates **74 distinct reporting cod
 
 | Calls, delegates and ABI slots | Severity | Report when |
 |---|---|---|
-| `CALLEE_MISSING` | H/M | A proven direct, spec, interface or virtual callee disappears after inlining reconciliation. H for critical effects or stubs, M for other proven omissions. |
+| `CALLEE_MISSING` | H/M | A direct, spec, interface or virtual call disappears after inlining checks. H for critical effects, stubs or a proven call count deficit. M for other omissions. |
 | `EXTRA_CRITICAL_CALL` | H | A bounded native body with resolved callees has no counterpart to a fabricated base call, critical mutation, or opted-in same-assembly game call. |
 | `OVERLOAD_PARITY` | H | An individually signature-matched overload lacks its own fields or calls despite aggregate coverage. |
 | `DELEGATE_MISSING` | H | A bound MethodInfo target has no matching ldftn/ldvirtftn target or proved wrapper lambda. |
@@ -330,8 +342,8 @@ The inventory describes 73 invariants and enumerates **74 distinct reporting cod
 | `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
 | `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
 | `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
-| `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or floating unordered/NaN behavior changes. |
-| `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. |
+| `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands. |
+| `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive. |
 | `RECURSIVE_OPERATOR_CYCLE` | H | Equality/inequality operators recurse for a null, identical or distinct reference pair. Trace call cycles with symbolic reference identities. |
 | `CATCH_HANDLER_MISMATCH` | H | A decoded PE64 FH4 managed catch handler is omitted in candidate CIL, catches a mismatched exception type, or drops a proven call inside the catch handler or exclusive continuation. |
 | `TRUNCATED_CALLEE_MISSING` | H | A known managed call in an owned fragment of a partial body is absent. |

@@ -6,7 +6,7 @@ static class FieldGuardParity
 {
     public static int Reverse(int mask) => (mask & 10) | ((mask & 1) << 2) | ((mask & 4) >> 2);
 
-    static string? Exit(MethodContract body, ulong target)
+    internal static string? Exit(MethodContract body, ulong target)
     {
         var block = body.Flow.FirstOrDefault(b => b.Start == target);
         if (block is not { Edges.Length: 0, Sites.Length: > 0 }) return null;

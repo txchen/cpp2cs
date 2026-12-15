@@ -667,6 +667,37 @@ static class CallAnalysis
                 isKnownRuntimeHelper?.Invoke(resolvedCallTarget) == true);
             calls.Add(new(op.IP, candidates) { Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments, IsRuntimeHelper = isRuntimeHelper, RuntimeHelper = runtimeHelper });
         }
+        // A spilled receiver can lose its type. Reuse only the target identity, not the argument bindings.
+        var invokers = calls.Where(c => c is { Dispatch.TableBase: null, Result.Type: "System.Void", Candidates.Length: 1 })
+            .GroupBy(c => (sites[c.Site].Op.NearBranchTarget, c.Dispatch!.Owner, c.Dispatch.Slot))
+            .ToDictionary(g => g.Key, g => g.Select(c => c.Candidates[0].Split(" slot ", 2)[0]).Distinct().ToArray());
+        if (invokers.Count != 0)
+        {
+            var writes = new InstructionInfoFactory();
+            bool CheckedReceiver(ulong site)
+            {
+                var receiver = abi.Argument(2, false).Register;
+                var block = blocks.First(b => b.Instructions.Any(i => i.IP == site));
+                if (blocks.Where(b => b.Edges.Any(e => e.Target == block.Start)).ToArray() is not
+                    [{ Instructions: [.., var load, var test, { Mnemonic: Mnemonic.Je } jump] }] ||
+                    jump.NextIP != block.Start || !RuntimeGuards.IsNullTest(test, out var tested) || tested != receiver ||
+                    load.Code != Code.Mov_r64_rm64 || load.Op0Register != receiver || load.MemoryBase != Register.RSP ||
+                    load.MemoryIndex != Register.None || load.SegmentPrefix != Register.None) return false;
+                return block.Instructions.TakeWhile(i => i.IP != site).All(i => i.FlowControl == FlowControl.Next &&
+                    !writes.GetInfo(i).GetUsedRegisters().Any(r => r.Register.GetFullRegister() == receiver &&
+                        r.Access is not (OpAccess.Read or OpAccess.CondRead)));
+            }
+            for (int n = 0; n < calls.Count; n++)
+            {
+                var (op, frame) = sites[calls[n].Site];
+                if (calls[n] is not { IsRuntimeHelper: false, Candidates.Length: 0 } || op.FlowControl != FlowControl.Call ||
+                    frame.Argument(abi, 0, false) is not { Kind: "integer", Bits: <= int.MaxValue } slot ||
+                    frame.Argument(abi, 1, false) is not { Kind: "type" } type ||
+                    frame.Argument(abi, 2, false) != null) continue;
+                if (invokers.GetValueOrDefault((op.NearBranchTarget, type.Text, (int)slot.Bits)) is [var target] && CheckedReceiver(op.IP))
+                    calls[n] = calls[n] with { RepeatedInterfaceTarget = target };
+            }
+        }
         return calls.ToArray();
     }
 }

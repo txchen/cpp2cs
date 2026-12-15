@@ -75,7 +75,7 @@ static class FieldParity
             var expanded = CilClosure.Read(pe, handle, nativeCalls).ToArray();
             if (expanded.All(b => b.Contract.CompleteExtent))
             {
-                foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r) && !ExplainedByStringLengthCall(expanded, r)))
+                foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r) && !ExplainedByStringLengthCall(expanded, r) && !ExplainedByEngineGetter(expanded, r)))
                 {
                     string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
                     findings.Add(new("FIELD_MISSING", reads.Length > 1 || lifecycle || pe.GetMethodBody(method.RelativeVirtualAddress).GetILReader().Length <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM", $"0x{read.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }), false));
@@ -210,7 +210,7 @@ static class FieldParity
         foreach (var read in reads)
         {
             if (candidateReads.Contains((read.DeclaringType!, read.Field))) continue;
-            if (ExplainedByStringLengthCall(opaqueBodies, read)) continue;
+            if (ExplainedByStringLengthCall(opaqueBodies, read) || ExplainedByEngineGetter(opaqueBodies, read)) continue;
             if (ExplainedByInlinedReadHelper(read, nonNative, resolveOriginal)) continue;
             string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
             findings.Add(new(
@@ -223,6 +223,24 @@ static class FieldParity
                 false));
         }
         return [.. findings];
+    }
+
+    internal static bool ExplainedByEngineGetter(IEnumerable<ExpandedBody> bodies, FieldAccess field)
+    {
+        if (field.Access != Iced.Intel.OpAccess.Read || field.DeclaringType?.StartsWith("UnityEngine.", StringComparison.Ordinal) != true ||
+            field.Receiver is "?" or "static") return false;
+        const string suffix = ">k__BackingField";
+        string name = field.Field;
+        if (name.StartsWith('<') && name.EndsWith(suffix, StringComparison.Ordinal) && name.Length > suffix.Length + 1)
+            name = name[1..^suffix.Length];
+        else if (name.StartsWith("m_", StringComparison.Ordinal) && name.Length > 2)
+            name = char.ToLowerInvariant(name[2]) + name[3..];
+        else return false;
+        string getter = $"!{field.DeclaringType}::get_{name}()->{field.Type}";
+        return bodies.SelectMany(b => b.Contract.Calls).Any(c => c.Candidates is [var target] &&
+            (target.StartsWith("UnityEngine.", StringComparison.Ordinal) || target.StartsWith("Unity.RenderPipelines.", StringComparison.Ordinal)) &&
+            target.EndsWith(getter, StringComparison.Ordinal) &&
+            c.Arguments is [{ Role: "receiver", Value.Origin: { } origin }] && origin == field.Receiver);
     }
 
     static bool ExplainedByInlinedReadHelper(FieldAccess read, string[] unexpandedNonNative, Func<string, MethodContract?>? resolveOriginal)

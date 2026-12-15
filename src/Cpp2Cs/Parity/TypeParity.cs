@@ -6,7 +6,7 @@ static class TypeParity
 {
     const string OdinSerializeAttribute = "Sirenix.Serialization.OdinSerializeAttribute";
 
-    public static Finding[] Compare(string key, INamedTypeSymbol expected, INamedTypeSymbol actual, Action<string>? compared = null, IReadOnlyDictionary<string, string>? aliases = null)
+    public static Finding[] Compare(string key, INamedTypeSymbol expected, INamedTypeSymbol actual, Action<string>? compared = null, IReadOnlyDictionary<string, string>? aliases = null, Func<IMethodSymbol, string?>? pairedLambda = null)
     {
         List<Finding> findings = [];
         void Check(string code, string subject, string before, string after)
@@ -16,10 +16,14 @@ static class TypeParity
         }
         if (expected.TypeKind != TypeKind.Enum && expected.IsSerializable)
             Check("META_SERIALIZABLE", expected.MetadataName, "True", actual.IsSerializable.ToString());
+        var caches = CacheAliases(expected, actual, pairedLambda);
         var fields = actual.GetMembers().OfType<IFieldSymbol>().ToDictionary(f => f.MetadataName);
         foreach (var field in expected.GetMembers().OfType<IFieldSymbol>())
         {
-            fields.TryGetValue(field.MetadataName, out var found);
+            string name = field.IsStatic && field.Type.TypeKind == TypeKind.Delegate
+                ? caches.GetValueOrDefault(field.MetadataName, field.MetadataName) : field.MetadataName;
+            fields.TryGetValue(name, out var found);
+            if (name != field.MetadataName && found is not { IsStatic: true, Type.TypeKind: TypeKind.Delegate }) found = null;
             Check("META_FIELD_TYPE", field.Name, Signature(field, aliases), found == null ? "absent" : Signature(found));
             if (expected.TypeKind == TypeKind.Enum && field.HasConstantValue)
                 Check("META_ENUM_VALUE", field.Name, Constant(field), found == null ? "absent" : Constant(found));
@@ -46,6 +50,21 @@ static class TypeParity
                 Check("META_ODIN_SERIALIZE", propertyKey, $"{propertyKey}: {string.Join(";", before)}", string.Join(";", after));
         }
         return findings.ToArray();
+    }
+
+    static Dictionary<string, string> CacheAliases(INamedTypeSymbol expected, INamedTypeSymbol actual, Func<IMethodSymbol, string?>? pair)
+    {
+        if (pair == null || expected.Name != "<>c" || actual.Name != "<>c") return [];
+        var remaining = actual.GetMembers().OfType<IMethodSymbol>().Where(m => AssemblyRecovery.TryParseLambdaMethodName(m.MetadataName, out _)).Select(m => m.MetadataName).ToList();
+        Dictionary<string, string> aliases = [];
+        foreach (var method in expected.GetMembers().OfType<IMethodSymbol>())
+        {
+            if (!AssemblyRecovery.TryParseLambdaMethodName(method.MetadataName, out string prefix)) continue;
+            if (pair(method) is not string name || !AssemblyRecovery.TryParseLambdaMethodName(name, out string after) ||
+                prefix != after || remaining.RemoveAll(m => m == name) != 1) return [];
+            if (!aliases.TryAdd("<>9__" + method.MetadataName[prefix.Length..], "<>9__" + name[after.Length..])) return [];
+        }
+        return remaining.Count == 0 ? aliases : [];
     }
 
     static string[] AttributeValues(ISymbol? symbol, string attribute, bool includeAssembly = false) =>

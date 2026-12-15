@@ -45,6 +45,8 @@ static class CilContract
         Dictionary<int, NullBranch> nullBranches = [];
         Dictionary<int, ElementWrite> elementWrites = [];
         Dictionary<int, ArrayIndexLoad> arrayIndexLoads = [];
+        Dictionary<int, NumericTest> floatBranches = [];
+        Dictionary<int, NumericTest> maskTests = [];
         Dictionary<int, FieldTest> fieldTests = [];
         Dictionary<int, FloatThresholdCompare> floatThresholdCompares = [];
         Dictionary<int, SwitchMap> switches = [];
@@ -154,6 +156,8 @@ static class CilContract
                 else
                 {
                     fieldTests.Remove(at);
+                    floatBranches.Remove(at);
+                    maskTests.Remove(at);
                     floatThresholdCompares.Remove(at);
                     eqBranches.Remove(at);
                     vectorBranches.Remove(at);
@@ -162,6 +166,10 @@ static class CilContract
                     if (outcome != 0 && stack.Count >= 2)
                     {
                         var lhs = stack[^2]; var rhs = stack[^1];
+                        if (NumericTestParity.Operand(lhs) is string x && NumericTestParity.Operand(rhs) is string y)
+                            floatBranches[at] = new(site, x, y, outcome);
+                        if (shortOp is "bgt" or "ble" && lhs is { Kind: "expression" } && rhs is { Kind: "integer", Bits: 0 })
+                            maskTests[at] = new(site, lhs.Text, "0", shortOp == "bgt" ? 2 : 5);
                         FrameValue? Field(FrameValue? v)
                         {
                             if (v?.Kind == "scalar field") return v;
@@ -522,7 +530,8 @@ static class CilContract
                 var val = Pop();
                 if (name is "conv.u8" or "conv.ovf.u8" or "conv.ovf.u8.un" && CouldBeDouble(val, signature))
                     hasDoubleToUInt64 = true;
-                stack.Add(val is { Kind: "expression", Bits: > 0 } && fieldRmwExprs.ContainsKey(val.Bits) ? val : null);
+                bool extendZero = name == "conv.i8" && val is { Kind: "integer", Bits: 0 };
+                stack.Add(extendZero || val is { Kind: "expression", Bits: > 0 } && fieldRmwExprs.ContainsKey(val.Bits) ? val : null);
             }
             else if (op == OpCodes.Box || op == OpCodes.Castclass || op == OpCodes.Unbox_Any)
             {
@@ -675,7 +684,7 @@ static class CilContract
 
         var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, callArgLiterals, unresolvedCallArgSlots, returnConstants, returnConstantsPartial, guardReturnChoices, discardedQueryCalls) = ExtractCilCallLiterals(metadata, names, body, indices, contractCalls, calls, signature.ReturnType, retValues, inputs, body.Regions.Length == 0 && unknowns.Count == 0);
 
-        return contract with { Flow = contractFlow, StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, HasDoubleToUInt64 = hasDoubleToUInt64, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = contractFlow, FloatBranches = [.. floatBranches.Values], MaskTests = [.. maskTests.Values], StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, HasDoubleToUInt64 = hasDoubleToUInt64, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
     }
 
     static bool CouldBeDouble(FrameValue? val, MethodSignature<string> signature)

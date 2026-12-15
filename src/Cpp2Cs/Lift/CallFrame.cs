@@ -18,6 +18,21 @@ sealed class CallFrame
     static bool IsTrackedLowByteArgRegister(Register reg) =>
         reg is Register.CL or Register.DL or Register.R8L or Register.R9L or Register.DIL or Register.SIL;
 
+    public static string UsageKind(int kind) => kind switch
+    {
+        1 => "type", 2 => "type handle", 3 => "method", 5 => "usage", 6 => "spec", _ => "metadata"
+    };
+
+    FrameValue? ConstantAddress(Instruction i)
+    {
+        ulong? Bits(Register r) => r == Register.None ? 0 : Value(r) is { Kind: "integer" } v ? v.Bits : null;
+        if (i.IsIPRelativeMemoryOperand || i.MemoryBase == Register.None && i.MemoryIndex == Register.None ||
+            Bits(i.MemoryBase) is not ulong basis || Bits(i.MemoryIndex) is not ulong index) return null;
+        ulong bits = unchecked(basis + index * (ulong)i.MemoryIndexScale + i.MemoryDisplacement64);
+        if (i.MemoryBase.IsGPR32() || i.MemoryIndex.IsGPR32()) bits = (uint)bits;
+        return new("integer", bits.ToString(System.Globalization.CultureInfo.InvariantCulture), bits);
+    }
+
     public CallFrame Copy()
     {
         var copy = new CallFrame { depth = depth, frameOffset = frameOffset, Flags = Flags };
@@ -263,7 +278,7 @@ sealed class CallFrame
             else if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() >= 4) value = Value(i.Op1Register);
             else if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 1 && i.Op1Register is not (Register.AH or Register.BH or Register.CH or Register.DH)) value = LowByteBoolValue(i.Op1Register);
             else if (i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate32to64) value = new("integer", i.GetImmediate(1).ToString(System.Globalization.CultureInfo.InvariantCulture), i.GetImmediate(1));
-            else if (i.Code == Code.Mov_r64_rm64 && i.IsIPRelativeMemoryOperand && usage(i.IPRelativeMemoryAddress) is { } slot) value = new(slot.Kind == 1 ? "type" : slot.Kind == 3 ? "method" : slot.Kind == 6 ? "spec" : "usage", slot.Value, (uint)slot.Index);
+            else if (i.Code == Code.Mov_r64_rm64 && i.IsIPRelativeMemoryOperand && usage(i.IPRelativeMemoryAddress) is { } slot) value = new(UsageKind(slot.Kind), slot.Value, (uint)slot.Index);
             else if (i.Op1Kind == OpKind.Memory && StackSlot(i) is { } stackVal) value = stackVal;
             else if (i.Op1Kind == OpKind.Memory) value = Memory(i);
         }
@@ -274,6 +289,7 @@ sealed class CallFrame
         else if (i.Mnemonic == Mnemonic.Movsxd && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && Value(i.Op1Register) is { Kind: "parameter" or "scalar field" or "index offset" } signExt) value = signExt;
         else if (i.Mnemonic == Mnemonic.Lea && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Memory && i.MemoryBase != Register.None && i.MemoryIndex == Register.None && Value(i.MemoryBase) is { Kind: "parameter" or "scalar field" } leaBase && unchecked((long)i.MemoryDisplacement64) is 1 or -1)
             value = new("index offset", unchecked((long)i.MemoryDisplacement64) > 0 ? "+1" : "-1", Origin: leaBase.Origin.Length != 0 ? leaBase.Origin : leaBase.Text);
+        else if (i.Code is Code.Lea_r32_m or Code.Lea_r64_m) value = ConstantAddress(i);
         else if (i.Mnemonic is Mnemonic.Inc or Mnemonic.Dec && i.Op0Kind == OpKind.Register && Value(i.Op0Register) is { Kind: "parameter" or "scalar field" } stepBase)
             value = new("index offset", i.Mnemonic == Mnemonic.Inc ? "+1" : "-1", Origin: stepBase.Origin.Length != 0 ? stepBase.Origin : stepBase.Text);
         else if (i.Mnemonic is Mnemonic.Add or Mnemonic.Sub && i.Op0Kind == OpKind.Register && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 && Value(i.Op0Register) is { Kind: "parameter" or "scalar field" } arithBase)

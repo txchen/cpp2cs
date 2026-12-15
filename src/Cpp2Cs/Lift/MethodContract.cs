@@ -15,6 +15,8 @@ record CallSite(ulong Site, string[] Candidates)
 {
     public BoundArgument[] Arguments { get; init; } = [];
     public int? Slot { get; init; }
+    public string? RepeatedInterfaceTarget { get; init; }
+    public string? EquivalentGetter { get; init; }
     public bool Callvirt { get; init; }
     public DispatchWitness? Dispatch { get; init; }
     public ResultBinding? Result { get; init; }
@@ -53,6 +55,7 @@ record CallArgLiteral(ulong Site, string Callee, int ArgSlot, int Value);
 record CallArgSlot(string Callee, int ArgSlot);
 record GuardReturnChoice(ulong Site, string Callee, int TrueValue, int FalseValue);
 record QueryCallSite(ulong Site, string Callee);
+record NumericTest(ulong Site, string Left, string Right, int Outcomes);
 record BoolOperands(string Left, string Right);
 record FieldTest(ulong Site, ulong Read, string Field, string Type, string? Constant, int Outcomes);
 record FloatThresholdCompare(ulong Site, ulong Read, string Field, string Type, int Width, ulong Bits, string Text);
@@ -82,6 +85,9 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public NumericOperation[] Operations { get; init; } = [];
     public BasicBlock[] RawBlocks { get; init; } = [];
     public BasicBlock[] Blocks { get; init; } = [];
+    public NumericTest[] FloatBranches { get; init; } = [];
+    public NumericTest[] MaskTests { get; init; } = [];
+    public ulong[] AbsoluteValues { get; init; } = [];
     public BoolOperands? BitTestReturn { get; init; }
     public ValueSwitch[] ValueSwitches { get; init; } = [];
     public SwitchMap[] Switches { get; init; } = [];

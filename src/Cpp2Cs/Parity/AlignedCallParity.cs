@@ -79,6 +79,7 @@ static class AlignedCallParity
         {
             if (group.Key == null) continue;
             bool allowOnlyEnumCheck = false;
+            CallSite[]? normalOrder = null;
             if (hasStrictUnresolvedLeft)
             {
                 string keyPrefix = MethodPrefix(group.Key);
@@ -87,7 +88,17 @@ static class AlignedCallParity
                     !single.Arguments.Any(a => a.Role == "receiver") &&
                     original.Usages.Count(u => u.Usage.Kind == 6 && u.Usage.Value.StartsWith(group.Key + " ", StringComparison.Ordinal)) <= 1;
                 if (unresolvedLeft.Any(u => !(isClosedGenericStatic && u.Candidates.Length == 0) && MayAliasUnresolved(u, group.Key, keyPrefix)))
-                    continue;
+                {
+                    if (group.Count() < 2 || group.Any(c => c.Slot != null || c.Result == null) ||
+                        !group.First().Arguments.Any(a => a.IsEnum)) continue;
+                    normalOrder = TruthArms.NormalOrder(original, [.. group], original.Entry);
+                    if (normalOrder == null) continue;
+                    var instructions = original.Blocks.SelectMany(b => b.Instructions).ToDictionary(i => i.IP);
+                    if (!instructions.TryGetValue(normalOrder[0].Site, out var target) || target.FlowControl != Iced.Intel.FlowControl.Call ||
+                        normalOrder.Any(c => !instructions.TryGetValue(c.Site, out var op) || op.NearBranchTarget != target.NearBranchTarget) ||
+                        unresolvedLeft.Any(c => !instructions.TryGetValue(c.Site, out var op) || op.FlowControl != Iced.Intel.FlowControl.Call ||
+                            op.NearBranchTarget == target.NearBranchTarget)) continue;
+                }
                 allowOnlyEnumCheck = true;
             }
             foreach (var before in group)
@@ -100,7 +111,7 @@ static class AlignedCallParity
                 int? occurrence = null;
                 if (group.Count() != 1 || peers.Length != 1)
                 {
-                    if (group.Count() == peers.Length && TruthArms.UnavoidableOrder(original, [.. group]) is { } ordered && TruthArms.UnavoidableOrder(candidate, peers) is { } aligned)
+                    if (group.Count() == peers.Length && (normalOrder ?? TruthArms.UnavoidableOrder(original, [.. group])) is { } ordered && TruthArms.UnavoidableOrder(candidate, peers) is { } aligned)
                     {
                         occurrence = Array.IndexOf(ordered, before);
                         peers = [aligned[occurrence.Value]];

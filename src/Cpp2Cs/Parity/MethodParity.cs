@@ -7,7 +7,7 @@ namespace Cpp2Cs;
 
 static class MethodParity
 {
-    public static Finding[] Compare(MethodContract original, ulong imageBase, PEReader pe, IMethodSymbol method, RegistrationTable? table, ParityOptions options, FamilyComparison? family, Func<string, int, bool> diagnosticSlot, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null)
+    public static Finding[] Compare(MethodContract original, ulong imageBase, PEReader pe, IMethodSymbol method, RegistrationTable? table, ParityOptions options, FamilyComparison? family, Func<string, int, bool> diagnosticSlot, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null, Func<MethodContract, FieldAccess[]>? staticRootedFields = null)
     {
         int token = method.MetadataToken;
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
@@ -20,8 +20,9 @@ static class MethodParity
         bool reuse = decoded.Locals.Length != 0 || decoded.Instructions.Any(i => i.Op.Name is "dup" or "starg" or "starg.s");
         var returnFindings = ReturnParity.Compare(original, candidate);
         List<Finding> findings = [.. ExtentParity.Compare(original, body.GetILReader().Length), .. EffectParity.Compare(original, candidate, imageBase, reuse), .. AwaitPhaseOrderParity.Compare(original, candidate, decoded, imageBase, sameVirtualSlot), .. FieldGuardParity.Compare(original, candidate, imageBase), .. NullFallthroughParity.Compare(original, candidate, decoded, imageBase, pe), .. ScalarMathParity.Compare(original, candidate, imageBase), .. ArrayIndexParity.Compare(original, candidate, imageBase), .. SwitchFieldWriteParity.Compare(original, candidate, imageBase), .. VectorAxisCompareParity.Compare(original, candidate, imageBase), .. CollectionAddParity.Compare(original, candidate, imageBase), .. TailMergeCallArgParity.Compare(original, candidate, imageBase, sameVirtualSlot), .. returnFindings, .. (returnFindings.Length == 0 ? TailMergeReturnParity.Compare(original, candidate, imageBase, sameVirtualSlot) : []), .. GuardReturnParity.Compare(original, candidate, imageBase, sameVirtualSlot), .. DiscardedQueryParity.Compare(original, candidate, imageBase, sameVirtualSlot), .. BoolTailParity.Compare(original, candidate), .. LiteralParity.Floats(original, candidate, imageBase, options.CheckFloatMultiplicity)];
+        findings.AddRange(NumericTestParity.Compare(original, candidate, imageBase));
         if (method.Parameters is [{ Type.SpecialType: SpecialType.System_Int32 }]) findings.AddRange(DispatchParity.Compare(original, decoded, !method.IsStatic));
-        if (original.Calls.Length != 0 || candidate.Calls.Length != 0) findings.AddRange(IlCalls.Compare(original, imageBase, pe, token, table, options, decoded, candidate, diagnosticSlot, compared, originalMethod, originalPe, sameVirtualSlot, resolveOriginal));
+        if (original.Calls.Length != 0 || candidate.Calls.Length != 0) findings.AddRange(IlCalls.Compare(original, imageBase, pe, token, table, options, decoded, candidate, diagnosticSlot, compared, originalMethod, originalPe, sameVirtualSlot, resolveOriginal, staticRootedFields));
         if (method.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>().Skip(1).Any()) findings.AddRange(OverloadCoverage.Compare(pe, token, original));
         if (original.Fields.Length != 0) findings.AddRange(FieldParity.Compare(original, imageBase, pe, token, family?.CaptureTypes, resolveOriginal));
         if (original.DelegateInvokes.Length != 0) findings.AddRange(DelegateInvokeParity.Compare(original, candidate, imageBase, pe, token, resolveOriginal));

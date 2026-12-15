@@ -54,6 +54,10 @@ During iterative recovery, pass repeatable `--type NAME` (exact metadata type na
 
 `slice` folds common IL2CPP v31 idioms before rendering: MSVC write-barrier field writes (`add`/`lea` + store + mark), aliased direct `BaseType::.ctor()` calls, runtime helper labels (`il2cpp_metadata_init`, `il2cpp_object_new`, `il2cpp_array_new`, `il2cpp_raise_exception`), and a `state_dispatch` header for `MoveNext()` state machines.
 
+Read `[NaN -> taken]` and `[NaN -> fallthrough]` before you invert a branch. Preserve the order of `Mathf.Min` and `Mathf.Max` operands. Check `Mathf.Abs` and `Math.Abs` against the scalar width. Do not change a signed mask test from `!= 0` to `> 0`.
+
+For a call argument mismatch, check the base, index and displacement of each `lea`. For a call count deficit, check each site and each cleanup region. Keep repeated calls even if they have the same target. The optional extra call check can match a simple inlined field helper on the same receiver. Put primary declarations in `Type.cs` and partial declarations in `Type.Part.cs`. The compiler reads the primary file first.
+
 ## Model repair
 
 Match native null handling faithfully when lifting from `slice` drafts. Treat `[null-trap]` branches as compiler-generated null dereference checks, not business logic. Do not invent speculative `!= null &&` guards inside `if (...) ... else ...` conditions that route `null` into the `else` branch, and do not add silent `?.` or default fallbacks in setters or constructors that allow partial collection mutation. Preserve what happens on null, including any writes before the return or throw.
@@ -148,7 +152,7 @@ The tables list 74 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 
 | Calls, delegates and ABI slots | Severity | Report when |
 |---|---|---|
-| `CALLEE_MISSING` | H/M | A proven direct, spec, interface or virtual callee disappears after inlining reconciliation. H for critical effects or stubs, M for other proven omissions. |
+| `CALLEE_MISSING` | H/M | A direct, spec, interface or virtual call disappears after inlining checks. H for critical effects, stubs or a proven call count deficit. M for other omissions. |
 | `EXTRA_CRITICAL_CALL` | H | A bounded native body with resolved callees has no counterpart to a fabricated base call, critical mutation, or opted-in same-assembly game call. |
 | `OVERLOAD_PARITY` | H | An individually signature-matched overload lacks its own fields or calls despite aggregate coverage. |
 | `DELEGATE_MISSING` | H | A bound MethodInfo target has no matching ldftn/ldvirtftn target or proved wrapper lambda. |
@@ -187,8 +191,8 @@ The tables list 74 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
 | `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
 | `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
-| `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or floating unordered/NaN behavior changes. |
-| `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. |
+| `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands. |
+| `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive. |
 | `RECURSIVE_OPERATOR_CYCLE` | H | Equality/inequality operators recurse for a null, identical or distinct reference pair. Trace call cycles with symbolic reference identities. |
 | `CATCH_HANDLER_MISMATCH` | H | A decoded PE64 FH4 managed catch handler is omitted in candidate CIL, catches a mismatched exception type, or drops a proven call inside the catch handler or exclusive continuation. |
 | `TRUNCATED_CALLEE_MISSING` | H | A known managed call in an owned fragment of a partial body is absent. |

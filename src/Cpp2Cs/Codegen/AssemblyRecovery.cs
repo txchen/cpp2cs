@@ -527,7 +527,7 @@ static class AssemblyRecovery
                 if (!Directory.Exists(assemblySourceDir))
                     throw new InvalidDataException($"Missing recovery source directory for {image.Name}.");
                 var seenCaseInsensitive = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string srcPath in EnumerateVerifiedSourceFiles(dir, assemblySourceDir).OrderBy(p => p, StringComparer.Ordinal))
+                foreach (string srcPath in EnumerateVerifiedSourceFiles(dir, assemblySourceDir))
                 {
                     string rel = Path.GetRelativePath(dir, srcPath);
                     if (!seenCaseInsensitive.Add(rel))
@@ -646,7 +646,7 @@ static class AssemblyRecovery
                             throw new InvalidDataException($"Ambiguous case-insensitive source file collision: {rel}.");
                     }
 
-                    foreach (string extraPath in EnumerateVerifiedSourceFiles(dir, assemblySourceDir).OrderBy(p => p, StringComparer.Ordinal))
+                    foreach (string extraPath in EnumerateVerifiedSourceFiles(dir, assemblySourceDir))
                     {
                         string full = Path.GetFullPath(extraPath);
                         if (loadedExact.Contains(full)) continue;
@@ -792,7 +792,7 @@ static class AssemblyRecovery
                     var locals = methods.Where(m => children.Contains(m.Index) && m.Method.Name.Contains(">g__", StringComparison.Ordinal)).Select(m => (m.Method, runtime.Signature(m.Index))).ToArray();
                     (Review? Review, object? Sites) Check(string response)
                     {
-                        var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper), CompareScope, family || submission != null, locals);
+                        var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper, slices.StaticRootedFields), CompareScope, family || submission != null, locals);
                         edits = proposed.Result;
                         return (proposed.Review, proposed.Sites);
                     }
@@ -1022,7 +1022,18 @@ static class AssemblyRecovery
                     if (actualType == null) items.Add(new(key, "unpaired", 0, null, [], [], ["Pair the candidate type."]));
                     else
                     {
-                        var findings = TypeParity.Compare(key, original.GetTypeByMetadataName(typeName)!, actualType, code => completedChecks.Add((key, code)), aliases);
+                        var originalType = original.GetTypeByMetadataName(typeName)!;
+                        string? PairedLambda(IMethodSymbol method)
+                        {
+                            if (!nativeMethods.TryGetValue(method.MetadataToken, out uint nativeToken)) return null;
+                            string methodKey = $"{image.Name}!0x{nativeToken:X8}";
+                            if (generatedMatches.TryGetValue(methodKey, out var match) && match != null)
+                                return actualType.GetMembers().OfType<IMethodSymbol>().SingleOrDefault(m => m.MetadataToken == match.Identity.Token)?.MetadataName;
+                            if (indices.TryGetValue(methodKey, out int index) && lambdaMethodAliases.TryGetValue(index, out var alias))
+                                return alias.MetadataName;
+                            return !generatedMatches.ContainsKey(methodKey) && actualType.GetMembers(method.MetadataName).Length == 1 ? method.MetadataName : null;
+                        }
+                        var findings = TypeParity.Compare(key, originalType, actualType, code => completedChecks.Add((key, code)), aliases, PairedLambda);
                         List<string> issues = [.. propertyIssues.GetValueOrDefault(i) ?? []];
                         if (verb == "verify" || shimMethods != null)
                         {
@@ -1125,7 +1136,7 @@ static class AssemblyRecovery
                         if (comparison != null) contract = comparison.AlignCalls(contract);
                         if (lambdaMemberMap != null) contract = FamilyComparison.AlignMembers(contract, lambdaMemberMap);
                         if (resolvedTypeMap != null) contract = FamilyComparison.AlignTypes(contract, resolvedTypeMap, resolvedTypeRegex);
-                        if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper)];
+                        if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper, slices.StaticRootedFields)];
                     }
                     if ((probe || !failures.ContainsKey(key)) && declarations && actual != null && findings.Length == 0 && (method.IsAbstract || method.IsExtern)) { passed.Add(key); continue; }
                     string? draft = null;
@@ -1370,7 +1381,7 @@ static class AssemblyRecovery
                 files.Add(sourceFile);
             }
         }
-        return files;
+        return [.. files.OrderBy(p => Path.ChangeExtension(p, null), StringComparer.Ordinal)];
     }
 
     internal static bool TryParseStateMachineTypeName(string fullMetadataName, out string enclosing, out string prefix, out string aritySuffix)
