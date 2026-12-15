@@ -245,7 +245,7 @@ public partial class ParityTests
         var compilation = CSharpCompilation.Create("Example", [CSharpSyntaxTree.ParseText(Source(correct))], [Core], Options);
         var method = compilation.GetTypeByMetadataName("Reading")!.GetMembers("Test").OfType<IMethodSymbol>().Single();
         byte[] code = [0x39, 0xd1, 0x0f, opcode, 0xc0, 0xc3];
-        var proof = IntegerBody.Prove(new([.. Decoder.Create(64, code)], [], true, false), 0, method);
+        var proof = IntegerBody.Prove(new([.. Decoder.Create(64, code)], [], true, false), 0, method, new Win64());
         Assert.NotNull(proof);
         using var lifted = Compile(signature + proof + "}");
         using var expected = Compile(Source(correct));
@@ -262,7 +262,7 @@ public partial class ParityTests
         var method = compilation.GetTypeByMetadataName("ClockWindow")!.GetMembers("IsInRange").OfType<IMethodSymbol>().Single(m => m.Parameters.Length == 3);
         byte[] code = [0x44, 0x39, 0xC2, 0x7F, 0x0B, 0x39, 0xD1, 0x7C, 0x0D, 0x44, 0x39, 0xC1, 0x0F, 0x9E, 0xC0, 0xC3, 0x39, 0xD1, 0x7D, 0x05, 0xEB, 0xF3, 0x31, 0xC0, 0xC3, 0xB8, 1, 0, 0, 0, 0xC3];
         var decoder = Decoder.Create(64, code);
-        var proof = IntegerBody.Prove(new([.. decoder], [], true, false), 0, method);
+        var proof = IntegerBody.Prove(new([.. decoder], [], true, false), 0, method, new Win64());
         Assert.NotNull(proof);
         int begin = source.IndexOf("=>", StringComparison.Ordinal), end = source.IndexOf(';', begin);
         using var before = Compile(source[..begin] + proof + source[(end + 1)..]);

@@ -177,5 +177,92 @@ static class RuntimeExports
         return true;
     }
 
+    public static ulong? InnerRaise(IBinaryImage pe, ulong export, ulong[] entries)
+    {
+        var ops = Instructions(pe, export, entries);
+        return ops is [
+            { Code: Code.Sub_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 },
+            { Mnemonic: Mnemonic.Xor, Op0Register: Register.EDX, Op1Register: Register.EDX },
+            { Code: Code.Call_rel32_64 } next,
+            { Mnemonic: Mnemonic.Int3 or Mnemonic.Ud2 }
+        ] ? next.NearBranchTarget : null;
+    }
+
+    public static ulong? InnerObjectNew(IBinaryImage pe, ulong export, ulong[] entries)
+    {
+        ulong resolved = ResolveThunk(pe, export, entries);
+        try
+        {
+            var code = pe.Read(resolved, 32, SectionCharacteristics.MemExecute);
+            var decoder = Decoder.Create(64, code.ToArray(), resolved);
+            var first = decoder.Decode();
+            var second = decoder.Decode();
+            var third = decoder.Decode();
+            if (first is not { Code: Code.Sub_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 } || second.Code != Code.Call_rel32_64)
+                return resolved != export ? resolved : null;
+            static bool Epilogue(Instruction add, Instruction ret) =>
+                add is { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 } && ret.Code == Code.Retnq;
+            if (Epilogue(third, decoder.Decode()))
+                return second.NearBranchTarget;
+            if (third.FlowControl == FlowControl.UnconditionalBranch)
+            {
+                var tailCode = pe.Read(third.NearBranchTarget, 16, SectionCharacteristics.MemExecute);
+                var tailDecoder = Decoder.Create(64, tailCode.ToArray(), third.NearBranchTarget);
+                if (Epilogue(tailDecoder.Decode(), tailDecoder.Decode()))
+                    return second.NearBranchTarget;
+            }
+        }
+        catch (InvalidDataException) { }
+        return resolved != export ? resolved : null;
+    }
+
+    public static bool IsRaiseExceptionWrapper(IBinaryImage pe, ulong target, ulong? raiseExport, ulong? innerRaise, ulong[] entries)
+    {
+        if (raiseExport == null && innerRaise == null) return false;
+        if (ForwardsTo(pe, target, raiseExport, entries) || ForwardsTo(pe, target, innerRaise, entries)) return true;
+        ulong resolved = ResolveThunk(pe, target, entries);
+        if (Array.BinarySearch(entries, resolved) >= 0) return false;
+        var ops = Instructions(pe, resolved, entries, limit: 24);
+        if (ops.Length is < 2 or > 24 || ops.Any(i => i.FlowControl == FlowControl.Return)) return false;
+        var last = ops[^1];
+        if (last.Mnemonic is Mnemonic.Int3 or Mnemonic.Ud2)
+        {
+            var call = ops[^2];
+            return call.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch &&
+                (ForwardsTo(pe, call.NearBranchTarget, raiseExport, entries) || ForwardsTo(pe, call.NearBranchTarget, innerRaise, entries));
+        }
+        return last.FlowControl == FlowControl.UnconditionalBranch &&
+            (ForwardsTo(pe, last.NearBranchTarget, raiseExport, entries) || ForwardsTo(pe, last.NearBranchTarget, innerRaise, entries));
+    }
+
+    public static bool IsCompareExchangeHelper(IBinaryImage pe, ulong target, ulong? mark, ulong[] entries)
+    {
+        ulong resolved = ResolveThunk(pe, target, entries);
+        if (Array.BinarySearch(entries, resolved) >= 0) return false;
+        ulong? resolvedMark = mark is ulong m ? ResolveThunk(pe, m, entries) : null;
+        bool IsMark(ulong addr) =>
+            (mark != null && ForwardsTo(pe, addr, mark, entries)) ||
+            (resolvedMark != null && (addr == resolvedMark || ForwardsTo(pe, addr, resolvedMark, entries)));
+        if (pe.Format != BinaryFormat.Pe64Win64 || mark == null) return false;
+        var ops = Instructions(pe, resolved, entries, limit: 12);
+        if (ops is not [var push, var sub, var save, var load, var cas, var select, var call, var result, var add, var pop, var ret])
+            return false;
+
+        static bool Copy(Instruction op, Register dest, Register source) =>
+            op.Mnemonic == Mnemonic.Mov && op.Op0Register == dest && op.Op1Register == source;
+        var saved = push.Op0Register;
+        return push.Mnemonic == Mnemonic.Push && TypedReturn.IsNonvolatile(saved) &&
+            sub.Code == Code.Sub_rm64_imm8 && sub.Op0Register == Register.RSP && sub.Immediate8 == 32 &&
+            Copy(save, saved, Register.R8) && Copy(load, Register.RAX, Register.R8) &&
+            cas.HasLockPrefix && cas.Code == Code.Cmpxchg_rm64_r64 && cas.Op0Kind == OpKind.Memory &&
+            cas.MemoryBase == Register.RCX && cas.MemoryIndex == Register.None && cas.MemoryDisplacement64 == 0 &&
+            cas.SegmentPrefix == Register.None && cas.Op1Register == Register.RDX &&
+            select.Mnemonic == Mnemonic.Cmovne && select.Op0Register == saved && select.Op1Register == Register.RAX &&
+            call.Code == Code.Call_rel32_64 && IsMark(call.NearBranchTarget) &&
+            Copy(result, Register.RAX, saved) &&
+            add.Code == Code.Add_rm64_imm8 && add.Op0Register == Register.RSP && add.Immediate8 == 32 &&
+            pop.Mnemonic == Mnemonic.Pop && pop.Op0Register == saved && TypedReturn.IsReturn(ret);
+    }
+
     public static ulong? Entry(IBinaryImage pe, string exportName) => pe.TryResolveSymbol(exportName);
 }

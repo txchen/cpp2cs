@@ -6,7 +6,7 @@ namespace Cpp2Cs;
 
 static class IntegerParity
 {
-    public static bool Matches(PEReader expected, int expectedToken, PEReader actual, int actualToken, IReadOnlyDictionary<int, int>? pairedMethods = null)
+    public static bool Matches(PEReader expected, int expectedToken, PEReader actual, int actualToken, IReadOnlyDictionary<int, int>? pairedMethods = null, bool allowTypedLocals = false)
     {
         MethodBodyBlock? Body(PEReader pe, int token)
         {
@@ -18,7 +18,7 @@ static class IntegerParity
         if (left == null || right == null || left.LocalVariablesInitialized != right.LocalVariablesInitialized && (!left.LocalSignature.IsNil || !right.LocalSignature.IsNil) || left.ExceptionRegions.Length != 0 || right.ExceptionRegions.Length != 0) return false;
         var before = CilBody.Read(left, expected.GetMetadataReader());
         var after = CilBody.Read(right, actual.GetMetadataReader());
-        if (!before.Locals.SequenceEqual(after.Locals) || before.Locals.Any(t => t is not ("System.Int32" or "System.Boolean" or "System.Single" or "System.Double"))) return false;
+        if (!before.Locals.SequenceEqual(after.Locals) || !allowTypedLocals && before.Locals.Any(t => t is not ("System.Int32" or "System.Boolean" or "System.Single" or "System.Double"))) return false;
         var a = before.Instructions;
         var b = after.Instructions;
         var x = new CallNames(expected.GetMetadataReader());

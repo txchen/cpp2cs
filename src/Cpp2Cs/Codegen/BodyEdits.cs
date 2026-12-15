@@ -120,6 +120,52 @@ static class BodyEdits
             return omitted.Count == 0 ? node : node.RemoveNodes(node.DescendantNodes().OfType<MethodDeclarationSyntax>().Where(m => omitted.Contains(Key(m))), SyntaxRemoveOptions.KeepNoTrivia)!;
         }
         var shape = Project(scaffold);
+        const string scaffoldThrow = "throw new global::System.NotImplementedException();";
+        static bool IsScaffoldThrow(SyntaxNode? body) => body is BlockSyntax { Statements: [ThrowStatementSyntax t] } && t.NormalizeWhitespace().ToString() == scaffoldThrow;
+        if (recorded == null || recorded.Length == 0)
+        {
+            var shapeEvents = shape.DescendantNodes().OfType<EventFieldDeclarationSyntax>()
+                .Where(e => e.Declaration.Variables.Count == 1)
+                .ToDictionary(e => TypePath(e) + ":" + e.Declaration.Variables[0].Identifier.Text, e => e, StringComparer.Ordinal);
+            if (shapeEvents.Count != 0)
+            {
+                Dictionary<SyntaxNode, SyntaxNode> eventReplacements = [];
+                foreach (var evDecl in root.DescendantNodes().OfType<EventDeclarationSyntax>())
+                {
+                    string evKey = TypePath(evDecl) + ":" + evDecl.Identifier.Text;
+                    if (!shapeEvents.TryGetValue(evKey, out var targetEvent)) continue;
+                    if (evDecl.AccessorList is not { Accessors: { Count: 2 } accs } || !accs.All(a => IsScaffoldThrow(a.Body))) continue;
+                    if (scope != null && accs.Any(a => !scope.Selected.Contains(Key(a)))) continue;
+                    eventReplacements.Add(evDecl, targetEvent.WithTriviaFrom(evDecl));
+                }
+                if (eventReplacements.Count != 0)
+                {
+                    root = root.ReplaceNodes(eventReplacements.Keys, (n, _) => eventReplacements[n]);
+                    old = Members(root);
+                }
+            }
+            var shapeCtors = shape.DescendantNodes().OfType<ConstructorDeclarationSyntax>()
+                .ToDictionary(c => TypePath(c) + ":" + (c.Modifiers.Any(SyntaxKind.StaticKeyword) ? "static:" : "") + c.Identifier.Text + c.ParameterList.NormalizeWhitespace().ToString(), c => c, StringComparer.Ordinal);
+            if (shapeCtors.Count != 0)
+            {
+                Dictionary<SyntaxNode, SyntaxNode> ctorReplacements = [];
+                foreach (var ctorDecl in root.DescendantNodes().OfType<ConstructorDeclarationSyntax>())
+                {
+                    if (!IsScaffoldThrow(ctorDecl.Body)) continue;
+                    string ctorKey = TypePath(ctorDecl) + ":" + (ctorDecl.Modifiers.Any(SyntaxKind.StaticKeyword) ? "static:" : "") + ctorDecl.Identifier.Text + ctorDecl.ParameterList.NormalizeWhitespace().ToString();
+                    if (!shapeCtors.TryGetValue(ctorKey, out var targetCtor)) continue;
+                    string curInit = ctorDecl.Initializer?.NormalizeWhitespace().ToString() ?? "";
+                    string targetInit = targetCtor.Initializer?.NormalizeWhitespace().ToString() ?? "";
+                    if (curInit != targetInit)
+                        ctorReplacements.Add(ctorDecl, ctorDecl.WithInitializer(targetCtor.Initializer));
+                }
+                if (ctorReplacements.Count != 0)
+                {
+                    root = root.ReplaceNodes(ctorReplacements.Keys, (n, _) => ctorReplacements[n]);
+                    old = Members(root);
+                }
+            }
+        }
         var placeholders = Members(shape);
         var accepted = Members(Project(generated));
         var proposed = Members(Project(selected));

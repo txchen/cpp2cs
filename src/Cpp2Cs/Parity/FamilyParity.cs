@@ -21,7 +21,15 @@ record FamilyComparison(Dictionary<string, MethodContract> Pairs, ILookup<string
             parts[0] = regex.Replace(parts[0], m => types[m.Value]);
             return string.Join(" slot ", parts);
         }
-        return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })], GuardReturnChoices = [.. body.GuardReturnChoices.Select(g => g with { Callee = Align(g.Callee) })], ConsumedQueryCalls = [.. body.ConsumedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })], DiscardedQueryCalls = [.. body.DiscardedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })] };
+        string AlignCapture(string owner)
+        {
+            if (!types.TryGetValue(owner, out var target) ||
+                DelegateInvokeParity.NormalizeDeclaringType(owner) != DelegateInvokeParity.NormalizeDeclaringType(target) ||
+                types.Values.Count(v => v == target) != 1 || body.DelegateInvokes.Any(d => d.DeclaringType == target))
+                return owner;
+            return target;
+        }
+        return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], DelegateInvokes = [.. body.DelegateInvokes.Select(d => d with { DeclaringType = AlignCapture(d.DeclaringType) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })], GuardReturnChoices = [.. body.GuardReturnChoices.Select(g => g with { Callee = Align(g.Callee) })], ConsumedQueryCalls = [.. body.ConsumedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })], DiscardedQueryCalls = [.. body.DiscardedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })] };
     }
 
     public static MethodContract AlignMembers(MethodContract body, IReadOnlyDictionary<(string Owner, string Method), (string Owner, string Method)> members)

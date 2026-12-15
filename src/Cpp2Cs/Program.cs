@@ -21,9 +21,9 @@ public static class Program
         ["dummy"] = "--assembly --out",
         ["scaffold"] = "--assembly --out --script-identity-map",
         ["slice"] = "--method --methods-file --out",
-        ["lift"] = "--assembly --out --method --tier --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity --check-extra-game-calls",
+        ["lift"] = "--assembly --out --method --tier --fill-stubs --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity --check-extra-game-calls",
         ["apply"] = "--assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity --check-extra-game-calls",
-        ["verify"] = "--assembly --out --method --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
+        ["verify"] = "--assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
     };
 
     public static int Main(string[] args)
@@ -106,9 +106,9 @@ public static class Program
                 "scaffold" => "--out DIR [--script-identity-map]",
                 "slice" => "[--method KEY]... [--methods-file FILE] [--out DIR]",
                 "apply" => "--out DIR (--method KEY [--candidate FILE] | --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
-                "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
+                "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--fill-stubs] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
                 _ =>
-                    "--out DIR [--method KEY] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
+                    "--out DIR [--method KEY | --type NAME... | --type-prefix PREFIX...] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
             };
             Console.WriteLine(
                 $"cpp2cs {verb} --binary FILE --metadata FILE {(verb == "dummy" ? "" : "[--reference DIR] [--dummy DIR] ")}{(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
@@ -117,7 +117,7 @@ public static class Program
         }
         Dictionary<string, string> values = [];
         SortedSet<string> assemblies = new(StringComparer.Ordinal);
-        List<string> couplings = [], shimDirs = [], sliceMethods = [];
+        List<string> couplings = [], shimDirs = [], sliceMethods = [], verifyTypes = [], verifyTypePrefixes = [];
         List<string> references = [],
             dummies = [];
         for (int n = 1; n < args.Length; n++)
@@ -126,7 +126,7 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key is not ("--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run"))
+            if (key is not ("--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -148,6 +148,16 @@ public static class Program
                 if (string.IsNullOrWhiteSpace(value)) throw new InvalidDataException("Supply a non-empty --coupling prefix.");
                 couplings.Add(value);
             }
+            else if (key == "--type")
+            {
+                if (string.IsNullOrWhiteSpace(value)) throw new InvalidDataException("Supply a non-empty --type name.");
+                verifyTypes.Add(value);
+            }
+            else if (key == "--type-prefix")
+            {
+                if (string.IsNullOrWhiteSpace(value)) throw new InvalidDataException("Supply a non-empty --type-prefix value.");
+                verifyTypePrefixes.Add(value);
+            }
             else if (!values.TryAdd(key, value))
                 throw new InvalidDataException($"Duplicate option {key}.");
         }
@@ -166,7 +176,17 @@ public static class Program
         if (verb == "inspect" && Arg("--out") != null && Arg("--project") == null)
             throw new InvalidDataException("Use --out with --project on inspect.");
         string tier = Arg("--tier") ?? "0";
+        bool fillStubs = values.ContainsKey("--fill-stubs");
         if (tier is not ("0" or "1" or "2") || Arg("--attempts") is not (null or "2" or "3")) throw new InvalidDataException("Select tier 0, 1 or 2 and two or three attempts.");
+        if (fillStubs && tier != "0") throw new InvalidDataException("Use --fill-stubs with tier 0.");
+        if (verb is "scaffold" or "lift" or "apply" || verb == "verify" && Arg("--assemblies") == null)
+        {
+            string workspace = Need("--out");
+            string src = Path.Combine(workspace, "src");
+            AssemblyRecovery.RejectSymlinkChain(workspace, src, isFile: false);
+            if (fillStubs && !Directory.Exists(src))
+                throw new InvalidDataException("Use --fill-stubs on an existing recovery workspace with a src directory.");
+        }
         if (tier == "0" && new[] { "--attempts", "--chat-client", "--model", "--cache" }.Any(values.ContainsKey)) throw new InvalidDataException("Chat options require tier 1 or 2.");
         if (tier != "0" && (Arg("--model") != null || Need("--chat-client") is not ("auto" or "codex" or "pi" or "claude")) && string.IsNullOrWhiteSpace(Need("--model"))) throw new InvalidDataException("Select a model.");
         using var provider = tier == "0" ? null : loadProvider(Need("--chat-client"));
@@ -350,12 +370,15 @@ public static class Program
         var parityOptions = Reports.Policy(Arg("--config"), Arg("--include-debug") != null, Arg("--check-float-multiplicity") != null, Arg("--check-extra-game-calls") != null);
         if (parityOptions.ShimAssemblies.Except(catalog.Images.Select(i => i.Name), StringComparer.Ordinal).Any())
             throw new InvalidDataException("Select an exact target image name in shimAssemblies.");
+        bool hasTypeFilter = verifyTypes.Count != 0 || verifyTypePrefixes.Count != 0;
+        if (hasTypeFilter && Arg("--method") != null)
+            throw new InvalidDataException("Use either --method or --type/--type-prefix, not both.");
         if (Arg("--write-baseline") is string destination)
-            Reports.CheckBaselineDestination(destination, Need("--out"), Arg("--method"));
+            Reports.CheckBaselineDestination(destination, Need("--out"), Arg("--method"), hasTypeFilter);
         if (batch)
         {
             var batchInput = new Input(Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes), Reports.Digest(dependencies));
-            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies);
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs);
         }
         if (g == null)
         {
@@ -373,6 +396,16 @@ public static class Program
             }
             return 0;
         }
+        string scalarTypeName = runtime.Name(0);
+        if (hasTypeFilter)
+        {
+            foreach (string filter in verifyTypes)
+                if (scalarTypeName != filter && !scalarTypeName.StartsWith(filter + "+", StringComparison.Ordinal))
+                    throw new InvalidDataException($"Unknown type: {filter}.");
+            foreach (string prefix in verifyTypePrefixes)
+                if (!scalarTypeName.StartsWith(prefix, StringComparison.Ordinal))
+                    throw new InvalidDataException($"No types matched prefix: {prefix}.");
+        }
         bool unknownCandidate = false;
         var tree = Managed.Declaration(g);
         string site = $"0x{g.Rva:X8}";
@@ -380,7 +413,7 @@ public static class Program
             $"PE32+ AMD64 v{catalog.Version} {g.Key} RVA {site} registration unique; aliases 1"
         );
         string dir = Need("--out"),
-            scope = Reports.Scope(assemblies, Arg("--method")),
+            scope = Reports.Scope(assemblies, Arg("--method"), verifyTypes, verifyTypePrefixes),
             policy = parityOptions.Hash;
         var input = new Input(
             Reports.Hash(binary.Bytes),
@@ -392,10 +425,13 @@ public static class Program
             relative = Path.Combine("src", SourcePaths.Escape(g.Image), SourcePaths.Escape(g.Type) + ".cs"),
             source = Path.Combine(dir, relative),
             build = Path.Combine(dir, "build", g.Image);
+        AssemblyRecovery.RejectSymlinkChain(dir, source, isFile: true);
         Report? prior = File.Exists(report) ? Reports.Load<Report>(report) : null;
         if (prior != null)
         {
-            Reports.Validate(Reports.MethodScope(prior, Reports.Scope(assemblies, null)), input, g);
+            var priorScoped = Reports.MethodScope(prior, Reports.Scope(assemblies, null));
+            HashSet<string>? priorFamily = Reports.TryParseTypeScope(priorScoped.Scope, out _, out _) ? [g.Key] : null;
+            Reports.Validate(priorScoped, input, new HashSet<string> { g.Key }, new HashSet<string>(), priorFamily);
         }
         if (
             !File.Exists(report)
@@ -515,8 +551,7 @@ public static class Program
             }
             if (
                 Directory.Exists(Path.Combine(dir, "src"))
-                && Directory
-                    .EnumerateFiles(Path.Combine(dir, "src"), "*.cs", SearchOption.AllDirectories)
+                && AssemblyRecovery.EnumerateVerifiedSourceFiles(dir, Path.Combine(dir, "src"))
                     .Any(f => f != source)
             )
                 throw new InvalidDataException("Unsupported additional source file.");
@@ -550,6 +585,7 @@ public static class Program
             if (submission == null && verb != "verify" && (!File.Exists(source) || File.ReadAllText(source) != text))
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+                AssemblyRecovery.RejectSymlinkChain(dir, source, isFile: true);
                 Workspace.WriteFile(source, System.Text.Encoding.UTF8.GetBytes(text));
             }
         }
@@ -623,10 +659,11 @@ public static class Program
             Directory.CreateDirectory(Path.GetDirectoryName(build)!);
             Directory.CreateDirectory(Path.GetDirectoryName(source)!);
             Workspace.WriteFile(build, assembly);
+            AssemblyRecovery.RejectSymlinkChain(dir, source, isFile: true);
             Workspace.WriteFile(source, System.Text.Encoding.UTF8.GetBytes(text));
             Reports.Save(Path.Combine(dir, "accepted-bodies.json"), new Dictionary<string, string[]> { [relative.Replace(Path.DirectorySeparatorChar, '/')] = BodyEdits.Hashes(CSharpSyntaxTree.ParseText(text), tree, null, []) });
         }
-        int status = Finish(open, (verb == "verify" || repair != null) && Arg("--method") == null && !supplied
+        int status = Finish(open, (verb == "verify" || repair != null) && Arg("--method") == null && !hasTypeFilter && !supplied
             ? () => Workspace.Publish(dir, new Dictionary<string, byte[]> { [relative] = verifiedSource ?? System.Text.Encoding.UTF8.GetBytes(text), [g.Image] = assembly }) : null);
         return verb == "scaffold" ? 0 : unknownCandidate ? 2 : status;
     }

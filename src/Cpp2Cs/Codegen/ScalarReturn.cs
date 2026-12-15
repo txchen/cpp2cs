@@ -8,15 +8,26 @@ static class ScalarReturn
 {
     public static double? Prove(IBinaryImage image, PhysicalMethod body, string result)
     {
-        if (!body.Complete || body.Handler || body.Fragments.Length != 1 || body.Instructions is not [var load, var ret] || ret.Code != Code.Retnq || load.NextIP != ret.IP)
+        if (!body.Complete || body.Handler || body.Fragments.Length != 1 || body.Instructions is not [var load, var ret] || !TypedReturn.IsReturn(ret) || load.NextIP != ret.IP)
             return null;
+        if (result == "System.Boolean" && load.Op0Register == Register.AL)
+        {
+            if (load.Mnemonic == Mnemonic.Xor && load.Op1Kind == OpKind.Register && load.Op1Register == Register.AL)
+                return 0;
+            if (load.Code == Code.Mov_r8_imm8 && load.Immediate8 <= 1)
+                return load.Immediate8;
+        }
         if (result is "System.Boolean" or "System.Int32" && load.Op0Register == Register.EAX)
         {
-            if (load.Mnemonic == Mnemonic.Xor && load.Op1Register == Register.EAX)
+            if (load.Mnemonic == Mnemonic.Xor && load.Op1Kind == OpKind.Register && load.Op1Register == Register.EAX)
                 return 0;
             if (load.Code == Code.Mov_r32_imm32 && (result == "System.Int32" || load.Immediate32 <= 1))
                 return unchecked((int)load.Immediate32);
         }
+        if (result == "System.Single" && load.Code == Code.Xorps_xmm_xmmm128 && load.Op0Register == Register.XMM0 && load.Op1Kind == OpKind.Register && load.Op1Register == Register.XMM0)
+            return 0;
+        if (result == "System.Double" && load.Code == Code.Xorpd_xmm_xmmm128 && load.Op0Register == Register.XMM0 && load.Op1Kind == OpKind.Register && load.Op1Register == Register.XMM0)
+            return 0;
         if (load.Op0Register != Register.XMM0 || load.MemoryBase != Register.RIP || load.SegmentPrefix != Register.None)
             return null;
         try

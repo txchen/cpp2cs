@@ -269,6 +269,7 @@ sealed class CallFrame
         }
         else if (i.Mnemonic == Mnemonic.Pop && depth is long top && stack.TryGetValue(top, out var popped) && popped.Width == 8) value = popped.Value;
         else if (i.Mnemonic == Mnemonic.Lea && i.IsIPRelativeMemoryOperand && methodAt?.Invoke(i.IPRelativeMemoryAddress) is string method) value = new("method pointer", method);
+        else if (i.Code == Code.Lea_r64_m && i.IsIPRelativeMemoryOperand && usage(i.IPRelativeMemoryAddress) is { } slotAddress) value = new("slot address", slotAddress.Value, ((ulong)(uint)slotAddress.Kind << 32) | (uint)slotAddress.Index);
         else if (i.Mnemonic == Mnemonic.Lea && stackOperand && i.Op0Register.GetFullRegister() != Register.RBP) { value = new("buffer", $"stack[{address}]"); escapedStack[address] = 32; }
         else if (i.Mnemonic == Mnemonic.Movsxd && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && Value(i.Op1Register) is { Kind: "parameter" or "scalar field" or "index offset" } signExt) value = signExt;
         else if (i.Mnemonic == Mnemonic.Lea && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Memory && i.MemoryBase != Register.None && i.MemoryIndex == Register.None && Value(i.MemoryBase) is { Kind: "parameter" or "scalar field" } leaBase && unchecked((long)i.MemoryDisplacement64) is 1 or -1)

@@ -21,20 +21,59 @@ static class FieldBarrier
 
     public static string? TailSetter(PhysicalMethod trace, ulong entry, Func<ulong, bool> mark, IMethodSymbol method, Func<INamedTypeSymbol, ulong, IFieldSymbol?> fieldAt)
     {
-        if (trace.Handler || method.IsStatic || !method.ReturnsVoid || method.MethodKind == MethodKind.Constructor || method.ContainingType.TypeKind != TypeKind.Class || method.Parameters is not [{ RefKind: RefKind.None } p] || !p.Type.IsReferenceType) return null;
+        if (trace.Handler || method.IsStatic || !method.ReturnsVoid || method.MethodKind == MethodKind.Constructor || method.ContainingType.TypeKind != TypeKind.Class || method.Parameters.Length == 0 || method.Parameters.Any(p => p.RefKind == RefKind.Out)) return null;
         var ops = trace.Instructions;
         int index = Array.FindIndex(ops, op => op.IP == entry);
-        if (index < 0 || ops.Length - index < 3) return null;
-        var store = ops[index]; var add = ops[index + 1]; var jump = ops[index + 2];
-        if (store.Code != Code.Mov_rm64_r64 || store.Op0Kind != OpKind.Memory || store.Op1Register != Register.RDX || store.MemoryBase != Register.RCX || store.MemoryIndex != Register.None || store.SegmentPrefix != Register.None ||
-            add.IP != store.NextIP || add.Code is not (Code.Add_rm64_imm8 or Code.Add_rm64_imm32) || add.Op0Register != Register.RCX || add.GetImmediate(1) != store.MemoryDisplacement64 ||
-            jump.IP != add.NextIP || jump.Code != Code.Jmp_rel32_64 || !mark(jump.NearBranchTarget)) return null;
-        return Assignment(fieldAt(method.ContainingType, store.MemoryDisplacement64), method, p);
+        if (index < 0) return null;
+        if (ops.Length - index >= 3 && method.Parameters is [{ RefKind: RefKind.None } p0] && p0.Type.IsReferenceType)
+        {
+            var first = ops[index]; var second = ops[index + 1]; var jump = ops[index + 2];
+            if (second.IP == first.NextIP && jump.IP == second.NextIP && jump.Code == Code.Jmp_rel32_64 && mark(jump.NearBranchTarget))
+            {
+                ulong? offset = null;
+                if (first is { Code: Code.Mov_rm64_r64, Op0Kind: OpKind.Memory, Op1Register: Register.RDX, MemoryBase: Register.RCX, MemoryIndex: Register.None, SegmentPrefix: Register.None } &&
+                    second is { Code: Code.Add_rm64_imm8 or Code.Add_rm64_imm32, Op0Register: Register.RCX } &&
+                    second.GetImmediate(1) == first.MemoryDisplacement64)
+                    offset = first.MemoryDisplacement64;
+                else if (second is { Code: Code.Mov_rm64_r64, Op0Kind: OpKind.Memory, Op1Register: Register.RDX, MemoryBase: Register.RCX, MemoryIndex: Register.None, MemoryDisplacement64: 0, SegmentPrefix: Register.None })
+                {
+                    if (first is { Code: Code.Add_rm64_imm8 or Code.Add_rm64_imm32, Op0Register: Register.RCX })
+                        offset = first.GetImmediate(1);
+                    else if (first is { Code: Code.Lea_r64_m, Op0Register: Register.RCX, MemoryBase: Register.RCX, MemoryIndex: Register.None, SegmentPrefix: Register.None })
+                        offset = first.MemoryDisplacement64;
+                }
+                if (offset is ulong disp) return Assignment(fieldAt(method.ContainingType, disp), method, p0);
+            }
+        }
+        if (ops.Length - index >= 4 && method.Parameters.Length <= 3)
+        {
+            var addr = ops[index]; var copy = ops[index + 1]; var store = ops[index + 2]; var jump = ops[index + 3];
+            if (copy.IP == addr.NextIP && store.IP == copy.NextIP && jump.IP == store.NextIP &&
+                jump.Code == Code.Jmp_rel32_64 && mark(jump.NearBranchTarget) &&
+                copy is { Mnemonic: Mnemonic.Mov, Op0Register: Register.RDX, Op1Kind: OpKind.Register } &&
+                copy.Op1Register is Register.R8 or Register.R9 &&
+                store is { Code: Code.Mov_rm64_r64, Op0Kind: OpKind.Memory, MemoryBase: Register.RCX, MemoryIndex: Register.None, MemoryDisplacement64: 0, SegmentPrefix: Register.None } &&
+                (store.Op1Register == copy.Op1Register || store.Op1Register == Register.RDX))
+            {
+                int paramIndex = copy.Op1Register == Register.R8 ? 1 : 2;
+                if (paramIndex < method.Parameters.Length && method.Parameters[paramIndex] is { RefKind: RefKind.None } p && p.Type.IsReferenceType)
+                {
+                    ulong? offset = addr switch
+                    {
+                        { Code: Code.Add_rm64_imm8 or Code.Add_rm64_imm32, Op0Register: Register.RCX } => addr.GetImmediate(1),
+                        { Code: Code.Lea_r64_m, Op0Register: Register.RCX, MemoryBase: Register.RCX, MemoryIndex: Register.None, SegmentPrefix: Register.None } => addr.MemoryDisplacement64,
+                        _ => null
+                    };
+                    if (offset is ulong disp) return Assignment(fieldAt(method.ContainingType, disp), method, p);
+                }
+            }
+        }
+        return null;
     }
 
     public static string? Setter(Instruction[] ops, ulong helper, IMethodSymbol method, Func<INamedTypeSymbol, ulong, IFieldSymbol?> fieldAt)
     {
-        if (helper == 0 || method.IsStatic || !method.ReturnsVoid || method.ContainingType.TypeKind != TypeKind.Class || method.Parameters is not [{ RefKind: RefKind.None } p] || !p.Type.IsReferenceType) return null;
+        if (helper == 0 || method.MethodKind == MethodKind.Constructor || method.IsStatic || !method.ReturnsVoid || method.ContainingType.TypeKind != TypeKind.Class || method.Parameters is not [{ RefKind: RefKind.None } p] || !p.Type.IsReferenceType) return null;
         if (ops is not [{ Code: Code.Sub_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 }, .., { FlowControl: FlowControl.Call } call, { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 }, { Code: Code.Retnq }] || call.NearBranchTarget != helper) return null;
         var setup = ops.AsSpan(1, ops.Length - 4);
         if (setup.Length is not (2 or 3)) return null;
@@ -47,8 +86,12 @@ static class FieldBarrier
 
     static string? Assignment(IFieldSymbol? field, IMethodSymbol method, IParameterSymbol p)
     {
-        if (field == null || field.IsStatic || field.IsReadOnly || field.IsVolatile || !SymbolEqualityComparer.Default.Equals(field.Type, p.Type)) return null;
-        string storage = method.AssociatedSymbol is IPropertySymbol property && field.Name == "<" + property.Name + ">k__BackingField" ? "field" : "this." + Declarations.Id(field.Name);
+        if (field == null || field.IsStatic || field.IsReadOnly || field.IsVolatile || field.IsConst || !SymbolEqualityComparer.Default.Equals(field.Type, p.Type)) return null;
+        if (!Microsoft.CodeAnalysis.CSharp.SyntaxFacts.IsValidIdentifier(p.Name)) return null;
+        bool backing = method.AssociatedSymbol is IPropertySymbol property &&
+            field.Name == "<" + property.Name + ">k__BackingField";
+        if (!backing && !Microsoft.CodeAnalysis.CSharp.SyntaxFacts.IsValidIdentifier(field.Name)) return null;
+        string storage = backing ? "field" : "this." + Declarations.Id(field.Name);
         return " { " + storage + " = " + Declarations.Id(p.Name) + "; }";
     }
 }

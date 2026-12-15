@@ -6,7 +6,22 @@ namespace Cpp2Cs;
 
 static class IntegerBody
 {
-    public static string? Prove(PhysicalMethod trace, ulong entry, IMethodSymbol method, bool comparison = false)
+    internal static Dictionary<Register, string> ParameterRegisters(IMethodSymbol method, IAbiLowering abi)
+    {
+        Dictionary<Register, string> parameters = [];
+        var cursor = new AbiCursor(abi);
+        if (!method.IsStatic) cursor.Next(ParamClass.Integer);
+        foreach (var parameter in method.Parameters)
+        {
+            if (parameter.RefKind != RefKind.None || parameter.Type.SpecialType != SpecialType.System_Int32) break;
+            var register = cursor.Next(ParamClass.Integer).Location.Register;
+            if (register == Register.None) break;
+            parameters.Add(register.GetFullRegister32(), "@" + parameter.Name);
+        }
+        return parameters;
+    }
+
+    public static string? Prove(PhysicalMethod trace, ulong entry, IMethodSymbol method, IAbiLowering abi, bool comparison = false)
     {
         if (!trace.Complete || trace.Handler || method.ReturnType.SpecialType is not (SpecialType.System_Int32 or SpecialType.System_Boolean) || method.Parameters.Any(p => p.RefKind != RefKind.None || p.Type.SpecialType != SpecialType.System_Int32)) return null;
         var instructions = trace.Instructions;
@@ -15,13 +30,7 @@ static class IntegerBody
         if (instructions.Length == 0 || branches > (comparison ? 5 : branchLimit) || instructions.Length > (comparison ? 48 : branches <= 2 && branches != 0 ? 18 : 24)) return null;
         var code = instructions.ToDictionary(i => i.IP);
         HashSet<ulong> covered = [];
-        Dictionary<Register, string> initial = [];
-        Register[] arguments = [Register.ECX, Register.EDX, Register.R8D, Register.R9D];
-        for (int n = 0; n < method.Parameters.Length; n++)
-        {
-            int pos = method.IsStatic ? n : n + 1;
-            if (pos < arguments.Length) initial.Add(arguments[pos], "@" + method.Parameters[n].Name);
-        }
+        var initial = ParameterRegisters(method, abi);
         string? Condition(Mnemonic mnemonic, (string Left, string Right) pair)
         {
             string? operation = mnemonic switch { Mnemonic.Je or Mnemonic.Sete => "==", Mnemonic.Jne or Mnemonic.Setne => "!=", Mnemonic.Jl or Mnemonic.Setl or Mnemonic.Jb or Mnemonic.Setb => "<", Mnemonic.Jle or Mnemonic.Setle or Mnemonic.Jbe or Mnemonic.Setbe => "<=", Mnemonic.Jg or Mnemonic.Setg or Mnemonic.Ja or Mnemonic.Seta => ">", Mnemonic.Jge or Mnemonic.Setge or Mnemonic.Jae or Mnemonic.Setae => ">=", _ => null };
@@ -52,7 +61,8 @@ static class IntegerBody
                     covered.Add(exit.IP);
                     return conditionText;
                 }
-                if (op.Op0Kind != OpKind.Register || op.Op0Register is not (Register.EAX or Register.ECX or Register.EDX or Register.R8D or Register.R9D or Register.R10D or Register.R11D)) return null;
+                if (op.Op0Kind != OpKind.Register || !op.Op0Register.IsGPR32() ||
+                    !abi.VolatileRegisters.Contains(op.Op0Register.GetFullRegister())) return null;
                 var register = op.Op0Register;
                 string? left = state.GetValueOrDefault(register);
                 string? right = op.Op1Kind switch { OpKind.Register => state.GetValueOrDefault(op.Op1Register), OpKind.Immediate32 => unchecked((int)op.Immediate32).ToString(CultureInfo.InvariantCulture), OpKind.Immediate8to32 => op.Immediate8to32.ToString(CultureInfo.InvariantCulture), _ => null };

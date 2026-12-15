@@ -27,7 +27,7 @@ static class ControlFlow
         return visited != blocks.Length;
     }
 
-    public static BasicBlock[] Split(PhysicalMethod body, ulong entry, IReadOnlySet<ulong> entries)
+    public static BasicBlock[] Split(PhysicalMethod body, ulong entry, IReadOnlySet<ulong> entries, Func<ulong, bool>? isTailTarget = null)
     {
         HashSet<ulong> starts = [entry];
         var tables = body.Tables.ToDictionary(t => t.Site);
@@ -50,7 +50,7 @@ static class ControlFlow
             FlowEdge[] edges = last.FlowControl switch
             {
                 FlowControl.ConditionalBranch => [Edge("taken", last.NearBranchTarget), Edge("otherwise", last.NextIP)],
-                FlowControl.UnconditionalBranch => [Edge(last.NearBranchTarget != entry && entries.Contains(last.NearBranchTarget) ? "tail call" : "goto", last.NearBranchTarget)],
+                FlowControl.UnconditionalBranch => [Edge(last.NearBranchTarget != entry && (entries.Contains(last.NearBranchTarget) || isTailTarget?.Invoke(last.NearBranchTarget) == true) ? "tail call" : "goto", last.NearBranchTarget)],
                 FlowControl.Next or FlowControl.Call or FlowControl.IndirectCall => [Edge("next", last.NextIP)],
                 FlowControl.IndirectBranch when body.TailTargets.TryGetValue(last.IP, out ulong tail) => [Edge("tail call", tail)],
                 FlowControl.IndirectBranch when tables.TryGetValue(last.IP, out var t) => t.Targets.Select((target, index) => (target, label: t.Low + index)).GroupBy(x => x.target).Select(g => new FlowEdge("case", g.Key, g.Select(x => x.label).ToArray())).ToArray(),

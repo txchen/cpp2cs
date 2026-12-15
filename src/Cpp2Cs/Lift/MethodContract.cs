@@ -20,6 +20,7 @@ record CallSite(ulong Site, string[] Candidates)
     public ResultBinding? Result { get; init; }
     public string[] GenericArguments { get; init; } = [];
     public bool IsRuntimeHelper { get; init; }
+    public string? RuntimeHelper { get; init; }
 }
 record FieldAccess(ulong Site, string Receiver, string Field, string Type, OpAccess Access, string? Value)
 {
@@ -90,6 +91,7 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public DiagnosticReload[] DiagnosticReloads { get; init; } = [];
     public LiteralUse[] Literals { get; init; } = [];
     public SlotUse[] Usages { get; init; } = [];
+    public SlotUse[] SlotAddresses { get; init; } = [];
     public FieldAccess[] Fields { get; init; } = [];
     public CallSite[] Calls { get; init; } = [];
     public DelegateBinding[] Delegates { get; init; } = [];

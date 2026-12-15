@@ -316,11 +316,11 @@ static class PhysicalMethods
         catch (InvalidDataException) { return 0; }
     }
 
-    public static PhysicalMethod Trace(IBinaryImage image, ulong entry, ulong[] sortedEntries) => Trace(image, entry, sortedEntries, true, requireRegisteredEntry: true);
+    public static PhysicalMethod Trace(IBinaryImage image, ulong entry, ulong[] sortedEntries, Func<ulong, bool>? isTailHelper = null) => Trace(image, entry, sortedEntries, true, requireRegisteredEntry: true, isTailHelper: isTailHelper);
 
     public static PhysicalMethod TraceFunclet(IBinaryImage image, ulong entry, ulong[] sortedEntries) => Trace(image, entry, sortedEntries, true, requireRegisteredEntry: false);
 
-    static PhysicalMethod Trace(IBinaryImage image, ulong entry, ulong[] sortedEntries, bool allowSwitch, bool requireRegisteredEntry = true)
+    static PhysicalMethod Trace(IBinaryImage image, ulong entry, ulong[] sortedEntries, bool allowSwitch, bool requireRegisteredEntry = true, Func<ulong, bool>? isTailHelper = null)
     {
         HashSet<ulong> branchTargets = [entry];
         List<(ulong First, ulong Jump)> guards = [];
@@ -358,7 +358,7 @@ static class PhysicalMethods
         void Branch(ulong target, bool jump)
         {
             branchTargets.Add(target);
-            if (target != entry && Array.BinarySearch(sortedEntries, target) >= 0)
+            if (target != entry && (Array.BinarySearch(sortedEntries, target) >= 0 || jump && isTailHelper?.Invoke(target) == true))
             {
                 if (!jump)
                     complete = false;
@@ -463,7 +463,7 @@ static class PhysicalMethods
         if (allowSwitch && (guards.Any(g => branchTargets.Any(t => t > g.First && t <= g.Jump))
             || tables.Any(t => !t.Targets.All(decoded.ContainsKey) || !decoded.ContainsKey(t.Default))
             || hoistedBases.Count != 0 && !ValidateHoistedBases(image, decoded, hoistedBases, sortedEntries)))
-            return Trace(image, entry, sortedEntries, false, requireRegisteredEntry);
+            return Trace(image, entry, sortedEntries, false, requireRegisteredEntry, isTailHelper);
         List<RuntimeFunction> leaf = [];
         if (owning == null)
             foreach (var i in decoded.Values)

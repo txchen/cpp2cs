@@ -5,7 +5,7 @@ namespace Cpp2Cs;
 
 static class SwitchBody
 {
-    public static string? Proof(PhysicalMethod trace, ulong entry, IMethodSymbol method)
+    public static string? Proof(PhysicalMethod trace, ulong entry, IMethodSymbol method, IAbiLowering abi)
     {
         if (!trace.Complete || trace.Handler || trace.Tables is not [var table] || table.Targets.Length > 256 || method.ReturnType.SpecialType != SpecialType.System_Int32) return null;
         var code = trace.Instructions.ToDictionary(i => i.IP);
@@ -14,9 +14,7 @@ static class SwitchBody
         if (index.Mnemonic == Mnemonic.Mov && index.Op1Kind == OpKind.Register) source = index.Op1Register;
         else if (index.Mnemonic is Mnemonic.Add or Mnemonic.Sub && index.Op1Kind is OpKind.Immediate8to32 or OpKind.Immediate32) source = index.Op0Register;
         else return null;
-        Register[] registers = [Register.ECX, Register.EDX, Register.R8D, Register.R9D];
-        int parameter = Array.IndexOf(registers, source) - (method.IsStatic ? 0 : 1);
-        if ((uint)parameter >= method.Parameters.Length || method.Parameters.Take(parameter + 1).Any(p => p.RefKind != RefKind.None || p.Type.SpecialType != SpecialType.System_Int32)) return null;
+        if (!IntegerBody.ParameterRegisters(method, abi).TryGetValue(source, out var parameter)) return null;
         if (!code.TryGetValue(index.NextIP, out var cmp) || cmp.Mnemonic != Mnemonic.Cmp || cmp.Op0Register != index.Op0Register || !code.TryGetValue(cmp.NextIP, out var branch) || branch.Mnemonic != Mnemonic.Ja) return null;
         if (!code.TryGetValue(branch.NextIP, out var address) || address.Mnemonic != Mnemonic.Lea || !code.TryGetValue(address.NextIP, out var load) || load.Mnemonic is not (Mnemonic.Mov or Mnemonic.Movsxd) || !code.TryGetValue(load.NextIP, out var add) || add.Mnemonic != Mnemonic.Add || !code.TryGetValue(add.NextIP, out var jump) || jump.IP != table.Site) return null;
         HashSet<ulong> covered = [entry, cmp.IP, branch.IP, address.IP, load.IP, add.IP, jump.IP];
@@ -29,6 +27,6 @@ static class SwitchBody
         }
         if (covered.Count != code.Count) return null;
         string cases = string.Concat(table.Targets.Select((target, n) => $"case {unchecked((int)(table.Low + n))}: return {results[target]}; "));
-        return $"{{ switch (@{method.Parameters[parameter].Name}) {{ {cases}default: return {results[table.Default]}; }} }}";
+        return $"{{ switch ({parameter}) {{ {cases}default: return {results[table.Default]}; }} }}";
     }
 }

@@ -7,19 +7,18 @@ namespace Cpp2Cs;
 
 static class IntegerGraph
 {
-    public static string? Proof(PhysicalMethod trace, ulong entry, IMethodSymbol method)
+    public static string? Proof(PhysicalMethod trace, ulong entry, IMethodSymbol method, IAbiLowering abi)
     {
         var ops = trace.Instructions;
         if (!trace.Complete || trace.Handler || ops.Length is 0 or > 128 || ops[0].IP != entry || method.ReturnType.SpecialType != SpecialType.System_Int32 || method.Parameters.Any(p => p.Type.SpecialType != SpecialType.System_Int32 || p.RefKind != RefKind.None)) return null;
-        Register[] args = [Register.ECX, Register.EDX, Register.R8D, Register.R9D];
-        Register[] registers = [Register.EAX, .. args, Register.R10D, Register.R11D];
+        var parameters = IntegerBody.ParameterRegisters(method, abi);
+        var registers = abi.VolatileRegisters.Where(r => r.IsGPR64()).Select(r => r.GetFullRegister32()).ToArray();
         var targets = ops.Where(i => i.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch).Select(i => i.NearBranchTarget).ToHashSet();
         if (!targets.IsSubsetOf(ops.Select(i => i.IP))) return null;
         var source = new StringBuilder("{ unchecked {");
         foreach (var reg in registers)
         {
-            int position = Array.IndexOf(args, reg) - (method.IsStatic ? 0 : 1);
-            string init = (uint)position < method.Parameters.Length ? " = @" + method.Parameters[position].Name : "";
+            string init = parameters.TryGetValue(reg, out var parameter) ? " = " + parameter : "";
             source.Append($"int {reg}{init};");
         }
         string? left = null, right = null;

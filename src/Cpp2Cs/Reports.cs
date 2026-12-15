@@ -73,11 +73,64 @@ static class Reports
         return Digest(facts.Select(Normalize).ToArray());
     }
 
-    public static string Scope(IEnumerable<string> images, string? method)
+    public static string Scope(IEnumerable<string> images, string? method, IEnumerable<string>? types = null, IEnumerable<string>? typePrefixes = null)
     {
         string names = string.Join(",", images.Order(StringComparer.Ordinal).Select(Uri.EscapeDataString));
-        if (names.Length == 0) return method ?? "all";
-        return "assemblies:" + names + (method == null ? "" : ";method:" + method);
+        List<string> typeParts = [];
+        if (types != null)
+        {
+            string escaped = string.Join(",", types.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).Select(Uri.EscapeDataString));
+            if (escaped.Length != 0) typeParts.Add("types:" + escaped);
+        }
+        if (typePrefixes != null)
+        {
+            string escaped = string.Join(",", typePrefixes.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).Select(Uri.EscapeDataString));
+            if (escaped.Length != 0) typeParts.Add("type-prefixes:" + escaped);
+        }
+        string typeSuffix = string.Join(";", typeParts);
+        if (names.Length == 0) return method ?? (typeSuffix.Length != 0 ? typeSuffix : "all");
+        if (method != null) return "assemblies:" + names + ";method:" + method;
+        return typeSuffix.Length != 0 ? "assemblies:" + names + ";" + typeSuffix : "assemblies:" + names;
+    }
+
+    public static bool TryParseTypeScope(string scope, out string[] types, out string[] typePrefixes)
+    {
+        types = [];
+        typePrefixes = [];
+        if (string.IsNullOrEmpty(scope)) return false;
+        List<string> exact = [];
+        List<string> prefixes = [];
+        bool any = false;
+        foreach (string part in scope.Split(';'))
+        {
+            if (part.StartsWith("types:", StringComparison.Ordinal))
+            {
+                string rest = part[6..];
+                if (rest.Length == 0) return false;
+                foreach (string item in rest.Split(','))
+                {
+                    if (item.Length == 0) return false;
+                    exact.Add(Uri.UnescapeDataString(item));
+                }
+                any = true;
+            }
+            else if (part.StartsWith("type-prefixes:", StringComparison.Ordinal))
+            {
+                string rest = part[14..];
+                if (rest.Length == 0) return false;
+                foreach (string item in rest.Split(','))
+                {
+                    if (item.Length == 0) return false;
+                    prefixes.Add(Uri.UnescapeDataString(item));
+                }
+                any = true;
+            }
+            else return false;
+        }
+        if (!any) return false;
+        types = [.. exact];
+        typePrefixes = [.. prefixes];
+        return true;
     }
 
     public static Report MethodScope(Report report, string assemblyScope)
@@ -86,6 +139,9 @@ static class Reports
         if (report.Scope == assemblyScope) return report with { Scope = "all" };
         string prefix = assemblyScope + ";method:";
         if (report.Scope.StartsWith(prefix, StringComparison.Ordinal)) return report with { Scope = report.Scope[prefix.Length..] };
+        string typePrefix = assemblyScope + ";";
+        if (report.Scope.StartsWith(typePrefix, StringComparison.Ordinal) && TryParseTypeScope(report.Scope[typePrefix.Length..], out _, out _))
+            return report with { Scope = report.Scope[typePrefix.Length..] };
         throw new InvalidDataException("Use the same assembly set for this workspace.");
     }
 
@@ -111,13 +167,14 @@ static class Reports
         bool HashText(string? value) =>
             value is { Length: 64 }
             && value.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f');
+        bool isTypeScope = TryParseTypeScope(prior.Scope, out _, out _) && family != null;
         if (
             prior.SchemaVersion != 1
             || prior.Input.BinarySha256 != input.BinarySha256
             || prior.Input.MetadataSha256 != input.MetadataSha256
             || !HashText(prior.Input.ReferencesSha256)
             || !HashText(prior.PolicyHash)
-            || prior.Scope != "all" && !methods.Contains(prior.Scope)
+            || prior.Scope != "all" && !methods.Contains(prior.Scope) && !isTypeScope
             || prior.Checked != (prior.Scope == "all" ? methods.Count : family?.Count ?? 1)
             || prior.Passed < 0 || prior.Passed > prior.Checked
             || prior.Items.DistinctBy(i => i?.Method).Count() != prior.Items.Length
@@ -187,9 +244,9 @@ static class Reports
         return baseline;
     }
 
-    public static void CheckBaselineDestination(string destination, string dir, string? method)
+    public static void CheckBaselineDestination(string destination, string dir, string? method, bool scopedTypes = false)
     {
-        if (method != null) throw new InvalidDataException("Baseline creation requires all methods.");
+        if (method != null || scopedTypes) throw new InvalidDataException("Baseline creation requires all methods.");
         string path = Path.GetFullPath(destination);
         if (
             !Directory.Exists(Path.GetDirectoryName(path))

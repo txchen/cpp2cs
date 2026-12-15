@@ -10,7 +10,8 @@ cpp2cs recovers C# source and managed assemblies from a Windows x86-64 PE or Lin
 ## Highlights
 
 - Read Windows PE64 and Linux ELF64 SysV images with IL2CPP metadata (v27–v31), native EH landing pads (including PE64 MSVC FH4 try/catch metadata) and P/Invoke evidence directly. Emit declaration DLLs with `dummy` without Cpp2IL or Unity Editor.
-- Compare CIL against native evidence with 74 parity rules. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
+- Compare CIL against native evidence with 74 parity rules. Scope iterative checks with `verify --type` or `--type-prefix`. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
+- Recover deterministic Tier-0 bodies offline with `lift --tier 0`, or fill only remaining `NotImplementedException` placeholders in a partially recovered workspace with `--fill-stubs`. A self-verifying gate rejects any lifted body that fails compilation or parity.
 - Reuse a logged-in `codex`, `claude` or `pi` CLI, select one with `auto`, or use local `ollama`. No additional API key is needed. Submit your own edits with `apply`.
 - Stage and repair an AssetRipper export with `repair-assets` (including BC6H/HDR OpenEXR decoding, TMP atlas PNG reconstruction, ResourceManager path restoration, MonoBehaviour field restoration and `--guid-remap`). Audit scripts, shaders, sprites, audio, shims and snapshot manifests with `audit-assets`.
 
@@ -25,18 +26,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.7.2-$rid.tar.gz"
+archive="cpp2cs-v0.8.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.7.2`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.8.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.7.2 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.8.0 --source ./packages
 ```
 
 ### Agent skill
@@ -77,7 +78,7 @@ cpp2cs scaffold --binary GameAssembly.dll --metadata global-metadata.dat --assem
 cpp2cs lift --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work --tier 0
 ```
 
-Read `work/needs-review.json` on exit 2. Use `slice` to inspect an open method and `apply` to check an edit. A compiling stub is not a recovered body.
+Read `work/needs-review.json` on exit 2. Use `slice` to inspect an open method and `apply` to check an edit. On a partially recovered workspace (including split `partial class` files), run `lift --tier 0 --fill-stubs` to replace only exact `NotImplementedException` placeholders without touching recovered methods. A compiling stub is not a recovered body.
 
 **3. Repair and stage the Unity project.**
 
@@ -95,7 +96,7 @@ cpp2cs audit-assets --project repaired-project --original player-data --report a
 cpp2cs verify --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work
 ```
 
-Check each result separately. Omit `--original` here too if unavailable. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with 1-level inlining reconciliation. For `DUMMY_SHADER_PRESENT`, reconstruct the shader from authorized source or material requirements, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
+Check each result separately. Omit `--original` here too if unavailable. During iterative recovery, add repeatable `--type NAME` or `--type-prefix PREFIX` on `verify` to check only selected types and their nested children without publishing `verified/`. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with 1-level inlining reconciliation. For `DUMMY_SHADER_PRESENT`, reconstruct the shader from authorized source or material requirements, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
 
 ## Command overview
 
@@ -115,7 +116,7 @@ Check each result separately. Omit `--original` here too if unavailable. Add `--
 
 | Mode | When to use it |
 |---|---|
-| `lift --tier 0` | Deterministic offline recovery. No model or credentials. |
+| `lift --tier 0` | Deterministic offline recovery with compile and parity self-verification. Add `--fill-stubs` on an existing workspace to fill only `NotImplementedException` stubs. No model or credentials. |
 | `lift --tier 1 --chat-client auto` | Use the first installed CLI in order: `codex`, `claude`, `pi`. Select a name directly to require that CLI. |
 | `lift --tier 1 --chat-client ollama --model ID` | Use a model on a local Ollama server. |
 | `lift --tier 1 --chat-client openai --model ID` | Use a trusted OpenAI-compatible endpoint. Set `OPENAI_API_KEY` for remote calls. |

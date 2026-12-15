@@ -3,6 +3,8 @@ using System.Globalization;
 using System.Reflection;
 using System.Reflection.PortableExecutable;
 using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using Iced.Intel;
 
 namespace Cpp2Cs;
@@ -34,6 +36,9 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         return slots;
     }
 
+    static readonly JsonSerializerOptions RelaxedJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    static string FormatText(string value) => JsonSerializer.Serialize(value, RelaxedJson);
+
     readonly Dictionary<ulong, PhysicalMethod> traces = [];
     public PhysicalMethod Trace(int method)
     {
@@ -43,7 +48,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
 
     PhysicalMethod TraceEntry(ulong entry)
     {
-        if (!traces.TryGetValue(entry, out var trace)) traces.Add(entry, trace = PhysicalMethods.Trace(image, entry, sorted));
+        if (!traces.TryGetValue(entry, out var trace)) traces.Add(entry, trace = PhysicalMethods.Trace(image, entry, sorted, IsWriteBarrierOrMarkTarget));
         return trace;
     }
 
@@ -214,7 +219,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
 
     bool CheckMetadataSlotResolver(ulong target)
     {
-        if (MatchesHelperExport(target, objectNew.Value) || MatchesHelperExport(target, assignable.Value))
+        if (IsObjectNewTarget(target) || MatchesHelperExport(target, assignable.Value))
             return false;
         var abi = Abi.For(image.Format);
         var arg0Reg = abi.Argument(0, false).Register.GetFullRegister();
@@ -223,7 +228,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         for (int hop = 0; hop < 4; hop++)
         {
             cur = RuntimeExports.ResolveThunk(image, cur, sorted);
-            if (entries.Contains(cur)) return false;
+            if (entries.Contains(cur) || IsObjectNewTarget(cur) || MatchesHelperExport(cur, assignable.Value)) return false;
             if (ResolvesTypes(cur)) return true;
             try { trace = PhysicalMethods.TraceFunclet(image, cur, sorted); }
             catch (InvalidDataException) { return false; }
@@ -235,6 +240,27 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             {
                 cur = ops[^1].NearBranchTarget;
                 continue;
+            }
+            if (ops.Length is >= 2 and <= 8 && ops[^1].FlowControl == FlowControl.Return)
+            {
+                int callIdx = -1;
+                bool ok = true;
+                for (int idx = 0; idx < ops.Length - 1; idx++)
+                {
+                    var op = ops[idx];
+                    if (op.FlowControl == FlowControl.Call && callIdx < 0 && op.NearBranchTarget != cur)
+                        callIdx = idx;
+                    else if (op.FlowControl != FlowControl.Next) { ok = false; break; }
+                    else if (callIdx < 0 && op.Op0Kind == OpKind.Register && op.Op0Register.GetFullRegister() == arg0Reg && op.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push))
+                    { ok = false; break; }
+                    else if (callIdx >= 0 && op.Op0Kind == OpKind.Register && op.Op0Register.GetFullRegister() == Register.RAX)
+                    { ok = false; break; }
+                }
+                if (ok && callIdx >= 0)
+                {
+                    cur = ops[callIdx].NearBranchTarget;
+                    continue;
+                }
             }
             break;
         }
@@ -998,25 +1024,120 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         return candidates.Count == 1 ? candidates.Single() : null;
     }
     readonly Lazy<ulong?> arrayNew = new(() => RuntimeExports.Entry(image, "il2cpp_array_new"));
+    readonly Lazy<ulong?> arrayNewSpecific = new(() => RuntimeExports.Entry(image, "il2cpp_array_new_specific"));
     readonly Lazy<ulong?> assignable = new(() => RuntimeExports.Entry(image, "il2cpp_class_is_assignable_from"));
     readonly Lazy<ulong?> metadataInit = new(() => RuntimeExports.Entry(image, "il2cpp_codegen_initialize_runtime_metadata"));
     readonly Lazy<ulong?> objectNew = new(() => RuntimeExports.Entry(image, "il2cpp_object_new"));
+    readonly Lazy<ulong?> raiseException = new(() => RuntimeExports.Entry(image, "il2cpp_raise_exception"));
     readonly Lazy<ulong?> valueBox = new(() => RuntimeExports.Entry(image, "il2cpp_value_box"));
     readonly Lazy<ulong?> writeBarrier = new(() => RuntimeExports.Entry(image, "il2cpp_gc_wbarrier_set_field"));
+    readonly Lazy<ulong?> barrierMark = new(() => RuntimeExports.Entry(image, "il2cpp_gc_wbarrier_set_field") is ulong wb ? RuntimeExports.BarrierMark(image, wb, reg.Entries.Concat(reg.SpecEntries).Where(e => e != 0).Distinct().Order().ToArray()) : null);
+    readonly Lazy<ulong?> innerObjectNew = new(() => RuntimeExports.Entry(image, "il2cpp_object_new") is ulong on ? RuntimeExports.InnerObjectNew(image, on, reg.Entries.Concat(reg.SpecEntries).Where(e => e != 0).Distinct().Order().ToArray()) : null);
+    readonly Lazy<ulong?> innerArrayNew = new(() => RuntimeExports.Entry(image, "il2cpp_array_new") is ulong an ? RuntimeExports.InnerObjectNew(image, an, reg.Entries.Concat(reg.SpecEntries).Where(e => e != 0).Distinct().Order().ToArray()) : null);
+    readonly Lazy<ulong?> innerArrayNewSpecific = new(() => RuntimeExports.Entry(image, "il2cpp_array_new_specific") is ulong ans ? RuntimeExports.InnerObjectNew(image, ans, reg.Entries.Concat(reg.SpecEntries).Where(e => e != 0).Distinct().Order().ToArray()) : null);
+    readonly Lazy<ulong?> innerRaise = new(() => RuntimeExports.Entry(image, "il2cpp_raise_exception") is ulong re ? RuntimeExports.InnerRaise(image, re, reg.Entries.Concat(reg.SpecEntries).Where(e => e != 0).Distinct().Order().ToArray()) : null);
+    readonly Dictionary<ulong, bool> raiseWrapperCache = [];
     readonly Dictionary<ulong, bool> registerOnlyHelperCache = [];
     HashSet<ulong>? resolvedRegisterHelpers;
+    bool IsBarrierMarkTarget(ulong target) => barrierMark.Value is ulong m && RuntimeExports.ForwardsTo(image, target, m, sorted);
+    bool IsWriteBarrierOrMarkTarget(ulong target) => IsWriteBarrierTarget(target) || IsBarrierMarkTarget(target);
+    bool IsObjectNewTarget(ulong target) =>
+        MatchesHelperExport(target, objectNew.Value) ||
+        innerObjectNew.Value is ulong inn && RuntimeExports.ForwardsTo(image, target, inn, sorted);
+    bool IsArrayNewTarget(ulong target, out bool specific)
+    {
+        if (MatchesHelperExport(target, arrayNew.Value) || innerArrayNew.Value is ulong inn && RuntimeExports.ForwardsTo(image, target, inn, sorted))
+        {
+            specific = false;
+            return true;
+        }
+        if (MatchesHelperExport(target, arrayNewSpecific.Value) || innerArrayNewSpecific.Value is ulong inns && RuntimeExports.ForwardsTo(image, target, inns, sorted))
+        {
+            specific = true;
+            return true;
+        }
+        specific = false;
+        return false;
+    }
+    bool IsRaiseExceptionTarget(ulong target)
+    {
+        if (raiseWrapperCache.TryGetValue(target, out bool cached)) return cached;
+        return raiseWrapperCache[target] = RuntimeExports.IsRaiseExceptionWrapper(image, target, raiseException.Value, innerRaise.Value, sorted);
+    }
+    bool IsMetadataInitTarget(ulong target) =>
+        RuntimeExports.ForwardsTo(image, target, metadataInit.Value, sorted) || IsMetadataSlotResolver(target);
+
+    (string Label, FrameValue? Result)? ResolveRuntimeHelper(ulong site, ulong target, CallFrame frame, IAbiLowering abi)
+    {
+        if (entries.Contains(target)) return null;
+        if (IsWriteBarrierTarget(target))
+        {
+            string detail = frame.Argument(abi, 1, false) is { Kind: "field address" } fld ? $"({fld.Origin}.{fld.Text})" : "";
+            return ($"helper il2cpp_gc_wbarrier_set_field{detail}", null);
+        }
+        if (IsBarrierMarkTarget(target))
+        {
+            string detail = frame.Argument(abi, 0, false) is { Kind: "field address" } fld ? $"({fld.Origin}.{fld.Text})" : "";
+            return ($"helper il2cpp_gc_wbarrier_mark{detail}", null);
+        }
+        if (IsObjectNewTarget(target))
+        {
+            if (frame.Argument(abi, 0, false) is { Kind: "type", Text.Length: > 0 } typeArg)
+                return ($"helper il2cpp_object_new({typeArg.Text})", new FrameValue("receiver", typeArg.Text, Origin: $"new:{site:X}"));
+            return ("helper il2cpp_object_new", null);
+        }
+        if (IsArrayNewTarget(target, out bool specific))
+        {
+            string helperName = specific ? "il2cpp_array_new_specific" : "il2cpp_array_new";
+            if (frame.Argument(abi, 0, false) is { Kind: "type", Text.Length: > 0 } typeArg)
+            {
+                string arrayType = specific || typeArg.Text.EndsWith("[]", StringComparison.Ordinal) ? typeArg.Text : typeArg.Text + "[]";
+                string len = frame.Argument(abi, 1, false) is { Kind: "integer" } lenVal ? $", {lenVal.Text}" : "";
+                return ($"helper {helperName}({typeArg.Text}{len})", new FrameValue("receiver", arrayType, Origin: $"new:{site:X}"));
+            }
+            return ($"helper {helperName}", null);
+        }
+        if ((exceptions ??= new(image, sorted)).NullThrow(target))
+            return ("helper il2cpp_raise_null_reference_exception", null);
+        if (exceptions.BoundsThrow(target))
+            return ("helper il2cpp_raise_index_out_of_range_exception", null);
+        if (IsRaiseExceptionTarget(target))
+        {
+            string detail = frame.Argument(abi, 0, false) is { Kind: "receiver", Text.Length: > 0 } exc ? $"({exc.Text})" : "";
+            return ($"helper il2cpp_raise_exception{detail}", null);
+        }
+        if (MatchesHelperExport(target, classInit.Value))
+        {
+            string detail = frame.Argument(abi, 0, false) is { Kind: "type", Text.Length: > 0 } cls ? $"({cls.Text})" : "";
+            return ($"helper il2cpp_runtime_class_init{detail}", null);
+        }
+        if (IsMetadataInitTarget(target))
+        {
+            if (frame.Argument(abi, 0, false) is { Kind: "slot address" } slotArg)
+            {
+                int kind = (int)(slotArg.Bits >> 32);
+                uint idx = (uint)(slotArg.Bits & 0xFFFFFFFF);
+                string valKind = kind == 1 ? "type" : kind == 3 ? "method" : kind == 6 ? "spec" : "usage";
+                string display = kind == 5 ? FormatText(slotArg.Text) : slotArg.Text;
+                return ($"helper il2cpp_metadata_init({display})", new FrameValue(valKind, slotArg.Text, idx));
+            }
+            return ("helper il2cpp_metadata_init", null);
+        }
+        return null;
+    }
+
     bool IsRegisterOnlyRuntimeHelper(ulong target)
     {
         if (entries.Contains(target)) return false;
         if (!registerOnlyHelperCache.TryGetValue(target, out bool ok))
         {
-            ulong? mark = writeBarrier.Value is ulong wb ? RuntimeExports.BarrierMark(image, wb, sorted) : null;
-            resolvedRegisterHelpers ??= new[] { writeBarrier.Value, mark, valueBox.Value, classInit.Value, objectNew.Value, metadataInit.Value, arrayNew.Value, assignable.Value }
+            resolvedRegisterHelpers ??= new[] { writeBarrier.Value, barrierMark.Value, valueBox.Value, classInit.Value, objectNew.Value, innerObjectNew.Value, metadataInit.Value, arrayNew.Value, innerArrayNew.Value, arrayNewSpecific.Value, innerArrayNewSpecific.Value, assignable.Value }
                 .OfType<ulong>()
                 .SelectMany(e => new[] { e, RuntimeExports.ResolveThunk(image, e, sorted) })
                 .ToHashSet();
             ulong resolved = RuntimeExports.ResolveThunk(image, target, sorted);
             ok = resolvedRegisterHelpers.Contains(target) || resolvedRegisterHelpers.Contains(resolved) ||
+                 IsBarrierMarkTarget(target) || IsMetadataSlotResolver(target) ||
                  RuntimeExports.UsesNoCallerStackArgs(image, resolved, sorted);
             registerOnlyHelperCache[target] = ok;
         }
@@ -1025,13 +1146,13 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
     bool IsKnownRuntimeSwitchHelper(ulong target)
     {
         if (entries.Contains(target)) return false;
-        ulong? mark = writeBarrier.Value is ulong wb ? RuntimeExports.BarrierMark(image, wb, sorted) : null;
-        resolvedRegisterHelpers ??= new[] { writeBarrier.Value, mark, valueBox.Value, classInit.Value, objectNew.Value, metadataInit.Value, arrayNew.Value, assignable.Value }
+        resolvedRegisterHelpers ??= new[] { writeBarrier.Value, barrierMark.Value, valueBox.Value, classInit.Value, objectNew.Value, innerObjectNew.Value, metadataInit.Value, arrayNew.Value, innerArrayNew.Value, arrayNewSpecific.Value, innerArrayNewSpecific.Value, assignable.Value }
             .OfType<ulong>()
             .SelectMany(e => new[] { e, RuntimeExports.ResolveThunk(image, e, sorted) })
             .ToHashSet();
         ulong resolved = RuntimeExports.ResolveThunk(image, target, sorted);
-        return resolvedRegisterHelpers.Contains(target) || resolvedRegisterHelpers.Contains(resolved) || ResolvesTypes(target) || ResolvesTypes(resolved);
+        return resolvedRegisterHelpers.Contains(target) || resolvedRegisterHelpers.Contains(resolved) ||
+            IsBarrierMarkTarget(target) || ResolvesTypes(target) || ResolvesTypes(resolved) || IsMetadataSlotResolver(target);
     }
 
     readonly Dictionary<ulong, bool> knownRuntimeHelperCache = [];
@@ -1041,7 +1162,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         if (entries.Contains(target)) return false;
         if (!knownRuntimeHelperCache.TryGetValue(target, out bool ok))
         {
-            if (IsKnownRuntimeSwitchHelper(target) || RuntimeExports.ForwardsTo(image, target, metadataInit.Value, sorted))
+            if (IsKnownRuntimeSwitchHelper(target) || RuntimeExports.ForwardsTo(image, target, metadataInit.Value, sorted) ||
+                IsObjectNewTarget(target) || IsArrayNewTarget(target, out _) || IsRaiseExceptionTarget(target))
                 ok = true;
             else
             {
@@ -1138,13 +1260,14 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             }
             var physical = TraceEntry(entry);
             var import = specialization == null ? types.PInvoke(m, physical) : null;
-            var rawBlocks = ControlFlow.Split(physical, entry, entries);
+            var rawBlocks = ControlFlow.Split(physical, entry, entries, IsWriteBarrierOrMarkTarget);
             var blocks = rawBlocks.ToArray();
             SparseSwitch.Annotate(blocks);
             List<LiteralUse> literals = [];
             List<FieldAccess> fields = [];
             List<ReturnSite> returns = [];
             List<SlotUse> usages = [];
+            List<SlotUse> slotAddresses = [];
             List<VectorUse> vectors = [];
             List<ScalarOperation> scalarOperations = [];
             List<ArrayIndexLoad> arrayIndexLoads = [];
@@ -1168,6 +1291,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 foreach (var i in block.Instructions)
                 {
                     if (i.Code == Code.Mov_r64_rm64 && i.IsIPRelativeMemoryOperand && types.Slot(i.IPRelativeMemoryAddress) is { } usage) usages.Add(new(i.IP, usage));
+                    else if (i.Code == Code.Lea_r64_m && i.IsIPRelativeMemoryOperand && types.Slot(i.IPRelativeMemoryAddress) is { } leaUsage) slotAddresses.Add(new(i.IP, leaUsage));
                     int width = i.MemorySize.GetSize();
                     if (i.Mnemonic is Mnemonic.Movsd or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd or Mnemonic.Movss or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss or Mnemonic.Ucomiss or Mnemonic.Ucomisd or Mnemonic.Comiss or Mnemonic.Comisd && i.Op1Kind == OpKind.Memory && i.IsIPRelativeMemoryOperand && i.SegmentPrefix == Register.None && width is 4 or 8)
                     {
@@ -1503,6 +1627,41 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 {
                     rawDelegateInvokes.Add((i.IP, delRecv.Origin, delRecv.Text));
                 }
+                if (i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Memory &&
+                    i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None &&
+                    i.MemoryDisplacement64 == 0 && i.MemorySize.GetSize() == 8 &&
+                    frame.Value(i.MemoryBase) is { Kind: "field address" } fieldAddr)
+                {
+                    int decl = (int)(fieldAddr.Bits & 0xFFFFFFFF);
+                    bool isStaticAddr = (fieldAddr.Bits >> 32) != 0;
+                    if ((uint)decl < (uint)metadata.Types.Length)
+                    {
+                        var declRow = metadata.Types[decl];
+                        for (int fi = 0; fi < declRow.Fields.Count; fi++)
+                        {
+                            var candidateField = metadata.Fields[declRow.Fields.Start + fi];
+                            if (candidateField.Name == fieldAddr.Text && types.IsStaticField(candidateField.Type) == isStaticAddr)
+                            {
+                                string? storedValue = null;
+                                if (i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate32to64 && i.GetImmediate(1) == 0)
+                                    storedValue = "null";
+                                else if (i.Op1Kind == OpKind.Register && frame.Value(i.Op1Register) is { } sv)
+                                {
+                                    storedValue = sv switch
+                                    {
+                                        { Kind: "integer", Bits: 0 } => "null",
+                                        { Kind: "receiver", Origin.Length: > 0 } => sv.Origin,
+                                        { Kind: "parameter", Text.Length: > 0 } => sv.Text,
+                                        { Kind: "usage" } => FormatText(sv.Text),
+                                        _ => null
+                                    };
+                                }
+                                fields.Add(new(i.IP, fieldAddr.Origin, candidateField.Name, types.Type(candidateField.Type), OpAccess.Write, storedValue) { DeclaringType = types.Name(decl), StorageType = types.StorageType(candidateField.Type) });
+                                return;
+                            }
+                        }
+                    }
+                }
                 if (frame.Value(i.MemoryBase) is not { Kind: "receiver" or "static fields" } receiver || !owners.TryGetValue(receiver.Text, out int t) || i.MemoryIndex != Register.None || i.SegmentPrefix != Register.None) return;
                 var owner = metadata.Types[t];
                 int memWidth = i.MemorySize.GetSize();
@@ -1569,7 +1728,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     }
                 }
                 fields.Add(new(i.IP, receiver.Origin, field.Name, types.Type(field.Type), memory[0].Access, value) { DeclaringType = types.Name(t), StorageType = fieldStorageType, RmwOp = rmwOp });
-            }, method.Name == ".cctor" ? staticFields.Value : null, Abi.For(image.Format), vtableBase.Value, IsRegisterOnlyRuntimeHelper, IsKnownRuntimeHelper);
+            }, method.Name == ".cctor" ? staticFields.Value : null, Abi.For(image.Format), vtableBase.Value, IsRegisterOnlyRuntimeHelper, IsKnownRuntimeHelper, (site, target, frame) => ResolveRuntimeHelper(site, target, frame, abi));
             if (stackImm32BySite.Count != 0)
             {
                 var rawBlockBySite = blocks.SelectMany(b => b.Instructions.Select(ins => (ins.IP, Block: b))).ToDictionary(p => p.IP, p => p.Block);
@@ -1695,6 +1854,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 if (index >= 0) predicates[index] = predicates[index] with { BoolCall = target.Split(" slot ", 2)[0] };
             }
             usages.RemoveAll(u => !live.Contains(u.Site));
+            slotAddresses.RemoveAll(u => !live.Contains(u.Site));
             returns.RemoveAll(r => !live.Contains(r.Site));
             literals.RemoveAll(l => !live.Contains(l.Site));
             vectors.RemoveAll(v => !live.Contains(v.Site));
@@ -1707,7 +1867,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 return [new DelegateBinding(c.Site, c.Candidates[0], target.Value, function.Value!.Text)];
             }).ToArray();
             unknowns.AddRange(calls.SelectMany(c => c.Arguments.Where(a => a.Value == null).Select(a => new Obligation(c.Site, $"unknown {a.Role} at position {a.Position}"))));
-            unknowns.AddRange(calls.Where(c => c.Candidates.Length != 1 || c.Result == null).Select(c => new Obligation(c.Site, "unresolved call")));
+            unknowns.AddRange(calls.Where(c => (c.Candidates.Length != 1 || c.Result == null) && c.RuntimeHelper == null).Select(c => new Obligation(c.Site, "unresolved call")));
             if (physical.Handler) unknowns.Add(new(entry, "opaque exception handler"));
             if (!physical.Complete) unknowns.Add(new(entry, "incomplete native extent"));
             var blockBySite = projected.SelectMany(b => b.Instructions.Select(i => (i.IP, Block: b))).ToDictionary(p => p.IP, p => p.Block);
@@ -1944,6 +2104,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 DiagnosticReloads = usages.Count >= 3 ? DiagnosticArray.Read(physical.Instructions, [.. usages], calls, arrayNew.Value, assignable.Value) : [],
                 Literals = literals.ToArray(),
                 Usages = usages.ToArray(),
+                SlotAddresses = slotAddresses.ToArray(),
                 Fields = contractFields,
                 Calls = calls,
                 Delegates = delegates,
@@ -3185,17 +3346,25 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             output.AppendLine(c.Key).AppendLine(c.Signature);
             if (c.Specialization is { } spec) output.AppendLine($"specialization {spec.Signature} at {Site(spec.Entry)}");
             if (c.PInvoke is { } import) output.AppendLine(import.Describe());
+            if (c.Blocks.Length >= 2 && c.Signature.Contains("::MoveNext()->", StringComparison.Ordinal))
+            {
+                bool isAsync = c.Signature.EndsWith("->System.Void", StringComparison.Ordinal);
+                bool isIterator = c.Signature.EndsWith("->System.Boolean", StringComparison.Ordinal);
+                if ((isAsync || isIterator) && StateDispatch.TryExtractNative(c, isAsync) is { } dispatch)
+                    output.AppendLine("state dispatch: " + string.Join(", ", dispatch.OrderedStates.Select(s => $"{s} -> {Site(dispatch.Entries[s])}")));
+            }
             var notes = new Dictionary<ulong, string>();
             void Note(ulong ip, string note) => notes[ip] = notes.TryGetValue(ip, out var prior) ? prior + "; " + note : note;
             foreach (var l in c.Literals) Note(l.Site, $"{l.Text} bits 0x{l.Bits:X}");
             foreach (var f in c.Fields) Note(f.Site, f.Value != null ? $"{f.Receiver}.{f.Field} = {f.Value};" : $"{f.Access} {f.Receiver}.{f.Field}: {f.Type}");
             foreach (var call in c.Calls)
             {
-                Note(call.Site, call.Candidates.Length == 1 ? $"call {call.Candidates[0]}" : "unknown call");
+                Note(call.Site, call.Candidates.Length == 1 ? $"call {call.Candidates[0]}" : call.RuntimeHelper ?? "unknown call");
                 if (call.Result is { } result && result.Register != Register.None) Note(call.Site, $"{result.Type} in {result.Register}" + (result.Indirect ? $" via {result.Buffer?.Text ?? "unknown buffer"}" : ""));
                 foreach (var a in call.Arguments) Note(call.Site, $"{a.Role}@{a.Position}={a.Value?.Text ?? "unknown"}" + (a.SecondValue != null ? $",{a.SecondValue.Text}" : ""));
             }
-            foreach (var u in c.Usages) Note(u.Site, System.Text.Json.JsonSerializer.Serialize(u.Usage.Value));
+            foreach (var u in c.Usages) Note(u.Site, FormatText(u.Usage.Value));
+            foreach (var u in c.SlotAddresses) Note(u.Site, u.Usage.Kind == 5 ? FormatText(u.Usage.Value) : $"&{FormatText(u.Usage.Value)}");
             foreach (var v in c.ValueSwitches) Note(v.Site, $"{v.Destination} = switch {{ case {string.Join(", ", v.Cases)} => {v.CaseValue}, default => {!v.CaseValue} }}");
             foreach (var v in c.Vectors) Note(v.Site, $"Vector3.{v.Axis}");
             foreach (var r in c.Returns) Note(r.Site, $"return {r.Value ?? "unknown"};");

@@ -410,4 +410,112 @@ public class AlignedCallTests
         Assert.Empty(AlignedCallParity.Compare(Read("RefEqLeft"), Read("RefEqRight"), 0));
         Assert.Empty(AlignedCallParity.Compare(Read("ObjEqLeft"), Read("ObjEqRight"), 0));
     }
+
+    [Fact]
+    public void CatchEnumArgMismatchOnClosedGenericStaticCallDespiteUnrelatedCalls()
+    {
+        const string callee = "Lib.dll!StateHelper::Apply<Payload>(Slot,Payload,UpdateMode)->System.Void";
+        var genericCall = new CallSite(20, [callee])
+        {
+            GenericArguments = ["Payload"],
+            Result = new("System.Void", Iced.Intel.Register.None, false, null),
+            Arguments =
+            [
+                new(0, "slot", "Slot", null),
+                new(1, "payload", "Payload", null),
+                new(2, "mode", "UpdateMode", new("integer", "0", 0)) { IsEnum = true }
+            ]
+        };
+        var runtimeHelper = new CallSite(12, []) { IsRuntimeHelper = true, RuntimeHelper = "helper il2cpp_metadata_init(Payload)" };
+        var unrelatedAliased = new CallSite(30, ["Lib.dll!Other::First()->System.Int32", "Lib.dll!Other::Second()->System.Int32"]);
+        var unrelatedUnregistered = new CallSite(40, []);
+        var nativeBody = Body() with
+        {
+            Calls = [runtimeHelper, genericCall, unrelatedAliased, unrelatedUnregistered],
+            Usages = [new SlotUse(16, new(6, 1, callee + " [0x06000010]"))]
+        };
+        var candidateMismatch = Body() with
+        {
+            Calls = [genericCall with
+            {
+                Arguments = [genericCall.Arguments[0], genericCall.Arguments[1], new(2, "mode", "UpdateMode", new("integer", "11", 11)) { IsEnum = true }]
+            }]
+        };
+        var candidateMatch = Body() with { Calls = [genericCall] };
+
+        var finding = Assert.Single(AlignedCallParity.Compare(nativeBody, candidateMismatch, 0));
+        Assert.Equal("ENUM_ARG_MISMATCH", finding.Code);
+        Assert.Contains("argument 2: 0", finding.Expected);
+        Assert.Equal("argument 2: 11", finding.Actual);
+        Assert.Empty(AlignedCallParity.Compare(nativeBody, candidateMatch, 0));
+
+        // Abstain if an aliased direct call could share the same generic method definition.
+        var potentiallyAliased = nativeBody with
+        {
+            Calls = [.. nativeBody.Calls, new CallSite(50, ["Lib.dll!StateHelper::Apply(Slot,T,UpdateMode)->System.Void", "Lib.dll!Other::Third()->System.Void"])]
+        };
+        Assert.Empty(AlignedCallParity.Compare(potentiallyAliased, candidateMismatch, 0));
+
+        // Abstain if the MethodSpec usage slot appears more than once (could feed an unresolved second call).
+        var duplicateSpec = nativeBody with
+        {
+            Usages = [.. nativeBody.Usages, new SlotUse(36, new(6, 1, callee + " [0x06000010]"))]
+        };
+        Assert.Empty(AlignedCallParity.Compare(duplicateSpec, candidateMismatch, 0));
+    }
+
+    [Fact]
+    public void DelegateInvokeMissingNormalizesCompilerGeneratedOrdinalsWithoutWeakeningRecall()
+    {
+        const string source = """
+            using System;
+            public class Host
+            {
+                public sealed class Dummy { public void Run() {} }
+            }
+            """;
+        var syntax = CSharpSyntaxTree.ParseText(source);
+        var refs = new[] { MetadataReference.CreateFromFile(typeof(object).Assembly.Location) };
+        var compilation = CSharpCompilation.Create("Sample", [syntax], refs, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+        using var stream = new MemoryStream();
+        Assert.True(compilation.Emit(stream).Success);
+        stream.Position = 0;
+        using var pe = new PEReader(stream);
+        var reader = pe.GetMetadataReader();
+        var runHandle = reader.MethodDefinitions.Single(h => reader.GetString(reader.GetMethodDefinition(h).Name) == "Run");
+        int token = System.Reflection.Metadata.Ecma335.MetadataTokens.GetToken(runHandle);
+
+        MethodContract WithInvokes(params DelegateInvokeSite[] invokes) =>
+            Body() with { DelegateInvokes = invokes };
+
+        // Display-class ordinal drift (<>c__DisplayClass19_0 vs <>c__DisplayClass42_0) matches cleanly.
+        var natDisplay = WithInvokes(new DelegateInvokeSite(0x100, "Demo.Runner+<>c__DisplayClass19_0", "onStarted", "System.Action"));
+        var candDisplay = WithInvokes(new DelegateInvokeSite(0x10, "Demo.Runner+<>c__DisplayClass42_0", "onStarted", "System.Action"));
+        Assert.Empty(DelegateInvokeParity.Compare(natDisplay, candDisplay, 0, pe, token));
+
+        var sibling = new DelegateInvokeSite(0x101, "Demo.Runner+<>c__DisplayClass19_1", "onStarted", "System.Action");
+        var both = WithInvokes(natDisplay.DelegateInvokes[0], sibling);
+        var missing = Assert.Single(DelegateInvokeParity.Compare(both, candDisplay, 0, pe, token));
+        Assert.Contains("DisplayClass19_1", missing.Expected);
+        Assert.Single(DelegateInvokeParity.Compare(WithInvokes(sibling), candDisplay, 0, pe, token));
+        var ambiguous = WithInvokes(natDisplay.DelegateInvokes[0], sibling with { DeclaringType = "Demo.Runner+<>c__DisplayClass20_0" });
+        Assert.Equal(2, DelegateInvokeParity.Compare(ambiguous, candDisplay, 0, pe, token).Length);
+
+        // State-machine ordinal drift (<ExecuteAsync>d__18 vs <ExecuteAsync>d__54) and hoisted local drift (<cb>5__2 vs <cb>5__7) match cleanly.
+        var natState = WithInvokes(
+            new DelegateInvokeSite(0x110, "Demo.Runner+<ExecuteAsync>d__18", "callback", "System.Action"),
+            new DelegateInvokeSite(0x120, "Demo.Runner+<ExecuteAsync>d__18", "<cb>5__2", "System.Action"));
+        var candState = WithInvokes(
+            new DelegateInvokeSite(0x20, "Demo.Runner+<ExecuteAsync>d__54", "callback", "System.Action"),
+            new DelegateInvokeSite(0x30, "Demo.Runner+<ExecuteAsync>d__54", "<cb>5__7", "System.Action"));
+        Assert.Empty(DelegateInvokeParity.Compare(natState, candState, 0, pe, token));
+
+        // Recall preserved: different delegate field name or omitted invoke is still flagged.
+        var wrongField = WithInvokes(new DelegateInvokeSite(0x10, "Demo.Runner+<>c__DisplayClass42_0", "onFinished", "System.Action"));
+        var wrongFinding = Assert.Single(DelegateInvokeParity.Compare(natDisplay, wrongField, 0, pe, token));
+        Assert.Equal("DELEGATE_INVOKE_MISSING", wrongFinding.Code);
+
+        var wrongMethodState = WithInvokes(new DelegateInvokeSite(0x20, "Demo.Runner+<OtherAsync>d__54", "callback", "System.Action"));
+        Assert.Single(DelegateInvokeParity.Compare(WithInvokes(new DelegateInvokeSite(0x110, "Demo.Runner+<ExecuteAsync>d__18", "callback", "System.Action")), wrongMethodState, 0, pe, token));
+    }
 }

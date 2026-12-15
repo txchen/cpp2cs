@@ -111,10 +111,11 @@ static class Declarations
     }));
 
     public static SyntaxTree Source(INamedTypeSymbol type, IReadOnlyDictionary<int, string>? bodies = null,
-        IReadOnlyDictionary<int, string>? initializers = null, IReadOnlyDictionary<int, PInvokeInfo?>? imports = null)
+        IReadOnlyDictionary<int, string>? initializers = null, IReadOnlyDictionary<int, PInvokeInfo?>? imports = null,
+        IReadOnlySet<int>? fieldLikeEvents = null)
     {
         string space = type.ContainingNamespace.IsGlobalNamespace ? "" : "namespace " + type.ContainingNamespace.ToDisplayString() + ";\n";
-        var tree = CSharpSyntaxTree.ParseText(space + Declaration(type, bodies, initializers, imports));
+        var tree = CSharpSyntaxTree.ParseText(space + Declaration(type, bodies, initializers, imports, fieldLikeEvents));
         return tree.WithRootAndOptions(tree.GetRoot().NormalizeWhitespace(eol: "\n"), tree.Options);
     }
 
@@ -186,7 +187,8 @@ static class Declarations
     }
 
     static string Declaration(INamedTypeSymbol t, IReadOnlyDictionary<int, string>? bodies,
-        IReadOnlyDictionary<int, string>? initializers, IReadOnlyDictionary<int, PInvokeInfo?>? imports)
+        IReadOnlyDictionary<int, string>? initializers, IReadOnlyDictionary<int, PInvokeInfo?>? imports,
+        IReadOnlySet<int>? fieldLikeEvents)
     {
         string name = Id(t.Name) + Generics(t.TypeParameters);
         string prefix = LayoutAttributes.Type(t) + Attributes(t) + (t.IsSerializable && t.TypeKind is TypeKind.Class or TypeKind.Struct ? "[global::System.Serializable] " : "") + Access(t);
@@ -210,19 +212,20 @@ static class Declarations
         List<string> bases = [];
         if (t.TypeKind == TypeKind.Class && t.BaseType is { SpecialType: not SpecialType.System_Object } parent) bases.Add(Type(parent));
         bases.AddRange(t.Interfaces.Select(Type));
-        string body = string.Join("\n", members.Select(m => Member(m, bodies, initializers, imports)));
+        string body = string.Join("\n", members.Select(m => Member(m, bodies, initializers, imports, fieldLikeEvents)));
         return prefix + kind + " " + name + (bases.Count == 0 ? "" : " : " + string.Join(", ", bases)) + Constraints(t.TypeParameters) + " {\n" + body + "\n}";
     }
 
     static IFieldSymbol? Backing(IPropertySymbol property) => property.ContainingType.GetMembers("<" + property.Name + ">k__BackingField").OfType<IFieldSymbol>().SingleOrDefault(f => f.IsStatic == property.IsStatic && SymbolEqualityComparer.Default.Equals(f.Type, property.Type) && f.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.CompilerGeneratedAttribute"));
 
     static string Member(ISymbol member, IReadOnlyDictionary<int, string>? bodies,
-        IReadOnlyDictionary<int, string>? initializers, IReadOnlyDictionary<int, PInvokeInfo?>? imports)
+        IReadOnlyDictionary<int, string>? initializers, IReadOnlyDictionary<int, PInvokeInfo?>? imports,
+        IReadOnlySet<int>? fieldLikeEvents)
     {
         switch (member)
         {
             case INamedTypeSymbol nested when nested.ContainingType.GetMembers().OfType<IFieldSymbol>().Any(f => f.IsFixedSizeBuffer && nested.MetadataName == "<" + f.MetadataName + ">e__FixedBuffer"): return "";
-            case INamedTypeSymbol nested: return Declaration(nested, bodies, initializers, imports);
+            case INamedTypeSymbol nested: return Declaration(nested, bodies, initializers, imports, fieldLikeEvents);
             case IFieldSymbol f:
                 if (f.ContainingType.GetMembers().OfType<IPropertySymbol>().Any(p => SymbolEqualityComparer.Default.Equals(Backing(p), f))) return "";
                 if (f.IsFixedSizeBuffer && f.Type is IPointerTypeSymbol buffer) return LayoutAttributes.Field(f) + Attributes(f) + Access(f) + "fixed " + Type(buffer.PointedAtType) + " " + Id(f.Name) + "[" + f.FixedSize + "];";
@@ -240,7 +243,8 @@ static class Declarations
             case IEventSymbol e:
                 var explicitEvent = e.ExplicitInterfaceImplementations.SingleOrDefault();
                 var storage = e.ContainingType.GetMembers(e.Name).OfType<IFieldSymbol>().SingleOrDefault(f => f.IsStatic == e.IsStatic && SymbolEqualityComparer.Default.Equals(f.Type, e.Type));
-                return (storage == null ? "" : LayoutAttributes.Field(storage, "field: ") + Attributes(storage, "field: ")) + Attributes(e) + (explicitEvent == null ? Access(e) + Flags(e) : e.IsStatic ? "static " : "") + "event " + Type(e.Type) + " " + (explicitEvent == null ? Id(e.Name) : Type(explicitEvent.ContainingType) + "." + Id(explicitEvent.Name)) + (e.IsAbstract || storage != null ? ";" : " {add" + (bodies?.GetValueOrDefault(e.AddMethod!.MetadataToken) ?? Throw) + " remove" + (bodies?.GetValueOrDefault(e.RemoveMethod!.MetadataToken) ?? Throw) + "}");
+                bool isFieldLike = e.IsAbstract || storage != null || (explicitEvent == null && fieldLikeEvents?.Contains(e.MetadataToken) == true);
+                return (storage == null ? "" : LayoutAttributes.Field(storage, "field: ") + Attributes(storage, "field: ")) + Attributes(e) + (explicitEvent == null ? Access(e) + Flags(e) : e.IsStatic ? "static " : "") + "event " + Type(e.Type) + " " + (explicitEvent == null ? Id(e.Name) : Type(explicitEvent.ContainingType) + "." + Id(explicitEvent.Name)) + (isFieldLike ? ";" : " {add" + (bodies?.GetValueOrDefault(e.AddMethod!.MetadataToken) ?? Throw) + " remove" + (bodies?.GetValueOrDefault(e.RemoveMethod!.MetadataToken) ?? Throw) + "}");
             case IMethodSymbol m when m.AssociatedSymbol != null || m.ContainingType.GetMembers().OfType<IPropertySymbol>().Any(p => p.GetMethod?.MetadataToken == m.MetadataToken || p.SetMethod?.MetadataToken == m.MetadataToken): return "";
             case IMethodSymbol { MethodKind: MethodKind.Destructor } m:
                 bool externalFinalizer = m.IsExtern || m.MethodImplementationFlags.HasFlag(System.Reflection.MethodImplAttributes.InternalCall);

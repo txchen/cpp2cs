@@ -23,6 +23,10 @@ public class FieldBodyTests
         Assert.Equal(" { this.@Text = @value; }", Prove(0x2000, "Text"));
         Assert.Null(Prove(0x2001, "Text"));
         Assert.Null(Prove(0x2000, "Count"));
+        var ctor = CSharpCompilation.Create("Sample", [CSharpSyntaxTree.ParseText(
+            "class Parent { } class Child : Parent { public string Text; public Child(string value) { } }")],
+            [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]).GetTypeByMetadataName("Child")!.InstanceConstructors.Single();
+        Assert.Null(FieldBarrier.Setter(ops, 0x2000, ctor, (t, _) => t.GetMembers("Text").OfType<IFieldSymbol>().Single()));
     }
 
     [Fact]
@@ -35,6 +39,27 @@ public class FieldBodyTests
         Assert.NotNull(Body(ops[2].NearBranchTarget));
         ops[1].Immediate8 = 16;
         Assert.Null(Body(ops[2].NearBranchTarget));
+
+        // MSVC add-before-store idiom: add rcx, 0x18; mov [rcx], rdx; jmp mark
+        var addOps = Decoder.Create(64, Convert.FromHexString("4883C118488911E901000000"), 0x1000).ToArray();
+        string? AddBody(ulong target) => FieldBarrier.TailSetter(new(addOps, [], true, false), 0x1000, a => a == target, method, (t, n) => n == 24 ? t.GetMembers("Text").OfType<IFieldSymbol>().Single() : null);
+        Assert.Equal(" { this.@Text = @value; }", AddBody(addOps[2].NearBranchTarget));
+        Assert.Null(AddBody(0));
+
+        // MSVC lea-before-store idiom: lea rcx, [rcx+0x18]; mov [rcx], rdx; jmp mark
+        var leaOps = Decoder.Create(64, Convert.FromHexString("488D4918488911E901000000"), 0x1000).ToArray();
+        string? LeaBody(ulong target) => FieldBarrier.TailSetter(new(leaOps, [], true, false), 0x1000, a => a == target, method, (t, n) => n == 24 ? t.GetMembers("Text").OfType<IFieldSymbol>().Single() : null);
+        Assert.Equal(" { this.@Text = @value; }", LeaBody(leaOps[2].NearBranchTarget));
+        Assert.Null(LeaBody(0));
+
+        // Non-property method writing an auto-property backing field name must not emit invalid identifier syntax.
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var autoType = CSharpCompilation.Create("AutoExample", [CSharpSyntaxTree.ParseText("public class Holder { public string Label { get; set; } public void Assign(string value) { Label = value; } }")], [core]).GetTypeByMetadataName("Holder")!;
+        var assignMethod = autoType.GetMembers("Assign").OfType<IMethodSymbol>().Single();
+        var backingField = autoType.GetMembers("<Label>k__BackingField").OfType<IFieldSymbol>().Single();
+        Assert.Null(FieldBarrier.TailSetter(new(addOps, [], true, false), 0x1000, a => a == addOps[2].NearBranchTarget, assignMethod, (_, _) => backingField));
+        var propSetter = autoType.GetMembers("set_Label").OfType<IMethodSymbol>().Single();
+        Assert.Equal(" { field = @value; }", FieldBarrier.TailSetter(new(addOps, [], true, false), 0x1000, a => a == addOps[2].NearBranchTarget, propSetter, (_, _) => backingField));
     }
 
     [Fact]

@@ -1,6 +1,7 @@
 using System.Globalization;
 using Iced.Intel;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 
 namespace Cpp2Cs;
 
@@ -8,48 +9,240 @@ record ConstructorBody(string Initializer, string Body)
 {
     public static ConstructorBody? Prove(MethodContract contract, IMethodSymbol method, Metadata catalog, RuntimeTypes runtime)
     {
-        if (method.MethodKind != MethodKind.Constructor || contract.OpaqueHandler || !contract.CompleteExtent || contract.Unknowns.Length != 0 || contract.Blocks is not [var block] || block.Instructions is not [.., { Code: Code.Retnq }] || contract.Calls is not [var call] || call.Candidates is not [var signature] || call.Arguments is not [{ Role: "receiver", Value.Origin: "this" }, ..]) return null;
-        var targets = Enumerable.Range(0, catalog.Methods.Length).Where(i => catalog.Methods[i].Name == ".ctor" && runtime.Method(i) == signature).Take(2).ToArray();
+        if (method.MethodKind != MethodKind.Constructor || method.IsStatic || method.ContainingType.TypeKind != TypeKind.Class ||
+            contract.OpaqueHandler || !contract.CompleteExtent || contract.Unknowns.Length != 0 ||
+            contract.Blocks is not [var block] || block.Instructions.Length == 0)
+            return null;
+
+        var nonBarrierCalls = contract.Calls.Where(c => !(c.IsRuntimeHelper && TypedReturn.IsWriteBarrierHelper(c.RuntimeHelper))).ToArray();
+        var barrierSites = contract.Calls.Where(c => c.IsRuntimeHelper && TypedReturn.IsWriteBarrierHelper(c.RuntimeHelper)).ToDictionary(c => c.Site);
+
+        if (nonBarrierCalls.Length == 0 && barrierSites.Count == 0 && contract.Fields.Length == 0 &&
+            block.Instructions is [var onlyRet] && TypedReturn.IsReturn(onlyRet) &&
+            method.ContainingType.BaseType?.SpecialType == SpecialType.System_Object)
+            return new("", " { }");
+
+        if (nonBarrierCalls is not [var call] || call.Candidates is not [var signature] ||
+            call.Arguments is not [{ Role: "receiver", Value.Origin: "this" }, ..])
+            return null;
+
+        var lastOp = block.Instructions[^1];
+        bool tailChained = lastOp.IP == call.Site && lastOp.FlowControl == FlowControl.UnconditionalBranch && block.Edges is [{ Kind: "tail call" }];
+        bool tailBarrier = barrierSites.ContainsKey(lastOp.IP) && lastOp.FlowControl == FlowControl.UnconditionalBranch && block.Edges is [{ Kind: "tail call" }];
+        if (!TypedReturn.IsReturn(lastOp) && !tailChained && !tailBarrier) return null;
+
+        var targets = Enumerable.Range(0, catalog.Methods.Length)
+            .Where(i => catalog.Methods[i].Name == ".ctor" && (catalog.Methods[i].Flags & 16) == 0 && runtime.Method(i) == signature)
+            .Take(2)
+            .ToArray();
         if (targets is not [int target]) return null;
+
         string owner = runtime.Name(catalog.Methods[target].Owner);
         var format = SymbolDisplayFormat.FullyQualifiedFormat.WithMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.None);
         string? Name(ITypeSymbol? type) => type?.ToDisplayString(format).Replace("global::", "", StringComparison.Ordinal);
         string? chain = owner == Name(method.ContainingType) ? "this" : owner == Name(method.ContainingType.BaseType) ? "base" : null;
         if (chain == null || chain == "this" && DeclarationJoin.Matches(method, runtime.Signature(target))) return null;
+
+        var targetOwner = chain == "this" ? method.ContainingType : method.ContainingType.BaseType;
+        var targetCtor = targetOwner?.InstanceConstructors.SingleOrDefault(c => DeclarationJoin.Matches(c, runtime.Signature(target)));
+        if (targetCtor == null || !TypedReturn.IsMemberAccessible(targetCtor, method.ContainingType, isThisReceiver: true)) return null;
+        if (targetCtor.Parameters.Any(p => p.RefKind != RefKind.None) || call.Arguments.Length != 1 + targetCtor.Parameters.Length) return null;
+
         List<string> arguments = [];
-        foreach (var argument in call.Arguments.Skip(1))
+        for (int a = 0; a < targetCtor.Parameters.Length; a++)
         {
-            string origin = argument.Value?.Origin ?? "";
-            string text = argument.Value?.Text ?? "";
-            string parameter = origin.StartsWith("arg", StringComparison.Ordinal) ? origin : text;
-            if (parameter.StartsWith("arg", StringComparison.Ordinal) && int.TryParse(parameter.AsSpan(3), out int index) && (uint)index < method.Parameters.Length && Name(method.Parameters[index].Type) == argument.Type && method.Parameters[index].RefKind == RefKind.None) arguments.Add("@" + method.Parameters[index].Name);
-            else if (argument.Value is { Kind: "integer" } value && argument.Type == "System.Int32") arguments.Add(unchecked((int)value.Bits).ToString(CultureInfo.InvariantCulture));
-            else if (argument.Value is { Kind: "integer", Bits: <= 1 } flag && argument.Type == "System.Boolean") arguments.Add(flag.Bits == 0 ? "false" : "true");
-            else return null;
+            var argument = call.Arguments[a + 1];
+            var targetParam = targetCtor.Parameters[a];
+            string? formatted = FormatCallArgument(argument, targetParam.Type, method, contract);
+            if (formatted == null) return null;
+            arguments.Add(formatted);
         }
+
+        bool allowPreBaseWrites = chain == "base" && arguments.Count == 0 && targetOwner?.SpecialType is SpecialType.System_Object or SpecialType.System_ValueType;
+        var fieldsBySite = contract.Fields.ToLookup(f => f.Site);
+        var literalsBySite = contract.Literals.ToDictionary(l => l.Site);
+        var usagesBySite = contract.Usages.ToDictionary(u => u.Site);
+
         long stack = 0;
         Stack<(Register Register, long Depth)> saved = [];
-        static bool Nonvolatile(Register r) => r is Register.RBX or Register.RBP or Register.RSI or Register.RDI or Register.R12 or Register.R13 or Register.R14 or Register.R15;
+        Dictionary<long, Register> shadowSpills = [];
+        Dictionary<Register, string> regOrigin = [];
+        if (!FieldBody.SeedParameterRegisters(method, regOrigin, new Win64())) return null;
+        int pendingBarriers = 0;
         List<string> statements = [];
+
         foreach (var op in block.Instructions)
         {
-            if (op.Code == Code.Retnq || op.IP == call.Site && op.FlowControl == FlowControl.Call) continue;
-            if (op.Mnemonic == Mnemonic.Push && op.Op0Kind == OpKind.Register && Nonvolatile(op.Op0Register)) { stack += 8; saved.Push((op.Op0Register, stack)); continue; }
-            if (op.Mnemonic == Mnemonic.Pop && saved.TryPeek(out var entry) && entry == (op.Op0Register, stack)) { stack -= 8; saved.Pop(); continue; }
-            if (op.Mnemonic == Mnemonic.Mov && op.Op1Register == Register.RCX && saved.Any(s => s.Register == op.Op0Register) && op.IP < call.Site) continue;
-            if (op.Op0Register == Register.RSP && op.Op1Kind == OpKind.Immediate8to64 && op.Mnemonic is Mnemonic.Sub or Mnemonic.Add)
+            if (op.Mnemonic == Mnemonic.Nop) continue;
+            if (TypedReturn.IsReturn(op))
             {
-                long delta = op.Immediate8to64;
-                if (delta <= 0 || delta > 120) return null;
+                if (op.IP != lastOp.IP) return null;
+                continue;
+            }
+            if (op.IP == call.Site)
+            {
+                if (op.FlowControl == FlowControl.UnconditionalBranch)
+                {
+                    if (!tailChained || stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers != 0) return null;
+                    continue;
+                }
+                if (op.FlowControl != FlowControl.Call || pendingBarriers != 0) return null;
+                ClobberVolatiles(regOrigin);
+                continue;
+            }
+            if (barrierSites.ContainsKey(op.IP))
+            {
+                if (pendingBarriers <= 0) return null;
+                pendingBarriers--;
+                if (op.FlowControl == FlowControl.UnconditionalBranch)
+                {
+                    if (!tailBarrier || stack != 0 || saved.Count != 0 || shadowSpills.Count != 0) return null;
+                    continue;
+                }
+                if (op.FlowControl != FlowControl.Call) return null;
+                ClobberVolatiles(regOrigin);
+                continue;
+            }
+            if (op.Mnemonic == Mnemonic.Push && op.Op0Kind == OpKind.Register && TypedReturn.IsNonvolatile(op.Op0Register))
+            {
+                stack += 8;
+                saved.Push((op.Op0Register, stack));
+                continue;
+            }
+            if (op.Mnemonic == Mnemonic.Pop && op.Op0Kind == OpKind.Register && saved.TryPeek(out var entry) && entry == (op.Op0Register, stack))
+            {
+                stack -= 8;
+                saved.Pop();
+                continue;
+            }
+            if (op.Op0Register == Register.RSP && op.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64 && op.Mnemonic is Mnemonic.Sub or Mnemonic.Add)
+            {
+                long delta = unchecked((long)op.GetImmediate(1));
+                if (delta <= 0 || delta > 256) return null;
                 stack += op.Mnemonic == Mnemonic.Sub ? delta : -delta;
                 if (stack < 0) return null;
                 continue;
             }
-            if (op.IP < call.Site && op.Op0Kind == OpKind.Register && op.Op0Register is Register.EDX or Register.R8D or Register.R9D && op.Mnemonic == Mnemonic.Mov && op.Op1Kind is OpKind.Immediate32 or OpKind.Register) continue;
-            if (op.IP > call.Site && op.Mnemonic == Mnemonic.Mov && op.Op0Kind == OpKind.Memory && contract.Fields.Where(f => f.Site == op.IP).Take(2).ToArray() is [{ Coalesced: false, Receiver: "this", Value: not null } field] && method.ContainingType.GetMembers(field.Field).OfType<IFieldSymbol>().SingleOrDefault() is { IsStatic: false } storage && Name(storage.Type) == field.Type)
-                statements.Add("this.@" + storage.Name + " = " + field.Value + ";");
-            else return null;
+            if (op.Code == Code.Mov_rm64_r64 && op.Op0Kind == OpKind.Memory && op.MemoryBase == Register.RSP &&
+                op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None && TypedReturn.IsNonvolatile(op.Op1Register))
+            {
+                long slot = unchecked((long)op.MemoryDisplacement64) - stack;
+                if (slot < 8 || slot > 0x28 || !shadowSpills.TryAdd(slot, op.Op1Register)) return null;
+                continue;
+            }
+            if (op.Code == Code.Mov_r64_rm64 && op.Op1Kind == OpKind.Memory && op.MemoryBase == Register.RSP &&
+                op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None && TypedReturn.IsNonvolatile(op.Op0Register))
+            {
+                long slot = unchecked((long)op.MemoryDisplacement64) - stack;
+                if (!shadowSpills.Remove(slot, out var spilled) || spilled != op.Op0Register) return null;
+                continue;
+            }
+
+            var siteFields = fieldsBySite[op.IP].ToArray();
+            if (siteFields.Length != 0)
+            {
+                if (siteFields is not [{ Coalesced: false, Receiver: "this", Access: OpAccess.Write } field]) return null;
+                if (op.IP < call.Site && !allowPreBaseWrites) return null;
+                var storage = method.ContainingType.GetMembers(field.Field).OfType<IFieldSymbol>().SingleOrDefault();
+                if (storage == null || storage.IsStatic || storage.IsConst || storage.IsVolatile ||
+                    !SyntaxFacts.IsValidIdentifier(storage.Name) || Name(storage.Type) != field.Type)
+                    return null;
+
+                if (!FieldBody.MatchesStore(op, storage.Type)) return null;
+                string? rhs = FieldBody.ResolveWriteValue(op, storage.Type, method, regOrigin);
+                if (rhs == null) return null;
+                if (storage.Type.IsReferenceType && rhs != "null") pendingBarriers++;
+                statements.Add("this.@" + storage.Name + " = " + rhs + ";");
+                continue;
+            }
+
+            if (op.SegmentPrefix != Register.None || op.Op0Kind != OpKind.Register) return null;
+            if (op.Op0Register.GetSize() < 4) return null;
+            var dest = op.Op0Register.GetFullRegister();
+            if (op.Mnemonic is Mnemonic.Xor or Mnemonic.Xorps or Mnemonic.Xorpd && op.Op1Kind == OpKind.Register && op.Op0Register == op.Op1Register)
+            {
+                regOrigin[dest] = "zero";
+                continue;
+            }
+            if (op.Mnemonic is Mnemonic.Mov or Mnemonic.Movaps or Mnemonic.Movss or Mnemonic.Movsd)
+            {
+                if (op.Op1Kind == OpKind.Register)
+                {
+                    if (!FieldBody.IsFullCopy(op)) return null;
+                    var src = op.Op1Register.GetFullRegister();
+                    if (regOrigin.TryGetValue(src, out var origin)) regOrigin[dest] = origin;
+                    else regOrigin.Remove(dest);
+                    continue;
+                }
+                if (op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32to64)
+                {
+                    regOrigin[dest] = "imm:" + op.GetImmediate(1).ToString(CultureInfo.InvariantCulture);
+                    continue;
+                }
+                if (op.IsIPRelativeMemoryOperand && literalsBySite.TryGetValue(op.IP, out var literal))
+                {
+                    regOrigin[dest] = "scalar:" + literal.Text;
+                    continue;
+                }
+                if (op.Code == Code.Mov_r64_rm64 && op.IsIPRelativeMemoryOperand && usagesBySite.TryGetValue(op.IP, out var usage) && usage.Usage.Kind == 5)
+                {
+                    regOrigin[dest] = "string:" + usage.Usage.Value;
+                    continue;
+                }
+                return null;
+            }
+            if (op.Code == Code.Lea_r64_m && op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None &&
+                regOrigin.GetValueOrDefault(op.MemoryBase.GetFullRegister()) == "this")
+            {
+                regOrigin[dest] = "fieldaddr";
+                continue;
+            }
+            if (op.Mnemonic == Mnemonic.Add && op.Op0Register.GetSize() == 8 &&
+                op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 &&
+                regOrigin.GetValueOrDefault(dest) == "this")
+            {
+                regOrigin[dest] = "fieldaddr";
+                continue;
+            }
+            return null;
         }
-        return stack != 0 || saved.Count != 0 ? null : new(" : " + chain + "(" + string.Join(", ", arguments) + ")", " { " + string.Join(' ', statements) + " }");
+
+        if (stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers != 0) return null;
+
+        string initializer = " : " + chain + "(" + string.Join(", ", arguments) + ")";
+        string body = statements.Count == 0 ? " { }" : " { " + string.Join(' ', statements) + " }";
+        return new(initializer, body);
     }
+
+
+    static void ClobberVolatiles(Dictionary<Register, string> regOrigin)
+    {
+        foreach (var reg in regOrigin.Keys.Where(r => !TypedReturn.IsNonvolatile(r)).ToArray())
+            regOrigin.Remove(reg);
+    }
+
+    static string? FormatCallArgument(BoundArgument argument, ITypeSymbol targetType, IMethodSymbol method, MethodContract contract)
+    {
+        if (argument.Value == null) return null;
+        string origin = argument.Value.Origin;
+        string text = argument.Value.Text;
+        string parameter = origin.StartsWith("arg", StringComparison.Ordinal) ? origin : text;
+        if (parameter.StartsWith("arg", StringComparison.Ordinal) && int.TryParse(parameter.AsSpan(3), out int index) &&
+            (uint)index < method.Parameters.Length && method.Parameters[index].RefKind == RefKind.None &&
+            TypedReturn.IsAssignableReference(method.Parameters[index].Type, targetType))
+            return "@" + method.Parameters[index].Name;
+
+        return argument.Value.Kind switch
+        {
+            "integer" when targetType.IsReferenceType && argument.Value.Bits == 0 => "(" + Declarations.Type(targetType) + ")null",
+            "integer" => TypedReturn.FormatConstant(targetType, argument.Value.Bits),
+            "scalar" when targetType.SpecialType == SpecialType.System_Single && text.EndsWith('f') => text,
+            "scalar" when targetType.SpecialType == SpecialType.System_Double && text.EndsWith('d') => text,
+            "usage" when targetType.SpecialType == SpecialType.System_String &&
+                contract.Usages.Any(u => u.Usage.Kind == 5 && (ulong)u.Usage.Index == argument.Value.Bits && u.Usage.Value == text) =>
+                SymbolDisplay.FormatLiteral(text, true),
+            _ => null
+        };
+    }
+
 }

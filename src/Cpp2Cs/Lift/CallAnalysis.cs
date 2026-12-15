@@ -22,7 +22,7 @@ static class CallAnalysis
             defName.StartsWith("System.EventHandler`", StringComparison.Ordinal);
     }
 
-    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null, IAbiLowering? abi = null, ulong? vtableBase = null, Func<ulong, bool>? isRegisterOnlyHelper = null, Func<ulong, bool>? isKnownRuntimeHelper = null)
+    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null, IAbiLowering? abi = null, ulong? vtableBase = null, Func<ulong, bool>? isRegisterOnlyHelper = null, Func<ulong, bool>? isKnownRuntimeHelper = null, Func<ulong, ulong, CallFrame, (string Label, FrameValue? Result)?>? resolveRuntimeHelper = null)
     {
         if (blocks.Length == 0) return [];
         abi ??= new Win64();
@@ -225,7 +225,30 @@ static class CallAnalysis
                     }
                 }
             }
-            return shared.Count != 0 ? [.. shared] : [];
+            if (shared.Count != 0) return [.. shared];
+            if (methodRow.Name == ".ctor" && (methodRow.Flags & 16) == 0)
+            {
+                var enclosingType = metadata.Types[methodRow.Owner];
+                if ((enclosingType.Bits & 1) == 0 && enclosingType.Parent >= 0 &&
+                    frame.LocationValue(abi.Argument(0, false)) is { Kind: "receiver", Origin: "this" })
+                {
+                    string parentName = types.Type(enclosingType.Parent);
+                    var baseCtors = sigs.Where(s =>
+                    {
+                        var row = metadata.Methods[s.Id];
+                        if (row.Name != ".ctor" || (row.Flags & 16) != 0) return false;
+                        int bang = s.Sig.Name.IndexOf('!');
+                        int sep = s.Sig.Name.IndexOf("::", StringComparison.Ordinal);
+                        string ownerName = bang >= 0 && sep > bang ? s.Sig.Name[(bang + 1)..sep] : types.Name(row.Owner);
+                        if (ownerName != parentName) return false;
+                        if (Buffer(s.Id, s.Sig) is not false) return false;
+                        var trailing = TrailingEvidence(frame, s.Id, s.Sig, false);
+                        return trailing is null or { Kind: "integer", Bits: 0 };
+                    }).ToArray();
+                    if (baseCtors.Length == 1) return baseCtors;
+                }
+            }
+            return [];
         }
 
         int OutgoingStackExtent(int methodId, MethodSignature sig, bool hidden)
@@ -350,9 +373,12 @@ static class CallAnalysis
                         outgoingStackBytes = maxExtent;
                     }
                 }
-                else if (op.FlowControl == FlowControl.Call && isRegisterOnlyHelper?.Invoke(op.NearBranchTarget) == true)
+                else if (op.FlowControl == FlowControl.Call)
                 {
-                    outgoingStackBytes = abi is Win64 ? 0x20 : 0;
+                    if (resolveRuntimeHelper?.Invoke(op.IP, op.NearBranchTarget, frame) is { Result: { } helperResult })
+                        returned = helperResult;
+                    if (isRegisterOnlyHelper?.Invoke(op.NearBranchTarget) == true)
+                        outgoingStackBytes = abi is Win64 ? 0x20 : 0;
                 }
             }
             FrameValue? fieldReceiver = null;
@@ -393,11 +419,21 @@ static class CallAnalysis
             }
             else if (op.Mnemonic == Mnemonic.Lea && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Memory &&
                 op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None &&
-                frame.Value(op.MemoryBase) is { Kind: "receiver" } leaRecv &&
+                frame.Value(op.MemoryBase) is { Kind: "receiver" or "static fields" } leaRecv &&
                 typeNames.TryGetValue(leaRecv.Text, out int leaDecl) && metadata.Types[leaDecl].Container < 0 &&
-                types.FieldAt(leaDecl, op.MemoryDisplacement64, false) is { } leaField && types.IsReference(leaField.Type))
+                types.FieldAt(leaDecl, op.MemoryDisplacement64, leaRecv.Kind == "static fields") is { } leaField && types.IsReference(leaField.Type))
             {
-                fieldReceiver = new("field address", leaField.Name, op.IP, leaRecv.Origin);
+                bool isStatic = leaRecv.Kind == "static fields";
+                fieldReceiver = new("field address", leaField.Name, (ulong)(uint)leaDecl | (isStatic ? 1UL << 32 : 0UL), leaRecv.Origin);
+            }
+            else if (op.Mnemonic == Mnemonic.Add && op.Op0Kind == OpKind.Register && op.Op0Register.GetSize() == 8 &&
+                op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 &&
+                frame.Value(op.Op0Register) is { Kind: "receiver" or "static fields" } addRecv &&
+                typeNames.TryGetValue(addRecv.Text, out int addDecl) && metadata.Types[addDecl].Container < 0 &&
+                types.FieldAt(addDecl, op.GetImmediate(1), addRecv.Kind == "static fields") is { } addField && types.IsReference(addField.Type))
+            {
+                bool isStatic = addRecv.Kind == "static fields";
+                fieldReceiver = new("field address", addField.Name, (ulong)(uint)addDecl | (isStatic ? 1UL << 32 : 0UL), addRecv.Origin);
             }
             else if (op.Mnemonic == Mnemonic.Shufps && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Register && op.Op0Register == op.Op1Register && op.Immediate8 == 0x55 &&
                 frame.Value(op.Op0Register) is { Kind: "vector xy" } vecPair)
@@ -623,9 +659,13 @@ static class CallAnalysis
                     candidates = [$"{types.Method(id)} slot {slot}"];
                 }
             }
-            bool isRuntimeHelper = candidates.Length == 0 && op.FlowControl != FlowControl.IndirectCall &&
-                isKnownRuntimeHelper?.Invoke(tails.GetValueOrDefault(op.IP, op.NearBranchTarget)) == true;
-            calls.Add(new(op.IP, candidates) { Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments, IsRuntimeHelper = isRuntimeHelper });
+            ulong resolvedCallTarget = tails.GetValueOrDefault(op.IP, op.NearBranchTarget);
+            string? runtimeHelper = candidates.Length == 0 && op.FlowControl != FlowControl.IndirectCall
+                ? resolveRuntimeHelper?.Invoke(op.IP, resolvedCallTarget, frame)?.Label
+                : null;
+            bool isRuntimeHelper = runtimeHelper != null || (candidates.Length == 0 && op.FlowControl != FlowControl.IndirectCall &&
+                isKnownRuntimeHelper?.Invoke(resolvedCallTarget) == true);
+            calls.Add(new(op.IP, candidates) { Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments, IsRuntimeHelper = isRuntimeHelper, RuntimeHelper = runtimeHelper });
         }
         return calls.ToArray();
     }

@@ -20,9 +20,8 @@ sealed class ExceptionExports(IBinaryImage pe, ulong[] entries)
     {
         if (innerRaiseResolved) return innerRaise;
         innerRaiseResolved = true;
-        if (raise is ulong export && Read(export) is [var frame, var zero, { Code: Code.Call_rel32_64 } next, var trap] &&
-            Frame(frame) && Zero(zero, Register.EDX) && Trap(trap))
-            innerRaise = next.NearBranchTarget;
+        if (raise is ulong export)
+            innerRaise = RuntimeExports.InnerRaise(pe, export, entries);
         return innerRaise;
     }
 
@@ -30,28 +29,8 @@ sealed class ExceptionExports(IBinaryImage pe, ulong[] entries)
     {
         if (innerObjectNewResolved) return innerObjectNew;
         innerObjectNewResolved = true;
-        if (objectNew is not ulong export) return null;
-        try
-        {
-            var code = pe.Read(export, 32, SectionCharacteristics.MemExecute);
-            var decoder = Iced.Intel.Decoder.Create(64, code.ToArray(), export);
-            var first = decoder.Decode();
-            var second = decoder.Decode();
-            var third = decoder.Decode();
-            if (!Frame(first) || second.Code != Code.Call_rel32_64) return null;
-            static bool Epilogue(Instruction add, Instruction ret) =>
-                add is { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 } && ret.Code == Code.Retnq;
-            if (Epilogue(third, decoder.Decode()))
-                innerObjectNew = second.NearBranchTarget;
-            else if (third.FlowControl == FlowControl.UnconditionalBranch)
-            {
-                var tailCode = pe.Read(third.NearBranchTarget, 16, SectionCharacteristics.MemExecute);
-                var tailDecoder = Iced.Intel.Decoder.Create(64, tailCode.ToArray(), third.NearBranchTarget);
-                if (Epilogue(tailDecoder.Decode(), tailDecoder.Decode()))
-                    innerObjectNew = second.NearBranchTarget;
-            }
-        }
-        catch (InvalidDataException) { }
+        if (objectNew is ulong export)
+            innerObjectNew = RuntimeExports.InnerObjectNew(pe, export, entries);
         return innerObjectNew;
     }
 

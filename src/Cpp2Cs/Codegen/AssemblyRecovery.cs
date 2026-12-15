@@ -6,19 +6,28 @@ using System.Reflection.PortableExecutable;
 using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace Cpp2Cs;
 
 static class AssemblyRecovery
 {
-    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null)
+    const string AssemblyObligation = "Check the complete assembly declaration set before publication.";
+
+    static bool DeclarationOnly(Review review) =>
+        review.Reason == "unknown" && review.Findings.Length == 0 && review.Diagnostics.Length == 0 &&
+        review.Unresolved is [BodyParity.DeclarationObligation or AssemblyObligation];
+
+    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null, IReadOnlyList<string>? typeFilters = null, IReadOnlyList<string>? typePrefixFilters = null, bool fillStubs = false)
     {
+        bool hasTypeFilter = typeFilters is { Count: > 0 } || typePrefixFilters is { Count: > 0 };
+        bool isScoped = scope != null || hasTypeFilter;
         string policy = parityOptions.Hash;
         string report = Path.Combine(dir, "needs-review.json"), verified = Path.Combine(dir, "verified");
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, deterministic: true, optimizationLevel: OptimizationLevel.Release, metadataImportOptions: MetadataImportOptions.All, allowUnsafe: true);
         bool Target(string name) => assemblies is not { Count: > 0 } || assemblies.Contains(name);
         string assemblyScope = Reports.Scope(assemblies ?? [], null);
-        string reportScope = Reports.Scope(assemblies ?? [], scope);
+        string reportScope = Reports.Scope(assemblies ?? [], scope, typeFilters, typePrefixFilters);
         var targets = catalog.Images.Where(i => Target(i.Name)).ToDictionary(i => Path.GetFileNameWithoutExtension(i.Name), StringComparer.OrdinalIgnoreCase);
         static Dictionary<string, PortableExecutableReference> Files(IEnumerable<string> paths) => paths.Distinct().GroupBy(f => AssemblyName.GetAssemblyName(f).Name!, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => MetadataReference.CreateFromFile(g.Last()), StringComparer.OrdinalIgnoreCase);
         var compilerReferences = Files(references);
@@ -75,10 +84,11 @@ static class AssemblyRecovery
         var closures = targets.Keys.ToDictionary(n => n, Closure, StringComparer.OrdinalIgnoreCase);
         var context = CSharpCompilation.Create("DeclarationReader", references: files.Values, options: options);
         string ownershipPath = Path.Combine(dir, "accepted-bodies.json");
-        bool editSource = verb is "lift" or "apply";
+        bool editSource = verb == "apply" || (verb == "lift" && !fillStubs);
         var recorded = editSource && File.Exists(ownershipPath) ? Reports.Load<Dictionary<string, string[]>>(ownershipPath) : [];
         Dictionary<string, string[]> acceptedBodies = [];
         Dictionary<string, string?> startingSource = [];
+        int acceptedBodyCount = 0, revertedBodyCount = 0;
         Dictionary<string, byte[]> outputs = new(StringComparer.OrdinalIgnoreCase);
         void Stage(string path, byte[] bytes)
         {
@@ -159,10 +169,61 @@ static class AssemblyRecovery
             int owner = catalog.Methods[indices[key]].Owner;
             return $"{catalog.Images[catalog.TypeImages[owner]].Name}!0x{catalog.Types[owner].Token:X8}";
         }).ToHashSet(StringComparer.Ordinal);
+        (HashSet<string> Methods, HashSet<string> Types) ResolveTypeScope(IReadOnlyList<string> exactTypes, IReadOnlyList<string> prefixes)
+        {
+            HashSet<string> matchedMethods = new(StringComparer.Ordinal);
+            HashSet<string> matchedTypes = new(StringComparer.Ordinal);
+            HashSet<string> matchedExact = new(StringComparer.Ordinal);
+            HashSet<string> matchedPrefix = new(StringComparer.Ordinal);
+            for (int t = 0; t < catalog.Types.Length; t++)
+            {
+                string imgName = catalog.Images[catalog.TypeImages[t]].Name;
+                if (!Target(imgName)) continue;
+                string typeName = runtime.Name(t);
+                bool hit = false;
+                foreach (string filter in exactTypes)
+                {
+                    if (typeName == filter || typeName.StartsWith(filter + "+", StringComparison.Ordinal))
+                    {
+                        matchedExact.Add(filter);
+                        hit = true;
+                    }
+                }
+                foreach (string prefix in prefixes)
+                {
+                    if (typeName.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        matchedPrefix.Add(prefix);
+                        hit = true;
+                    }
+                }
+                if (!hit) continue;
+                matchedTypes.Add($"{imgName}!0x{catalog.Types[t].Token:X8}");
+                var row = catalog.Types[t];
+                for (int m = row.Methods.Start; m < row.Methods.Start + row.Methods.Count; m++)
+                    matchedMethods.Add($"{imgName}!0x{catalog.Methods[m].Token:X8}");
+            }
+            foreach (string filter in exactTypes)
+                if (!matchedExact.Contains(filter))
+                    throw new InvalidDataException($"Unknown type: {filter}.");
+            foreach (string prefix in prefixes)
+                if (!matchedPrefix.Contains(prefix))
+                    throw new InvalidDataException($"No types matched prefix: {prefix}.");
+            return (matchedMethods, matchedTypes);
+        }
         var candidateMethods = submission?.Keys.Where(indices.ContainsKey).SelectMany(key => Family(key)!).ToHashSet(StringComparer.Ordinal);
-        var selectedMethods = scope == null ? null : candidateMethods ?? Family(scope);
+        HashSet<string>? selectedMethods;
+        HashSet<string>? selectedTypes;
+        if (hasTypeFilter)
+        {
+            (selectedMethods, selectedTypes) = ResolveTypeScope(typeFilters ?? [], typePrefixFilters ?? []);
+        }
+        else
+        {
+            selectedMethods = scope == null ? null : candidateMethods ?? Family(scope);
+            selectedTypes = DeclaringTypes(selectedMethods);
+        }
         HashSet<string> acceptedCandidates = [];
-        var selectedTypes = DeclaringTypes(selectedMethods);
         bool Selected(string key) => indices.ContainsKey(key) && (selectedMethods == null || selectedMethods.Contains(key));
         var typeKeys = Enumerable.Range(0, catalog.Types.Length).Where(i => Target(catalog.Images[catalog.TypeImages[i]].Name)).Select(i => $"{catalog.Images[catalog.TypeImages[i]].Name}!0x{catalog.Types[i].Token:X8}").ToHashSet(StringComparer.Ordinal);
         var baselineKeys = new Lazy<HashSet<string>>(() => catalog.Methods.Select(m => $"{catalog.Images[catalog.TypeImages[m.Owner]].Name}!0x{m.Token:X8}")
@@ -174,11 +235,31 @@ static class AssemblyRecovery
         {
             var stored = Reports.Load<Report>(report);
             var prior = Reports.MethodScope(stored, assemblyScope);
-            var family = prior.Scope == "all" ? null : prior.Scope == scope ? selectedMethods : Family(prior.Scope);
-            Reports.Validate(prior, input, indices.Keys.ToHashSet(), typeKeys, family, DeclaringTypes(family));
+            HashSet<string>? family;
+            HashSet<string>? priorTypes;
+            if (prior.Scope == "all")
+            {
+                family = null;
+                priorTypes = null;
+            }
+            else if (Reports.TryParseTypeScope(prior.Scope, out var pTypes, out var pPrefixes))
+            {
+                (family, priorTypes) = ResolveTypeScope(pTypes, pPrefixes);
+            }
+            else if (prior.Scope == scope)
+            {
+                family = selectedMethods;
+                priorTypes = selectedTypes;
+            }
+            else
+            {
+                family = Family(prior.Scope);
+                priorTypes = DeclaringTypes(family);
+            }
+            Reports.Validate(prior, input, indices.Keys.ToHashSet(), typeKeys, family, priorTypes);
             if (supplied == null) Reports.Invalidate(report, stored, family?.AsEnumerable() ?? indices.Keys);
         }
-        else if (Directory.Exists(dir))
+        else if (!fillStubs && Directory.Exists(dir))
         {
             string? cache = repair == null ? null : Path.GetFullPath(repair.Cache);
             var cacheFiles = cache != null && File.Exists(cache) ? new[] { cache, cache + "-journal", cache + "-wal", cache + "-shm" } : [];
@@ -248,7 +329,9 @@ static class AssemblyRecovery
             Dictionary<string, Review> failures = [];
             Dictionary<int, double> scalars = [];
             Dictionary<int, RegistrationTable> tables = [];
-            HashSet<int> empty = [], expressions = [], integerBodies = [], fieldLeaves = [];
+            HashSet<int> empty = [], expressions = [], integerBodies = [], fieldLeaves = [], fieldLikeEvents = [];
+            List<FieldLikeEventStub> fieldLikeEventStubs = [];
+            Dictionary<string, int> fieldLikeEventTokens = new(StringComparer.Ordinal);
             List<(uint Token, INamedTypeSymbol Symbol)> top = [];
             Dictionary<string, HashSet<string>> linked = [];
             HashSet<string> plumbing = [];
@@ -268,6 +351,7 @@ static class AssemblyRecovery
             MethodContract? OriginalHelper(string signature) => signatures.Value[signature].Take(2).ToArray() is [int index] && catalog.Images[catalog.TypeImages[catalog.Methods[index].Owner]].Name == image.Name && reg.Entries[index] != 0 ? Contract($"{image.Name}!0x{catalog.Methods[index].Token:X8}") : null;
             HashSet<int> usedDeclarations = [];
             Dictionary<int, List<string>> propertyIssues = [];
+            var abi = Abi.For(pe.Format);
             bool hasModuleType = false;
             for (int i = image.Types.Start; i < image.Types.Start + image.Types.Count; i++)
             {
@@ -277,6 +361,7 @@ static class AssemblyRecovery
                         if (!propertyIssues.TryGetValue(i, out var issues)) propertyIssues[i] = issues = [];
                         issues.Add(detail);
                     });
+                Dictionary<int, (string? AddField, int AddIdx, string? AddKey, string? RemField, int RemIdx, string? RemKey, IEventSymbol Event)> eventProofs = [];
                 foreach (var (j, member) in paired)
                 {
                     var method = catalog.Methods[j];
@@ -297,32 +382,35 @@ static class AssemblyRecovery
                         }
                     }
                     string key = $"{image.Name}!0x{method.Token:X8}";
+                    if (verb == "verify" && selectedMethods != null && !Selected(key)) continue;
                     if (slices.HasGeneratedChildren(j)) Contract(key);
                     tiers.TryAdd(key, member.IsAbstract || member.IsExtern ? "T0a declaration" : "unclassified");
                     if (((MethodAttributes)method.Flags & MethodAttributes.PinvokeImpl) != 0 ||
-                        member.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.Constructor or MethodKind.StaticConstructor) || member.IsAbstract || member.IsExtern || reg.Entries[j] == 0) continue;
+                        member.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove or MethodKind.ExplicitInterfaceImplementation or MethodKind.Constructor or MethodKind.StaticConstructor) || member.IsAbstract || member.IsExtern || reg.Entries[j] == 0) continue;
                     var trace = slices.Trace(j);
                     string result = runtime.Type(method.Result);
+                    bool canBeEmptyVoid = member.MethodKind is MethodKind.Ordinary or MethodKind.PropertySet or MethodKind.ExplicitInterfaceImplementation &&
+                        member.ReturnsVoid && !member.Parameters.Any(p => p.RefKind == RefKind.Out);
                     if (ScalarReturn.Prove(pe, trace, result) is double value)
                     {
                         tiers[key] = value == 0 ? "T0d" : "T0c";
                         scalars.Add(j, value);
                         bodies.Add(member.MetadataToken, " { return " + ScalarReturn.Expression(result, value) + "; }");
                     }
-                    else if (member.MethodKind != MethodKind.Constructor && member.ReturnsVoid && !trace.Handler && trace.Complete && trace.Instructions is [{ Code: Iced.Intel.Code.Retnq }])
+                    else if (canBeEmptyVoid && !trace.Handler && trace.Complete && trace.Instructions is [var singleRet] && TypedReturn.IsReturn(singleRet))
                     {
                         tiers[key] = "T0d";
                         empty.Add(j);
                         bodies.Add(member.MetadataToken, " { }");
                     }
-                    else if ((FieldBarrier.TailSetter(trace, reg.Entries[j], a => RuntimeExports.ForwardsTo(pe, a, mark.Value, entries), member, CaptureField) ?? FieldBarrier.InlineSetter(trace, cardTable.Value, member, CaptureField)) is string assignment)
+                    else if (abi is Win64 && (FieldBarrier.TailSetter(trace, reg.Entries[j], a => RuntimeExports.ForwardsTo(pe, a, mark.Value, entries), member, CaptureField) ?? FieldBarrier.InlineSetter(trace, cardTable.Value, member, CaptureField)) is string assignment)
                     {
                         tiers[key] = "T0e";
                         fieldLeaves.Add(j);
                         expressions.Add(j);
                         bodies.Add(member.MetadataToken, assignment);
                     }
-                    else if (IntegerBody.Prove(trace, reg.Entries[j], member) is string expression)
+                    else if (IntegerBody.Prove(trace, reg.Entries[j], member, abi) is string expression)
                     {
                         integerBodies.Add(j);
                         tiers[key] = trace.Instructions.Any(op => op.FlowControl == Iced.Intel.FlowControl.ConditionalBranch) ? "T0h" : "T0g";
@@ -337,10 +425,10 @@ static class AssemblyRecovery
                         {
                             expressions.Add(j);
                             if (member.ReturnType.SpecialType != SpecialType.System_String) integerBodies.Add(j);
-                            tiers[key] = literal is "null" or "0" or "false" ? "T0d" : "T0c";
+                            tiers[key] = literal is "null" or "0" or "false" or "0f" or "0d" ? "T0d" : "T0c";
                             bodies.Add(member.MetadataToken, " { return " + literal + "; }");
                         }
-                        else if (member.MethodKind != MethodKind.Constructor && member.ReturnsVoid && sequence is [{ Code: Iced.Intel.Code.Retnq }])
+                        else if (canBeEmptyVoid && sequence is [var seqRet] && TypedReturn.IsReturn(seqRet) && contract.Calls.Length == 0 && contract.Fields.Length == 0 && contract.Unknowns.Length == 0)
                         {
                             tiers[key] = "T0d"; empty.Add(j); bodies.Add(member.MetadataToken, " { }");
                         }
@@ -348,23 +436,63 @@ static class AssemblyRecovery
                         {
                             tiers[key] = "T0f";
                             bodies.Add(member.MetadataToken, table.Body);
+                            expressions.Add(j);
                             if (table.Entries.Length != 0) tables.Add(j, table);
                         }
-                        else if (ConstructorBody.Prove(contract, member, catalog, runtime) is { } constructor)
+                        else if (EventBody.Prove(contract, member, pe, mark.Value, entries, runtime, storageOffset.Value, CaptureField, (t, offset) => FieldAt(t, offset, true)) is { } eventProof && member.AssociatedSymbol is IEventSymbol evSym)
+                        {
+                            if (eventProof.IsFieldLike)
+                            {
+                                var curEv = eventProofs.GetValueOrDefault(evSym.MetadataToken, (null, -1, null, null, -1, null, evSym));
+                                eventProofs[evSym.MetadataToken] = member.MethodKind == MethodKind.EventAdd
+                                    ? (eventProof.BackingField, j, key, curEv.RemField, curEv.RemIdx, curEv.RemKey, evSym)
+                                    : (curEv.AddField, curEv.AddIdx, curEv.AddKey, eventProof.BackingField, j, key, evSym);
+                            }
+                            else if (eventProof.ExplicitBody != null)
+                            {
+                                tiers[key] = "T0f";
+                                expressions.Add(j);
+                                bodies.Add(member.MetadataToken, eventProof.ExplicitBody);
+                            }
+                        }
+                        else if (abi is Win64 && ConstructorBody.Prove(contract, member, catalog, runtime) is { } constructor)
                         {
                             tiers[key] = "T0f";
                             bodies.Add(member.MetadataToken, constructor.Body);
                             expressions.Add(j);
-                            initializers.Add(member.MetadataToken, constructor.Initializer);
+                            if (constructor.Initializer.Length != 0) initializers.Add(member.MetadataToken, constructor.Initializer);
                         }
-                        else if (sequence != null && !member.IsStatic && member.ReturnsVoid && barrier.Value is ulong helper && FieldBarrier.Setter(sequence, helper, member, CaptureField) is string setter) { expressions.Add(j); tiers[key] = "T0e"; bodies.Add(member.MetadataToken, setter); }
-                        else if (FieldBody.Prove(contract, member) is string access) { if (contract.Fields.Length == 1 && member.MethodKind != MethodKind.Constructor) fieldLeaves.Add(j); expressions.Add(j); tiers[key] = member.MethodKind == MethodKind.Constructor ? "T0f" : contract.Fields.Length == 1 ? "T0e" : "T0g"; bodies.Add(member.MetadataToken, access); }
-                        else if (StraightCalls.Prove(contract, member, signature => signatures.Value[signature].ToArray() is [int index] ? MethodAt(index) : null) is string calls) { expressions.Add(j); tiers[key] = "T0g"; bodies.Add(member.MetadataToken, calls); }
-                        else if ((repair != null || verb is "verify" or "apply") && (IntegerBody.Prove(trace, reg.Entries[j], member, comparison: true) ?? SwitchBody.Proof(trace, reg.Entries[j], member) ?? (ControlFlow.HasCycle(contract.Flow) ? IntegerGraph.Proof(trace, reg.Entries[j], member) : null)) is string proof)
+                        else if (abi is Win64 && sequence != null && !member.IsStatic && member.ReturnsVoid && barrier.Value is ulong helper && FieldBarrier.Setter(sequence, helper, member, CaptureField) is string setter) { expressions.Add(j); tiers[key] = "T0e"; bodies.Add(member.MetadataToken, setter); }
+                        else if (FieldBody.Prove(contract, member, storageOffset.Value, (t, offset) => FieldAt(t, offset, true), runtime, abi) is string access)
+                        {
+                            if (!member.IsStatic && contract.Fields.Length == 1 && member.MethodKind != MethodKind.Constructor && !access.Contains("==", StringComparison.Ordinal) && !access.Contains("!=", StringComparison.Ordinal) && !access.Contains('!') && !access.Contains('<') && !access.Contains('>') && !access.Contains(" is ", StringComparison.Ordinal))
+                                fieldLeaves.Add(j);
+                            expressions.Add(j);
+                            tiers[key] = member.MethodKind == MethodKind.Constructor ? "T0f" : contract.Fields.Length == 1 ? "T0e" : "T0g";
+                            bodies.Add(member.MetadataToken, access);
+                        }
+                        else if (abi is Win64 && StraightCalls.Prove(contract, member, signature => signatures.Value[signature].ToArray() is [int index] ? MethodAt(index) : null) is string calls) { expressions.Add(j); tiers[key] = "T0g"; bodies.Add(member.MetadataToken, calls); }
+                        else if ((repair != null || verb is "verify" or "apply") && (IntegerBody.Prove(trace, reg.Entries[j], member, abi, comparison: true) ?? SwitchBody.Proof(trace, reg.Entries[j], member, abi) ?? (ControlFlow.HasCycle(contract.Flow) ? IntegerGraph.Proof(trace, reg.Entries[j], member, abi) : null)) is string proof)
                         {
                             proofs[member.MetadataToken] = proof;
                             expressions.Add(j);
                         }
+                    }
+                }
+                foreach (var (evToken, evInfo) in eventProofs)
+                {
+                    if (evInfo.AddField != null && evInfo.RemField != null && evInfo.AddField == evInfo.RemField &&
+                        evInfo.AddKey != null && evInfo.RemKey != null && evInfo.Event.ExplicitInterfaceImplementations.IsEmpty)
+                    {
+                        if (verb == "lift" && (!Selected(evInfo.AddKey) || !Selected(evInfo.RemKey))) continue;
+                        fieldLikeEvents.Add(evToken);
+                        expressions.Add(evInfo.AddIdx);
+                        expressions.Add(evInfo.RemIdx);
+                        tiers[evInfo.AddKey] = "T0f";
+                        tiers[evInfo.RemKey] = "T0f";
+                        fieldLikeEventTokens[evInfo.AddKey] = evToken;
+                        fieldLikeEventTokens[evInfo.RemKey] = evToken;
+                        fieldLikeEventStubs.Add(new(runtime.Name(catalog.Methods[evInfo.AddIdx].Owner), evInfo.Event.Name, evInfo.Event.IsStatic, NativeName(evInfo.Event.Type), evInfo.AddKey, evInfo.RemKey, "T0f"));
                     }
                 }
                 if (symbol.MetadataToken == 0x02000001 && symbol.MetadataName == "<Module>" && symbol.ContainingNamespace.IsGlobalNamespace && symbol.GetMembers().Length == 0) hasModuleType = true;
@@ -384,61 +512,124 @@ static class AssemblyRecovery
             var markers = (scope == null && submission == null) || !editSource ? null : methods.Where(m => candidateMethods?.Contains($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}") ?? Selected($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).ToDictionary(m => m.Method.MetadataToken, _ => BodyEdits.ScopeMarker);
             var replacement = submission == null ? null : methods.Where(m => submission.ContainsKey($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).ToDictionary(m => m.Method.MetadataToken, _ => BodyEdits.ScopeMarker);
             var compilerContext = CSharpCompilation.Create(name, references: deps.Select(r => compilerContracts.GetValueOrDefault(r, r)), options: options);
-            var scaffoldTrees = top.Select(t => Declarations.Source(t.Symbol, initializers: initializers, imports: imports)).ToArray();
-            var attributeContext = compilerContext.AddSyntaxTrees(scaffoldTrees);
-            if (verb == "verify" && supplied == null)
+            if ((verb == "verify" || (verb == "lift" && fillStubs)) && supplied == null)
             {
                 RejectSymlinkChain(dir, Path.Combine(dir, "src"), isFile: false);
                 RejectSymlinkChain(dir, Path.Combine(dir, "src", folder), isFile: false);
             }
             HashSet<string> omissions = [];
-            foreach (var ((nativeToken, symbol), template) in top.Zip(scaffoldTrees))
+            bool useSourceProofs = fillStubs || verb == "verify" && supplied == null && selectedMethods != null;
+            List<StubEdit>? activeStubEdits = null;
+            Func<int, SyntaxTree>? regenerateFreshTree = null;
+            if (verb == "lift" && fillStubs)
             {
-                string leaf = SourcePaths.TypeStem(used, symbol.MetadataName, nativeToken);
-                string path = Path.Combine(dir, "src", folder, leaf + ".cs");
-                if (verb == "verify" && supplied == null)
-                    RejectSymlinkChain(dir, path, isFile: true);
-                SyntaxTree Source(IReadOnlyDictionary<int, string>? bodySet)
+                string assemblySourceDir = Path.Combine(dir, "src", folder);
+                if (!Directory.Exists(assemblySourceDir))
+                    throw new InvalidDataException($"Missing recovery source directory for {image.Name}.");
+                var seenCaseInsensitive = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string srcPath in EnumerateVerifiedSourceFiles(dir, assemblySourceDir).OrderBy(p => p, StringComparer.Ordinal))
                 {
-                    var source = bodySet == null ? template : Declarations.Source(symbol, bodySet, initializers, imports);
-                    var tree = Declarations.BindGeneratedCode(attributeContext, template, source, symbol, detail =>
-                    {
-                        if (omissions.Add(detail)) Console.Error.WriteLine(detail);
-                    });
-                    if (trees.Count != 0) return tree;
+                    string rel = Path.GetRelativePath(dir, srcPath);
+                    if (!seenCaseInsensitive.Add(rel))
+                        throw new InvalidDataException($"Ambiguous case-insensitive source file collision: {rel}.");
+                    string text = File.ReadAllText(srcPath);
+                    startingSource[srcPath] = text;
+                    var tree = CSharpSyntaxTree.ParseText(text);
+                    originals.Add(tree);
+                    trees.Add(tree);
+                    paths.Add(srcPath);
+                }
+                if (paths.Count == 0)
+                    throw new InvalidDataException($"No source files found in {assemblySourceDir}.");
+            }
+            else if (verb == "verify" && supplied == null && selectedMethods != null)
+            {
+                foreach (var (nativeToken, symbol) in top)
+                {
+                    string leaf = SourcePaths.TypeStem(used, symbol.MetadataName, nativeToken);
+                    string path = Path.Combine(dir, "src", folder, leaf + ".cs");
+                    RejectSymlinkChain(dir, path, isFile: true);
+                    if (!File.Exists(path)) throw new InvalidDataException("Missing candidate source.");
+                    var content = File.ReadAllBytes(path);
+                    snapshot.Add(Path.GetRelativePath(dir, path), content);
+                    using var stream = new MemoryStream(content);
+                    var tree = CSharpSyntaxTree.ParseText(Microsoft.CodeAnalysis.Text.SourceText.From(stream, Encoding.UTF8));
+                    originals.Add(tree);
+                    trees.Add(tree);
+                    paths.Add(path);
+                }
+            }
+            else
+            {
+                var activeEvents = verb == "lift" ? fieldLikeEvents : null;
+                var scaffoldTrees = top.Select(t => Declarations.Source(t.Symbol, initializers: initializers, imports: imports, fieldLikeEvents: activeEvents)).ToArray();
+                var attributeContext = compilerContext.AddSyntaxTrees(scaffoldTrees);
+                string AssemblyHeader()
+                {
                     string attributes = original.Identity.Version == new Version(0, 0, 0, 0) ? "" : $"[assembly: global::System.Reflection.AssemblyVersion(\"{original.Identity.Version}\")]\n";
                     if (declarationBytes != null && originalMetadata.GetAssemblyDefinition().HashAlgorithm != System.Reflection.AssemblyHashAlgorithm.Sha1)
                         attributes += $"[assembly: global::System.Reflection.AssemblyAlgorithmId((global::System.Configuration.Assemblies.AssemblyHashAlgorithm){(int)originalMetadata.GetAssemblyDefinition().HashAlgorithm})]\n";
                     if (original.Identity.CultureName.Length != 0) attributes += "[assembly: global::System.Reflection.AssemblyCulture(" + SymbolDisplay.FormatLiteral(original.Identity.CultureName, true) + ")]\n";
-                    return attributes.Length == 0 ? tree : CSharpSyntaxTree.ParseText(attributes + tree.ToString());
+                    return attributes;
                 }
-                var scaffold = Source(null);
-                var generated = Source(bodies);
-                var selected = scope == null ? generated : Source(bodies.Where(p => Selected($"{image.Name}!0x{nativeMethods[p.Key]:X8}")).ToDictionary());
-                var tree = verb == "lift" ? selected : scaffold;
-                var initial = scaffold;
-                if (editSource && !startingSource.ContainsKey(path)) startingSource.Add(path, File.Exists(path) ? File.ReadAllText(path) : null);
-                if (supplied == null && (editSource ? startingSource[path] != null : File.Exists(path)))
+                string headerAttributes = AssemblyHeader();
+                SyntaxTree BuildTopTree(int topIndex, IReadOnlyDictionary<int, string>? bodySet)
                 {
-                    if (verb == "verify")
+                    var (_, symbol) = top[topIndex];
+                    var source = Declarations.Source(symbol, bodySet, initializers, imports, fieldLikeEvents: activeEvents);
+                    var bound = Declarations.BindGeneratedCode(attributeContext, scaffoldTrees[topIndex], source, symbol, detail =>
                     {
-                        var content = File.ReadAllBytes(path);
-                        snapshot.Add(Path.GetRelativePath(dir, path), content);
-                        using var stream = new MemoryStream(content);
-                        initial = tree = CSharpSyntaxTree.ParseText(Microsoft.CodeAnalysis.Text.SourceText.From(stream, Encoding.UTF8));
-                    }
-                    else initial = tree = CSharpSyntaxTree.ParseText(editSource ? startingSource[path]! : File.ReadAllText(path));
-                    if (editSource)
-                    {
-                        if (markers != null) bodyScopes.Add(path, BodyEdits.Scope(Source(markers)));
-                        tree = BodyEdits.Merge(tree, scaffold, generated, selected, localNames, recorded.GetValueOrDefault(Path.GetRelativePath(dir, path).Replace(Path.DirectorySeparatorChar, '/')), bodyScopes.GetValueOrDefault(path), replacement == null ? null : BodyEdits.Scope(Source(replacement)));
-                    }
+                        if (omissions.Add(detail)) Console.Error.WriteLine(detail);
+                    });
+                    return topIndex == 0 && headerAttributes.Length != 0 ? CSharpSyntaxTree.ParseText(headerAttributes + bound.ToString()) : bound;
                 }
-                else if (verb == "verify" && supplied == null) throw new InvalidDataException("Missing candidate source.");
-                generatedTrees.Add(proofs.Count == 0 ? generated : Source(bodies.Concat(proofs).ToDictionary()));
-                originals.Add(verb == "lift" ? initial : tree);
-                trees.Add(tree);
-                paths.Add(path);
+                regenerateFreshTree = topIndex =>
+                {
+                    var selectedBodies = scope == null ? bodies : bodies.Where(p => Selected($"{image.Name}!0x{nativeMethods[p.Key]:X8}")).ToDictionary();
+                    var scaffold = BuildTopTree(topIndex, null);
+                    var generated = BuildTopTree(topIndex, bodies);
+                    var selected = scope == null ? generated : BuildTopTree(topIndex, selectedBodies);
+                    string path = paths[topIndex];
+                    if (editSource && startingSource.TryGetValue(path, out var priorText) && priorText != null)
+                        return BodyEdits.Merge(CSharpSyntaxTree.ParseText(priorText), scaffold, generated, selected, localNames, recorded.GetValueOrDefault(Path.GetRelativePath(dir, path).Replace(Path.DirectorySeparatorChar, '/')), bodyScopes.GetValueOrDefault(path), replacement == null ? null : BodyEdits.Scope(BuildTopTree(topIndex, replacement)));
+                    return selected;
+                };
+                for (int topIndex = 0; topIndex < top.Count; topIndex++)
+                {
+                    var (nativeToken, symbol) = top[topIndex];
+
+                    string leaf = SourcePaths.TypeStem(used, symbol.MetadataName, nativeToken);
+                    string path = Path.Combine(dir, "src", folder, leaf + ".cs");
+                    if (supplied == null) RejectSymlinkChain(dir, path, isFile: true);
+                    SyntaxTree Source(IReadOnlyDictionary<int, string>? bodySet) => BuildTopTree(topIndex, bodySet);
+                    var scaffold = Source(null);
+                    var generated = Source(bodies);
+                    var selected = scope == null ? generated : Source(bodies.Where(p => Selected($"{image.Name}!0x{nativeMethods[p.Key]:X8}")).ToDictionary());
+                    var tree = verb == "lift" ? selected : scaffold;
+                    var initial = scaffold;
+                    if (editSource && !startingSource.ContainsKey(path)) startingSource.Add(path, File.Exists(path) ? File.ReadAllText(path) : null);
+                    if (supplied == null && (editSource ? startingSource[path] != null : File.Exists(path)))
+                    {
+                        if (verb == "verify")
+                        {
+                            var content = File.ReadAllBytes(path);
+                            snapshot.Add(Path.GetRelativePath(dir, path), content);
+                            using var stream = new MemoryStream(content);
+                            initial = tree = CSharpSyntaxTree.ParseText(Microsoft.CodeAnalysis.Text.SourceText.From(stream, Encoding.UTF8));
+                        }
+                        else initial = tree = CSharpSyntaxTree.ParseText(editSource ? startingSource[path]! : File.ReadAllText(path));
+                        if (editSource)
+                        {
+                            if (markers != null) bodyScopes.Add(path, BodyEdits.Scope(Source(markers)));
+                            tree = BodyEdits.Merge(tree, scaffold, generated, selected, localNames, recorded.GetValueOrDefault(Path.GetRelativePath(dir, path).Replace(Path.DirectorySeparatorChar, '/')), bodyScopes.GetValueOrDefault(path), replacement == null ? null : BodyEdits.Scope(Source(replacement)));
+                        }
+                    }
+                    else if (verb == "verify" && supplied == null) throw new InvalidDataException("Missing candidate source.");
+                    generatedTrees.Add(proofs.Count == 0 ? generated : Source(bodies.Concat(proofs).ToDictionary()));
+                    originals.Add(verb == "lift" ? initial : tree);
+                    trees.Add(tree);
+                    paths.Add(path);
+                }
             }
             if (verb == "verify" && supplied == null)
             {
@@ -474,16 +665,90 @@ static class AssemblyRecovery
                 }
             }
             var baselineCompilation = compilerContext.AddSyntaxTrees(originals).WithOptions(options.WithAllowUnsafe(original.Modules.Any(m => m.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Security.UnverifiableCodeAttribute")) || trees.Any(t => t.GetRoot().DescendantTokens().Any(n => n.IsKind(SyntaxKind.UnsafeKeyword)))));
+            if (useSourceProofs && expressions.Count != 0)
+            {
+                HashSet<INamedTypeSymbol> roots = new(SymbolEqualityComparer.Default);
+                foreach (var (j, member) in methods)
+                {
+                    if (!expressions.Contains(j)) continue;
+                    var root = member.ContainingType;
+                    while (root.ContainingType != null) root = root.ContainingType;
+                    roots.Add(root);
+                }
+                var names = roots.Select(NativeName).ToHashSet(StringComparer.Ordinal);
+                foreach (var tree in originals)
+                    generatedTrees.Add(WithoutProofTypes(baselineCompilation, tree, names));
+                var combined = proofs.Count == 0 ? bodies : bodies.Concat(proofs).ToDictionary();
+                var templates = roots.Select(symbol => (symbol, tree: Declarations.Source(symbol,
+                    initializers: initializers, imports: imports, fieldLikeEvents: fieldLikeEvents))).ToArray();
+                var attributes = compilerContext.AddSyntaxTrees(generatedTrees).AddSyntaxTrees(templates.Select(t => t.tree));
+                foreach (var (symbol, template) in templates)
+                {
+                    var source = Declarations.Source(symbol, combined, initializers, imports, fieldLikeEvents: fieldLikeEvents);
+                    generatedTrees.Add(Declarations.BindGeneratedCode(attributes, template, source, symbol, detail =>
+                    {
+                        if (omissions.Add(detail)) Console.Error.WriteLine(detail);
+                    }));
+                }
+            }
+            if (verb == "lift" && fillStubs)
+            {
+                var liftedStubs = new List<LiftedStub>();
+                foreach (var (j, member) in methods)
+                {
+                    string key = $"{image.Name}!0x{catalog.Methods[j].Token:X8}";
+                    if (!bodies.TryGetValue(member.MetadataToken, out var body)) continue;
+                    liftedStubs.Add(new(j, key, runtime.Name(catalog.Methods[j].Owner), member, runtime.Signature(j), body, initializers.GetValueOrDefault(member.MetadataToken), tiers[key]));
+                }
+                activeStubEdits = StubFiller.Plan(baselineCompilation, originals, liftedStubs, fieldLikeEventStubs, catalog, Selected);
+                foreach (var group in activeStubEdits.GroupBy(e => e.TreeIndex))
+                    trees[group.Key] = StubFiller.Apply(originals[group.Key], [.. group]);
+            }
             var edits = supplied == null ? AssemblyEdits.Emit(baselineCompilation, trees) : new AssemblyEditResult(baselineCompilation, [], []);
             if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
+            if (verb == "lift" && fillStubs && activeStubEdits != null && edits.Rejected.Count != 0)
+            {
+                foreach (int rejectedTree in edits.Rejected.Keys.ToArray())
+                {
+                    var treeEdits = activeStubEdits.Where(e => e.TreeIndex == rejectedTree).ToList();
+                    List<StubEdit> surviving = [];
+                    foreach (var edit in treeEdits)
+                    {
+                        var singleTree = StubFiller.Apply(originals[rejectedTree], [.. surviving, edit]);
+                        var probeList = originals.ToList();
+                        probeList[rejectedTree] = singleTree;
+                        var singleAttempt = AssemblyEdits.Emit(baselineCompilation, probeList);
+                        if (singleAttempt.Diagnostics == null && singleAttempt.Rejected.Count == 0)
+                            surviving.Add(edit);
+                        else
+                        {
+                            revertedBodyCount += edit.Keys.Length;
+                            foreach (string rk in edit.Keys) tiers[rk] = "unclassified";
+                        }
+                    }
+                    activeStubEdits.RemoveAll(e => e.TreeIndex == rejectedTree);
+                    activeStubEdits.AddRange(surviving);
+                    trees[rejectedTree] = StubFiller.Apply(originals[rejectedTree], surviving);
+                }
+                edits = AssemblyEdits.Emit(baselineCompilation, trees);
+                if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
+            }
             using var expressionBytes = new MemoryStream();
             var expressionCompilation = baselineCompilation.RemoveAllSyntaxTrees().AddSyntaxTrees(generatedTrees);
-            using var expressionPe = expressions.Count != 0 && expressionCompilation.Emit(expressionBytes).Success ? new System.Reflection.PortableExecutable.PEReader(new MemoryStream(expressionBytes.ToArray())) : null;
+            if (expressions.Count != 0 && expressionCompilation.Emit(expressionBytes) is { Success: false } failedProof)
+            {
+                compileErrors = [.. failedProof.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)
+                    .Select(d => "Expression proof: " + d)];
+                failedImage = image.Name;
+                return;
+            }
+            using var expressionPe = expressions.Count != 0 ? new System.Reflection.PortableExecutable.PEReader(new MemoryStream(expressionBytes.ToArray())) : null;
             var expressionRef = expressionPe == null ? null : MetadataReference.CreateFromImage(expressionBytes.ToArray());
             var expressionReader = expressionRef == null ? null : CSharpCompilation.Create("ExpressionReader", references: deps.Append(expressionRef), options: options);
             var expressionAssembly = expressionReader?.GetAssemblyOrModuleSymbol(expressionRef!) as IAssemblySymbol;
-            var families = methods.Where(m => slices.HasGeneratedChildren(m.Index)).Select(m => Group($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).Where(g => g.Length > 1).ToArray();
+            var families = methods.Where(m => (verb != "verify" || Selected($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")) && slices.HasGeneratedChildren(m.Index)).Select(m => Group($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).Where(g => g.Length > 1).ToArray();
             var simpleOriginal = new Lazy<bool>(() => SimpleScope.Matches(originalPe, catalog, image, runtime));
+            bool tierZeroLift = verb == "lift" && repair == null && supplied == null;
             var candidateReader = CSharpCompilation.Create("CandidateReader", references: deps, options: options);
             if ((repair != null || submission != null) && applyModel)
             {
@@ -551,6 +816,93 @@ static class AssemblyRecovery
                 }
             }
             var compilation = edits.Compilation;
+            byte[] bytes = suppliedBytes == null ? edits.Bytes : suppliedBytes[folder];
+            var candidateRef = MetadataReference.CreateFromImage(bytes);
+            HashSet<(string Method, string Code)> imageChecks = [];
+
+            var imageCheck = CheckImage(bytes, candidateRef, scope, selectedMethods, selectedTypes, imageChecks, compilation, probe: false, stageDrafts: !tierZeroLift);
+
+            if (tierZeroLift)
+            {
+                int ProposedCount() => methods.Count(m => bodies.ContainsKey(m.Method.MetadataToken) &&
+                    Selected($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")) + fieldLikeEventTokens.Count;
+                int proposed = fillStubs ? 0 : ProposedCount();
+                while (true)
+                {
+                    HashSet<int> affected = [];
+                    if (activeStubEdits != null)
+                    {
+                        foreach (var bad in activeStubEdits.Where(e => e.Keys.Any(key => !imageCheck.ProvenBodies.Contains(key)) ||
+                            edits.Rejected.ContainsKey(e.TreeIndex)).ToArray())
+                        {
+                            activeStubEdits.Remove(bad);
+                            affected.Add(bad.TreeIndex);
+                            revertedBodyCount += bad.Keys.Length;
+                            foreach (string key in bad.Keys) tiers[key] = "unclassified";
+                        }
+                        foreach (int ti in affected)
+                            trees[ti] = StubFiller.Apply(originals[ti], activeStubEdits.Where(e => e.TreeIndex == ti).ToList());
+                    }
+                    else if (regenerateFreshTree != null)
+                    {
+                        foreach (var (j, member) in methods)
+                        {
+                            string key = $"{image.Name}!0x{catalog.Methods[j].Token:X8}";
+                            if (!Selected(key) || !bodies.ContainsKey(member.MetadataToken) && !fieldLikeEventTokens.ContainsKey(key)) continue;
+                            var root = member.ContainingType;
+                            while (root.ContainingType != null) root = root.ContainingType;
+                            int ti = top.FindIndex(t => SymbolEqualityComparer.Default.Equals(t.Symbol, root));
+                            if (imageCheck.ProvenBodies.Contains(key) && !edits.Rejected.ContainsKey(ti)) continue;
+                            bodies.Remove(member.MetadataToken);
+                            initializers.Remove(member.MetadataToken);
+                            tiers[key] = "unclassified";
+                            if (fieldLikeEventTokens.TryGetValue(key, out int evTok))
+                            {
+                                fieldLikeEvents.Remove(evTok);
+                                foreach (var paired in fieldLikeEventTokens.Where(p => p.Value == evTok).Select(p => p.Key).ToArray())
+                                {
+                                    fieldLikeEventTokens.Remove(paired);
+                                    tiers[paired] = "unclassified";
+                                }
+                            }
+                            if (ti >= 0) affected.Add(ti);
+                        }
+                        foreach (int ti in affected)
+                            trees[ti] = generatedTrees[ti] = regenerateFreshTree(ti);
+                    }
+                    if (affected.Count == 0) break;
+                    edits = AssemblyEdits.Emit(baselineCompilation, trees);
+                    if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
+                    compilation = edits.Compilation;
+                    bytes = edits.Bytes;
+                    candidateRef = MetadataReference.CreateFromImage(bytes);
+                    imageChecks.Clear();
+                    imageCheck = CheckImage(bytes, candidateRef, scope, selectedMethods, selectedTypes, imageChecks, compilation, probe: false, stageDrafts: false);
+                }
+                if (activeStubEdits != null)
+                    acceptedBodyCount += activeStubEdits.Sum(e => e.Keys.Length);
+                else
+                {
+                    int accepted = ProposedCount();
+                    acceptedBodyCount += accepted;
+                    revertedBodyCount += proposed - accepted;
+                    foreach (var (j, member) in methods)
+                    {
+                        string key = $"{image.Name}!0x{catalog.Methods[j].Token:X8}";
+                        if (!Selected(key) || member.IsAbstract || member.IsExtern || bodies.ContainsKey(member.MetadataToken) || fieldLikeEventTokens.ContainsKey(key)) continue;
+                        if (contracts.TryGetValue(key, out var group))
+                        {
+                            string draftPath = $"drafts/{folder}/0x{catalog.Methods[j].Token:X8}.txt";
+                            Stage(Path.Combine(dir, draftPath), Encoding.UTF8.GetBytes(Slice.Render(pe.Base, key, group)));
+                            int idx = imageCheck.Items.FindIndex(r => r.Method == key);
+                            if (idx >= 0 && imageCheck.Items[idx].Draft == null)
+                                imageCheck.Items[idx] = imageCheck.Items[idx] with { Draft = draftPath };
+                        }
+                    }
+                }
+            }
+
+            completedChecks.UnionWith(imageChecks);
             compiled.Add(name, compilation);
             int fileIndex = 0;
             foreach (var tree in compilation.SyntaxTrees)
@@ -562,20 +914,19 @@ static class AssemblyRecovery
                 snapshot.Add(Path.GetRelativePath(dir, path), content);
                 if (!File.Exists(path) || File.ReadAllText(path) != tree.ToString()) Stage(path, content);
             }
-            byte[] bytes = suppliedBytes == null ? edits.Bytes : suppliedBytes[folder];
             if (supplied == null) Stage(Path.Combine(dir, "build", folder), bytes);
             snapshot.Add(folder, bytes);
-            var candidateRef = MetadataReference.CreateFromImage(bytes);
             builtReferences.Add(name, candidateRef);
-            var imageCheck = CheckImage(bytes, candidateRef, scope, selectedMethods, selectedTypes, completedChecks, compilation, probe: false);
             count += imageCheck.Checked;
-            passed += imageCheck.Passed;
+            passed += imageCheck.Passed.Count;
             items.AddRange(imageCheck.Items);
 
-            (int Checked, int Passed, List<Review> Items) CheckImage(byte[] bytes, MetadataReference candidateRef, string? scope, HashSet<string>? selectedMethods, HashSet<string>? selectedTypes, HashSet<(string Method, string Code)> completedChecks, CSharpCompilation compilation, bool probe)
+            (int Checked, HashSet<string> Passed, HashSet<string> ProvenBodies, List<Review> Items) CheckImage(byte[] bytes, MetadataReference candidateRef, string? scope, HashSet<string>? selectedMethods, HashSet<string>? selectedTypes, HashSet<(string Method, string Code)> completedChecks, CSharpCompilation compilation, bool probe, bool stageDrafts = true)
             {
                 bool Selected(string key) => selectedMethods == null || selectedMethods.Contains(key);
-                int count = 0, passed = 0;
+                int count = 0;
+                HashSet<string> passed = new(StringComparer.Ordinal);
+                HashSet<string> provenBodies = new(StringComparer.Ordinal);
                 List<Review> items = [];
                 var reader = candidateReader.AddReferences(candidateRef);
                 var candidate = (IAssemblySymbol)reader.GetAssemblyOrModuleSymbol(candidateRef)!;
@@ -633,7 +984,7 @@ static class AssemblyRecovery
                 var localTokens = generatedMatches.Where(p => p.Value != null && catalog.Methods[indices[p.Key]].Name.Contains(">g__", StringComparison.Ordinal)).ToDictionary(p => catalog.Methods[indices[p.Key]].Token, p => p.Value!.Identity.Token);
                 bool exactDeclarations = !omittedAttributes && implementation && originalMetadata.TypeDefinitions.Count == image.Types.Count + (hasModuleType ? 0 : 1) && DeclarationMetadata.Matches(originalPe, managedPe, localTokens: localTokens.ToDictionary(p => (uint)declarationMethods[p.Key], p => p.Value));
                 bool declarations = !omittedAttributes && (exactDeclarations || globals && declarationMethods.All(p => p.Key == (uint)p.Value) && DeclarationOnlyScope.Matches(originalPe, managedPe, catalog, image));
-                var unselectedLocals = scope == null ? null : generatedMatches.Where(p => p.Value == null && !Selected(p.Key)).Select(p => catalog.Methods[indices[p.Key]].Token).ToHashSet();
+                var unselectedLocals = !isScoped ? null : generatedMatches.Where(p => p.Value == null && !Selected(p.Key)).Select(p => catalog.Methods[indices[p.Key]].Token).ToHashSet();
                 bool simple = !omittedAttributes && globals && simpleOriginal.Value && SimpleScope.Matches(managedPe, catalog, image, runtime, localTokens, unselectedLocals);
                 var aliases = comparisons.Values.Distinct().SelectMany(c => c.Types).Distinct().GroupBy(p => p.Key).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().Value);
                 var stateMachineAliases = ResolveStateMachineAliases(Enumerable.Range(image.Types.Start, image.Types.Count).Select(runtime.Name), candidate, aliases);
@@ -686,7 +1037,7 @@ static class AssemblyRecovery
                             issues.AddRange(DeclarationJoin.PropertyIssues(catalog, i, actualType, "candidate", Accessor));
                         }
                         if (findings.Length != 0 || issues.Count != 0) items.Add(new(key, findings.Length == 0 ? "unpaired" : "parity", 0, null, [], findings, [.. issues]));
-                        else if (scope == null && !simple && !declarations && catalog.Types[i].Methods.Count == 0) items.Add(new(key, "unknown", 0, null, [], [], ["Check the complete declaration and layout of this type."]));
+                        else if (!isScoped && !simple && !declarations && catalog.Types[i].Methods.Count == 0) items.Add(new(key, "unknown", 0, null, [], [], ["Check the complete declaration and layout of this type."]));
                     }
                 }
                 string? declarationObligation = null;
@@ -735,7 +1086,7 @@ static class AssemblyRecovery
                     var rootType = method.ContainingType;
                     while (rootType.ContainingType != null) rootType = rootType.ContainingType;
                     int group = top.FindIndex(t => SymbolEqualityComparer.Default.Equals(t.Symbol, rootType));
-                    if (!probe && edits.Rejected.TryGetValue(group, out var errors))
+                    if (!probe && stageDrafts && edits.Rejected.TryGetValue(group, out var errors))
                     {
                         string rejected = $"drafts/{folder}/0x{catalog.Methods[j].Token:X8}.txt";
                         Contract(key);
@@ -767,7 +1118,7 @@ static class AssemblyRecovery
                             simpleBody = empty.Contains(j) ? il.Length == 1 && il.ReadByte() == (byte)ILOpCode.Ret : ScalarParity.Read(il, runtime.Type(catalog.Methods[j].Result)) != null;
                         }
                     }
-                    if (!simpleBody && !method.IsAbstract && !method.IsExtern)
+                    if ((!simpleBody || tierZeroLift) && !method.IsAbstract && !method.IsExtern)
                     {
                         contract = Contract(key);
                         var comparison = comparisons.GetValueOrDefault(key);
@@ -776,12 +1127,13 @@ static class AssemblyRecovery
                         if (resolvedTypeMap != null) contract = FamilyComparison.AlignTypes(contract, resolvedTypeMap, resolvedTypeRegex);
                         if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper)];
                     }
-                    if ((probe || !failures.ContainsKey(key)) && declarations && actual != null && findings.Length == 0 && (method.IsAbstract || method.IsExtern)) { passed++; continue; }
+                    if ((probe || !failures.ContainsKey(key)) && declarations && actual != null && findings.Length == 0 && (method.IsAbstract || method.IsExtern)) { passed.Add(key); continue; }
                     string? draft = null;
-                    if (!probe && verb == "lift" && !method.IsAbstract && !method.IsExtern && !bodies.ContainsKey(method.MetadataToken))
+                    if (!probe && verb == "lift" && !fillStubs && !method.IsAbstract && !method.IsExtern && !bodies.ContainsKey(method.MetadataToken) && !fieldLikeEventTokens.ContainsKey(key))
                     {
                         draft = $"drafts/{folder}/0x{catalog.Methods[j].Token:X8}.txt";
-                        Stage(Path.Combine(dir, draft), Encoding.UTF8.GetBytes(Slice.Render(pe.Base, key, contracts[key])));
+                        if (stageDrafts)
+                            Stage(Path.Combine(dir, draft), Encoding.UTF8.GetBytes(Slice.Render(pe.Base, key, contracts[key])));
                     }
                     string existingDraft = $"drafts/{folder}/0x{catalog.Methods[j].Token:X8}.txt";
                     if (draft == null && !bodies.ContainsKey(method.MetadataToken) && File.Exists(Path.Combine(dir, existingDraft))) draft = existingDraft;
@@ -797,7 +1149,7 @@ static class AssemblyRecovery
                             var target = candidate.GetTypeByMetadataName(paired.Identity.DeclaringType)?.GetMembers().OfType<IMethodSymbol>().SingleOrDefault(m => m.MetadataToken == paired.Identity.Token);
                             if (encoded != null && target != null && Matches(target, encoded, runtime.Signature(childIndex))) (pairedCalls ??= [])[encoded.MetadataToken] = target.MetadataToken;
                         }
-                    bool equalExpression = proof != null && actual != null && IntegerParity.Matches(expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken, pairedCalls);
+                    bool equalExpression = proof != null && actual != null && IntegerParity.Matches(expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken, pairedCalls, allowTypedLocals: tables.ContainsKey(j));
                     if (!equalExpression && fieldLeaves.Contains(j) && proof != null && actual != null && FieldParity.MissingSetterStore(key, reg.Entries[j] - pe.Base, expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken) is { } storeFinding)
                         findings = [.. findings, storeFinding];
                     if (!equalExpression && proof != null && actual != null) findings = [.. findings, .. ComparisonParity.Compare(key, expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken, actual.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>().Skip(1).Any())];
@@ -809,29 +1161,33 @@ static class AssemblyRecovery
                     bool independent = !omittedAttributes && implementation && actual != null && (simpleBody || equalExpression && (integerBodies.Contains(j) || fieldLeaves.Contains(j)) || method.IsAbstract && actual.IsAbstract && reg.Entries[j] == 0)
                         && SimpleScope.IndependentMethod(originalPe, method.MetadataToken, managedPe, actual.MetadataToken, catalog, runtime, image, j, fieldLeaves.Contains(j), ResolveStorage);
                     var review = BodyParity.Compare(key, method, actual, managedPe, runtime.Type(catalog.Methods[j].Result), scalars.TryGetValue(j, out double value) ? value : null, empty.Contains(j), equalExpression, draft, findings, independent || exactDeclarations || simple && generatedMatches.GetValueOrDefault(key) != null);
+
                     if (!probe && failures.TryGetValue(key, out var rejectedBody)) review = rejectedBody with { Draft = draft };
-                    if (review == null && familyObligations.ContainsKey(key)) review = new(key, "unknown", 0, draft, [], [], []);
+                    bool matchedBody = actual != null && (simpleBody || equalExpression) && findings.Length == 0 &&
+                        (review == null || DeclarationOnly(review));
+                    string[] pending = contract == null ? [] : [.. OpenEvidence.For(contract, tables.ContainsKey(j), matchedBody)];
+                    if (tierZeroLift && matchedBody && contract != null && pending.Length == 0 && !familyObligations.ContainsKey(key))
+                        provenBodies.Add(key);
+                    if (review == null && (familyObligations.ContainsKey(key) || tierZeroLift && pending.Length != 0))
+                        review = new(key, "unknown", 0, draft, [], [], []);
                     if (review != null)
                     {
-                        bool closedLeaf = equalExpression && (integerBodies.Contains(j) || fieldLeaves.Contains(j)) && review.Findings.Length == 0 && review.Unresolved is [BodyParity.DeclarationObligation];
-                        var pending = contract == null || closedLeaf ? [] : OpenEvidence.For(contract, tables.ContainsKey(j));
                         bool debug = parityOptions.Downgrade(runtime.Method(j), method.Name, !method.IsStatic && method.Parameters.Length == 0 && method.ReturnsVoid);
                         items.Add(review with { Findings = debug ? [.. review.Findings.Select(f => f with { Severity = "LOW" })] : review.Findings, Unresolved = [.. review.Unresolved, .. pending, .. familyObligations.GetValueOrDefault(key) ?? []] });
                     }
                     else if (independent || simple || exactDeclarations)
                     {
-                        passed++;
-                        if (scope == null && !simple && !declarations)
+                        passed.Add(key);
+                        if (!isScoped && !simple && !declarations)
                             declarationObligation ??= $"{image.Name}!0x{catalog.Types[catalog.Methods[j].Owner].Token:X8}";
                     }
-                    else items.Add(new(key, "unknown", 0, null, [], [], ["Check the complete assembly declaration set before publication."]));
+                    else items.Add(new(key, "unknown", 0, null, [], [], [AssemblyObligation]));
                 }
                 if (declarationObligation != null)
                 {
-                    const string obligation = "Check the complete assembly declaration set before publication.";
                     int item = items.FindIndex(r => r.Method == declarationObligation);
-                    if (item < 0) items.Add(new(declarationObligation, "unknown", 0, null, [], [], [obligation]));
-                    else items[item] = items[item] with { Unresolved = [.. items[item].Unresolved, obligation] };
+                    if (item < 0) items.Add(new(declarationObligation, "unknown", 0, null, [], [], [AssemblyObligation]));
+                    else items[item] = items[item] with { Unresolved = [.. items[item].Unresolved, AssemblyObligation] };
                 }
                 string? attributeTarget = selectedTypes != null
                     ? Enumerable.Range(image.Types.Start, image.Types.Count)
@@ -853,9 +1209,11 @@ static class AssemblyRecovery
                     string[] obligations = related.Where(k => !pairedEdges.Contains((key, k)) && !pairedEdges.Contains((k, key))).Order(StringComparer.Ordinal).Select(k => "Pair the regenerated body with " + k + ".").ToArray();
                     if (obligations.Length == 0) continue;
                     if (item >= 0) items[item] = items[item] with { Unresolved = [.. items[item].Unresolved, .. obligations] };
-                    else { items.Add(new(key, "unknown", 0, null, [], [], obligations)); passed--; }
+                    else items.Add(new(key, "unknown", 0, null, [], [], obligations));
                 }
-                return (count, passed, items);
+                passed.ExceptWith(items.Select(item => item.Method));
+                provenBodies.ExceptWith(items.Where(item => !DeclarationOnly(item)).Select(item => item.Method));
+                return (count, passed, provenBodies, items);
             }
             visiting.Remove(name);
         }
@@ -867,7 +1225,7 @@ static class AssemblyRecovery
             applyModel = true;
             previous = new(builtReferences, StringComparer.OrdinalIgnoreCase);
             builtReferences.Clear(); compiled.Clear(); items.Clear(); outputs.Clear(); snapshot.Clear(); tiers.Clear();
-            count = 0; passed = 0; completedChecks.Clear();
+            count = 0; passed = 0; acceptedBodyCount = 0; revertedBodyCount = 0; completedChecks.Clear();
             foreach (var name in targets.Keys.Order(StringComparer.Ordinal)) Build(name);
             if (supplied == null && compileErrors == null)
                 foreach (var (name, compilation) in compiled)
@@ -928,7 +1286,11 @@ static class AssemblyRecovery
         if (scripts) Reports.Save(Path.Combine(dir, "script-identity-map.json"), ScriptIdentityMap.Create(compiled.Select(p => (targets[p.Key].Name, p.Value))));
         repair?.Cancellation.ThrowIfCancellationRequested();
         Reports.Save(report, new Report(1, input, policy, reportScope, count, passed, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()));
-        if ((verb == "verify" || repair != null) && supplied == null && scope == null && count == indices.Count && passed == count && items.Count == 0) Workspace.Publish(dir, snapshot);
+        if ((verb == "verify" || repair != null) && supplied == null && !isScoped && count == indices.Count && passed == count && items.Count == 0) Workspace.Publish(dir, snapshot);
+        if (hasTypeFilter)
+            Console.WriteLine($"scoped verify: {selectedTypes!.Count} types ({count}/{indices.Count} methods); verified/ publication disabled");
+        if (verb == "lift" && repair == null)
+            Console.WriteLine($"{(fillStubs ? "filled stubs" : "lifted bodies")}: {acceptedBodyCount} (reverted {revertedBodyCount})");
         Console.WriteLine(string.Join("; ", tiers.Where(p => Selected(p.Key)).GroupBy(p => p.Value).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Key} {g.Count()}/{count}")));
         Console.WriteLine($"checked {count}; passed {passed}; findings {items.Sum(r => r.Findings.Length)}");
         if (submission != null)
@@ -940,11 +1302,23 @@ static class AssemblyRecovery
         return verb == "scaffold" || items.Count == 0 ? 0 : 2;
     }
 
+    internal static SyntaxTree WithoutProofTypes(CSharpCompilation compilation, SyntaxTree tree, HashSet<string> names)
+    {
+        var model = compilation.GetSemanticModel(tree);
+        var root = tree.GetRoot();
+        var declarations = root.DescendantNodes(n => n is CompilationUnitSyntax or BaseNamespaceDeclarationSyntax)
+            .Where(n => n is BaseTypeDeclarationSyntax or DelegateDeclarationSyntax &&
+                model.GetDeclaredSymbol(n) is INamedTypeSymbol type && names.Contains(NativeName(type)))
+            .ToArray();
+        if (declarations.Length == 0) return tree;
+        return tree.WithRootAndOptions(root.RemoveNodes(declarations, SyntaxRemoveOptions.KeepUnbalancedDirectives)!, tree.Options);
+    }
+
     static bool IsSymlink(FileSystemInfo info) =>
         (info.Attributes != (FileAttributes)(-1) && (info.Attributes & FileAttributes.ReparsePoint) != 0) ||
         info.LinkTarget != null;
 
-    static void RejectSymlinkChain(string workspaceRoot, string targetPath, bool isFile)
+    internal static void RejectSymlinkChain(string workspaceRoot, string targetPath, bool isFile)
     {
         string fullRoot = Path.GetFullPath(workspaceRoot);
         if (IsSymlink(new DirectoryInfo(fullRoot)))
@@ -974,7 +1348,7 @@ static class AssemblyRecovery
         }
     }
 
-    static List<string> EnumerateVerifiedSourceFiles(string workspaceRoot, string startDir)
+    internal static List<string> EnumerateVerifiedSourceFiles(string workspaceRoot, string startDir)
     {
         RejectSymlinkChain(workspaceRoot, startDir, isFile: false);
         List<string> files = [];

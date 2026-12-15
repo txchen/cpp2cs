@@ -33,12 +33,40 @@ static class AlignedCallParity
                bcl == "mscorlib.dll!System.Object::ReferenceEquals(System.Object,System.Object)->System.Boolean";
     }
 
+    static string MethodPrefix(string signature)
+    {
+        string head = signature.Split(" slot ", 2)[0];
+        int paren = head.IndexOf('(');
+        if (paren > 0) head = head[..paren];
+        int sep = head.IndexOf("::", StringComparison.Ordinal);
+        if (sep > 0)
+        {
+            int lt = head.IndexOf('<', sep + 2);
+            if (lt > sep + 2) head = head[..lt];
+        }
+        return head;
+    }
+
+    static bool MayAliasUnresolved(CallSite unresolved, string key, string keyPrefix)
+    {
+        if (unresolved.Candidates.Length == 0) return true;
+        foreach (string raw in unresolved.Candidates)
+        {
+            string normalized = ParentingCall.Normalize(raw.Split(" slot ", 2)[0]);
+            if (normalized == key || MethodPrefix(normalized) == keyPrefix)
+                return true;
+        }
+        return false;
+    }
+
     public static IEnumerable<Finding> Compare(MethodContract original, MethodContract candidate, ulong imageBase, ParityOptions? options = null)
     {
         if (!original.CompleteExtent || !candidate.CompleteExtent || original.OpaqueHandler || candidate.OpaqueHandler) yield break;
-        var left = original.Calls.ToLookup(Name);
+        var left = original.Calls.Where(c => !c.IsRuntimeHelper).ToLookup(Name);
         var right = candidate.Calls.ToLookup(Name);
-        if (left.Contains(null) || right.Contains(null)) yield break;
+        if (right.Contains(null)) yield break;
+        var unresolvedLeft = left[null].ToArray();
+        bool hasStrictUnresolvedLeft = unresolvedLeft.Length != 0;
         HashSet<FrameValue> branchedResults = [.. candidate.StringReads];
         bool IsInlineImplicitBoolArg(FrameValue value) => IsUnityObjectImplicitBool(value) && !branchedResults.Contains(value);
         HashSet<string> implicitArgOrigins = [];
@@ -48,75 +76,96 @@ static class AlignedCallParity
                     implicitArgOrigins.Add(v.Origin);
         var candidateWithoutImplicitArgs = implicitArgOrigins.Count == 0 ? candidate : candidate with { Calls = [.. candidate.Calls.Where(c => !implicitArgOrigins.Contains($"call:{c.Site}"))] };
         foreach (var group in left)
-        foreach (var before in group)
         {
-            if (group.Key == null || before.Result == null) continue;
-            var peers = right[group.Key].ToArray();
-            if (peers.Length == 0) continue;
-            var arm = TruthArms.At(original, before.Site);
-            var candidateForArm = arm?.Predicate.EndsWith(UnityObjectImplicitBool, StringComparison.Ordinal) == true ? candidateWithoutImplicitArgs : candidate;
-            int? occurrence = null;
-            if (group.Count() != 1 || peers.Length != 1)
+            if (group.Key == null) continue;
+            bool allowOnlyEnumCheck = false;
+            if (hasStrictUnresolvedLeft)
             {
-                if (group.Count() == peers.Length && TruthArms.UnavoidableOrder(original, [.. group]) is { } ordered && TruthArms.UnavoidableOrder(candidate, peers) is { } aligned)
-                {
-                    occurrence = Array.IndexOf(ordered, before);
-                    peers = [aligned[occurrence.Value]];
-                }
-                else
-                {
-                    if (arm == null || group.Any(c => TruthArms.At(original, c.Site)?.Predicate != arm.Predicate) || peers.Any(c => TruthArms.At(candidateForArm, c.Site)?.Predicate != arm.Predicate) || group.Count(c => TruthArms.At(original, c.Site) == arm) != 1) continue;
-                    peers = [.. peers.Where(c => TruthArms.At(candidateForArm, c.Site) == arm)];
-                }
+                string keyPrefix = MethodPrefix(group.Key);
+                bool isClosedGenericStatic = group.Count() == 1 &&
+                    group.First() is { GenericArguments.Length: > 0 } single &&
+                    !single.Arguments.Any(a => a.Role == "receiver") &&
+                    original.Usages.Count(u => u.Usage.Kind == 6 && u.Usage.Value.StartsWith(group.Key + " ", StringComparison.Ordinal)) <= 1;
+                if (unresolvedLeft.Any(u => !(isClosedGenericStatic && u.Candidates.Length == 0) && MayAliasUnresolved(u, group.Key, keyPrefix)))
+                    continue;
+                allowOnlyEnumCheck = true;
             }
-            if (peers is not [var after]) continue;
-            string site = $"0x{before.Site - imageBase:X8}";
-            string subject = arm == null ? group.Key : $"{group.Key} when {arm.Predicate} is {(arm.Value ? "true" : "false")}";
-            if (occurrence != null) subject += $" call {occurrence.Value + 1}";
-            Finding Difference(string code, string slot, string expected, string actual) => new(code, "HIGH", site, $"{subject} {slot}: {expected}", $"{slot}: {actual}", Reports.Fingerprint(new[] { original.Key, code, subject, slot, expected, actual }), false);
-            var peerArm = TruthArms.At(candidateForArm, after.Site);
-            if (arm != peerArm)
+            foreach (var before in group)
             {
-                if (arm != null && peerArm?.Predicate == arm.Predicate && before.Result.Type == "System.Void") yield return Difference("BRANCH_CALL_POLARITY_MISMATCH", arm.Predicate, arm.Value.ToString(), peerArm.Value.ToString());
-                continue;
-            }
-            var receiver = before.Arguments.FirstOrDefault(a => a.Role == "receiver")?.Value;
-            var peer = after.Arguments.FirstOrDefault(a => a.Role == "receiver")?.Value;
-            bool KnownRoot(string origin) => origin is "this" or "static" || origin.StartsWith("arg", StringComparison.Ordinal) || original.Calls.Any(c => c.Result != null && c.Candidates is [var n] && n.Contains("::get_", StringComparison.Ordinal) && (origin == $"result:{c.Site:X}" || origin == $"call:{c.Site}"));
-            if (group.Key.Contains("::get_", StringComparison.Ordinal) && receiver is { Kind: "receiver" } && peer is { Kind: "receiver" } && (peer.Origin == "this" || peer.Origin.StartsWith("arg", StringComparison.Ordinal) && !peer.Origin.Contains('.')) && original.Fields.Any(f => f.Access == Iced.Intel.OpAccess.Read && f.DeclaringType != null && f.Receiver + "." + f.Field == receiver.Origin && KnownRoot(f.Receiver)))
-                yield return Difference("INLINED_FOREIGN_FIELD_READ_MISSING", "receiver", receiver.Origin, peer.Origin);
-            static BoundArgument[] Parameters(CallSite call) => [.. call.Arguments.Where(a => a.Role is not ("receiver" or "result")).OrderBy(a => a.Position)];
-            var a = Parameters(before);
-            var b = Parameters(after);
-            if (!a.Select(p => p.Type).SequenceEqual(b.Select(p => p.Type))) continue;
-            for (int i = 0; i < a.Length; i++)
-            {
-                if (a[i].Value is not { } x || b[i].Value is not { } y) continue;
-                if (a[i].Type == "System.Boolean" && x.Kind == "integer" && x.Bits <= 1 && IsInlineImplicitBoolArg(y))
+                if (before.Result == null) continue;
+                var peers = right[group.Key].ToArray();
+                if (peers.Length == 0) continue;
+                var arm = TruthArms.At(original, before.Site);
+                var candidateForArm = arm?.Predicate.EndsWith(UnityObjectImplicitBool, StringComparison.Ordinal) == true ? candidateWithoutImplicitArgs : candidate;
+                int? occurrence = null;
+                if (group.Count() != 1 || peers.Length != 1)
                 {
-                    yield return Difference("STACK_BOOL_ARG_MISMATCH", $"argument {i}", $"{(x.Bits == 0 ? "false" : "true")} ({x.Bits})", "UnityEngine.Object::op_Implicit(UnityEngine.Object)");
+                    if (group.Count() == peers.Length && TruthArms.UnavoidableOrder(original, [.. group]) is { } ordered && TruthArms.UnavoidableOrder(candidate, peers) is { } aligned)
+                    {
+                        occurrence = Array.IndexOf(ordered, before);
+                        peers = [aligned[occurrence.Value]];
+                    }
+                    else
+                    {
+                        if (arm == null || group.Any(c => TruthArms.At(original, c.Site)?.Predicate != arm.Predicate) || peers.Any(c => TruthArms.At(candidateForArm, c.Site)?.Predicate != arm.Predicate) || group.Count(c => TruthArms.At(original, c.Site) == arm) != 1) continue;
+                        peers = [.. peers.Where(c => TruthArms.At(candidateForArm, c.Site) == arm)];
+                    }
+                }
+                if (peers is not [var after]) continue;
+                string site = $"0x{before.Site - imageBase:X8}";
+                string subject = arm == null ? group.Key : $"{group.Key} when {arm.Predicate} is {(arm.Value ? "true" : "false")}";
+                if (occurrence != null) subject += $" call {occurrence.Value + 1}";
+                Finding Difference(string code, string slot, string expected, string actual) => new(code, "HIGH", site, $"{subject} {slot}: {expected}", $"{slot}: {actual}", Reports.Fingerprint(new[] { original.Key, code, subject, slot, expected, actual }), false);
+                var peerArm = TruthArms.At(candidateForArm, after.Site);
+                if (arm != peerArm)
+                {
+                    if (!allowOnlyEnumCheck && arm != null && peerArm?.Predicate == arm.Predicate && before.Result.Type == "System.Void") yield return Difference("BRANCH_CALL_POLARITY_MISMATCH", arm.Predicate, arm.Value.ToString(), peerArm.Value.ToString());
                     continue;
                 }
-                if (IsEligibleRefArgType(a[i]) && y.Kind == "null" && IsProvenNonNullRef(x))
+                var receiver = before.Arguments.FirstOrDefault(a => a.Role == "receiver")?.Value;
+                var peer = after.Arguments.FirstOrDefault(a => a.Role == "receiver")?.Value;
+                bool KnownRoot(string origin) => origin is "this" or "static" || origin.StartsWith("arg", StringComparison.Ordinal) || original.Calls.Any(c => c.Result != null && c.Candidates is [var n] && n.Contains("::get_", StringComparison.Ordinal) && (origin == $"result:{c.Site:X}" || origin == $"call:{c.Site}"));
+                if (!allowOnlyEnumCheck && group.Key.Contains("::get_", StringComparison.Ordinal) && receiver is { Kind: "receiver" } && peer is { Kind: "receiver" } && (peer.Origin == "this" || peer.Origin.StartsWith("arg", StringComparison.Ordinal) && !peer.Origin.Contains('.')) && original.Fields.Any(f => f.Access == Iced.Intel.OpAccess.Read && f.DeclaringType != null && f.Receiver + "." + f.Field == receiver.Origin && KnownRoot(f.Receiver)))
+                    yield return Difference("INLINED_FOREIGN_FIELD_READ_MISSING", "receiver", receiver.Origin, peer.Origin);
+                static BoundArgument[] Parameters(CallSite call) => [.. call.Arguments.Where(a => a.Role is not ("receiver" or "result")).OrderBy(a => a.Position)];
+                var a = Parameters(before);
+                var b = Parameters(after);
+                if (!a.Select(p => p.Type).SequenceEqual(b.Select(p => p.Type))) continue;
+                for (int i = 0; i < a.Length; i++)
                 {
-                    if (IsSymmetricNullEquality(group.Key, a) &&
-                        a[1 - i].Value is { Kind: "null" } or { Kind: "integer", Bits: 0 } &&
-                        b[1 - i].Value is { } other && IsProvenNonNullRef(other))
+                    if (a[i].Value is not { } x || b[i].Value is not { } y) continue;
+                    if (allowOnlyEnumCheck)
+                    {
+                        if (a[i].IsEnum && x.Kind == "integer" && y.Kind == "integer" && x.Bits != y.Bits && x.Bits <= 0x0fffffff && x.Bits < 100)
+                            yield return Difference("ENUM_ARG_MISMATCH", $"argument {i}", x.Text, y.Text);
                         continue;
-                    string expectedRef = x.Origin.Length != 0 ? $"{x.Text} ({x.Origin})" : x.Text;
-                    yield return Difference("DROPPED_NULL_REF_ARG", $"argument {i}", expectedRef, "null");
-                    continue;
+                    }
+                    if (a[i].Type == "System.Boolean" && x.Kind == "integer" && x.Bits <= 1 && IsInlineImplicitBoolArg(y))
+                    {
+                        yield return Difference("STACK_BOOL_ARG_MISMATCH", $"argument {i}", $"{(x.Bits == 0 ? "false" : "true")} ({x.Bits})", "UnityEngine.Object::op_Implicit(UnityEngine.Object)");
+                        continue;
+                    }
+                    if (IsEligibleRefArgType(a[i]) && y.Kind == "null" && IsProvenNonNullRef(x))
+                    {
+                        if (IsSymmetricNullEquality(group.Key, a) &&
+                            a[1 - i].Value is { Kind: "null" } or { Kind: "integer", Bits: 0 } &&
+                            b[1 - i].Value is { } other && IsProvenNonNullRef(other))
+                            continue;
+                        string expectedRef = x.Origin.Length != 0 ? $"{x.Text} ({x.Origin})" : x.Text;
+                        yield return Difference("DROPPED_NULL_REF_ARG", $"argument {i}", expectedRef, "null");
+                        continue;
+                    }
+                    string? code = a[i].Type switch
+                    {
+                        _ when a[i].IsEnum && x.Kind == "integer" && y.Kind == "integer" && x.Bits != y.Bits && x.Bits <= 0x0fffffff => x.Bits >= 100 ? "CALL_INT_ID_MISSING" : "ENUM_ARG_MISMATCH",
+                        "System.Int32" when x.Kind == "integer" && y.Kind == "integer" && (int)x.Bits != (int)y.Bits && x.Bits <= 0x0fffffff => x.Bits >= 100 ? "CALL_INT_ID_MISSING" : "CALL_SMALL_INT_ARG_MISMATCH",
+                        "System.Boolean" when x.Kind == "integer" && y.Kind == "integer" && x.Bits <= 1 && y.Bits <= 1 && x.Bits != y.Bits => a[i].Position >= 4 ? "STACK_BOOL_ARG_MISMATCH" : "BOOL_ARG_INVERSION",
+                        "System.String" when x.Kind is "usage" or "string" && y.Kind is "usage" or "string" && x.Text != y.Text && (a.Count(p => p.Type == "System.String") == 1 || options?.StringCalls.Contains(group.Key) == true) => "CALL_STRING_ARG_MISMATCH",
+                        "System.Single" or "System.Double" when x.Kind == "scalar" && y.Kind == "scalar" && x.Bits != y.Bits => "CALL_FLOAT_ARG_MISMATCH",
+                        _ => null
+                    };
+                    if (code != null) yield return Difference(code, $"argument {i}", x.Text, y.Text);
                 }
-                string? code = a[i].Type switch
-                {
-                    _ when a[i].IsEnum && x.Kind == "integer" && y.Kind == "integer" && x.Bits != y.Bits && x.Bits <= 0x0fffffff => x.Bits >= 100 ? "CALL_INT_ID_MISSING" : "ENUM_ARG_MISMATCH",
-                    "System.Int32" when x.Kind == "integer" && y.Kind == "integer" && (int)x.Bits != (int)y.Bits && x.Bits <= 0x0fffffff => x.Bits >= 100 ? "CALL_INT_ID_MISSING" : "CALL_SMALL_INT_ARG_MISMATCH",
-                    "System.Boolean" when x.Kind == "integer" && y.Kind == "integer" && x.Bits <= 1 && y.Bits <= 1 && x.Bits != y.Bits => a[i].Position >= 4 ? "STACK_BOOL_ARG_MISMATCH" : "BOOL_ARG_INVERSION",
-                    "System.String" when x.Kind is "usage" or "string" && y.Kind is "usage" or "string" && x.Text != y.Text && (a.Count(p => p.Type == "System.String") == 1 || options?.StringCalls.Contains(group.Key) == true) => "CALL_STRING_ARG_MISMATCH",
-                    "System.Single" or "System.Double" when x.Kind == "scalar" && y.Kind == "scalar" && x.Bits != y.Bits => "CALL_FLOAT_ARG_MISMATCH",
-                    _ => null
-                };
-                if (code != null) yield return Difference(code, $"argument {i}", x.Text, y.Text);
             }
         }
     }
