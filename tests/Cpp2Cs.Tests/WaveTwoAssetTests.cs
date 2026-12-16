@@ -37,6 +37,102 @@ public sealed class WaveTwoAssetTests : IDisposable
     }
 
     [Fact]
+    public void RestoreOnlyAlignedColorTexturesWithUniqueOriginalEvidence()
+    {
+        var serialized = BuildSerializedFile("2022.3.0f1", [
+            (1L, 28, "Wall", 8, 8, 12, 1, 1, new byte[64], "", 0UL, 0u),
+            (2L, 28, "Letters", 8, 8, 12, 1, 1, new byte[64], "", 0UL, 0u),
+            (3L, 28, "Tile", 8, 8, 12, 1, 1, new byte[64], "", 0UL, 0u),
+            (4L, 28, "Tile", 8, 8, 4, 1, 1, new byte[256], "", 0UL, 0u),
+            (5L, 28, "Panel", 8, 8, 12, 1, 1, new byte[64], "", 0UL, 0u)
+        ], [], [], null);
+        WriteFile(Original, "shared.assets", serialized);
+        const string meta = """
+            guid: 11111111111111111111111111111111
+            TextureImporter:
+              textureType: 0
+              isReadable: 0
+              textureSettings:
+                filterMode: 1
+              platformSettings:
+              - buildTarget: Standalone
+                overridden: 1
+                textureFormat: 4
+                textureCompression: 0
+              - buildTarget: Android
+                overridden: 0
+                textureFormat: 4
+                textureCompression: 0
+            """;
+        var png = ImageCodecs.EncodePng(8, 8, new byte[256], false);
+        foreach (var (index, name) in new[] { "Wall", "Letters", "Tile", "Other", "Panel" }.Index())
+        {
+            string settings = meta.Replace(new string('1', 32), new string((char)('1' + index), 32));
+            if (name == "Letters") settings = settings.Replace("isReadable: 0", "isReadable: 1");
+            WriteFile(Project, $"Assets/{name}.png", png);
+            WriteText(Project, $"Assets/{name}.png.meta", settings);
+        }
+        WriteText(Project, "Assets/Menu.prefab", """
+            --- !u!222 &2
+            CanvasRenderer:
+              m_GameObject: {fileID: 1}
+            --- !u!114 &3
+            MonoBehaviour:
+              m_GameObject: {fileID: 1}
+              m_Texture: {fileID: 2800000, guid: 55555555555555555555555555555555, type: 3}
+            """);
+        Assert.Equal(["TEXTURE_UNCOMPRESSED_EXPANSION"], RunAudit("--original", Original));
+        string[] args = ["repair-assets", "--raw", Project, "--original", Original, "--report", Report];
+        Assert.Equal(0, Program.Main([.. args, "--dry-run"]));
+        Assert.Empty(Reports.Load<AssetReport>(Report).Items);
+        Assert.Equal(0, Program.Main([.. args, "--dry-run", "--restore-compression"]));
+        var plan = Reports.Load<AssetReport>(Report);
+        Assert.Equal("TEXTURE_COMPRESSION_RESTORE", Assert.Single(plan.Items).Code);
+        Assert.Equal(0, Program.Main([.. args, "--out", Out, "--restore-compression"]));
+        Assert.Equal(plan.Items, Reports.Load<AssetReport>(Report).Items);
+        Assert.Equal(meta, File.ReadAllText(Path.Combine(Project, "Assets/Wall.png.meta")));
+        int android = meta.IndexOf("  - buildTarget: Android", StringComparison.Ordinal);
+        string expected = meta[..android].Replace("Format: 4", "Format: 12").Replace("Compression: 0", "Compression: 1") + meta[android..];
+        Assert.Equal(expected, File.ReadAllText(Path.Combine(Out, "Assets/Wall.png.meta")));
+        Assert.Equal(0, Program.Main(["audit-assets", "--project", Out, "--original", Original]));
+    }
+
+    [Fact]
+    public void PreserveMultiWordTextureBuildTarget()
+    {
+        WriteFile(Project, "Assets/Tile.png", ImageCodecs.EncodePng(5, 4, new byte[80], false));
+        WriteText(Project, "Assets/Tile.png.meta", """
+            TextureImporter:
+              platformSettings:
+              - buildTarget: Windows Store Apps
+                overridden: 1
+                textureFormat: 12
+            """);
+        RunAudit();
+        Assert.StartsWith("Windows Store Apps:", Assert.Single(Reports.Load<AssetReport>(Report).Items).Detail);
+    }
+
+    [Fact]
+    public void DistinguishLargeSheetsFromPixelArtAndCheckActiveBlockSettings()
+    {
+        byte[] header = ImageCodecs.EncodePng(4, 4, new byte[64], false)[..26];
+        void Image(string name, int size, string settings)
+        {
+            BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(16), size);
+            BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(20), size);
+            WriteFile(Project, $"Assets/{name}.png", header);
+            WriteText(Project, $"Assets/{name}.png.meta", "TextureImporter:\n" + settings);
+        }
+        Image("Sheet", 2048, "  filterMode: 0\n  textureCompression: 1\n");
+        Image("Sky", 4096, "  textureCompression: 0\n");
+        Image("Detail", 2048, "  textureType: 1\n  textureCompression: 0\n");
+        Image("Rock", 125, "  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    textureFormat: 25\n");
+        Image("Brick", 127, "  textureFormat: -1\n  crunchedCompression: 1\n");
+        Image("Dust", 127, "  platformSettings:\n  - buildTarget: Standalone\n    overridden: 0\n    textureFormat: 12\n");
+        Assert.Equal(["TEXTURE_BLOCK_MISALIGNED", "TEXTURE_BLOCK_MISALIGNED", "TEXTURE_UNCOMPRESSED_EXPANSION"], RunAudit());
+    }
+
+    [Fact]
     public void DecodeBc6hBlocksAndWriteValidOpenExr()
     {
         ulong lo = 3UL | (1023UL << 5) | (512UL << 15) | (0UL << 25) | (1023UL << 35) | (512UL << 45) | (0UL << 55);

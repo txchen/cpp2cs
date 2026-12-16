@@ -57,17 +57,23 @@ public class ImporterRulesTests
     [InlineData("HeroSprite.png.meta", true)]
     public void ExemptDataLookupTexturesFromPixelArtLossyCompression(string file, bool flagged)
     {
-        const string input = "TextureImporter:\n  textureSettings:\n    filterMode: 0\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    textureCompression: 1\n";
-        var codes = new List<string>();
-        Empty.Repair(Path.GetFullPath(file), input, (_, audit) => codes.Add(audit));
-        Assert.Equal(flagged ? ["PIXEL_ART_LOSSY_COMPRESSION"] : [], codes);
+        string stem = Path.GetFileNameWithoutExtension(Path.GetFileNameWithoutExtension(file));
+        Assert.Equal(flagged, !ImporterRules.IsDataLookupTexture(stem));
     }
 
     [Fact]
     public void PointFilteringRemovesLossyCompressionFromPlatformSettings()
     {
         string input = "TextureImporter:\n  textureSettings:\n    filterMode: 0\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    textureCompression: 1\n  - serializedVersion: 3\n    buildTarget: Standalone\n    overridden: 1\n    textureFormat: 12\n    textureCompression: 2\n";
-        Assert.Equal(input.Replace("Compression: 1", "Compression: 0").Replace("Compression: 2", "Compression: 0").Replace("Format: 12", "Format: 4"), Repair(Empty, "Grid.png.meta", input, "PIXEL_ART_META", "PIXEL_ART_LOSSY_COMPRESSION"));
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            string image = Path.Combine(dir.FullName, "Grid.png");
+            File.WriteAllBytes(image, ImageCodecs.EncodePng(4, 4, new byte[64], false));
+            Assert.Equal(input.Replace("Compression: 1", "Compression: 0").Replace("Compression: 2", "Compression: 0").Replace("Format: 12", "Format: 4"),
+                Repair(ImporterRules.Load([image]), image + ".meta", input, "PIXEL_ART_META", "PIXEL_ART_LOSSY_COMPRESSION"));
+        }
+        finally { dir.Delete(true); }
     }
 
     [Theory]

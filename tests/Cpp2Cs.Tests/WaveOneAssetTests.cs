@@ -21,6 +21,22 @@ public sealed class WaveOneAssetTests : IDisposable
         File.WriteAllBytes(path, bytes);
     }
 
+    void BindMaterial(string shader, bool ui = true)
+    {
+        Write(shader + ".meta", $"guid: {ScriptGuid}\n");
+        Write("Assets/Panel.mat.meta", $"guid: {MotionGuid}\n");
+        Write("Assets/Panel.mat", $"Material:\n  m_Shader: {{fileID: 4800000, guid: {ScriptGuid}, type: 3}}\n");
+        Write("Assets/Panel.prefab", $$"""
+            --- !u!222 &2
+            CanvasRenderer:
+              m_GameObject: {fileID: 1}
+            --- !u!114 &3
+            MonoBehaviour:
+              m_GameObject: {fileID: {{(ui ? 1 : 4)}}}
+              m_Material: {fileID: 2100000, guid: {{MotionGuid}}, type: 2}
+            """);
+    }
+
     string[] Audit(params string[] options)
     {
         int status = Program.Main(["audit-assets", "--project", Project, "--report", Report, .. options]);
@@ -80,6 +96,7 @@ public sealed class WaveOneAssetTests : IDisposable
                 }
             }
             """);
+        BindMaterial("Assets/Menu.shader");
         Write("Assets/Cutout.mat", $$"""
             Material:
               m_ValidKeywords:
@@ -866,11 +883,12 @@ public sealed class WaveOneAssetTests : IDisposable
     }
 
     [Theory]
-    [InlineData("ZTest [unity_GUIZTestMode]", "", true)]
-    [InlineData("ZTest [unity_GUIZTestMode]", "[PerRendererData]", false)]
-    [InlineData("// ZTest [unity_GUIZTestMode]", "", false)]
-    public void CheckCustomUiShaderIdentifiedByItsZTestProperty(string renderState, string attribute, bool finding)
+    [InlineData("", "", true, true)]
+    [InlineData("ZTest [unity_GUIZTestMode]", "[PerRendererData]", true, false)]
+    [InlineData("ZTest [unity_GUIZTestMode]", "", false, false)]
+    public void RequireMaterialOnTheCanvasRendererObject(string renderState, string attribute, bool bound, bool finding)
     {
+        BindMaterial("Assets/Menu.shader", bound);
         Write("Assets/Menu.shader", $$"""
             Shader "Sample/Menu" {
                 Properties {
@@ -1061,6 +1079,7 @@ public sealed class WaveOneAssetTests : IDisposable
     [InlineData("Assets/Menu.shader", "Sample/Menu", true)]
     public void ExemptTextMeshProShadersFromUiPerRendererData(string path, string shaderName, bool finding)
     {
+        BindMaterial(path);
         Write(path, $$"""
             Shader "{{shaderName}}" {
                 Properties {
@@ -1073,6 +1092,100 @@ public sealed class WaveOneAssetTests : IDisposable
             }
             """);
         Assert.Equal(finding ? ["SHADER_UI_MISSING_PER_RENDERER_DATA"] : [], Audit());
+    }
+
+    [Fact]
+    public void FlagStreamingAssetExistenceAndLineReads()
+    {
+        Write("Assets/Reader.cs", """
+            class Reader {
+                void Load() {
+                    if (File.Exists(Application.streamingAssetsPath + "/list"))
+                        File.ReadAllLines(Application.streamingAssetsPath + "/list");
+                }
+            }
+            """);
+        Assert.Equal(["WEBGL_STREAMING_ASSETS", "WEBGL_STREAMING_ASSETS"], Audit("--portability"));
+    }
+
+    [Fact]
+    public void RespectDeviceGuardInSwitchSection()
+    {
+        Write("Assets/Input.cs", """
+            class Input {
+                void Read(int mode) {
+                    switch (mode) {
+                        case 1:
+                            if (Keyboard.current == null) return;
+                            var key = Keyboard.current.spaceKey;
+                            break;
+                    }
+                }
+            }
+            """);
+        Assert.Empty(Audit("--portability"));
+    }
+
+    [Fact]
+    public void MatchPartiallyQualifiedPlayerApis()
+    {
+        Write("Assets/Player.cs", """
+            class Player {
+                void Run() {
+                    var key = InputSystem.Keyboard.current.spaceKey;
+                    IO.File.ReadAllBytes(Application.streamingAssetsPath);
+                    Threading.Thread.Sleep(1);
+                    OtherThreading.Thread.Sleep(1);
+                }
+            }
+            """);
+        Assert.Equal(["TOUCH_DEVICE_NULL", "WEBGL_STREAMING_ASSETS", "WEBGL_THREADING"], Audit("--portability"));
+    }
+
+    [Fact]
+    public void PortabilityUsesPlayerBranchesAndDirectDeviceGuards()
+    {
+        Write("Assets/Editor/Tool.cs", "class Tool { void Run() => Task.Delay(10); }");
+        Write("Assets/Input.cs", """
+            class Input
+            {
+                static object key = Keyboard.current.spaceKey;
+                static Input() { Mouse.current.position.ReadValue(); }
+                void Load()
+                {
+            #if UNITY_EDITOR || UNITY_STANDALONE
+                    Screen.SetResolution(800, 600, false);
+                    Mouse.current.leftButton.ReadValue();
+            #elif !UNITY_WEBGL
+                    Task.Run(Load);
+            #else
+                    Task.Delay(10);
+                    UniTask.Run(Load);
+                    new System.Threading.Thread(Load);
+                    Thread.Sleep(1);
+                    var path = Path.Combine(Application.streamingAssetsPath, "level");
+                    File.ReadAllBytes(path);
+                    File.OpenRead(Application.streamingAssetsPath + "/level");
+                    File.ReadAllText("level");
+                    new FileStream(Application.streamingAssetsPath, FileMode.Open);
+            #endif
+            #if UNITY_ANDROID
+                    Screen.SetResolution(800, 600, false);
+                    Directory.Exists(Application.dataPath);
+            #endif
+                    Directory.Exists("Assets/Resources/Levels");
+                    Directory.Exists(Application.persistentDataPath);
+                    var button = Mouse.current?.leftButton;
+                    if (Mouse.current != null) Mouse.current.leftButton.ReadValue();
+                    if (Keyboard.current == null) return;
+                    var down = Keyboard.current.spaceKey.isPressed;
+                }
+            }
+            """);
+        Assert.Empty(Audit());
+        Assert.Equal(["DESKTOP_ASSET_DIRECTORY", "DESKTOP_ASSET_DIRECTORY", "DESKTOP_RESOLUTION",
+            "TOUCH_DEVICE_NULL", "TOUCH_DEVICE_NULL", "WEBGL_STREAMING_ASSETS", "WEBGL_STREAMING_ASSETS",
+            "WEBGL_STREAMING_ASSETS", "WEBGL_THREADING", "WEBGL_THREADING", "WEBGL_THREADING", "WEBGL_THREADING"], Audit("--portability"));
     }
 
     [Fact]

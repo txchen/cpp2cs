@@ -26,18 +26,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.9.0-$rid.tar.gz"
+archive="cpp2cs-v0.10.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.9.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.10.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.9.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.10.0 --source ./packages
 ```
 
 ### Agent skill
@@ -78,7 +78,7 @@ cpp2cs scaffold --binary GameAssembly.dll --metadata global-metadata.dat --assem
 cpp2cs lift --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work --tier 0
 ```
 
-Read `work/needs-review.json` on exit 2. Use `slice` to inspect an open method and `apply` to check an edit. On a partially recovered workspace (including split `partial class` files), run `lift --tier 0 --fill-stubs` to replace only exact `NotImplementedException` placeholders without touching recovered methods. A compiling stub is not a recovered body.
+Read `work/needs-review.json` on exit 2. Use `slice` to inspect an open method and `apply` to check an edit. On a partially recovered workspace (including split `partial class` files), run `lift --tier 0 --fill-stubs` to replace only exact `NotImplementedException` placeholders without touching recovered methods. Tier 0 also checks scaled integer arguments and two-field integer expressions. A compiling stub is not a recovered body.
 
 **3. Repair and stage the Unity project.**
 
@@ -89,12 +89,23 @@ cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src \
 
 Use a new or empty output directory separate from all inputs. Omit `--original player-data` if the original serialized assets are unavailable; Sprite padding restoration needs that input.
 
+To check texture compression before staging, run:
+
+```sh
+cpp2cs audit-assets --project raw-project --original player-data --report -
+cpp2cs repair-assets --raw raw-project --original player-data --restore-compression --dry-run --report preview.json
+```
+
+Check for RGB24/RGBA32 expansion and DXT, BC or Crunch fallback on dimensions not divisible by four. Review the preview before adding `--restore-compression` to step 3. Only matching serialized texture evidence can enable compression. The tool does not resize images.
+
 **4. Audit the assets and verify code parity.**
 
 ```sh
-cpp2cs audit-assets --project repaired-project --original player-data --report audit.json
+cpp2cs audit-assets --project repaired-project --original player-data --report -
 cpp2cs verify --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work
 ```
+
+Use `--report -` or `--json` for one JSON report on stdout without file writes. Exit 2 means findings. Use `--report audit.json` to save it instead. Before porting to WebGL, Android or iOS, add `--portability` to check player scripts for threading, file access, device and display assumptions.
 
 Check each result separately. Omit `--original` here too if unavailable. During iterative recovery, add repeatable `--type NAME` or `--type-prefix PREFIX` on `verify` to check only selected types and their nested children without publishing `verified/`. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with bounded two-level inline checks. For `DUMMY_SHADER_PRESENT`, reconstruct the shader from authorized source or material requirements, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
 

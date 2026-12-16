@@ -23,6 +23,8 @@ sealed record TextureRecord(
     uint StreamSize,
     byte[]? BundleStreamData = null)
 {
+    public bool IsReadable { get; init; }
+    public int Dimension { get; init; }
     public bool IsHdr => TextureFormat is 17 or 20 or 22 or 24;
     public bool IsUncompressed => TextureFormat is 1 or 3 or 4 or 5;
 }
@@ -450,7 +452,7 @@ sealed class PlayerData
         r.Int(); // m_MipsStripped
         int textureFormat = r.Int();
         int mipCount = r.Int();
-        r.Byte(); // m_IsReadable
+        bool readable = r.Byte() != 0;
         r.Byte(); // m_IsPreProcessed
         if (hasMipmapLimit)
         {
@@ -469,7 +471,7 @@ sealed class PlayerData
         }
         r.Int(); // m_StreamingMipmapsPriority
         int imageCount = r.Int();
-        r.Int(); // m_TextureDimension
+        int dimension = r.Int();
         int filterMode = r.Int();
         r.Int(); // m_Aniso
         r.Int(); // m_MipBias (float)
@@ -517,7 +519,7 @@ sealed class PlayerData
         }
         return new(sourceFile, ownerDirectory, pathId, classId, name, width, height, textureFormat,
             mipCount <= 0 ? 1 : mipCount, filterMode, imageCount <= 0 ? 1 : imageCount,
-            inlineData, streamPath, streamOffset, streamSize, bundleStream);
+            inlineData, streamPath, streamOffset, streamSize, bundleStream) { IsReadable = readable, Dimension = dimension };
     }
 
     static List<(string Path, int FileId, long PathId)> ReadResourceManager(SpriteReader r)

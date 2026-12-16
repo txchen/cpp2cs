@@ -15,6 +15,8 @@ static class FieldBody
         {
             if (ProveInstanceComparison(contract, singleBlock, method, abi) is string comparison)
                 return comparison;
+            if (ProveFieldPair(contract, singleBlock, method, abi) is string expression)
+                return expression;
             if (ProveInstanceAccess(contract, singleBlock, method, abi) is string access)
                 return access;
         }
@@ -77,6 +79,36 @@ static class FieldBody
         if (!signed && op.Mnemonic == Mnemonic.Movzx && op.Op0Register == Register.EAX) return true;
         if (signed && op.Mnemonic == Mnemonic.Movsx && op.Op0Register == Register.EAX) return true;
         return false;
+    }
+
+    static string? ProveFieldPair(MethodContract contract, BasicBlock block, IMethodSymbol method, IAbiLowering abi)
+    {
+        if (method.ReturnType.SpecialType != SpecialType.System_Int32 || method.RefKind != RefKind.None ||
+            method.ContainingType.IsGenericType || method.IsGenericMethod || method.Parameters.Length != 0 ||
+            contract.Calls.Length != 0 || contract.Unknowns.Any(u => u.Reason != "return value") ||
+            contract.Fields is not [var first, var second] || block.Instructions is not [var load, var combine, var ret] ||
+            load.IP != contract.Entry || load.NextIP != combine.IP || combine.NextIP != ret.IP || !TypedReturn.IsReturn(ret) ||
+            load.Code != Code.Mov_r32_rm32) return null;
+
+        string? Read(Instruction op, FieldAccess access)
+        {
+            if (op.Op0Register != Register.EAX || op.Op1Kind != OpKind.Memory || op.MemorySize.GetSize() != 4 ||
+                op.MemoryBase != abi.Argument(0, false).Register || op.MemoryIndex != Register.None || op.SegmentPrefix != Register.None ||
+                access.Site != op.IP || access.DeclaringType != contract.Identity.DeclaringType ||
+                access is not { Receiver: "this", Type: "System.Int32", Access: OpAccess.Read, Coalesced: false }) return null;
+            var field = method.ContainingType.GetMembers(access.Field).OfType<IFieldSymbol>().SingleOrDefault();
+            return field is { IsStatic: false, Type.SpecialType: SpecialType.System_Int32 }
+                ? StorageName(field, method, allowReadOnly: true) : null;
+        }
+
+        string? operation = combine.Code switch
+        {
+            Code.Add_r32_rm32 => "+", Code.Sub_r32_rm32 => "-", Code.Imul_r32_rm32 => "*",
+            Code.And_r32_rm32 => "&", Code.Or_r32_rm32 => "|", Code.Xor_r32_rm32 => "^",
+            _ => null
+        };
+        if (operation == null || Read(load, first) is not string left || Read(combine, second) is not string right) return null;
+        return $" {{ return unchecked({left} {operation} {right}); }}";
     }
 
     static string? ProveInstanceAccess(MethodContract contract, BasicBlock block, IMethodSymbol method, IAbiLowering abi)

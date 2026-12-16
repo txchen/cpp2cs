@@ -10,6 +10,8 @@ Check duplicate warnings before matching by name or GUID. Compare subshader tags
 
 `repair-assets` and `audit-assets` work on IL2CPP recoveries, Mono games and standalone Unity projects. They do not require native IL2CPP binaries or Unity Editor.
 
+For a read-only audit, skip step 1. Use `cpp2cs audit-assets --project DIR --report -` or `--json`. Parse stdout as one AssetReport on exit 0 or 2. Do not combine stdout with `--write-manifest`. Add `--original DIR` for texture format evidence. Add `--portability` before WebGL, Android or iOS work.
+
 1. Run `cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src --identity-map work/script-identity-map.json --original player-data [--guid-remap remaps.json] --report repairs.json`. Select a new or empty output directory. Pass `--dry-run` (omitting `--out`) to preview every repair in `--report repairs.json` without copying or modifying project files. Use source from the same recovery as the map. Omit the code options to keep existing scripts. Omit the original directory to skip Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager path restoration and MonoBehaviour field restoration.
 2. Run `cpp2cs audit-assets --project repaired-project [--original player-data] [--built-data built-player-data] [--package-cache DIR] [--shim-dir Assets/Shims] [--addressables-spec spec.json] [--write-manifest manifest.json | --verify-manifest manifest.json] --report audit.json`. Keep the audit report outside the project. Pass `--package-cache DIR` to index external UPM package `.cs.meta` and `.dll.meta` files when `Library/PackageCache` is absent. On exit 2, use each item's project-relative path to locate the finding.
 3. Triage the remaining items. For missing scripts, check source, DLL and installed package metadata. For dummy shaders, prioritize by material reference count. Reconstruct the shader from authorized source or known material requirements. Preserve its metadata GUID and property names. Test the result in the target renderer and repeat the audit.
@@ -22,6 +24,9 @@ Check duplicate warnings before matching by name or GUID. Compare subshader tags
 | `AUDIO_QUALITY_META` | `AUDIO_META_QUALITY_ZERO` |
 | `TMP_SDF_META` | `TMP_ATLAS_NOT_ALPHA8`, `TMP_ZERO_UNITS_PER_EM` |
 | `PIXEL_ART_META` | `PIXEL_ART_LOSSY_COMPRESSION` |
+| `TEXTURE_COMPRESSION_RESTORE` (opt-in) | `TEXTURE_UNCOMPRESSED_EXPANSION` |
+| Manual alignment | `TEXTURE_BLOCK_MISALIGNED` |
+| Player script review | `WEBGL_THREADING`, `WEBGL_STREAMING_ASSETS`, `TOUCH_DEVICE_NULL`, `DESKTOP_RESOLUTION`, `DESKTOP_ASSET_DIRECTORY` |
 | `ALPHA_CUTOFF` | `SPRITE_MASK_CUTOFF_ONE` |
 | `HDR_PROBE_EXR` | `HDR_CUBEMAP_CLIPPED_TO_UNORM` |
 | `TMP_ATLAS_RESTORE` | `TMP_ATLAS_MISSING` |
@@ -35,6 +40,10 @@ Check duplicate warnings before matching by name or GUID. Compare subshader tags
 
 ### Triage notes
 
+- **Compression:** Check uncompressed RGB24/RGBA32 against the original player. A large image alone is not repair evidence. Run `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json`. Review each proposed change. Replace `--dry-run` with `--out NEW_DIR` to stage, then audit again. The tool needs a unique matching Texture2D name and dimensions. It skips point-filtered, readable, normal, sprite, known UI and font textures. Inspect the built format on each platform.
+- **Block alignment:** Check both dimensions before using DXT, BC or Crunch. A non-multiple of four can force RGBA32. Do not resize a packed sheet without updating its UVs. The tool does not change pixels.
+- **Rendering:** The pixel-art check requires a small image (both sides at most 512). Check the prefab or scene material binding for a UI shader finding. Shader names alone do not prove UI use.
+- **Portability:** Review the reported player lines. Replace unsupported threading and synchronous StreamingAssets URL reads. Guard missing input devices. Check resolution changes and assumptions about physical asset directories. The scan processes separate player branches, not Editor or standalone branches. It cannot resolve all aliases, project defines or runtime guards.
 - **Unity object lifetime:** Replace direct construction of MonoBehaviour or ScriptableObject subclasses with `AddComponent` or `CreateInstance`. Move engine calls from finalizers to main-thread cleanup.
 - **Shared data:** Check that each Localization `m_SharedData` GUID identifies one live project asset. Restore its matching metadata.
 - **Shader textures:** Supply original `.shader` and `.shader.meta` files under `--original`. Preserve each non-modifiable property and texture reference.
@@ -52,6 +61,7 @@ Check duplicate warnings before matching by name or GUID. Compare subshader tags
 
 Supported Tier-0 shapes include:
 - Scalar, 8-bit boolean, float/double zero, enum, string and `null` constant returns.
+- Unchecked Int32 returns from a proven `lea` on register arguments or two ordered instance field reads combined by addition, subtraction, multiplication or bitwise operations. Unknown registers and ambiguous fields stay open.
 - Empty void methods (`ret` or `ret 0`, excluding methods with `out` parameters).
 - Straight-line constructors with direct or tail-call `base(...)` / `this(...)` chaining, shadow-space saves, field defaults and GC write-barrier stores (pre-`base` initializers are lifted only for proven pure base types).
 - Instance and static field getters, single/multi-field setters (including MSVC GC write barriers), negated boolean getters and single-block field comparisons (preserving signed/unsigned semantics, raw null checks via `is null`/`is not null` for overloaded equality types and NaN-safe float comparisons).
@@ -98,7 +108,7 @@ Each root requires integer `schemaVersion: 1`. Use only the listed fields. Keys 
 
 | File and record | Required fields and constraints |
 |---|---|
-| AssetReport (asset verb `--report FILE`) | `schemaVersion`, `command: string` (exact verb), `counts: AssetCount[]`, `items: AssetItem[]`. Empty arrays indicate no repairs or findings. |
+| AssetReport (`--report FILE` or audit stdout) | `schemaVersion`, `command: string` (exact verb), `counts: AssetCount[]`, `items: AssetItem[]`. Empty arrays indicate no repairs or findings. |
 | AssetCount | `code: string`, `count: integer` (number of items with this code). Sort by code. |
 | AssetItem | `path: string` (project-relative with slash separators), `code: string`, `detail: string`. Sort by code, path and detail in ordinal order. |
 | `script-identity-map.json` root | `schemaVersion`, `scripts: Script[]`. One entry per source-declared script type with proven script base ancestry. No generated closures. |

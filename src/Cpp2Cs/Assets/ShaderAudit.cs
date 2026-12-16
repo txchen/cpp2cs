@@ -89,12 +89,15 @@ public static class ShaderAudit
         Check(files, finding, CSharpCompilation.Create("ShaderSources", files.Where(path => Ends(path, ".cs"))
             .Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), path: path))), null);
 
-    internal static void Check(string[] files, Action<string, string, string> finding, CSharpCompilation sources, string? root, string? original = null)
+    internal static void Check(string[] files, Action<string, string, string> finding, CSharpCompilation sources, string? root, string? original = null, HashSet<string>? uiShaders = null)
     {
         var paths = files.ToHashSet(StringComparer.Ordinal);
         string[] packages = root == null ? [] : InstalledPackageFiles(root).ToArray();
         paths.UnionWith(packages);
         var shaders = files.Where(path => Ends(path, ".shader")).AsParallel().Select(path => ReadShader(path, paths)).ToArray();
+        uiShaders ??= UnityAssetAudit.UiBindings(files).Shaders;
+        var bound = shaders.Where(s => uiShaders.Contains(s.Guid)).GroupBy(s => s.Guid, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() == 1).Select(g => g.Single().Path).ToHashSet(StringComparer.Ordinal);
         if (original != null) CheckTextures(original, shaders, paths, finding);
         var shaderNames = shaders.Select(s => s.Name)
             .Concat(packages.Where(path => Ends(path, ".shader")).Select(path => ReadShader(path, paths).Name))
@@ -138,7 +141,7 @@ public static class ShaderAudit
         foreach (var shader in shaders)
         {
             var programs = ShaderPrograms.Read(shader.Path, shader.Text, Resolve);
-            CheckSemantics(shader, programs, runtimeKeywords, finding);
+            CheckSemantics(shader, programs, runtimeKeywords, bound.Contains(shader.Path), finding);
             var ids = new HashSet<string>(StringComparer.Ordinal);
             foreach (var program in programs)
                 foreach (Match id in ShaderIdentifier.Matches(program.Code))
@@ -371,16 +374,16 @@ public static class ShaderAudit
         return new(path, name, guid, dummy, props, cleanText, propertyBlock, bodyText);
     }
 
-    static void CheckSemantics(Shader shader, ShaderPrograms.Program[] programs, HashSet<string> runtimeKeywords,
+    static void CheckSemantics(Shader shader, ShaderPrograms.Program[] programs, HashSet<string> runtimeKeywords, bool boundToUi,
         Action<string, string, string> finding)
     {
-        bool ui = shader.Name?.StartsWith("UI/", StringComparison.Ordinal) == true || ShaderPrograms.HasGuiZTest(shader.Text) ||
+        bool ui = boundToUi || shader.Name?.StartsWith("UI/", StringComparison.Ordinal) == true || ShaderPrograms.HasGuiZTest(shader.Text) ||
             programs.Any(program => program.HasIdentifier("UNITY_UI_CLIP_RECT") || program.HasIdentifier("unity_GUIZTestMode"));
         var spritePrograms = programs.Where(program => program.SpritePass || program.HasIdentifier("unity_SpriteProps")).ToArray();
         if (spritePrograms.Length == 0 && Regex.IsMatch(shader.Text, ShaderPrograms.SpriteTag)) spritePrograms = programs;
         if (!ui && spritePrograms.Any(program => program.Complete && !ShaderPrograms.UsesRendererColor(program)))
             finding(shader.Path, "SHADER_SPRITE_MISSING_RENDERER_COLOR", "The sprite shader has no renderer color.");
-        if (ui && !IsTextMeshProShader(shader) && Regex.Match(ShaderPrograms.MaskStrings(shader.PropertyBlock), @"((?:\[[^\]]+\]\s*)*)\b_MainTex\s*\(") is { Success: true } mainTexture &&
+        if (boundToUi && !IsTextMeshProShader(shader) && Regex.Match(ShaderPrograms.MaskStrings(shader.PropertyBlock), @"((?:\[[^\]]+\]\s*)*)\b_MainTex\s*\(") is { Success: true } mainTexture &&
             !Regex.IsMatch(mainTexture.Groups[1].Value, @"\[\s*PerRendererData\s*\]"))
             finding(shader.Path, "SHADER_UI_MISSING_PER_RENDERER_DATA", "_MainTex has no PerRendererData attribute.");
 

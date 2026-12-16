@@ -4,6 +4,7 @@ using Xunit;
 
 namespace Cpp2Cs.Tests;
 
+[Collection("Console")]
 public sealed class AssetCommandTests : IDisposable
 {
     readonly string root = Directory.CreateTempSubdirectory().FullName;
@@ -13,6 +14,24 @@ public sealed class AssetCommandTests : IDisposable
 
     public AssetCommandTests() => Directory.CreateDirectory(Path.Combine(Raw, "Assets"));
     public void Dispose() => Directory.Delete(root, true);
+
+    [Fact]
+    public void StdoutIsOneJsonReportEvenOnFindings()
+    {
+        File.WriteAllText(Path.Combine(Raw, "Assets", "sample.ogg.meta"), "AudioImporter:\n  quality: 0\n");
+        var previous = Console.Out;
+        using var output = new StringWriter();
+        try
+        {
+            Console.SetOut(output);
+            Assert.Equal(2, Program.Main(["audit-assets", "--project", Raw, "--report", "-"]));
+            using var report = JsonDocument.Parse(output.ToString());
+            Assert.Equal("AUDIO_META_QUALITY_ZERO", Assert.Single(Codes(report)));
+            Assert.Equal(1, Program.Main(["audit-assets", "--project", Raw, "--json", "--write-manifest", Report]));
+            Assert.False(File.Exists(Report));
+        }
+        finally { Console.SetOut(previous); }
+    }
 
     [Fact]
     public void AuditAndRepairOnlyChangeTheCopy()
@@ -29,6 +48,7 @@ public sealed class AssetCommandTests : IDisposable
         var ogg = OggHeaderTests.ValidClip;
         ogg[22] ^= 1;
         File.WriteAllBytes(Path.Combine(Raw, "Assets", "sound.ogg"), ogg);
+        File.WriteAllBytes(Path.Combine(Raw, "Assets", "grid.png"), ImageCodecs.EncodePng(4, 4, new byte[64], false));
         File.WriteAllText(Path.Combine(Raw, "Assets", "grid.png.meta"), "TextureImporter:\n  filterMode: 0\n  textureCompression: 1\n");
         File.WriteAllText(Path.Combine(Raw, "Assets", "Letters SDF Atlas.tga.meta"), "TextureImporter:\n  sRGBTexture: 1\n");
         Assert.Equal(2, Program.Main(["audit-assets", "--project", Raw, "--original", player, "--report", Report]));

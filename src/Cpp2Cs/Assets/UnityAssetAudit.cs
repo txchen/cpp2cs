@@ -306,6 +306,54 @@ sealed class UnityAssetAudit
         }
     }
 
+    internal static (HashSet<string> Shaders, HashSet<string> Textures) UiBindings(string[] files)
+    {
+        HashSet<string> materials = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> textures = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> shaders = new(StringComparer.OrdinalIgnoreCase);
+
+        static void Add(HashSet<string> set, string value)
+        {
+            string guid = ReferenceGuid(value);
+            if (!EmptyGuid(guid) && ReferenceId(value) is not ("" or "0")) set.Add(guid);
+        }
+
+        static bool Graphic(string body) =>
+            ReferenceGuid(Field(body, "m_Script")).ToLowerInvariant() is "fe87c0e1cc204ed48ad3b37840f39efc" or "5f7201a12d95ffc409449d95f23cf332" ||
+            Regex.IsMatch(Field(body, "m_EditorClassIdentifier"), @"(?:^|::)UnityEngine\.UI\.(?:Graphic|MaskableGraphic|Image|RawImage|Text)$");
+
+        foreach (var path in files.Where(p => Ends(p, ".unity") || Ends(p, ".prefab")))
+        {
+            string text = File.ReadAllText(path);
+            if (!text.Contains("m_Material") && !text.Contains("m_Sprite:") && !text.Contains("m_Texture:")) continue;
+            var components = Objects(text).Values;
+            var owners = components.Where(c => c.Kind == "222").Select(c => ReferenceId(Field(c.Body, "m_GameObject")))
+                .Where(id => id is not ("" or "0")).ToHashSet();
+            foreach (var component in components.Where(c => c.Kind is "222" or "114"))
+            {
+                string body = component.Body;
+                if (component.Kind == "114" && !owners.Contains(ReferenceId(Field(body, "m_GameObject"))) && !Graphic(body)) continue;
+                Add(materials, Field(body, "m_Material"));
+                if (component.Kind == "222")
+                    foreach (var entry in Blocks(body, "m_Materials").SelectMany(ListItems)) Add(materials, entry);
+                Add(textures, Field(body, "m_Texture"));
+                Add(textures, Field(body, "m_Sprite"));
+            }
+        }
+        if (materials.Count == 0) return (shaders, textures);
+        var paths = files.ToHashSet(StringComparer.Ordinal);
+        var bound = files.Where(p => Ends(p, ".mat") && paths.Contains(p + ".meta"))
+            .GroupBy(p => ShaderYaml.Guid(File.ReadAllText(p + ".meta")), StringComparer.OrdinalIgnoreCase);
+        foreach (var group in bound.Where(g => materials.Contains(g.Key) && g.Count() == 1))
+        {
+            string text = File.ReadAllText(group.Single());
+            Add(shaders, Field(text, "m_Shader"));
+            foreach (Match match in Regex.Matches(text, @"(?m)^\s*m_Texture: *(\{[^\r\n}]*\})"))
+                Add(textures, match.Groups[1].Value);
+        }
+        return (shaders, textures);
+    }
+
     static IEnumerable<string> ComponentIds(string owner) =>
         Blocks(owner, "m_Component").SelectMany(ListItems).Select(ReferenceId);
 

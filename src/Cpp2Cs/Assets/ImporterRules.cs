@@ -3,13 +3,29 @@ using System.Text.RegularExpressions;
 
 namespace Cpp2Cs.Assets;
 
-public sealed class ImporterRules
+public sealed partial class ImporterRules
 {
     readonly HashSet<string> atlases = new(StringComparer.OrdinalIgnoreCase);
 
-    public static ImporterRules Load(string[] projectFiles)
+    readonly HashSet<string> uiTextures;
+    readonly ILookup<string, TextureRecord> originals;
+    readonly ILookup<string, string> images;
+    readonly string project;
+
+    ImporterRules(string[] files, PlayerData? original, HashSet<string> uiTextures, string project)
     {
-        var rules = new ImporterRules();
+        this.project = project;
+        this.uiTextures = uiTextures;
+        originals = (original?.Textures ?? []).ToLookup(t => t.Name, StringComparer.OrdinalIgnoreCase);
+        images = files.Where(p => Path.GetExtension(p).ToLowerInvariant() is ".png" or ".tga")
+            .ToLookup(p => Path.GetFileNameWithoutExtension(p), StringComparer.OrdinalIgnoreCase);
+    }
+
+    public static ImporterRules Load(string[] projectFiles) => Load(projectFiles, null, [], ".");
+
+    internal static ImporterRules Load(string[] projectFiles, PlayerData? original, HashSet<string> uiTextures, string project)
+    {
+        var rules = new ImporterRules(projectFiles, original, uiTextures, project);
         foreach (var path in projectFiles.Where(p => Path.GetExtension(p).Equals(".asset", StringComparison.OrdinalIgnoreCase)))
         {
             using var reader = File.OpenText(path);
@@ -57,7 +73,10 @@ public sealed class ImporterRules
         });
     }
 
-    public string Repair(string path, string text, Action<string, string> issue)
+    public string Repair(string path, string text, Action<string, string> issue) =>
+        Process(path, text, (fix, audit, _) => issue(fix, audit), null, false);
+
+    internal string Process(string path, string text, Action<string, string, string> issue, Action<string, string>? finding, bool restoreCompression)
     {
         string ext = Path.GetExtension(path).ToLowerInvariant();
         string result, repair, audit;
@@ -94,18 +113,13 @@ public sealed class ImporterRules
                     result = Importer(text, "TextureImporter", Atlas);
                     (repair, audit) = ("TMP_SDF_META", "TMP_ATLAS_NOT_ALPHA8");
                 }
-                else if (!IsDataLookupTexture(Path.GetFileNameWithoutExtension(asset)))
-                {
-                    result = Importer(text, "TextureImporter", root => Regex.IsMatch(root, @"(?m)^(?:  filterMode: *|  textureSettings:[ \t]*\r?\n(?:    [^\n]*\n)*?    filterMode: *)0(?=[ \t]*\r?$)")
-                        ? PointTexture(root) : root);
-                    (repair, audit) = ("PIXEL_ART_META", "PIXEL_ART_LOSSY_COMPRESSION");
-                }
-                else return text;
+                else return Importer(text, "TextureImporter", root =>
+                    Texture(path, guid.Groups[1].Value, root, issue, finding, restoreCompression));
             }
             else return text;
         }
         else return text;
-        if (result != text) issue(repair, audit);
+        if (result != text) issue(repair, audit, "");
         return result;
     }
 
@@ -128,20 +142,6 @@ public sealed class ImporterRules
     static bool DisabledPlatform(string entry) =>
         !DefaultPlatform(entry) &&
         Regex.IsMatch(entry, @"(?m)^    overridden:[ \t]*0[ \t]*\r?$");
-
-    static string PointTexture(string root)
-    {
-        root = Regex.Replace(root, @"(?m)^(  textureCompression: *)[1-9]\d*(?=[ \t]*\r?$)", "${1}0");
-        return Regex.Replace(root, PlatformEntry, entry =>
-        {
-            string val = entry.Value;
-            if (DisabledPlatform(val)) return val;
-            val = Regex.Replace(val, @"(?m)^(    textureCompression: *)[1-9]\d*(?=[ \t]*\r?$)", "${1}0");
-            return Regex.Replace(val, @"(?m)^(    textureFormat: *)(-?\d+)(?=[ \t]*\r?$)", field =>
-                int.TryParse(field.Groups[2].Value, out int format) && format is (10 or 12 or >= 24 and <= 36 or >= 41 and <= 53 or >= 64 and <= 71 or -5 or -7 or >= -61 and <= -48)
-                    ? field.Groups[1].Value + "4" : field.Value);
-        });
-    }
 
     static string Atlas(string root)
     {

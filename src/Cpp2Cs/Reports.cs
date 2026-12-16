@@ -149,6 +149,8 @@ static class Reports
         JsonSerializer.Deserialize<T>(File.ReadAllBytes(path), Options)
         ?? throw new InvalidDataException("Expected a JSON object.");
 
+    public static void Print(object value) => Console.WriteLine(JsonSerializer.Serialize(value, Options));
+
     public static void Save(string path, object value) =>
         Workspace.WriteFile(path, JsonSerializer.SerializeToUtf8Bytes(value, Options));
 

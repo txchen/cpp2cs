@@ -25,15 +25,11 @@ static class PlayerAssetChecks
         string[] files,
         PlayerData original,
         PlayerData? builtData,
-        HashSet<string> reportedPixelArtMetas,
         Action<string, string, string> add,
         string? packageCache = null)
     {
         var allByName = original.Textures
             .Where(t => t.Name.Length != 0)
-            .ToLookup(t => t.Name, StringComparer.OrdinalIgnoreCase);
-        var pointUncompressedByName = original.Textures
-            .Where(t => t.ClassId == 28 && t.FilterMode == 0 && t.IsUncompressed && t.Name.Length != 0)
             .ToLookup(t => t.Name, StringComparer.OrdinalIgnoreCase);
 
         foreach (string path in files)
@@ -49,21 +45,6 @@ static class PlayerAssetChecks
                     var source = matches[0];
                     add(path, "HDR_CUBEMAP_CLIPPED_TO_UNORM",
                         $"HDR texture {source.Name} (format {source.TextureFormat}) was exported as an 8-bit PNG.");
-                }
-            }
-            else if (path.EndsWith(".png.meta", StringComparison.OrdinalIgnoreCase) && !reportedPixelArtMetas.Contains(path))
-            {
-                string pngPath = path[..^5];
-                string stem = Path.GetFileNameWithoutExtension(pngPath);
-                if (pointUncompressedByName.Contains(stem) && !ImporterRules.IsDataLookupTexture(stem))
-                {
-                    string meta = File.ReadAllText(path);
-                    if (HasLossyCompression(meta))
-                    {
-                        var source = pointUncompressedByName[stem].First();
-                        add(path, "PIXEL_ART_LOSSY_COMPRESSION",
-                            $"Point-filtered uncompressed source {source.Name} has texture compression enabled.");
-                    }
                 }
             }
         }
@@ -82,76 +63,6 @@ static class PlayerAssetChecks
         RepairTmpAtlas(projectRoot, files, original, add, dryRun: true, audit: true, packageCache: packageCache, plannedText: null);
         RepairResourcePaths(projectRoot, files, original, add, dryRun: true, audit: true, deletedPaths: null, createdPaths: null);
         RepairMonoBehaviourFields(files, original, add, dryRun: true, audit: true, plannedText: null, plannedScripts: null);
-    }
-
-    static bool HasLossyCompression(string meta)
-    {
-        string[] lines = meta.Split('\n');
-        bool inPlatformSettings = false;
-        int platformIndent = -1;
-        bool inEntry = false;
-        bool isDefaultPlatform = false;
-        bool overridden = false;
-        int entryCompression = 0;
-
-        bool CheckPendingEntry()
-        {
-            if (!inEntry) return false;
-            return (isDefaultPlatform || overridden) && entryCompression != 0;
-        }
-
-        for (int i = 0; i < lines.Length; i++)
-        {
-            string raw = lines[i].TrimEnd('\r');
-            int indent = 0;
-            while (indent < raw.Length && raw[indent] == ' ') indent++;
-            string trimmed = raw[indent..];
-            if (trimmed.Length == 0 || trimmed.StartsWith('#')) continue;
-
-            if (inPlatformSettings)
-            {
-                if (indent < platformIndent || (indent == platformIndent && !trimmed.StartsWith("- ", StringComparison.Ordinal)))
-                {
-                    if (CheckPendingEntry()) return true;
-                    inPlatformSettings = false;
-                    inEntry = false;
-                }
-                else
-                {
-                    if (trimmed.StartsWith("- ", StringComparison.Ordinal))
-                    {
-                        if (CheckPendingEntry()) return true;
-                        inEntry = true;
-                        isDefaultPlatform = false;
-                        overridden = false;
-                        entryCompression = 0;
-                        trimmed = trimmed[2..].TrimStart();
-                    }
-                    if (trimmed.StartsWith("buildTarget:", StringComparison.Ordinal))
-                        isDefaultPlatform = trimmed["buildTarget:".Length..].Trim().Equals("DefaultTexturePlatform", StringComparison.Ordinal);
-                    else if (trimmed.StartsWith("overridden:", StringComparison.Ordinal))
-                        overridden = trimmed["overridden:".Length..].Trim() == "1";
-                    else if (trimmed.StartsWith("textureCompression:", StringComparison.Ordinal) &&
-                             int.TryParse(trimmed["textureCompression:".Length..].Trim(), out int c))
-                        entryCompression = c;
-                    continue;
-                }
-            }
-
-            if (trimmed.StartsWith("platformSettings:", StringComparison.Ordinal))
-            {
-                inPlatformSettings = true;
-                platformIndent = indent;
-                inEntry = false;
-                continue;
-            }
-
-            if (trimmed.StartsWith("textureCompression:", StringComparison.Ordinal) &&
-                int.TryParse(trimmed["textureCompression:".Length..].Trim(), out int topComp) &&
-                topComp != 0)
-                return true;
-        }
-        return CheckPendingEntry();
     }
 
     public static void Repair(

@@ -16,8 +16,8 @@ public static class Program
     static readonly Dictionary<string, string> Options = new()
     {
         ["inspect-shaders"] = "--in --shader --disasm --out",
-        ["repair-assets"] = "--raw --out --dry-run --original --identity-map --code --guid-remap --report",
-        ["audit-assets"] = "--project --original --built-data --package-cache --shim-dir --addressables-spec --write-manifest --verify-manifest --report",
+        ["repair-assets"] = "--raw --out --dry-run --original --identity-map --code --guid-remap --restore-compression --report",
+        ["audit-assets"] = "--project --original --built-data --package-cache --shim-dir --addressables-spec --write-manifest --verify-manifest --portability --report --json",
         ["inspect"] = "--assembly --project --out --coupling",
         ["dummy"] = "--assembly --out",
         ["scaffold"] = "--assembly --out --script-identity-map",
@@ -101,8 +101,8 @@ public static class Program
             if (verb is "repair-assets" or "audit-assets")
             {
                 Console.WriteLine(verb == "repair-assets"
-                    ? "cpp2cs repair-assets --raw DIR (--out DIR | --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--report FILE]"
-                    : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--report FILE]\nCheck Unity object construction, finalizer APIs, localization GUIDs, WAV sample loops and shader textures (--original).");
+                    ? "cpp2cs repair-assets --raw DIR (--out DIR | --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--restore-compression] [--report FILE]\nUse --restore-compression with --original to restore proven block compression. Preview with --dry-run."
+                    : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--portability] [--report FILE | --report - | --json]\nUse --report - or --json for read-only JSON on stdout. Add --portability for WebGL and mobile scripts.\nCheck texture expansion and block alignment, Unity object construction, finalizer APIs, localization GUIDs, WAV sample loops and shader textures (--original).");
                 return 0;
             }
             string usage = verb switch
@@ -119,6 +119,8 @@ public static class Program
             Console.WriteLine(
                 $"cpp2cs {verb} --binary FILE --metadata FILE {(verb == "dummy" ? "" : "[--reference DIR] [--dummy DIR] ")}{(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
             );
+            if (verb == "lift")
+                Console.WriteLine("Use --tier 0 --fill-stubs to compile and check offline candidates, including integer field and argument expressions, in existing placeholders.");
             if (verb == "verify")
                 Console.WriteLine("Compare integer offsets at calls. Check up to two levels of small same-assembly helpers for missing calls and optional extra game calls.");
             return 0;
@@ -134,7 +136,7 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key is not ("--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm"))
+            if (key is not ("--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--json" or "--portability" or "--restore-compression"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -179,10 +181,15 @@ public static class Program
             if (dryRun && Arg("--out") != null)
                 throw new InvalidDataException("Use either --out or --dry-run, not both.");
             string? outDir = dryRun ? null : Need("--out");
-            return Assets.AssetCommands.Run(Need("--raw"), outDir, Arg("--original"), Arg("--identity-map"), Arg("--code"), Arg("--report"), guidRemapPath: Arg("--guid-remap"), repairMode: true, dryRun: dryRun);
+            return Assets.AssetCommands.Run(Need("--raw"), outDir, Arg("--original"), Arg("--identity-map"), Arg("--code"), Arg("--report"), guidRemapPath: Arg("--guid-remap"), repairMode: true, dryRun: dryRun, restoreCompression: values.ContainsKey("--restore-compression"));
         }
         if (verb == "audit-assets")
-            return Assets.AssetCommands.Run(Need("--project"), null, Arg("--original"), null, null, Arg("--report"), Arg("--addressables-spec"), Arg("--built-data"), shimDirs.ToArray(), writeManifest: Arg("--write-manifest"), verifyManifest: Arg("--verify-manifest"), packageCache: Arg("--package-cache"));
+        {
+            if (values.ContainsKey("--json") && Arg("--report") != null)
+                throw new InvalidDataException("Use either --json or --report, not both.");
+            string? assetReport = values.ContainsKey("--json") ? "-" : Arg("--report");
+            return Assets.AssetCommands.Run(Need("--project"), null, Arg("--original"), null, null, assetReport, Arg("--addressables-spec"), Arg("--built-data"), shimDirs.ToArray(), writeManifest: Arg("--write-manifest"), verifyManifest: Arg("--verify-manifest"), packageCache: Arg("--package-cache"), portability: values.ContainsKey("--portability"));
+        }
         if (verb == "inspect" && Arg("--out") != null && Arg("--project") == null)
             throw new InvalidDataException("Use --out with --project on inspect.");
         string tier = Arg("--tier") ?? "0";

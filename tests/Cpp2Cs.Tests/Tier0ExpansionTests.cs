@@ -27,6 +27,50 @@ public class Tier0ExpansionTests
         };
 
     [Fact]
+    public void PreserveOperandOrderAndRequireTwoExactInt32Reads()
+    {
+        var type = Compile("public class Widget { public int End, Start; public int Length => End - Start; }").GetTypeByMetadataName("Widget")!;
+        var method = type.GetMembers("get_Length").OfType<IMethodSymbol>().Single();
+        string? Body(string hex, string owner = "Widget")
+        {
+            var ops = Decoder.Create(64, Convert.FromHexString(hex), 0x1000).ToArray();
+            return FieldBody.Prove(MakeContract(ops, fields: [
+                new(ops[0].IP, "this", "End", "System.Int32", OpAccess.Read, null) { DeclaringType = "Widget" },
+                new(ops[1].IP, "this", "Start", "System.Int32", OpAccess.Read, null) { DeclaringType = owner }
+            ]), method);
+        }
+        Assert.Equal(" { return unchecked(this.@End - this.@Start); }", Body("8B41102B4114C3"));
+        Assert.Null(Body("8B41102B4114C3", "Parent"));
+        Assert.Null(Body("8B4110662B4114C3"));
+        Assert.Null(Body("8B41102B440914C3"));
+        Assert.Null(Body("8B41102B4114FFC0C3"));
+    }
+
+    [Theory]
+    [InlineData("8D4489FFC3", "unchecked(@value + @value * 4 - 1)")]
+    [InlineData("8D8100000080C3", "unchecked(@value + int.MinValue)")]
+    public void FillIntArgumentExpressionButNotAnUnknownIndex(string hex, string expected)
+    {
+        var (sample, _) = RepairFixture.Create(31, 36);
+        Convert.FromHexString(hex).CopyTo(sample.Image, 512);
+        Convert.FromHexString("8D4491FFC3").CopyTo(sample.Image, 576);
+        sample.Files((binary, metadata) =>
+        {
+            string work = Path.Combine(Path.GetDirectoryName(binary)!, "work");
+            string[] args = ["--binary", binary, "--metadata", metadata, "--reference",
+                Path.Combine(AppContext.BaseDirectory, "reference"), "--out", work];
+            Assert.Equal(0, Program.Main(["scaffold", .. args]));
+            Assert.Equal(2, Program.Main(["lift", "--tier", "0", "--fill-stubs", .. args]));
+            string path = Directory.GetFiles(Path.Combine(work, "src", "Sample.dll"), "*.cs").Single();
+            var methods = CSharpSyntaxTree.ParseText(File.ReadAllText(path)).GetRoot().DescendantNodes()
+                .OfType<MethodDeclarationSyntax>().ToDictionary(m => m.Identifier.ValueText);
+            Assert.Contains(expected, methods["Read0"].ToString());
+            Assert.Contains("NotImplementedException", methods["Read1"].ToString());
+            return 0;
+        });
+    }
+
+    [Fact]
     public void ProveEightBitBoolZeroFloatsAndRetZero()
     {
         var sample = new BinarySample();

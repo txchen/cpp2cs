@@ -31,6 +31,30 @@ static class IntegerBody
         var code = instructions.ToDictionary(i => i.IP);
         HashSet<ulong> covered = [];
         var initial = ParameterRegisters(method, abi);
+        if (instructions is [var lea, var ret] && lea.Code == Code.Lea_r32_m && lea.Op0Register == Register.EAX &&
+            lea.IP == entry && lea.NextIP == ret.IP && TypedReturn.IsReturn(ret) && lea.SegmentPrefix == Register.None &&
+            method.ReturnType.SpecialType == SpecialType.System_Int32 && method.RefKind == RefKind.None && !method.IsGenericMethod)
+        {
+            // Only the low 32 bits of the address contribute to EAX.
+            List<string> terms = [];
+            if (lea.MemoryBase != Register.None)
+            {
+                if (!initial.TryGetValue(lea.MemoryBase.GetFullRegister32(), out var value)) return null;
+                terms.Add(value);
+            }
+            if (lea.MemoryIndex != Register.None)
+            {
+                if (!initial.TryGetValue(lea.MemoryIndex.GetFullRegister32(), out var index)) return null;
+                terms.Add(lea.MemoryIndexScale == 1 ? index : $"{index} * {lea.MemoryIndexScale}");
+            }
+            if (terms.Count == 0) return null;
+            int offset = unchecked((int)lea.MemoryDisplacement64);
+            string sum = string.Join(" + ", terms);
+            if (offset == int.MinValue) sum += " + int.MinValue";
+            else if (offset > 0) sum += " + " + offset.ToString(CultureInfo.InvariantCulture);
+            else if (offset < 0) sum += " - " + (-offset).ToString(CultureInfo.InvariantCulture);
+            return " { return unchecked(" + sum + "); }";
+        }
         string? Condition(Mnemonic mnemonic, (string Left, string Right) pair)
         {
             string? operation = mnemonic switch { Mnemonic.Je or Mnemonic.Sete => "==", Mnemonic.Jne or Mnemonic.Setne => "!=", Mnemonic.Jl or Mnemonic.Setl or Mnemonic.Jb or Mnemonic.Setb => "<", Mnemonic.Jle or Mnemonic.Setle or Mnemonic.Jbe or Mnemonic.Setbe => "<=", Mnemonic.Jg or Mnemonic.Setg or Mnemonic.Ja or Mnemonic.Seta => ">", Mnemonic.Jge or Mnemonic.Setge or Mnemonic.Jae or Mnemonic.Setae => ">=", _ => null };

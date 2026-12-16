@@ -9,13 +9,18 @@ sealed record AssetReport(int SchemaVersion, string Command, AssetCount[] Counts
 
 static class AssetCommands
 {
-    public static int Run(string project, string? output, string? original, string? identityMap, string? code, string? report, string? addressablesSpec = null, string? builtData = null, string[]? shimDirs = null, string? guidRemapPath = null, string? writeManifest = null, string? verifyManifest = null, bool repairMode = false, bool dryRun = false, string? packageCache = null)
+    public static int Run(string project, string? output, string? original, string? identityMap, string? code, string? report, string? addressablesSpec = null, string? builtData = null, string[]? shimDirs = null, string? guidRemapPath = null, string? writeManifest = null, string? verifyManifest = null, bool repairMode = false, bool dryRun = false, string? packageCache = null, bool portability = false, bool restoreCompression = false)
     {
         if (writeManifest != null && verifyManifest != null)
             throw new InvalidDataException("Use either --write-manifest or --verify-manifest, not both.");
         if (dryRun && output != null)
             throw new InvalidDataException("Use either --out or --dry-run, not both.");
         bool repair = repairMode || output != null;
+        bool stdout = !repair && report == "-";
+        if (stdout && writeManifest != null)
+            throw new InvalidDataException("Do not combine stdout reports with --write-manifest.");
+        if (restoreCompression && original == null)
+            throw new InvalidDataException("Use --restore-compression with --original.");
         project = AssetPaths.DirectoryInput(project);
         if (!Directory.Exists(Path.Combine(project, "Assets"))) throw new InvalidDataException("Select a Unity project that contains Assets.");
         if (original != null) original = AssetPaths.DirectoryInput(original);
@@ -60,7 +65,7 @@ static class AssetCommands
             if (!Directory.Exists(Path.GetDirectoryName(writeManifest)))
                 throw new InvalidDataException("Create the manifest directory first.");
         }
-        if (report != null)
+        if (report != null && !stdout)
         {
             report = AssetPaths.Resolve(report);
             if (inputs.Any(p => AssetPaths.Contains(p, report) || AssetPaths.Contains(report, p)) || Directory.Exists(report) || output != null && AssetPaths.Contains(report, output))
@@ -89,17 +94,20 @@ static class AssetCommands
             var scripts = ScriptIndex.Load(project, rawFiles, identityMap, code, stage, dryRun, packageCache);
             string root = stage ?? project;
             var files = stage == null ? rawFiles : AssetPaths.ProjectFiles(stage);
-            var importers = ImporterRules.Load(files);
+            var ui = !repair || restoreCompression ? UnityAssetAudit.UiBindings(files) : (Shaders: [], Textures: []);
+            var importers = ImporterRules.Load(files, playerOriginal, ui.Textures, root);
             ConcurrentBag<AssetItem> items = [];
-            ConcurrentDictionary<string, byte> reportedPixelArtMetas = new(StringComparer.Ordinal);
             ConcurrentDictionary<string, string>? plannedText = repair && dryRun && playerOriginal != null ? new(StringComparer.Ordinal) : null;
             void Add(string path, string id, string detail)
             {
-                if (id == "PIXEL_ART_LOSSY_COMPRESSION") reportedPixelArtMetas.TryAdd(path, 0);
                 items.Add(new(Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/'), id, detail));
             }
             var audit = repair ? null : new UnityAssetAudit(root, files, addressablesSpec, Add);
-            if (audit != null) ShaderAudit.Check(files, Add, audit.Sources, root, original);
+            if (audit != null)
+            {
+                ShaderAudit.Check(files, Add, audit.Sources, root, original, ui.Shaders);
+                if (portability) PortabilityAudit.Check(root, audit.Sources, Add);
+            }
             var pmaTextures = repair ? null : ImporterRules.PremultipliedTextures(files);
             Parallel.ForEach(files, path =>
             {
@@ -136,7 +144,8 @@ static class AssetCommands
                     if (ext == ".meta") ImporterRules.Audit(path, before, pmaTextures!, Add);
                     else audit.Check(path, ext, before, Add);
                 }
-                string after = importers.Repair(path, before, (fix, audit) => Add(path, repair ? fix : audit, ""));
+                string after = importers.Process(path, before, (fix, audit, detail) => Add(path, repair ? fix : audit, detail),
+                    repair ? null : (code, detail) => Add(path, code, detail), restoreCompression);
                 if (ext == ".asset" && sprites != null)
                 {
                     string padded = sprites.Repair(after);
@@ -171,7 +180,7 @@ static class AssetCommands
             if (!repair)
             {
                 if (playerOriginal != null)
-                    PlayerAssetChecks.Audit(root, files, playerOriginal, playerBuilt, reportedPixelArtMetas.Keys.ToHashSet(StringComparer.Ordinal), Add, packageCache);
+                    PlayerAssetChecks.Audit(root, files, playerOriginal, playerBuilt, Add, packageCache);
                 if (shimDirs.Length != 0)
                     ShimAudit.Check(root, files, shimDirs, Add);
                 if (verifyManifest != null)
@@ -200,6 +209,11 @@ static class AssetCommands
                 if (Directory.Exists(output)) Directory.Delete(output);
                 Directory.Move(stage, output!);
                 stage = null;
+            }
+            if (stdout)
+            {
+                Reports.Print(result);
+                return ordered.Length == 0 ? 0 : 2;
             }
             if (report != null) Reports.Save(report, result);
             foreach (var item in ordered.Where(i => i.Code == "DUMMY_SHADER_PRESENT")) Console.WriteLine($"{item.Path}: {item.Detail}");
