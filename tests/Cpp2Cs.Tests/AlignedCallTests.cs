@@ -39,6 +39,26 @@ public class AlignedCallTests
         Assert.Empty(AlignedCallParity.Compare(expected, Call(null), 0));
     }
 
+    [Theory]
+    [InlineData("this", true)]
+    [InlineData("static", false)]
+    public void SkipIntegerOffsetsWhenEitherBodyWritesTheSourceField(string receiver, bool nativeWrite)
+    {
+        string source = receiver + ".count";
+        MethodContract Notify(FrameValue value) => Body() with
+        {
+            Calls = [new CallSite(10, ["Notify"]) { Result = new("System.Void", default, false, null),
+                Arguments = [new(0, "value", "System.Int32", value)] }]
+        };
+        var native = Notify(new("index offset", "+1", Origin: source));
+        var cil = Notify(new("scalar field", "System.Int32", Origin: source));
+        var write = new FieldAccess(5, receiver, "count", "System.Int32", Iced.Intel.OpAccess.Write, null);
+        Assert.Single(AlignedCallParity.Compare(native with { Fields = [write with { Field = "other" }] }, cil, 0));
+        if (nativeWrite) native = native with { Fields = [write] };
+        else cil = cil with { Fields = [write] };
+        Assert.Empty(AlignedCallParity.Compare(native, cil, 0));
+    }
+
     [CatalogTheory]
     [InlineData("INLINED_FOREIGN_FIELD_READ_MISSING")]
     public void CompareTheAnchorReceiverOfTheGetter(string code)

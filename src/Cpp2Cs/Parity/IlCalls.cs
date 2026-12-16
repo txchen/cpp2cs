@@ -67,6 +67,9 @@ static class IlCalls
         var body = pe.GetMethodBody(method.RelativeVirtualAddress);
         decoded ??= CilBody.Read(body, reader);
         direct ??= CilContract.Read(pe, handle, decoded: decoded);
+        if (resolveOriginal != null && contract.CompleteExtent && direct.CompleteExtent && !contract.OpaqueHandler &&
+            contract.Calls.Length != 0 && direct.Calls.Length != 0)
+            contract = ReconcileForwarders(contract, direct, resolveOriginal);
         var repeated = CallMultiplicity.Compare(contract, imageBase, direct, decoded, new CallNames(reader), options);
         bool Owned(CallSite c) => contract.CompleteExtent || c.Site >= imageBase && contract.Fragments.Any(f => c.Site - imageBase >= f.Begin && c.Site - imageBase < f.End);
         var required = contract.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null && Owned(c)).GroupBy(c => ParentingCall.Normalize(c.Candidates[0].Split(" slot ", StringSplitOptions.None)[0])).ToArray();
@@ -196,6 +199,37 @@ static class IlCalls
         return findings.ToArray();
     }
 
+    static MethodContract ReconcileForwarders(MethodContract native, MethodContract cil, Func<string, MethodContract?> resolve)
+    {
+        var candidates = cil.Calls.Where(c => c.Candidates.Length == 1).ToLookup(c => c.Candidates[0]);
+        var known = native.Calls.SelectMany(c => c.Candidates).ToHashSet(StringComparer.Ordinal);
+        CallSite[]? adjusted = null;
+        foreach (var (index, site) in native.Calls.Index())
+        {
+            if (site.Slot != null || site.Candidates is not [var name] || site.Result == null ||
+                site.GenericArguments.Length != 0 || candidates.Contains(name)) continue;
+            var seen = new HashSet<string>(StringComparer.Ordinal) { native.Signature };
+            for (int depth = 0; depth < 2; depth++)
+            {
+                if (!name.StartsWith(native.Identity.Image + "!", StringComparison.Ordinal) || !seen.Add(name) ||
+                    resolve(name) is not { CompleteExtent: true, OpaqueHandler: false, RawBlocks: [{ Instructions: [var jump] }],
+                        Calls: [{ Candidates: [var next], Slot: null, GenericArguments.Length: 0 } target] } ||
+                    jump.Mnemonic != Iced.Intel.Mnemonic.Jmp || jump.FlowControl != Iced.Intel.FlowControl.UnconditionalBranch ||
+                    target.Site != jump.IP || seen.Contains(next) || known.Contains(next) || target.Result?.Type != site.Result.Type ||
+                    !target.Arguments.Select(a => (a.Type, a.IsImplicit)).SequenceEqual(site.Arguments.Select(a => (a.Type, a.IsImplicit)))) break;
+                name = next;
+                if (!candidates.Contains(name)) continue;
+                if (candidates[name].Count() == 1 && known.Add(name))
+                {
+                    adjusted ??= [.. native.Calls];
+                    adjusted[index] = site with { Candidates = [name] };
+                }
+                break;
+            }
+        }
+        return adjusted == null ? native : native with { Calls = adjusted };
+    }
+
     static bool IsExtraGameCall(string name, string localImage, Func<string, bool>? originalMethod)
     {
         if (!name.StartsWith(localImage + "!", StringComparison.Ordinal)) return false;
@@ -231,36 +265,77 @@ static class IlCalls
 
     static bool MatchesFieldHelper(string target, MethodContract native, MethodContract caller, PEReader pe, CilBody body, MetadataReader reader, Func<FieldAccess[]> staticFields)
     {
-        var sites = caller.Calls.Where(c => c.Candidates is [var name] && name == target).ToArray();
-        if (sites.Length == 0) return false;
-        foreach (var site in sites)
+        FieldAccess? SimpleField(CallSite site)
         {
             var instruction = body.Instructions.FirstOrDefault(i => (ulong)i.Offset == site.Site);
-            if (instruction is not { Op.Name: "call" or "callvirt", Member.Kind: HandleKind.MethodDefinition }) return false;
+            if (instruction is not { Op.Name: "call" or "callvirt", Member.Kind: HandleKind.MethodDefinition }) return null;
             var handle = (MethodDefinitionHandle)instruction.Member;
             var method = reader.GetMethodDefinition(handle);
             if (method.RelativeVirtualAddress == 0 || method.GetGenericParameters().Count != 0 ||
                 method.Attributes.HasFlag(System.Reflection.MethodAttributes.Virtual) &&
                 !method.Attributes.HasFlag(System.Reflection.MethodAttributes.Final) &&
-                !reader.GetTypeDefinition(method.GetDeclaringType()).Attributes.HasFlag(System.Reflection.TypeAttributes.Sealed)) return false;
+                !reader.GetTypeDefinition(method.GetDeclaringType()).Attributes.HasFlag(System.Reflection.TypeAttributes.Sealed)) return null;
             var helper = CilBody.Read(pe.GetMethodBody(method.RelativeVirtualAddress), reader);
-            if (helper.Regions.Length != 0) return false;
+            if (helper.Regions.Length != 0 || helper.Instructions.Length > 12) return null;
             var ops = helper.Instructions.Where(i => i.Op != OpCodes.Nop).Select(i => i.Op.Name).ToArray();
             if (ops is not (["ldarg.0", "ldfld", "ret"] or ["ldarg.0", "ldarg.1", "stfld", "ret"] or
-                ["ldsfld", "ret"] or ["ldarg.0", "stsfld", "ret"])) return false;
+                ["ldsfld", "ret"] or ["ldarg.0", "stsfld", "ret"])) return null;
             var bound = CilContract.Read(pe, handle, arguments: site.Arguments, decoded: helper);
-            if (bound.Fields is not [var field] || field.Receiver is "?" or "") return false;
+            return bound.Fields is [var field] && field.Receiver is not ("?" or "") ? field : null;
+        }
+
+        bool Present(FieldAccess field)
+        {
             bool Matches(FieldAccess f) => f.DeclaringType == field.DeclaringType && f.Field == field.Field &&
                 f.Type == field.Type && f.Access == field.Access && f.Receiver == field.Receiver;
-            if (!native.Fields.Any(Matches) && !((field.Receiver == "static" || field.Receiver.StartsWith("static.", StringComparison.Ordinal)) &&
-                staticFields().Any(Matches))) return false;
+            return native.Fields.Any(Matches) || (field.Receiver == "static" || field.Receiver.StartsWith("static.", StringComparison.Ordinal)) &&
+                staticFields().Any(Matches);
         }
-        return true;
+
+        var sites = caller.Calls.Where(c => c.Candidates is [var name] && name == target).ToArray();
+        foreach (var site in sites)
+        {
+            if (SimpleField(site) is not { } field) return false;
+            if (field.Receiver.StartsWith("call:", StringComparison.Ordinal))
+            {
+                var source = caller.Calls.FirstOrDefault(c => $"call:{c.Site}" == field.Receiver);
+                if (source?.Candidates is not [var name] || name == target || name == caller.Signature ||
+                    SimpleField(source) is not { IsWrite: false } parent || !Present(parent)) return false;
+                field = field with { Receiver = parent.Receiver + "." + parent.Field };
+            }
+            if (!Present(field)) return false;
+        }
+        return sites.Length != 0;
     }
 
     static bool WasInlined(string helperName, MethodContract caller, HashSet<string> callerCalls, HashSet<string> callerBclCalls, ref HashSet<(string? DeclaringType, string Field)>? callerFields, Func<string, MethodContract?>? resolveOriginal)
     {
-        if (resolveOriginal?.Invoke(helperName) is not { } helper) return false;
+        if (resolveOriginal == null || helperName == caller.Signature) return false;
+        if (resolveOriginal(helperName) is not { } helper) return false;
+        if (HasWitness(helper, caller, callerCalls, callerBclCalls, ref callerFields)) return true;
+        if (!SmallHelper(helper, 120) || helper.Fields.Any(f => f.IsWrite) ||
+            helper.Calls.Count(c => !c.IsRuntimeHelper) != 1) return false;
+        var visited = new HashSet<string>(StringComparer.Ordinal) { caller.Signature, helperName };
+        foreach (var call in helper.Calls)
+        {
+            if (call.IsRuntimeHelper || call.Slot != null || call.Candidates is not [var target] || call.Result == null ||
+                !target.StartsWith(caller.Identity.Image + "!", StringComparison.Ordinal) || !visited.Add(target)) continue;
+            if (resolveOriginal(target) is not { } nested || !SmallHelper(nested, 90) ||
+                nested.Calls.Any(c => c.Candidates.Any(n => n == caller.Signature || n == helperName || n == target))) continue;
+            var effects = nested.Calls.Where(c => !c.IsRuntimeHelper).ToArray();
+            if (effects.Length != 0 && !nested.Fields.Any(f => f.IsWrite) &&
+                effects.All(c => c.Candidates is [var name] && c.Result != null &&
+                    (callerCalls.Contains(name) || callerBclCalls.Contains(NormalizeBcl(name))))) return true;
+        }
+        return false;
+    }
+
+    static bool SmallHelper(MethodContract helper, int limit) =>
+        helper.CompleteExtent && !helper.OpaqueHandler && helper.Calls.Length <= limit &&
+        helper.Blocks.Sum(b => b.Instructions.Length) <= limit && helper.Flow.Sum(b => b.Sites.Length) <= limit;
+
+    static bool HasWitness(MethodContract helper, MethodContract caller, HashSet<string> callerCalls, HashSet<string> callerBclCalls, ref HashSet<(string? DeclaringType, string Field)>? callerFields)
+    {
         foreach (var call in helper.Calls)
         {
             if (call.Candidates.Length != 1 || call.Result == null) continue;

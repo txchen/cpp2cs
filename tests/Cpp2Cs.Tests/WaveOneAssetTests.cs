@@ -207,6 +207,111 @@ public sealed class WaveOneAssetTests : IDisposable
         Assert.Equal(finding ? ["MATERIAL_ALPHATEST_CUTOFF_ONE"] : [], Audit());
     }
 
+    [Fact]
+    public void CheckUnityCreationAndFinalizersWithoutEngineAssemblies()
+    {
+        Write("Assets/Worker.cs", """
+            using UnityEngine;
+            class Base : MonoBehaviour {}
+            class Worker : Base
+            {
+                Worker other = new();
+                Camera camera;
+                ~Worker()
+                {
+                    Destroy(camera);
+                    new UnityEngine.GameObject();
+                    Shader.Find("Standard");
+                    camera.enabled = false;
+                    Local.Application.Run();
+                }
+                void Start() { new Settings(); new Local.View(); Shader.Find("Standard"); }
+            }
+            class Settings : UnityEngine.ScriptableObject {}
+            namespace Local {
+                class MonoBehaviour {}
+                class View : MonoBehaviour {}
+                static class Application { public static void Run() {} }
+            }
+            """);
+        Assert.Equal(["UNITY_FINALIZER_API", "UNITY_FINALIZER_API", "UNITY_FINALIZER_API", "UNITY_FINALIZER_API", "UNITY_OBJECT_NEW", "UNITY_OBJECT_NEW"], Audit());
+    }
+
+    [Fact]
+    public void FinalizerChecksNullableEngineObjectsButNotTextureEnums()
+    {
+        Write("Assets/Worker.cs", """
+            using UnityEngine;
+            class Worker
+            {
+                Material? material;
+                Camera? camera;
+                RenderTexture target;
+                ~Worker()
+                {
+                    material?.SetPass(0);
+                    camera?.Render();
+                    target.Release();
+                    _ = TextureFormat.RGBA32;
+                    _ = TextureWrapMode.Clamp;
+                }
+            }
+            """);
+        Assert.Equal(Enumerable.Repeat("UNITY_FINALIZER_API", 3), Audit());
+        string report = File.ReadAllText(Report);
+        Assert.DoesNotContain("TextureFormat", report);
+        Assert.DoesNotContain("TextureWrapMode", report);
+    }
+
+    [Fact]
+    public void RequireOneLiveLocalizationSharedAsset()
+    {
+        Write("Assets/Table.asset", $"m_SharedData: {{fileID: 11400000, guid: {MotionGuid}, type: 2}}");
+        Write("Assets/Data.asset.meta", $"guid: {MotionGuid}");
+        Assert.Equal(["LOCALIZATION_SHARED_DATA_MISSING"], Audit());
+        const string header = "--- !u!114 &11400000\nMonoBehaviour:\n";
+        Write("Assets/Data.asset", header + "  m_Name: Unrelated");
+        Assert.Equal(["LOCALIZATION_SHARED_DATA_MISSING"], Audit());
+        Write("Assets/Data.asset", header + "  m_TableCollectionName: Messages");
+        Assert.Empty(Audit());
+        Write("Assets/Unrelated.txt", "other");
+        Write("Assets/Unrelated.txt.meta", $"guid: {MotionGuid}");
+        Assert.Equal(["LOCALIZATION_SHARED_DATA_MISSING"], Audit());
+    }
+
+    [Fact]
+    public void PreserveShaderTextureBindingsAcrossYamlAndImporter()
+    {
+        string original = Directory.CreateDirectory(Path.Combine(root, "original")).FullName;
+        string path = Path.Combine(original, "Source.shader");
+        string texture = $"{{fileID: 2800000, guid: {ScriptGuid}, type: 3}}";
+        File.WriteAllText(path, $"Shader:\n  m_Name: Synthetic\n  m_NonModifiableTextures:\n    _Map: {texture}");
+        File.WriteAllText(path + ".meta", $"guid: {MotionGuid}\nShaderImporter:\n  nonModifiableTextures:\n  - _Noise: {texture}");
+        Write("Assets/Target.shader", "Shader \"Synthetic\" { SubShader { Pass {} } }");
+        string meta = $"guid: {MotionGuid}\nShaderImporter:\n  nonModifiableTextures:\n  - _Map: {texture}";
+        Write("Assets/Target.shader.meta", meta);
+        Assert.Equal(["SHADER_NON_MODIFIABLE_TEXTURE_MISSING"], Audit("--original", original));
+        Write("Assets/Target.shader.meta", meta + $"\n  - _Noise: {texture}");
+        Assert.Empty(Audit("--original", original));
+    }
+
+    [Fact]
+    public void CheckFloatWaveLoopInFramesAndRejectPartialData()
+    {
+        byte[] wav = [.. "RIFF"u8, .. BinarySample.Words(120), .. "WAVEsmpl"u8, .. BinarySample.Words(60),
+            .. new byte[28], .. BinarySample.Words(1, 0, 0, 0, 0, 2, 0, 0), .. "fmt "u8,
+            .. BinarySample.Words(16, 0x20003, 48000, 384000, 0x200008), .. "data"u8, .. BinarySample.Words(16), .. new byte[16]];
+        Write("Assets/Loop.wav", wav);
+        Assert.Empty(Audit());
+        wav[68] = 3;
+        Write("Assets/Loop.wav", wav);
+        Assert.Equal(["WAV_INVALID_HEADER"], Audit());
+        wav[68] = 2;
+        wav[108] = 15;
+        Write("Assets/Loop.wav", wav);
+        Assert.Equal(["WAV_INVALID_HEADER"], Audit());
+    }
+
     [Theory]
     [InlineData("wave", null)]
     [InlineData("magic", "WAV_INVALID_HEADER")]

@@ -124,6 +124,126 @@ public partial class ParityTests
     }
 
     [Fact]
+    public void NestedInlineFieldNeedsBothReadsOnTheSameReceiver()
+    {
+        using var pe = Compile("""
+            class Sample {
+                static Sample current;
+                static Sample Current => current;
+                int count;
+                int Read() => count;
+                static int Work() => Current.Read();
+            }
+            """);
+        var root = new FieldAccess(128, "static", "current", "Sample", OpAccess.Read, null) { DeclaringType = "Sample" };
+        var count = new FieldAccess(132, "static.current", "count", "System.Int32", OpAccess.Read, null) { DeclaringType = "Sample" };
+        Finding[] Check(params FieldAccess[] fields) => IlCalls.Compare(Body(1), 128, pe, Token(pe, "Work"),
+            options: Reports.Policy(null, extraGameCalls: true), staticRootedFields: _ => fields);
+        Assert.Empty(Check(root, count));
+        Assert.Single(Check(count));
+        Assert.Single(Check(root, count with { Receiver = "static.other" }));
+    }
+
+    [Fact]
+    public void IntegerCallOffsetsFollowThePassedRegisterAndStackReceiver()
+    {
+        using var pe = Compile("""
+            class Sample {
+                static void Send(int value) {}
+                static void Plain(int x, int y) => Send(x);
+                static void Plus(int x, int y) => Send(x + 1);
+                static void Other(int x, int y) => Send(y + 1);
+                static string Display(int x) => x.ToString();
+                static string Prior(int x) => (x - 1).ToString();
+            }
+            """);
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+        var frame = new CallFrame();
+        frame.Assign(Register.RAX, new("parameter", "arg0"));
+        void Step(string hex) => frame.Step(new Amd64().Decode(Convert.FromHexString(hex), 0), _ => null, null);
+        var plain = Read("Plain");
+        var call = Assert.Single(plain.Calls);
+        MethodContract Input() => plain with { Calls = [call with { Arguments = [call.Arguments[0] with { Value = frame.Value(Register.RCX) }] }] };
+        Step("8D4801");
+        Assert.Empty(AlignedCallParity.Compare(Input(), Read("Plus"), 0));
+        Assert.Empty(AlignedCallParity.Compare(Input(), Read("Other"), 0));
+        Assert.Equal("CALL_SMALL_INT_ARG_MISMATCH", Assert.Single(AlignedCallParity.Compare(Input(), plain, 0)).Code);
+        Step("89C1");
+        Step("FFC2");
+        Assert.Empty(AlignedCallParity.Compare(Input(), plain, 0));
+        Assert.Single(AlignedCallParity.Compare(Input(), Read("Plus"), 0));
+        Step("FFC0");
+        Step("89C1");
+        Assert.Single(AlignedCallParity.Compare(Input(), plain, 0));
+        Assert.Empty(AlignedCallParity.Compare(Input() with { Flow = [new(0, [], [new("loop", 0, [])])] }, plain, 0));
+
+        frame.Assign(Register.RAX, new("parameter", "arg0"));
+        Step("FFC8");
+        Step("89442420");
+        Step("488D4C2420");
+        var address = frame.Value(Register.RCX)!;
+        var display = Read("Display");
+        var format = Assert.Single(display.Calls);
+        var receiver = address with { IntegerValue = frame.IntegerAt(address) };
+        var prior = display with { Calls = [format with { Arguments = [format.Arguments[0] with { Value = receiver }] }] };
+        Assert.Single(AlignedCallParity.Compare(prior, display, 0));
+        Assert.Empty(AlignedCallParity.Compare(prior, Read("Prior"), 0));
+    }
+
+    [Fact]
+    public void NestedInlineTailCallsRequireUnmodifiedForwarding()
+    {
+        using var pe = Compile("""
+            class Sample {
+                static void Work() => Send();
+                static void First() => Second();
+                static void Second() => Send();
+                static void Send() {}
+            }
+            """);
+        MethodContract Forwarder(string name)
+        {
+            var body = CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+            var jump = new Amd64().Decode(Convert.FromHexString("E900010000"), body.Calls.Single().Site);
+            return body with { RawBlocks = [new(jump.IP, [jump], [])] };
+        }
+        var first = Forwarder("First");
+        var second = Forwarder("Second");
+        var native = Body(1) with { Calls = [new CallSite(128, [first.Signature]) { Result = new("System.Void", Register.None, false, null) }] };
+        var helpers = new Dictionary<string, MethodContract> { [first.Signature] = first, [second.Signature] = second };
+        Finding[] Check() => IlCalls.Compare(native, 0, pe, Token(pe, "Work"), options: Reports.Policy(null, extraGameCalls: true),
+            originalMethod: _ => true, resolveOriginal: name => helpers.GetValueOrDefault(name));
+        Assert.Empty(Check());
+        helpers[second.Signature] = second with { RawBlocks = [] };
+        Assert.Contains(Check(), f => f.Code == "CALLEE_MISSING");
+    }
+
+    [Fact]
+    public void NestedInlineEvidenceStopsAtCyclesAndLargeHelpers()
+    {
+        using var pe = Compile("""
+            class Sample {
+                static void Work() => Outer();
+                static void Outer() => Inner();
+                static void Inner() => Send();
+                static void Send() {}
+            }
+            """);
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+        var outer = Read("Outer");
+        var inner = Read("Inner");
+        var native = Body(1) with { Calls = inner.Calls };
+        var helpers = new Dictionary<string, MethodContract> { [outer.Signature] = outer, [inner.Signature] = inner };
+        Finding[] Check() => IlCalls.Compare(native, 0, pe, Token(pe, "Work"), options: Reports.Policy(null, extraGameCalls: true),
+            originalMethod: _ => true, resolveOriginal: name => helpers.GetValueOrDefault(name));
+        Assert.Empty(Check());
+        helpers[inner.Signature] = inner with { Calls = [.. inner.Calls, .. Read("Work").Calls] };
+        Assert.Contains(Check(), f => f.Code == "EXTRA_CRITICAL_CALL");
+        helpers[inner.Signature] = inner with { Blocks = [new(0, new Instruction[91], [])] };
+        Assert.Contains(Check(), f => f.Code == "EXTRA_CRITICAL_CALL");
+    }
+
+    [Fact]
     public void TypeSlotsAreNotLiterals()
     {
         var frame = new CallFrame();

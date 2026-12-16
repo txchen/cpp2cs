@@ -13,7 +13,10 @@ static class AudioAudit
         long end = 8L + UInt32(header[4..]);
         if (end < 12 || end > file.Length) return "The RIFF size is outside the file.";
         Span<byte> format = stackalloc byte[40];
-        bool hasFormat = false, hasData = false;
+        bool hasFormat = false;
+        uint? dataSize = null;
+        uint lastLoopEnd = 0;
+        Span<byte> sampler = stackalloc byte[36];
         while (file.Position < end)
         {
             if (end - file.Position < 8 || !Read(file, header[..8])) return "A WAVE chunk header is truncated.";
@@ -26,10 +29,36 @@ static class AudioAudit
                     return "The WAVE format chunk is invalid.";
                 hasFormat = true;
             }
-            else if (header[..4].SequenceEqual("data"u8)) hasData = true;
+            else if (header[..4].SequenceEqual("data"u8))
+            {
+                if (dataSize != null) return "The WAVE file has multiple data chunks.";
+                dataSize = size;
+            }
+            else if (header[..4].SequenceEqual("smpl"u8))
+            {
+                if (size < 36 || !Read(file, sampler)) return "The WAVE sampler header is truncated.";
+                uint loops = UInt32(sampler[28..]);
+                if (loops > (size - 36) / 24) return "The WAVE sampler loops are truncated.";
+                for (uint i = 0; i < loops; i++)
+                {
+                    if (!Read(file, sampler[..24])) return "The WAVE sampler loop is truncated.";
+                    uint start = UInt32(sampler[8..]), stop = UInt32(sampler[12..]);
+                    if (start >= stop) return "The WAVE loop must start before it ends.";
+                    lastLoopEnd = Math.Max(lastLoopEnd, stop);
+                }
+            }
             file.Position = next;
         }
-        return hasFormat && hasData ? null : "The WAVE file needs a format chunk and a data chunk.";
+        if (!hasFormat || dataSize == null) return "The WAVE file needs a format chunk and a data chunk.";
+        ushort tag = UInt16(format);
+        if (tag == 0xfffe) tag = UInt16(format[24..]);
+        if (tag is 1 or 3)
+        {
+            int alignment = UInt16(format[12..]);
+            if (dataSize.Value % alignment != 0) return "The WAVE data ends in a partial sample frame.";
+            if (lastLoopEnd > dataSize.Value / alignment) return "The WAVE loop exceeds the sample frame count.";
+        }
+        return null;
     }
 
     static bool ValidFormat(ReadOnlySpan<byte> format, uint size)

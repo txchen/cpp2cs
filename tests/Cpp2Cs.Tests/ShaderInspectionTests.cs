@@ -1,0 +1,187 @@
+using System.Text.Json;
+using Cpp2Cs.Assets;
+using Xunit;
+using static Cpp2Cs.Tests.BinarySample;
+
+namespace Cpp2Cs.Tests;
+
+public sealed class ShaderInspectionTests
+{
+    static byte[] Container()
+    {
+        byte[] reflection = [.. Words(1, 60, 1, 84, 0x500, 0, 0), .. new byte[32],
+            .. Words(172, 1, 116, 48, 0, 0), .. Words(194, 2, 5, 4, 0, 3, 1, 0),
+            .. Words(189, 16, 16, 0, 156, 0, -1, 0, -1, 0), .. Words(0x30001, 0x40001, 0, 0),
+            .. "UnityPerMaterial\0Tint\0Surface\0"u8];
+        byte[] signature = [.. Words(1, 8, 32, 1, 0, 3, 2, 0x303), .. "TEXCOORD\0\0\0\0"u8];
+        byte[] code = Words(0x50, 9, 0x05000036, 0x100012, 0, 0x4001, 0x3f800000, 0x010007fe, 0x0100003e);
+        int input = 48 + 8 + reflection.Length, output = input + 8 + signature.Length, instructions = output + 8 + signature.Length;
+        return [.. "DXBC"u8, .. new byte[16], .. Words(1, instructions + 8 + code.Length, 4, 48, input, output, instructions),
+            .. "RDEF"u8, .. Words(reflection.Length), .. reflection, .. "ISGN"u8, .. Words(signature.Length), .. signature,
+            .. "OSGN"u8, .. Words(signature.Length), .. signature, .. "SHEX"u8, .. Words(code.Length), .. code];
+    }
+
+    [Fact]
+    public void InspectPackedTablesAndProgramsInsideUnityHeaders()
+    {
+        byte[] data = [.. Words(42), .. Container()];
+        byte[] block = [0xf0, 255, checked((byte)(data.Length - 270)), .. data];
+        string yaml = $$"""
+            Shader:
+              m_Name: Example
+              m_ParsedForm:
+                m_SubShaders:
+                - m_Passes:
+                  - m_State:
+                      zWrite:
+                        val: 1
+                      stencilOp:
+                        comp: 4
+                    m_Name: Base
+                  m_Tags:
+                    tags:
+                      Queue: Geometry
+                m_Name: Synthetic/Example
+              platforms: 04000000
+              offsets:
+              - 02000000
+              compressedLengths:
+              - {{Convert.ToHexString(Words(block.Length))}}
+              decompressedLengths: [{{data.Length}}]
+              compressedBlob: 0000{{Convert.ToHexString(block)}}
+              m_NonModifiableTextures:
+                _Surface: {fileID: 12}
+            """;
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "Shaders")).FullName;
+            string path = Path.Combine(dir, "Example.shader");
+            File.WriteAllText(path, yaml);
+            File.WriteAllText(path + ".meta", "guid: 11111111111111111111111111111111");
+            string other = Path.Combine(Directory.CreateDirectory(Path.Combine(dir, "Nested")).FullName, "Copy.shader");
+            File.Copy(path, other);
+            File.Copy(path + ".meta", other + ".meta");
+            File.WriteAllText(Path.Combine(dir, "Other.shader"), yaml.Replace("Example", "Other"));
+            string report = Path.Combine(root, "report.json");
+            Assert.Equal(0, Program.Main(["inspect-shaders", "--in", dir, "--shader", "example", "--disasm", "--out", report]));
+            using var json = JsonDocument.Parse(File.ReadAllBytes(report));
+            var shaders = json.RootElement.GetProperty("shaders");
+            Assert.Equal(2, shaders.GetArrayLength());
+            var shader = shaders[0];
+            Assert.Equal(2, shader.GetProperty("warnings").GetArrayLength());
+            Assert.Equal("_Surface", shader.GetProperty("nonModifiableTextures")[0].GetProperty("name").GetString());
+            var sub = shader.GetProperty("subShaders")[0];
+            Assert.Equal("Geometry", sub.GetProperty("tags").GetProperty("Queue").GetString());
+            Assert.Equal("1", sub.GetProperty("passes")[0].GetProperty("state").GetProperty("zWrite").GetString());
+            var program = shader.GetProperty("programs")[0];
+            Assert.Equal(4, program.GetProperty("offset").GetInt32());
+            Assert.Equal("ps_5_0", program.GetProperty("model").GetString());
+            Assert.Equal("UnityPerMaterial", program.GetProperty("buffers")[0].GetProperty("name").GetString());
+            var variable = program.GetProperty("buffers")[0].GetProperty("variables")[0];
+            Assert.Equal("float4", variable.GetProperty("type").GetString());
+            Assert.Equal(16, variable.GetProperty("offset").GetInt32());
+            Assert.Equal(3, program.GetProperty("bindings")[0].GetProperty("bindPoint").GetInt32());
+            Assert.Equal(2, program.GetProperty("inputs")[0].GetProperty("register").GetInt32());
+            Assert.Equal("TEXCOORD", program.GetProperty("outputs")[0].GetProperty("name").GetString());
+            Assert.Equal(["mov r0.x, l(1)", "0x010007FE", "ret"], program.GetProperty("instructions").EnumerateArray().Select(i => i.GetString()));
+            string text = Path.Combine(root, "report.txt");
+            Assert.Equal(0, Program.Main(["inspect-shaders", "--in", path, "--out", text]));
+            Assert.Contains("float4 Tint", File.ReadAllText(text));
+            Assert.DoesNotContain("mov r0", File.ReadAllText(text));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void DecodeShaderModelFourSamplingAndFlowControl()
+    {
+        byte[] code = Words(0x40, 17, 0x02000068, 2, 0x0304001f, 0x10000a, 0,
+            0x09000045, 0x1000f2, 1, 0x101e46, 0, 0x107e46, 3, 0x106000, 0, 0x01000015);
+        byte[] data = [.. "DXBC"u8, .. new byte[16], .. Words(1, 44 + code.Length, 1, 36), .. "SHDR"u8, .. Words(code.Length), .. code];
+        var program = Assert.Single(Dxbc.Read(data, 0, true));
+        Assert.Equal("ps_4_0", program.Model);
+        Assert.Equal(["dcl_temps 2", "if_nz r0.x", "sample r1.xyzw, v0.xyzw, t3.xyzw, s0", "endif"], program.Instructions);
+    }
+
+    [Fact]
+    public void ReadWrappedTextureReferencesWithoutLeakingPairNames()
+    {
+        var textures = ShaderYaml.Textures("""
+            ShaderImporter:
+              nonModifiableTextures:
+              - first: _Map
+                second: {fileID: 2800000,
+                  guid: 11111111111111111111111111111111,
+                  type: 3}
+              - ignored: {}
+              - second: {fileID: 7}
+            """);
+        Assert.Equal([new ShaderTexture("_Map", "11111111111111111111111111111111", "2800000"),
+            new ShaderTexture("second", "", "7")], textures);
+    }
+
+    [Fact]
+    public void KeepPlatformRowsAndEightDigitDecimalLengths()
+    {
+        var (blocks, _) = ShaderYaml.Programs("""
+            Shader:
+              platforms: [4, 5]
+              offsets:
+              -
+              - 00000000
+              compressedLengths:
+              -
+              - 1
+              decompressedLengths:
+              -
+              - 12345678
+              compressedBlob: 00
+            """);
+        Assert.Equal(new ShaderBlock(5, 0, 1, 12345678), Assert.Single(blocks));
+    }
+
+    [Fact]
+    public void RecoverDigitOnlyPackedWordsWhenDecimalSizesCannotFit()
+    {
+        var (blocks, _) = ShaderYaml.Programs("""
+            Shader:
+              platforms: 04000000
+              offsets:
+              - 00000000
+              compressedLengths:
+              - 12000000
+              decompressedLengths:
+              - 10000000
+              compressedBlob: f00141414141414141414141414141414141
+            """);
+        Assert.Equal(new ShaderBlock(4, 0, 18, 16), Assert.Single(blocks));
+    }
+
+    [Fact]
+    public void PreserveSaturationOnShaderModelFiveMath()
+    {
+        byte[] code = Words(0x50, 12, 0x05002081, 0x100012, 0, 0x10000a, 1,
+            0x0500207a, 0x100012, 1, 0x10000a, 0);
+        List<string> lines = [];
+        ShaderDisassembly.Read(code, lines);
+        Assert.Equal(["rcp_sat r0.x, r1.x", "deriv_rtx_coarse_sat r1.x, r0.x"], lines);
+    }
+
+    [Fact]
+    public void DecodeOverlappingLz4Run()
+    {
+        byte[] block = [0x14, (byte)'A', 1, 0, 0x50, .. "BCDEF"u8];
+        Assert.Equal("AAAAAAAAABCDEF"u8.ToArray(), SpriteBundle.DecodeLz4(block, 14));
+    }
+
+    [Fact]
+    public void RejectTruncatedAndOutOfRangeShaderData()
+    {
+        var data = Container();
+        Assert.Throws<InvalidDataException>(() => Dxbc.Read(data.AsSpan(0, data.Length - 1), 0, false));
+        Words(data.Length).CopyTo(data, 32);
+        Assert.Throws<InvalidDataException>(() => Dxbc.Read(data, 0, false));
+        Assert.Throws<InvalidDataException>(() => SpriteBundle.DecodeLz4(new byte[] { 0, 1, 0 }, 4));
+    }
+}

@@ -15,6 +15,7 @@ public static class Program
 {
     static readonly Dictionary<string, string> Options = new()
     {
+        ["inspect-shaders"] = "--in --shader --disasm --out",
         ["repair-assets"] = "--raw --out --dry-run --original --identity-map --code --guid-remap --report",
         ["audit-assets"] = "--project --original --built-data --package-cache --shim-dir --addressables-spec --write-manifest --verify-manifest --report",
         ["inspect"] = "--assembly --project --out --coupling",
@@ -82,21 +83,26 @@ public static class Program
         if (args is ["--help"])
         {
             Console.WriteLine(
-                "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | repair-assets | audit-assets\nUse VERB --help for options."
+                "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | inspect-shaders | repair-assets | audit-assets\nUse VERB --help for options."
             );
             return 0;
         }
         if (args.Length == 0 || !Options.TryGetValue(args[0], out var options))
             throw new InvalidDataException("Select a supported verb. Use --help.");
         string verb = args[0],
-            grammar = verb is "repair-assets" or "audit-assets" ? options : (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
+            grammar = verb is "repair-assets" or "audit-assets" or "inspect-shaders" ? options : (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
         if (args is [_, "--help"])
         {
+            if (verb == "inspect-shaders")
+            {
+                Console.WriteLine("cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]\nRead serialized shader YAML or scan a directory for .shader files. Filter by name substring. Use --disasm for DXBC instructions and .json for JSON output.");
+                return 0;
+            }
             if (verb is "repair-assets" or "audit-assets")
             {
                 Console.WriteLine(verb == "repair-assets"
                     ? "cpp2cs repair-assets --raw DIR (--out DIR | --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--report FILE]"
-                    : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--report FILE]");
+                    : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--report FILE]\nCheck Unity object construction, finalizer APIs, localization GUIDs, WAV sample loops and shader textures (--original).");
                 return 0;
             }
             string usage = verb switch
@@ -113,6 +119,8 @@ public static class Program
             Console.WriteLine(
                 $"cpp2cs {verb} --binary FILE --metadata FILE {(verb == "dummy" ? "" : "[--reference DIR] [--dummy DIR] ")}{(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
             );
+            if (verb == "verify")
+                Console.WriteLine("Compare integer offsets at calls. Check up to two levels of small same-assembly helpers for missing calls and optional extra game calls.");
             return 0;
         }
         Dictionary<string, string> values = [];
@@ -126,7 +134,7 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key is not ("--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs"))
+            if (key is not ("--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -163,6 +171,8 @@ public static class Program
         }
         string? Arg(string key) => values.GetValueOrDefault(key);
         string Need(string key) => Arg(key) ?? throw new InvalidDataException($"Missing {key}.");
+        if (verb == "inspect-shaders")
+            return Assets.ShaderInspection.Run(Need("--in"), Arg("--shader"), values.ContainsKey("--disasm"), Arg("--out"));
         if (verb == "repair-assets")
         {
             bool dryRun = values.ContainsKey("--dry-run");

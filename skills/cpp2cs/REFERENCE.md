@@ -1,5 +1,11 @@
 # cpp2cs reference
 
+## Shader inspection
+
+Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]` on serialized YAML. Supply one file (including a raw shader saved as `.asset`) or a directory for a recursive `.shader` scan. Filter by a case-insensitive name substring. Keep the output outside the input. Omit `--out` for stdout. Use `.json` to get a `shaders` array instead of text.
+
+Check duplicate warnings before matching by name or GUID. Compare subshader tags, pass state and non-modifiable texture bindings. Block offsets refer to the compressed blob. Program offsets refer to the decoded block. Check each DXBC program separately. Use the exact constant buffer name, byte offsets, sizes, types, resource slots and semantic masks. Missing reflection can mean the exporter stripped `RDEF`. Use `--disasm` for SM4/SM5 instructions. Hex words preserve unsupported instructions. No DXBC does not imply an empty shader.
+
 ## Asset repair and audit
 
 `repair-assets` and `audit-assets` work on IL2CPP recoveries, Mono games and standalone Unity projects. They do not require native IL2CPP binaries or Unity Editor.
@@ -25,8 +31,14 @@
 | Manual or agent triage | `DUMMY_SHADER_PRESENT`, `MATERIAL_SHADER_PROP_MISSING`, `TILE_EMPTY_SPRITE`, `SHADER_FIND_MISSING`, `SHADER_RUNTIME_KEYWORD_STRIPPED`, `MATERIAL_ALPHATEST_CUTOFF_ONE`, `SHADER_DOUBLE_VERTEX_COLOR`, `SHADER_SPRITE_MISSING_RENDERER_COLOR`, `SHADER_UI_MISSING_PER_RENDERER_DATA` |
 | Manual or agent triage | `ANIM_EVENT_MISSING_RECEIVER`, `UNITY_EVENT_BROKEN_BINDING`, `CONTROLLER_BROKEN_REF`, `ADDRESSABLE_GUID_MISSING`, `QUALITY_STANDALONE_MISMATCH`, `RUNTIME_INIT_ON_LOAD_MISSING` |
 | Manual or agent triage | `SPINE_PMA_ALPHA_IS_TRANSPARENCY`, `TEXTURE3D_ZERO_FLIPBOOK`, `WAV_INVALID_HEADER`, `SHIM_SCRIPT_AMBIGUOUS`, `SHIM_FIELD_UNREAD`, `CLIP_TRANSITION_EARLY_END`, `MANIFEST_FILE_MISSING`, `MANIFEST_HASH_MISMATCH`, `MANIFEST_UNEXPECTED_FILE` |
+| Manual or agent triage | `UNITY_OBJECT_NEW`, `UNITY_FINALIZER_API`, `SHADER_NON_MODIFIABLE_TEXTURE_MISSING`, `LOCALIZATION_SHARED_DATA_MISSING` |
 
 ### Triage notes
+
+- **Unity object lifetime:** Replace direct construction of MonoBehaviour or ScriptableObject subclasses with `AddComponent` or `CreateInstance`. Move engine calls from finalizers to main-thread cleanup.
+- **Shared data:** Check that each Localization `m_SharedData` GUID identifies one live project asset. Restore its matching metadata.
+- **Shader textures:** Supply original `.shader` and `.shader.meta` files under `--original`. Preserve each non-modifiable property and texture reference.
+- **WAV:** For PCM and IEEE float, check complete frames and `smpl` bounds: `start < end <= dataBytes / blockAlign`.
 
 - **`audit-assets` vs `repair-assets`:** `audit-assets` is strictly read-only and exits 2 when findings exist. `repair-assets` stages a copy and fixes supported defects (exiting 0). `repair-assets --dry-run` checks the exact repair pipeline without copying or modifying files. With `--original`, `audit-assets` also reports `TMP_ATLAS_MISSING`, `RESOURCE_PATH_MISPLACED` and `MONOBEHAVIOUR_FIELD_DROPPED`.
 - **Runtime `AddComponent` animation receivers:** `audit-assets` suppresses `ANIM_EVENT_MISSING_RECEIVER` when project C# scripts attach a compatible receiver via `AddComponent` (or a generic wrapper around `AddComponent`). Remaining items indicate a missing method name or an incompatible parameter signature.
@@ -56,7 +68,7 @@ During iterative recovery, pass repeatable `--type NAME` (exact metadata type na
 
 Read `[NaN -> taken]` and `[NaN -> fallthrough]` before you invert a branch. Preserve the order of `Mathf.Min` and `Mathf.Max` operands. Check `Mathf.Abs` and `Math.Abs` against the scalar width. Do not change a signed mask test from `!= 0` to `> 0`.
 
-For a call argument mismatch, check the base, index and displacement of each `lea`. For a call count deficit, check each site and each cleanup region. Keep repeated calls even if they have the same target. The optional extra call check can match a simple inlined field helper on the same receiver. Put primary declarations in `Type.cs` and partial declarations in `Type.Part.cs`. The compiler reads the primary file first.
+For `CALL_SMALL_INT_ARG_MISMATCH`, compare the value that reaches the call, including the receiver of `Int32.ToString`. Follow `inc`, `dec`, `add`, `sub` and `lea`. Do not infer a missing offset from loop arithmetic. For a call argument mismatch, check the base, index and displacement of each `lea`. For a call count deficit, check each site and each cleanup region. Keep repeated calls even if they have the same target. For `CALLEE_MISSING` and `EXTRA_CRITICAL_CALL`, check both levels of small same-assembly helpers. Cycles stop expansion. The optional extra call check can match a simple inlined field helper on the same receiver. Put primary declarations in `Type.cs` and partial declarations in `Type.Part.cs`. The compiler reads the primary file first.
 
 ## Model repair
 
@@ -165,7 +177,7 @@ The tables list 74 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `STACK_BOOL_ARG_MISMATCH` | H | A bool in Win64 physical position 4 or later differs, including omitted optional arguments, or candidate passes `UnityEngine.Object::op_Implicit` where native passes a literal bool constant. |
 | `CALL_INT_ID_MISSING` | H | A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot. |
 | `ENUM_ARG_MISMATCH` | H | A small enum (0–99) differs at a typed, aligned call site. |
-| `CALL_SMALL_INT_ARG_MISMATCH` | H | A plain int (0–99) or typed integer dictionary key differs at its aligned site. |
+| `CALL_SMALL_INT_ARG_MISMATCH` | H | A small integer, typed dictionary key or unit offset differs at its aligned call site. |
 | `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal in a register, stack slot or complete CFG join differs at a matched call. |
 | `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |

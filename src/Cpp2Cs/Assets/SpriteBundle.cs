@@ -108,7 +108,13 @@ internal static class SpriteBundle
     {
         int codec = flags & 63;
         if (codec == 0 && input.Length == size) return input;
-        if (codec is not (2 or 3) || (uint)size > SpriteBinary.MaxSlice || size > 255L * input.Length) throw new InvalidDataException("Unsupported bundle block.");
+        if (codec is not (2 or 3)) throw new InvalidDataException("Unsupported bundle block.");
+        return DecodeLz4(input, size);
+    }
+
+    internal static byte[] DecodeLz4(ReadOnlyMemory<byte> input, int size)
+    {
+        if ((uint)size > SpriteBinary.MaxSlice || size > 255L * input.Length) throw new InvalidDataException("Invalid LZ4 block size.");
         var r = new SpriteReader(input); var output = new byte[size]; int pos = 0;
         int Length(int nibble)
         {

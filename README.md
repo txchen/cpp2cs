@@ -26,18 +26,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.8.1-$rid.tar.gz"
+archive="cpp2cs-v0.9.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.8.1`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.9.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.8.1 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.9.0 --source ./packages
 ```
 
 ### Agent skill
@@ -96,11 +96,23 @@ cpp2cs audit-assets --project repaired-project --original player-data --report a
 cpp2cs verify --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work
 ```
 
-Check each result separately. Omit `--original` here too if unavailable. During iterative recovery, add repeatable `--type NAME` or `--type-prefix PREFIX` on `verify` to check only selected types and their nested children without publishing `verified/`. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with 1-level inlining reconciliation. For `DUMMY_SHADER_PRESENT`, reconstruct the shader from authorized source or material requirements, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
+Check each result separately. Omit `--original` here too if unavailable. During iterative recovery, add repeatable `--type NAME` or `--type-prefix PREFIX` on `verify` to check only selected types and their nested children without publishing `verified/`. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with bounded two-level inline checks. For `DUMMY_SHADER_PRESENT`, reconstruct the shader from authorized source or material requirements, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
 
-In v0.8.1, `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
+`slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
 
-`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. Policy `cpp2cs.m4.11` invalidates earlier baselines. Review the findings before you write a new baseline.
+`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. Policy `cpp2cs.m4.12` invalidates earlier baselines. Review the findings before you write a new baseline.
+
+For integer calls, `verify` compares a direct value with the same value plus or minus one. It checks aligned `int` arguments and `Int32.ToString` receivers. It skips loops and unknown sources.
+
+`audit-assets` flags direct construction of MonoBehaviour and ScriptableObject subclasses, engine access in finalizers and dangling Localization shared data. It checks PCM and float WAV frames and sample loops. Supply original shader YAML or importer metadata under `--original` to check for lost non-modifiable textures.
+
+### Inspect serialized shaders
+
+```sh
+cpp2cs inspect-shaders --in raw-project/Assets --shader Example --disasm --out shaders.json
+```
+
+Pass one serialized shader YAML file or scan a directory recursively for `.shader` files. The optional filter matches a case-insensitive name substring. Read pass state, tags, texture references, duplicate names and GUIDs, and DXBC signatures and reflection when present. Add `--disasm` for SM4/SM5 instructions. Omit `--out` for stdout. A `.json` suffix selects JSON. ShaderLab source is not serialized bytecode.
 
 ## Command overview
 
@@ -114,6 +126,7 @@ In v0.8.1, `slice` shows the NaN path of scalar float branches. It also shows ab
 | `apply` | Check a candidate body or batch before accepting edits. |
 | `verify` | Check source or supplied assemblies against native evidence. |
 | `repair-assets` | Repair a separate copy of an exported project. |
+| `inspect-shaders` | Inspect serialized shader state and embedded DXBC. |
 | `audit-assets` | Find static asset defects without changing the project. |
 
 ## AI & host-agent modes

@@ -278,7 +278,15 @@ static class CilContract
                 string argumentType = position < 0 ? type : signature.ParameterTypes[position];
                 string origin = position < 0 ? "this" : $"arg{position}";
                 var bound = arguments?.FirstOrDefault(a => a.Position == arg)?.Value;
-                if (name.StartsWith("ldarga", StringComparison.Ordinal)) stack.Add(new("buffer", argumentType, Origin: arguments == null ? origin : bound?.Origin ?? "?"));
+                if (name.StartsWith("ldarga", StringComparison.Ordinal))
+                {
+                    bool singleAddress = argumentType == "System.Int32" && arguments == null && position >= 0 &&
+                        !body.Instructions.Any(other => other.Offset != at && other.Bits == arg && other.Op.Name is "ldarga" or "ldarga.s" or "starg" or "starg.s");
+                    stack.Add(new("buffer", argumentType, Origin: arguments == null ? origin : bound?.Origin ?? "?")
+                    {
+                        IntegerValue = singleAddress ? new("parameter", origin) : null
+                    });
+                }
                 else if (changedArgs.Contains(arg)) stack.Add(null);
                 else if (arguments != null) stack.Add(bound);
                 else if (position < 0 || referenceParameters[position] || !argumentType.StartsWith("System.", StringComparison.Ordinal)) stack.Add(new("receiver", argumentType, Origin: origin));
@@ -296,8 +304,13 @@ static class CilContract
             else if (name.StartsWith("ldloca", StringComparison.Ordinal))
             {
                 int localIdx = Index();
+                var local = locals[localIdx];
                 locals[localIdx] = null;
-                stack.Add(new("buffer", body.Locals[localIdx], Origin: $"local{localIdx}"));
+                stack.Add(new("buffer", body.Locals[localIdx], Origin: $"local{localIdx}")
+                {
+                    IntegerValue = body.Locals[localIdx] == "System.Int32" && local?.Kind != "buffer" &&
+                        n + 1 < body.Instructions.Length && body.Instructions[n + 1].Op == OpCodes.Call ? local : null
+                });
             }
             else if (name.StartsWith("ldloc", StringComparison.Ordinal)) stack.Add(locals[Index()]);
             else if (name.StartsWith("stloc", StringComparison.Ordinal)) locals[Index()] = Pop();
@@ -561,7 +574,7 @@ static class CilContract
                 var array = Pop();
                 if (array?.Origin is { Length: > 0 } arrayOrigin)
                 {
-                    if (TryParseArrayIndex(indexValue, out string indexOrigin, out int indexOffset))
+                    if (TryParseIntegerOffset(indexValue, out string indexOrigin, out int indexOffset))
                         arrayIndexLoads[at] = new(site, arrayOrigin, indexOrigin, indexOffset);
                     else
                         arrayIndexLoads[at] = new(site, arrayOrigin, "?", 0);
@@ -1232,12 +1245,12 @@ static class CilContract
         public bool GetGenericTypeParameter(object? genericContext, int index) => false;
     }
 
-    static bool TryParseArrayIndex(FrameValue? value, out string indexOrigin, out int offset)
+    internal static bool TryParseIntegerOffset(FrameValue? value, out string indexOrigin, out int offset, bool includeResults = false)
     {
         indexOrigin = "";
         offset = 0;
         if (value == null) return false;
-        if (value.Kind is "parameter" or "scalar field")
+        if (value.Kind is "parameter" or "scalar field" || includeResults && value.Kind == "result")
         {
             indexOrigin = value.Origin.Length != 0 ? value.Origin : value.Text;
             return indexOrigin.Length != 0;
@@ -1249,7 +1262,7 @@ static class CilContract
             int comma = inner.IndexOf(',');
             if (comma <= 0 || inner.IndexOf(',', comma + 1) >= 0) return false;
             string lhs = inner[..comma], rhs = inner[(comma + 1)..];
-            static bool IsSimpleIndexOrigin(string s) => s.StartsWith("arg", StringComparison.Ordinal) || s.StartsWith("this.", StringComparison.Ordinal) || s.StartsWith("static.", StringComparison.Ordinal);
+            bool IsSimpleIndexOrigin(string s) => includeResults && s.StartsWith("call:", StringComparison.Ordinal) || s.StartsWith("arg", StringComparison.Ordinal) || s.StartsWith("this.", StringComparison.Ordinal) || s.StartsWith("static.", StringComparison.Ordinal);
             if (rhs == "1" && IsSimpleIndexOrigin(lhs)) { indexOrigin = lhs; offset = sub ? -1 : 1; return true; }
             if (!sub && lhs == "1" && IsSimpleIndexOrigin(rhs)) { indexOrigin = rhs; offset = 1; return true; }
         }

@@ -89,12 +89,13 @@ public static class ShaderAudit
         Check(files, finding, CSharpCompilation.Create("ShaderSources", files.Where(path => Ends(path, ".cs"))
             .Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), path: path))), null);
 
-    internal static void Check(string[] files, Action<string, string, string> finding, CSharpCompilation sources, string? root)
+    internal static void Check(string[] files, Action<string, string, string> finding, CSharpCompilation sources, string? root, string? original = null)
     {
         var paths = files.ToHashSet(StringComparer.Ordinal);
         string[] packages = root == null ? [] : InstalledPackageFiles(root).ToArray();
         paths.UnionWith(packages);
         var shaders = files.Where(path => Ends(path, ".shader")).AsParallel().Select(path => ReadShader(path, paths)).ToArray();
+        if (original != null) CheckTextures(original, shaders, paths, finding);
         var shaderNames = shaders.Select(s => s.Name)
             .Concat(packages.Where(path => Ends(path, ".shader")).Select(path => ReadShader(path, paths).Name))
             .OfType<string>().ToHashSet(StringComparer.Ordinal);
@@ -285,16 +286,43 @@ public static class ShaderAudit
             expression.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().Any(space => space.Name.ToString() == "UnityEngine");
     }
 
+    static void CheckTextures(string original, Shader[] shaders, HashSet<string> paths, Action<string, string, string> finding)
+    {
+        var byGuid = shaders.ToLookup(s => s.Guid, StringComparer.OrdinalIgnoreCase);
+        var byName = shaders.ToLookup(s => s.Name, StringComparer.Ordinal);
+        var byFile = shaders.ToLookup(s => Path.GetFileName(s.Path), StringComparer.OrdinalIgnoreCase);
+        var files = AssetPaths.Entries(original).Where(path => Ends(path, ".shader") || Ends(path, ".shader.meta"))
+            .Where(File.Exists).ToHashSet(StringComparer.Ordinal);
+        foreach (var path in files.Select(p => Ends(p, ".meta") ? p[..^5] : p).Distinct())
+        {
+            string text = files.Contains(path) ? File.ReadAllText(path) : "";
+            string meta = files.Contains(path + ".meta") ? File.ReadAllText(path + ".meta") : "";
+            var required = ShaderYaml.Textures(text).Concat(ShaderYaml.Textures(meta)).Distinct().ToArray();
+            if (required.Length == 0) continue;
+            string guid = ShaderYaml.Guid(meta), name = ShaderYaml.Name(text);
+            if (name.Length == 0) name = Regex.Match(text, @"\bShader\s+""([^""]+)""").Groups[1].Value;
+            var matches = guid.Length != 0 && byGuid.Contains(guid) ? byGuid[guid] :
+                name.Length != 0 && byName.Contains(name) ? byName[name] : byFile[Path.GetFileName(path)];
+            if (matches.ToArray() is not [var shader]) continue;
+            string targetMeta = paths.Contains(shader.Path + ".meta") ? File.ReadAllText(shader.Path + ".meta") : "";
+            var present = ShaderYaml.Textures(shader.Text).Concat(ShaderYaml.Textures(targetMeta)).ToHashSet();
+            foreach (var texture in required.Where(t => !present.Contains(t)))
+                finding(shader.Path, "SHADER_NON_MODIFIABLE_TEXTURE_MISSING", texture.Name);
+        }
+    }
+
     static Shader ReadShader(string path, HashSet<string> paths)
     {
         string? name = null;
-        var guid = paths.Contains(path + ".meta") ? Regex.Match(File.ReadAllText(path + ".meta"), @"(?m)^guid:[ \t]*([\da-fA-F]{32})\b").Groups[1].Value : "";
+        var guid = paths.Contains(path + ".meta") ? ShaderYaml.Guid(File.ReadAllText(path + ".meta")) : "";
         var props = new HashSet<string>();
         bool dummy = false;
         string previous = "", candidate = "";
         int depth = 0, propertyDepth = -1;
         int propertyStart = 0, propertyEnd = 0;
         string text = File.ReadAllText(path);
+        if (text.Contains("  m_ParsedForm:", StringComparison.Ordinal))
+            return new(path, ShaderYaml.Name(text), guid, false, props, text, "", "");
         char[] clean = text.ToCharArray();
         foreach (Match token in Tokens.Matches(text))
         {

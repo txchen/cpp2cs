@@ -52,7 +52,7 @@ static class ParityCatalog
         new("STACK_BOOL_ARG_MISMATCH", "HIGH", "A bool in Win64 physical position 4 or later differs, including omitted optional arguments, or candidate passes UnityEngine.Object::op_Implicit where native passes a literal bool constant."),
         new("CALL_INT_ID_MISSING", "HIGH", "A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot."),
         new("ENUM_ARG_MISMATCH", "HIGH", "A small enum (0–99) differs at a typed, aligned call site."),
-        new("CALL_SMALL_INT_ARG_MISMATCH", "HIGH", "A plain int (0–99) or typed integer dictionary key differs at its aligned site."),
+        new("CALL_SMALL_INT_ARG_MISMATCH", "HIGH", "A small integer, typed dictionary key or unit offset differs at its aligned call site."),
         new("CALL_STRING_ARG_MISMATCH", "HIGH", "A selected string-taking API receives a different literal in the same formal slot."),
         new("CALL_FLOAT_ARG_MISMATCH", "HIGH", "A proven scalar literal in a register, stack slot or complete CFG join differs at a matched call."),
         new("DROPPED_NULL_REF_ARG", "HIGH", "Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate."),

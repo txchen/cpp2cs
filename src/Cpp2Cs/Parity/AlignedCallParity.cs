@@ -59,6 +59,36 @@ static class AlignedCallParity
         return false;
     }
 
+    static (string Expected, string Actual)? OffsetDifference(MethodContract original, MethodContract candidate, FrameValue? native, FrameValue? cil)
+    {
+        if (native == null || cil == null || native.Kind != "index offset" && cil.Kind != "expression") return null;
+        string source = native.Origin.Length == 0 ? native.Text : native.Origin;
+        int? delta = native.Kind switch
+        {
+            "parameter" or "scalar field" or "native result" => 0,
+            "index offset" when native.Text == "+1" => 1,
+            "index offset" when native.Text == "-1" => -1,
+            _ => null
+        };
+        if (delta == null || !CilContract.TryParseIntegerOffset(cil, out string other, out int actual, includeResults: true) ||
+            delta == actual || ControlFlow.HasCycle(original.Flow) || ControlFlow.HasCycle(candidate.Flow)) return null;
+        if (source.StartsWith("result:", StringComparison.Ordinal))
+        {
+            var producer = original.Calls.FirstOrDefault(c => source == $"result:{c.Site:X}");
+            if (producer?.Result?.Type != "System.Int32" || Name(producer) is not { } name ||
+                original.Calls.Count(c => Name(c) == name) != 1 ||
+                candidate.Calls.Where(c => Name(c) == name).ToArray() is not [var peer] || other != $"call:{peer.Site}") return null;
+            source = name;
+        }
+        else if (source != other || source.Contains('?') ||
+            !(source.StartsWith("arg", StringComparison.Ordinal) || source.StartsWith("this.", StringComparison.Ordinal) ||
+              source.StartsWith("static.", StringComparison.Ordinal))) return null;
+        else if ((source.StartsWith("this.", StringComparison.Ordinal) || source.StartsWith("static.", StringComparison.Ordinal)) &&
+            original.Fields.Concat(candidate.Fields).Any(f => f.IsWrite && f.Receiver + "." + f.Field == source)) return null;
+        string Format(int offset) => source + (offset == 0 ? "" : offset > 0 ? " + 1" : " - 1");
+        return (Format(delta.Value), Format(actual));
+    }
+
     public static IEnumerable<Finding> Compare(MethodContract original, MethodContract candidate, ulong imageBase, ParityOptions? options = null)
     {
         if (!original.CompleteExtent || !candidate.CompleteExtent || original.OpaqueHandler || candidate.OpaqueHandler) yield break;
@@ -138,6 +168,9 @@ static class AlignedCallParity
                 bool KnownRoot(string origin) => origin is "this" or "static" || origin.StartsWith("arg", StringComparison.Ordinal) || original.Calls.Any(c => c.Result != null && c.Candidates is [var n] && n.Contains("::get_", StringComparison.Ordinal) && (origin == $"result:{c.Site:X}" || origin == $"call:{c.Site}"));
                 if (!allowOnlyEnumCheck && group.Key.Contains("::get_", StringComparison.Ordinal) && receiver is { Kind: "receiver" } && peer is { Kind: "receiver" } && (peer.Origin == "this" || peer.Origin.StartsWith("arg", StringComparison.Ordinal) && !peer.Origin.Contains('.')) && original.Fields.Any(f => f.Access == Iced.Intel.OpAccess.Read && f.DeclaringType != null && f.Receiver + "." + f.Field == receiver.Origin && KnownRoot(f.Receiver)))
                     yield return Difference("INLINED_FOREIGN_FIELD_READ_MISSING", "receiver", receiver.Origin, peer.Origin);
+                if (!allowOnlyEnumCheck && group.Key.Contains("!System.Int32::ToString(", StringComparison.Ordinal) &&
+                    OffsetDifference(original, candidate, receiver?.IntegerValue, peer?.IntegerValue) is { } number)
+                    yield return Difference("CALL_SMALL_INT_ARG_MISMATCH", "receiver", number.Expected, number.Actual);
                 static BoundArgument[] Parameters(CallSite call) => [.. call.Arguments.Where(a => a.Role is not ("receiver" or "result")).OrderBy(a => a.Position)];
                 var a = Parameters(before);
                 var b = Parameters(after);
@@ -151,6 +184,8 @@ static class AlignedCallParity
                             yield return Difference("ENUM_ARG_MISMATCH", $"argument {i}", x.Text, y.Text);
                         continue;
                     }
+                    if (a[i].Type == "System.Int32" && !a[i].IsEnum && OffsetDifference(original, candidate, x, y) is { } offset)
+                        yield return Difference("CALL_SMALL_INT_ARG_MISMATCH", $"argument {i}", offset.Expected, offset.Actual);
                     if (a[i].Type == "System.Boolean" && x.Kind == "integer" && x.Bits <= 1 && IsInlineImplicitBoolArg(y))
                     {
                         yield return Difference("STACK_BOOL_ARG_MISMATCH", $"argument {i}", $"{(x.Bits == 0 ? "false" : "true")} ({x.Bits})", "UnityEngine.Object::op_Implicit(UnityEngine.Object)");

@@ -577,6 +577,8 @@ static class CallAnalysis
                         {
                             var slot = cursor.Next(kind, stackBytes);
                             var val = frame.LocationValue(slot.Location, width);
+                            if (role == "receiver" && type == "System.Int32" && val is { Kind: "buffer" })
+                                val = val with { IntegerValue = frame.IntegerAt(val) };
                             var second = slot.SecondRegister != Register.None ? frame.Value(slot.SecondRegister) : null;
                             arguments.Add(new(pos++, role, type, val) { IsImplicit = isImplicit, SecondValue = second });
                         }

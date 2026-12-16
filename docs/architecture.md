@@ -1,6 +1,6 @@
 # cpp2cs architecture
 
-cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.8.1 covers PE32+ x86-64 (including MSVC FH4 `__CxxFrameHandler4` try/catch decoding), Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
+cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.9.0 covers PE32+ x86-64 (including MSVC FH4 `__CxxFrameHandler4` try/catch decoding), Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
 
 **Verified** means the selected scope compiled against the declared references, all required bodies were accounted for, the enabled parity checks passed and every required native contract fact was discharged. This is an evidence-based claim about a particular input, configuration and output. Compilation alone establishes syntax, types and accessibility. Missing evidence, an unsupported instruction with observable effects, an unpaired required body or an opaque exception region leaves the body in review. Behavioral equivalence for arbitrary machine code is beyond this verifier.
 
@@ -10,7 +10,7 @@ cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching 
 
 | Directory | Responsibility and reason |
 |---|---|
-| `Cli` | Parse the nine verbs, resolve inputs, scope and result codes. One invocation owns one workspace operation. |
+| `Cli` | Parse the ten verbs, resolve inputs, scope and result codes. One invocation owns one workspace operation. |
 | `Assets` | Stage an exported Unity project, repair supported export defects and audit asset references. This module does not require the native pair or Unity Editor. |
 | `Binary` | Read mapped image sections, registrations, metadata and physical method extents. An RVA alone cannot name a managed overload. |
 | `Lift` | Decode instructions, construct the control-flow graph (CFG), bind ABI arguments and derive typed evidence. Retain evidence for drafts and verification. |
@@ -45,12 +45,13 @@ Target `net11.0` and RyuJIT. Publish each supported host RID with `dotnet publis
 | `apply B R [--assembly NAME]... --out DIR (--method KEY [--candidate FILE] or --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]` | Read one replacement from a file or standard input, or read the version 1 candidate list. Check each method family on the current assembly snapshot. Retain passing edits and record rejected edits in the review report. Run full source verification to publish. |
 | `lift B R [--assembly NAME]... --out DIR [--method KEY] [--tier 0\|1\|2] [--fill-stubs] [--config FILE] [--chat-client SPEC] [--model ID] [--cache FILE] [--attempts 2\|3] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]` | Scaffold on first use, run deterministic emitters with compile and parity self-verification, then optionally attempt harder methods. With `--tier 0 --fill-stubs` on an existing workspace, rewrite only exact `NotImplementedException` placeholders across all `.cs` files (preserving manual edits, formatting and multi-file `partial class` splits) and revert any newly filled method that causes a compile error or parity finding. Emit compilable source, drafts, working assemblies and `needs-review.json`. A method selection includes its generated children. |
 | `verify B R [--assembly NAME]... --out DIR [--method KEY \| --type NAME... \| --type-prefix PREFIX...] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]` | Compile `DIR/src` or read candidate DLLs from `--assemblies`, then compare emitted metadata and CIL to B and original declarations. Repeat `--type NAME` or `--type-prefix PREFIX` to verify selected types and their nested types without publishing `verified/`. Write `needs-review.json` and print coverage/finding counts. Baseline creation is explicit. |
+| `inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]` | Read a serialized shader or scan a directory for `.shader` files. Report state, texture references, LZ4 block ranges and DXBC programs. Select JSON by output suffix. |
 | `repair-assets --raw DIR (--out DIR \| --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--report FILE]` | Copy the export to a separate, new or empty directory, or simulate all repairs in place without writing project files when `--dry-run` is set. Use APFS clones when available. Read the optional original player data for Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager paths and MonoBehaviour fields. Use recovered source and its identity map for script references, and `--guid-remap FILE` for config-driven YAML GUID migration. |
 | `audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE \| --verify-manifest FILE] [--report FILE]` | Check Assets and ProjectSettings without changing them. Supply `--package-cache DIR` to index external UPM packages when `Library/PackageCache` is absent. Exit 2 for findings, 0 for none, 1 for invalid input and 3 for I/O failure. |
 
 ### Asset reports
 
-Both asset verbs write a closed v1 JSON object with four required members. `schemaVersion` is the integer 1. `command` is the exact verb. `counts` is an array of objects with `code` (string) and `count` (positive integer). `items` is an array of objects with `path` (project-relative, slash-separated string), `code` (string) and `detail` (string). Each count is the number of items with that code. Sort by code, then path, then detail in ordinal order. An empty result has two empty arrays. Write the report outside all input trees. A repair report inside the output cannot replace a project file. Keep inputs still while the command runs. The asset verbs reject links inside scanned trees.
+`repair-assets` and `audit-assets` write a closed v1 JSON object with four required members. `schemaVersion` is the integer 1. `command` is the exact verb. `counts` is an array of objects with `code` (string) and `count` (positive integer). `items` is an array of objects with `path` (project-relative, slash-separated string), `code` (string) and `detail` (string). Each count is the number of items with that code. Sort by code, then path, then detail in ordinal order. An empty result has two empty arrays. Write the report outside all input trees. A repair report inside the output cannot replace a project file. Keep inputs still while the command runs. The asset verbs reject links inside scanned trees.
 
 | Repair code | Audit code |
 |---|---|
@@ -66,6 +67,7 @@ Both asset verbs write a closed v1 JSON object with four required members. `sche
 | RESOURCE_PATH_RESTORE | RESOURCE_PATH_MISPLACED |
 | MONOBEHAVIOUR_FIELD_RESTORE | MONOBEHAVIOUR_FIELD_DROPPED |
 | GUID_REMAP | No separate audit code |
+| No automatic repair | UNITY_OBJECT_NEW, UNITY_FINALIZER_API, SHADER_NON_MODIFIABLE_TEXTURE_MISSING, LOCALIZATION_SHARED_DATA_MISSING |
 | No automatic repair | DUMMY_SHADER_PRESENT, MATERIAL_SHADER_PROP_MISSING, TILE_EMPTY_SPRITE, SHADER_FIND_MISSING, SHADER_RUNTIME_KEYWORD_STRIPPED, MATERIAL_ALPHATEST_CUTOFF_ONE, SHADER_DOUBLE_VERTEX_COLOR, SHADER_SPRITE_MISSING_RENDERER_COLOR, SHADER_UI_MISSING_PER_RENDERER_DATA |
 | No automatic repair | ANIM_EVENT_MISSING_RECEIVER, UNITY_EVENT_BROKEN_BINDING, CONTROLLER_BROKEN_REF, ADDRESSABLE_GUID_MISSING, QUALITY_STANDALONE_MISMATCH, RUNTIME_INIT_ON_LOAD_MISSING |
 | No automatic repair | SPINE_PMA_ALPHA_IS_TRANSPARENCY, TEXTURE3D_ZERO_FLIPBOOK, WAV_INVALID_HEADER, SHIM_SCRIPT_AMBIGUOUS, SHIM_FIELD_UNREAD, CLIP_TRANSITION_EARLY_END, MANIFEST_FILE_MISSING, MANIFEST_HASH_MISMATCH, MANIFEST_UNEXPECTED_FILE |
@@ -76,7 +78,7 @@ The script audit resolves external type 3 references against project metadata an
 
 The asset audit is static. It does not compile shaders, run scripts or prove rendering or audio parity. It has no effect on the source verification report.
 
-Audit mode checks the CRC of every Ogg page, validates the three Vorbis header packets, and requires an end page for each logical stream. It supports sequential chains and buffers only the current header packet. The WAV audit checks RIFF chunk bounds, format fields, and the presence of a data chunk. It supports PCM, IEEE float, A-law, mu-law, Microsoft ADPCM, IMA ADPCM, MPEG, and MP3.
+Audit mode checks the CRC of every Ogg page, validates the three Vorbis header packets, and requires an end page for each logical stream. It supports sequential chains and buffers only the current header packet. The WAV audit checks RIFF chunk bounds, format fields and the data chunk. For PCM and float it checks frame alignment and sampler loop bounds. It supports PCM, IEEE float, A-law, mu-law, Microsoft ADPCM, IMA ADPCM, MPEG, and MP3.
 
 The Addressables check runs when the project contains an Addressables group asset or when you supply `--addressables-spec`. It resolves each `m_AssetGUID` against existing project assets and the GUIDs in the specification. Supply a JSON array of 32-digit hexadecimal GUIDs or an object with a `guids` array. An object can also supply `groups[].entries[]` with `guid`, `disk_guid`, or an `orig_guids` array.
 
@@ -252,12 +254,13 @@ For `MoveNext`, lambdas and local functions, group by enclosing type and origina
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.11
+### Comparison evidence in policy cpp2cs.m4.12
 
 - For a scalar float comparison, keep four outcomes: less, equal, greater and unordered. Align the operands and the two exits before comparing outcome masks. Show the unordered path in the draft. Render `andps` or `andpd` as an absolute value only if every lane clears only the sign bit. For a direct scalar return, preserve the operand order of `minss` and `maxss`.
 - A signed bitwise AND can produce a negative value. Compare a nonzero test with a positive test only when the operands match and the sign bit can survive.
 - For repeated effects, require distinct sites in an acyclic flow. Check unavoidable calls against the direct CIL count. Abstain on a loop or an unexplained helper. For separate decoded cleanup regions, require matching factories and a chain of dominating interface calls. An identical invoker, interface and slot can confirm a repeated target after a spill. This evidence does not resolve missing arguments or certify the exception regions.
-- For the optional extra call check, inspect one level of same-assembly CIL. Match a nonvirtual or sealed field helper to the receiver, field type and access direction. Use the exported static field offset for chains that start at a static field. Match an external engine getter to its backing read on the same receiver.
+- Compare aligned Int32 arguments and ToString receivers only for matching sources in acyclic flow. Track unit offsets through moves and stack spills.
+- For the optional extra call check, follow direct same-assembly helpers through two levels. Stop at cycles. For missing calls, also accept up to two same-assembly tail forwarders. Require one direct jump per body and identical argument types and return type. Match a nonvirtual or sealed field helper to the receiver, field type and access direction. Use the exported static field offset for chains that start at a static field. Match an external engine getter to its backing read on the same receiver.
 - For a constant vector or quaternion getter, compare bounded native instructions. Allow a different local initialization flag and a relocated guard branch. Require the same data and helper targets. A return type alone does not establish an alias.
 
 ### Parity catalog
@@ -316,7 +319,7 @@ The inventory describes 73 invariants and enumerates **74 distinct reporting cod
 | `STACK_BOOL_ARG_MISMATCH` | H | A bool in Win64 physical position 4 or later differs, including omitted optional arguments, or candidate passes `UnityEngine.Object::op_Implicit` where native passes a literal bool constant. |
 | `CALL_INT_ID_MISSING` | H | A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot. |
 | `ENUM_ARG_MISMATCH` | H | A small enum (0–99) differs at a typed, aligned call site. |
-| `CALL_SMALL_INT_ARG_MISMATCH` | H | A plain int (0–99) or typed integer dictionary key differs at its aligned site. |
+| `CALL_SMALL_INT_ARG_MISMATCH` | H | A small integer, typed dictionary key or unit offset differs at its aligned call site. |
 | `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal in a register, stack slot or complete CFG join differs at a matched call. |
 | `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |

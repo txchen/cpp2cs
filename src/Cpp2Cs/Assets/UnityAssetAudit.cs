@@ -35,7 +35,7 @@ sealed class UnityAssetAudit
     sealed record SceneObject(string Kind, string Body);
     sealed record AnimationTarget(string Site, INamedTypeSymbol?[] Components);
 
-    public UnityAssetAudit(string root, string[] files, string? spec)
+    public UnityAssetAudit(string root, string[] files, string? spec, Action<string, string, string> finding)
     {
         assets = files.Where(path => path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) &&
             (File.Exists(path[..^5]) || Directory.Exists(path[..^5])))
@@ -60,6 +60,7 @@ sealed class UnityAssetAudit
         {
             var model = Sources.GetSemanticModel(tree);
             var nodes = tree.GetRoot().DescendantNodes().ToArray();
+            CheckScript(model, nodes, finding);
             var declarations = nodes.OfType<ClassDeclarationSyntax>()
                 .Where(type => type.Parent is BaseNamespaceDeclarationSyntax or CompilationUnitSyntax).ToArray();
             string name = Path.GetFileNameWithoutExtension(tree.FilePath);
@@ -84,6 +85,112 @@ sealed class UnityAssetAudit
                 path.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase) && !File.Exists(path[..^5])) &&
             !types.Any(entry => MissingBase(entry.Type.BaseType));
         animationTargets = FindAnimationTargets(root, files).ToLookup(entry => entry.Clip, entry => entry.Target, StringComparer.Ordinal);
+    }
+
+    static void CheckScript(SemanticModel model, SyntaxNode[] nodes, Action<string, string, string> finding)
+    {
+        void Report(SyntaxNode site, string code, string detail) =>
+            finding(model.SyntaxTree.FilePath, code, $"Line {site.GetLocation().GetLineSpan().StartLinePosition.Line + 1}: {detail}");
+
+        static string? UnityBase(ITypeSymbol? type)
+        {
+            for (var current = type; current?.BaseType is { } parent; current = parent)
+            {
+                if (parent.Name is not ("MonoBehaviour" or "ScriptableObject")) continue;
+                if (parent.TypeKind == TypeKind.Error)
+                {
+                    if (current.DeclaringSyntaxReferences.Any(r => r.GetSyntax() is ClassDeclarationSyntax declaration &&
+                        declaration.BaseList?.Types.Any(b => UnityName(b.Type, b.Type.ToString()) == parent.Name) == true))
+                        return parent.Name;
+                }
+                else if (parent.ContainingNamespace.ToDisplayString() == "UnityEngine") return parent.Name;
+            }
+            return null;
+        }
+
+        foreach (var creation in nodes.OfType<BaseObjectCreationExpressionSyntax>())
+        {
+            var type = model.GetTypeInfo(creation).Type;
+            if (UnityBase(type) is not { } parent) continue;
+            string factory = parent == "MonoBehaviour" ? "AddComponent" : "CreateInstance";
+            Report(creation, "UNITY_OBJECT_NEW", $"Use {factory} for {type}.");
+        }
+
+        static bool MainThreadType(string? owner) =>
+            owner is "RenderSettings" or "Shader" or "GameObject" or "Material" or "Resources" or "Camera" or "Application" or
+                "Texture" or "Texture2D" or "Texture3D" or "Texture2DArray" or "Cubemap" or "CubemapArray" or
+                "RenderTexture" or "CustomRenderTexture" or "SparseTexture" or "WebCamTexture";
+
+        foreach (var destructor in nodes.OfType<DestructorDeclarationSyntax>())
+        foreach (var node in destructor.DescendantNodes(n => n is not (AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax)))
+        {
+            if (node is BaseObjectCreationExpressionSyntax creation)
+            {
+                var created = model.GetTypeInfo(creation).Type;
+                string? typeName = created?.ContainingNamespace?.ToDisplayString() == "UnityEngine" ? created.Name :
+                    created?.TypeKind == TypeKind.Error && creation is ObjectCreationExpressionSyntax explicitNew ?
+                        UnityName(creation, explicitNew.Type.ToString()) : null;
+                if (MainThreadType(typeName)) Report(creation, "UNITY_FINALIZER_API", $"Do not create UnityEngine.{typeName} in a finalizer.");
+                continue;
+            }
+            if (node is not SimpleNameSyntax member || member.Ancestors().OfType<InvocationExpressionSyntax>()
+                .Any(i => i.Expression is IdentifierNameSyntax { Identifier.ValueText: "nameof" })) continue;
+            var receiver = member.Parent switch
+            {
+                MemberAccessExpressionSyntax access when access.Name == member => access.Expression,
+                MemberBindingExpressionSyntax => member.Ancestors().OfType<ConditionalAccessExpressionSyntax>().FirstOrDefault()?.Expression,
+                _ => null
+            };
+            var symbol = model.GetSymbolInfo(member).Symbol;
+            string name = member.Identifier.ValueText;
+            string? owner = null;
+            if (symbol is IMethodSymbol or IPropertySymbol or IFieldSymbol or IEventSymbol)
+            {
+                if (symbol is IFieldSymbol { IsConst: true }) continue;
+                if (symbol.ContainingType?.ContainingNamespace?.ToDisplayString() == "UnityEngine") owner = symbol.ContainingType.Name;
+            }
+            else if (receiver != null)
+            {
+                var type = model.GetTypeInfo(receiver).Type;
+                if (type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var underlying] })
+                    type = underlying;
+                if (type == null || type.TypeKind == TypeKind.Error)
+                {
+                    var declaration = model.GetSymbolInfo(receiver).Symbol?.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax();
+                    var declaredType = declaration switch
+                    {
+                        VariableDeclaratorSyntax { Parent: VariableDeclarationSyntax variable } => variable.Type,
+                        PropertyDeclarationSyntax property => property.Type,
+                        _ => null
+                    };
+                    owner = declaredType != null ? UnityName(declaredType, declaredType.ToString()) : UnityName(receiver, receiver.ToString());
+                }
+                else if (type.ContainingNamespace?.ToDisplayString() == "UnityEngine") owner = type.Name;
+            }
+            else if (name.StartsWith("Destroy", StringComparison.Ordinal) && member.Parent is InvocationExpressionSyntax &&
+                UnityBase(model.GetEnclosingSymbol(member.SpanStart)?.ContainingType) != null)
+                owner = "Object";
+            if (MainThreadType(owner) || owner == "Object" && name.StartsWith("Destroy", StringComparison.Ordinal))
+                Report(member, "UNITY_FINALIZER_API", $"Do not use UnityEngine.{owner}.{name} in a finalizer.");
+        }
+    }
+
+    static string? UnityName(SyntaxNode site, string name)
+    {
+        name = name.Replace("global::", "", StringComparison.Ordinal).TrimEnd('?');
+        if (name.StartsWith("UnityEngine.", StringComparison.Ordinal)) return name[12..];
+        foreach (var import in site.Ancestors().SelectMany(node => node switch
+        {
+            CompilationUnitSyntax unit => unit.Usings,
+            BaseNamespaceDeclarationSyntax space => space.Usings,
+            _ => default
+        }))
+        {
+            if (import.Alias == null && import.Name?.ToString() == "UnityEngine") return name;
+            if (import.Alias?.Name.Identifier.ValueText == name && import.Name?.ToString() is { } target &&
+                target.StartsWith("UnityEngine.", StringComparison.Ordinal)) return target[12..];
+        }
+        return null;
     }
 
     static string AssemblyName(string path)
@@ -134,6 +241,14 @@ sealed class UnityAssetAudit
             }
         }
 
+        if (text.Contains("m_SharedData:", StringComparison.Ordinal))
+            foreach (Match match in Regex.Matches(text, @"(?m)^[ \t]*(?:- )?m_SharedData:[ \t]*(\{[^}]*\})"))
+            {
+                string guid = ReferenceGuid(match.Groups[1].Value);
+                if (guid.Length != 0 && !SharedDataExists(guid, ReferenceId(match.Groups[1].Value)))
+                    Add("LOCALIZATION_SHARED_DATA_MISSING", guid);
+            }
+
         if (addressables)
             foreach (Match match in Regex.Matches(text, $@"(?m)^[ \t]*(?:- )?m_AssetGUID:[ \t]*['""]?({GuidPattern})\b"))
             {
@@ -143,6 +258,17 @@ sealed class UnityAssetAudit
 
         if (path == qualityPath) CheckQuality(text, Add);
         if (text.Contains("m_PersistentCalls:", StringComparison.Ordinal)) CheckEvents(text, Add);
+    }
+
+    bool SharedDataExists(string guid, string id)
+    {
+        if (AssetPath(guid) is not { } path || !Ends(path, ".asset") || !File.Exists(path)) return false;
+        using var reader = File.OpenText(path);
+        if (reader.Peek() is not ('%' or '-')) return reader.Peek() != -1;
+        var objects = Objects(reader.ReadToEnd());
+        return objects.TryGetValue(id, out var data) && data.Kind == "114" &&
+            (data.Body.Contains("m_TableCollectionName:", StringComparison.Ordinal) ||
+             data.Body.Contains("SharedTableData", StringComparison.Ordinal));
     }
 
     IEnumerable<(string Clip, AnimationTarget Target)> FindAnimationTargets(string root, string[] files)

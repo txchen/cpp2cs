@@ -2,7 +2,10 @@ using Iced.Intel;
 
 namespace Cpp2Cs;
 
-record FrameValue(string Kind, string Text, ulong Bits = 0, string Origin = "", ulong? LiteralSite = null);
+record FrameValue(string Kind, string Text, ulong Bits = 0, string Origin = "", ulong? LiteralSite = null)
+{
+    public FrameValue? IntegerValue { get; init; }
+}
 record InterfaceBinding(int Method, int Slot, FrameValue Receiver, FrameValue? Buffer);
 
 sealed class CallFrame
@@ -190,6 +193,10 @@ sealed class CallFrame
         return null;
     }
 
+    public FrameValue? IntegerAt(FrameValue address) =>
+        TryParseStackAddress(address.Text, out long slot) && stack.TryGetValue(slot, out var stored) && stored.Width == 4
+            ? stored.Value : null;
+
     public void AssignBuffer(string bufferText, FrameValue value, int width = 8, long delta = 0)
     {
         if (!depth.HasValue || !TryParseStackAddress(bufferText, out long address))
@@ -287,12 +294,12 @@ sealed class CallFrame
         else if (i.Code == Code.Lea_r64_m && i.IsIPRelativeMemoryOperand && usage(i.IPRelativeMemoryAddress) is { } slotAddress) value = new("slot address", slotAddress.Value, ((ulong)(uint)slotAddress.Kind << 32) | (uint)slotAddress.Index);
         else if (i.Mnemonic == Mnemonic.Lea && stackOperand && i.Op0Register.GetFullRegister() != Register.RBP) { value = new("buffer", $"stack[{address}]"); escapedStack[address] = 32; }
         else if (i.Mnemonic == Mnemonic.Movsxd && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && Value(i.Op1Register) is { Kind: "parameter" or "scalar field" or "index offset" } signExt) value = signExt;
-        else if (i.Mnemonic == Mnemonic.Lea && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Memory && i.MemoryBase != Register.None && i.MemoryIndex == Register.None && Value(i.MemoryBase) is { Kind: "parameter" or "scalar field" } leaBase && unchecked((long)i.MemoryDisplacement64) is 1 or -1)
+        else if (i.Mnemonic == Mnemonic.Lea && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Memory && i.MemoryBase != Register.None && i.MemoryIndex == Register.None && Value(i.MemoryBase) is { Kind: "parameter" or "scalar field" or "native result" } leaBase && unchecked((long)i.MemoryDisplacement64) is 1 or -1)
             value = new("index offset", unchecked((long)i.MemoryDisplacement64) > 0 ? "+1" : "-1", Origin: leaBase.Origin.Length != 0 ? leaBase.Origin : leaBase.Text);
         else if (i.Code is Code.Lea_r32_m or Code.Lea_r64_m) value = ConstantAddress(i);
-        else if (i.Mnemonic is Mnemonic.Inc or Mnemonic.Dec && i.Op0Kind == OpKind.Register && Value(i.Op0Register) is { Kind: "parameter" or "scalar field" } stepBase)
+        else if (i.Mnemonic is Mnemonic.Inc or Mnemonic.Dec && i.Op0Kind == OpKind.Register && Value(i.Op0Register) is { Kind: "parameter" or "scalar field" or "native result" } stepBase)
             value = new("index offset", i.Mnemonic == Mnemonic.Inc ? "+1" : "-1", Origin: stepBase.Origin.Length != 0 ? stepBase.Origin : stepBase.Text);
-        else if (i.Mnemonic is Mnemonic.Add or Mnemonic.Sub && i.Op0Kind == OpKind.Register && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 && Value(i.Op0Register) is { Kind: "parameter" or "scalar field" } arithBase)
+        else if (i.Mnemonic is Mnemonic.Add or Mnemonic.Sub && i.Op0Kind == OpKind.Register && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 && Value(i.Op0Register) is { Kind: "parameter" or "scalar field" or "native result" } arithBase)
         {
             long imm = i.Op0Register.GetSize() == 4 ? unchecked((int)i.GetImmediate(1)) : unchecked((long)i.GetImmediate(1));
             long delta = (i.Mnemonic == Mnemonic.Sub ? -1L : 1L) * imm;
@@ -380,7 +387,7 @@ sealed class CallFrame
             {
                 int width = i.MemorySize.GetSize();
                 foreach (var k in stack.Keys.Where(k => k < address + width && k + stack[k].Width > address).ToArray()) stack.Remove(k);
-                if (value != null && (value.Kind == "integer" && width is 1 or 2 or 4 or 8 || value.Kind is "scalar" or "vector axis" && width is 4 or 8 || width == 8)) stack[address] = (value, width);
+                if (value != null && (value.Kind == "integer" && width is 1 or 2 or 4 or 8 || value.Kind is "scalar" or "vector axis" && width is 4 or 8 || width == 4 && IntegerSource(value) || width == 8)) stack[address] = (value, width);
             }
         }
         if (value == null || i.Op0Kind != OpKind.Register || i.Mnemonic == Mnemonic.Movss && value.Kind == "scalar" && !value.Text.EndsWith('f')) return;
@@ -390,15 +397,18 @@ sealed class CallFrame
                 byteRegisters[i.Op0Register.GetFullRegister()] = new("integer", value.Bits == 0 ? "0" : "1", value.Bits);
             return;
         }
-        if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 4 && value.Kind is not ("integer" or "field rmw" or "negated") && !(i.Mnemonic == Mnemonic.Movsxd && value.Kind is "parameter" or "scalar field" or "index offset")) return;
+        if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 4 && value.Kind is not ("integer" or "field rmw" or "negated") && !IntegerSource(value)) return;
         if (i.Op0Register.GetSize() == 4 && value.Kind == "integer")
         {
             uint bits = (uint)value.Bits;
             value = new("integer", bits.ToString(System.Globalization.CultureInfo.InvariantCulture), bits);
         }
-        else if (i.Op0Register.GetSize() < 8 && !(i.Op0Register.GetSize() == 4 && value.Kind is "index offset" or "field rmw" or "negated")) return;
+        else if (i.Op0Register.GetSize() < 8 && !(i.Op0Register.GetSize() == 4 && (IntegerSource(value) || value.Kind is "field rmw" or "negated"))) return;
         Assign(i.Op0Register, value);
     }
+
+    static bool IntegerSource(FrameValue value) => value.Kind is "parameter" or "index offset" or "native result" ||
+        value is { Kind: "scalar field", Text: "System.Int32" };
 
     public InterfaceBinding? Interface(IAbiLowering abi, bool hidden, IReadOnlyDictionary<string, int[]> tables, Func<int, bool?> needsBuffer, Func<string, string, bool> compatible)
     {

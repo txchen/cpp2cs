@@ -98,8 +98,8 @@ static class AssetCommands
                 if (id == "PIXEL_ART_LOSSY_COMPRESSION") reportedPixelArtMetas.TryAdd(path, 0);
                 items.Add(new(Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/'), id, detail));
             }
-            var audit = repair ? null : new UnityAssetAudit(root, files, addressablesSpec);
-            if (audit != null) ShaderAudit.Check(files, Add, audit.Sources, root);
+            var audit = repair ? null : new UnityAssetAudit(root, files, addressablesSpec, Add);
+            if (audit != null) ShaderAudit.Check(files, Add, audit.Sources, root, original);
             var pmaTextures = repair ? null : ImporterRules.PremultipliedTextures(files);
             Parallel.ForEach(files, path =>
             {
