@@ -1,16 +1,21 @@
 ---
 name: cpp2cs
-description: Recover C# source and assemblies from IL2CPP GameAssembly.dll and global-metadata.dat. Generate scaffolds and script-identity-map.json, slice native methods, lift offline with --tier 0, repair with --tier 1 or 2, verify CIL-vs-native parity, repair AssetRipper exports, inspect serialized shader DXBC, audit Unity assets and shader references, restore texture compression, or check WebGL and mobile portability.
+description: Inspect serialized shader DXBC, repair AssetRipper exports, audit assets and shader references, restore texture compression or check WebGL and mobile portability for Mono, IL2CPP and standalone Unity projects. Recover C# source and assemblies from IL2CPP GameAssembly.dll and global-metadata.dat. Generate scaffolds and script-identity-map.json, slice native methods, lift offline with --tier 0, repair with --tier 1 or 2, or verify CIL-vs-native parity.
 ---
 
 Read [REFERENCE.md](REFERENCE.md) to triage an asset repair, asset audit or parity code, read or write a v1 JSON record, select a CLI or local server, or load a trusted IChatClient adapter.
 
-After the version check, route by request:
+After the version check, choose the workflow:
+
+**Mono, standalone Unity projects or assets only:** Use `inspect-shaders`, `repair-assets` or `audit-assets` without IL2CPP inputs. Skip `inspect`, `dummy`, `scaffold`, `lift`, `slice`, `apply` and `verify`.
+
+- **Inspect shaders:** Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. See [Shader inspection](REFERENCE.md#shader-inspection) for batch input and stripped reflection.
+- **Repair assets:** Follow [Asset repair and audit](REFERENCE.md#asset-repair-and-audit). If one DLL GUID covers multiple script file IDs, use `--guid-remap` with exact `(fromGuid, fromFileId)` pairs. Never remap that DLL by GUID alone.
+- **Audit assets:** Run `cpp2cs audit-assets --project DIR --report -` or use `--json`. Add `--portability` before WebGL or mobile ports. Check RGB24/RGBA32 expansion and block alignment. Preview compression changes with `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json` before staging.
+
+**IL2CPP code recovery:**
 
 - **Complete project recovery:** Generate dummy DLLs. Export a raw project with AssetRipper outside the checkout. Follow steps 2–6. Add `--script-identity-map` to scaffold. Then follow [Asset repair and audit](REFERENCE.md#asset-repair-and-audit).
-- **Inspect shaders:** Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. Use [Shader inspection](REFERENCE.md#shader-inspection) to interpret the output.
-- **Assets only (IL2CPP, Mono or standalone Unity projects):** Go directly to [Asset repair and audit](REFERENCE.md#asset-repair-and-audit). `audit-assets` and `repair-assets` operate on Unity project files and player data without native IL2CPP inputs. For a read-only audit, skip staging. Run `audit-assets --project DIR --report -` or use `--json`. Add `--portability` before WebGL or mobile ports. Check RGB24/RGBA32 expansion and block alignment. Preview `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json` with matching player data before staging.
-
 - **Verify existing source or DLLs:** Go directly to step 6. Preserve the candidate. Skip scaffold and lift.
 - **Inspect only:** Stop after step 2.
 - **Slice only:** Go to step 5. Use step 2 first if you need the method key. Stop after printing the draft.

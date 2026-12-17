@@ -2,9 +2,12 @@
 
 ## Shader inspection
 
-Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]` on serialized YAML. Supply one file (including a raw shader saved as `.asset`) or a directory for a recursive `.shader` scan. Filter by a case-insensitive name substring. Keep the output outside the input. Omit `--out` for stdout. Use `.json` to get a `shaders` array instead of text.
+Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. Filter by a case-insensitive name substring. Keep the output outside the input. Omit `--out` for stdout. Use `.json` for a `shaders` array.
 
-Check duplicate warnings before matching by name or GUID. Compare subshader tags, pass state and non-modifiable texture bindings. Block offsets refer to the compressed blob. Program offsets refer to the decoded block. Check each DXBC program separately. Use the exact constant buffer name, byte offsets, sizes, types, resource slots and semantic masks. Missing reflection can mean the exporter stripped `RDEF`. Use `--disasm` for SM4/SM5 instructions. Hex words preserve unsupported instructions. No DXBC does not imply an empty shader.
+- **One file:** Pass serialized shader YAML with any suffix, including an AssetRipper class-48 `.asset`. The reader looks for `m_ParsedForm:` or `compressedBlob:`.
+- **Directory:** The recursive scan selects only `.shader` files, ignoring case. For a batch of class-48 exports, copy the files to a scratch directory outside the project. Rename each copy from `.asset` to `.shader`. Copy its `.asset.meta` as `.shader.meta` to retain the GUID and texture bindings.
+- **Duplicate names or GUIDs:** Compare subshader tags, pass states and non-modifiable texture bindings. Compare compiled programs and YAML keyword sets before merging. Two shaders with the same name can differ by an `INSTANCING_ON` variant.
+- **DXBC:** Block offsets refer to the compressed blob. Program offsets refer to the decoded block. Check each program's buffer names, byte offsets, sizes, types, resource slots and semantic masks. If `RDEF` is absent, empty reflection does not mean zero uniforms. Read CBuffer byte offsets, texture slots and pass states from the YAML `m_ParsedForm`. Match the bindings to SM4/SM5 instructions from `--disasm`. Hex words preserve unsupported instructions. No DXBC does not imply an empty shader.
 
 ## Asset repair and audit
 
@@ -15,6 +18,19 @@ For a read-only audit, skip step 1. Use `cpp2cs audit-assets --project DIR --rep
 1. Run `cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src --identity-map work/script-identity-map.json --original player-data [--guid-remap remaps.json] --report repairs.json`. Select a new or empty output directory. Pass `--dry-run` (omitting `--out`) to preview every repair in `--report repairs.json` without copying or modifying project files. Use source from the same recovery as the map. Omit the code options to keep existing scripts. Omit the original directory to skip Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager path restoration and MonoBehaviour field restoration.
 2. Run `cpp2cs audit-assets --project repaired-project [--original player-data] [--built-data built-player-data] [--package-cache DIR] [--shim-dir Assets/Shims] [--addressables-spec spec.json] [--write-manifest manifest.json | --verify-manifest manifest.json] --report audit.json`. Keep the audit report outside the project. Pass `--package-cache DIR` to index external UPM package `.cs.meta` and `.dll.meta` files when `Library/PackageCache` is absent. On exit 2, use each item's project-relative path to locate the finding.
 3. Triage the remaining items. For missing scripts, check source, DLL and installed package metadata. For dummy shaders, prioritize by material reference count. Reconstruct the shader from authorized source or known material requirements. Preserve its metadata GUID and property names. Test the result in the target renderer and repeat the audit.
+
+### Original player data
+
+`repair-assets --original DIR` and `audit-assets --original DIR` search recursively. Both readers accept Unity serialized files (format 22) directly or as serialized nodes in UnityFS AssetBundles. UnityFS directory and data blocks can use no compression, LZ4 or LZ4HC. Neither reader decodes LZMA.
+
+- **Sprite padding (`SPRITE_PADDING` in repair, `SPRITE_ATLAS_PADDING_LOST` in audit):** Only `.assets` and `.bundle` files qualify, regardless of case. The reader matches each packed sprite by `m_RenderDataKey`. It skips extensionless bundles in `StreamingAssets`.
+- **Player metadata:** The reader checks headers, including those of extensionless files. It skips `.resS`, `.resource`, `.dll`, `.so`, `.exe` and `.json` as containers. It reads `RuntimeInitializeOnLoads.json` separately.
+
+For packed UI sprites, point `--original` to a scratch copy of the player data. Rename each supported extensionless UnityFS bundle to end in `.bundle`. Do not keep both names in the scan tree. The metadata reader counts both copies, so checks that require a unique texture match can fail.
+
+For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `CAB-*` files an `.assets` suffix under `--original` for padding or metadata recovery.
+
+### Repair and audit codes
 
 | Repair code or action | Audit code |
 |---|---|
@@ -32,7 +48,7 @@ For a read-only audit, skip step 1. Use `cpp2cs audit-assets --project DIR --rep
 | `TMP_ATLAS_RESTORE` | `TMP_ATLAS_MISSING` |
 | `RESOURCE_PATH_RESTORE` | `RESOURCE_PATH_MISPLACED` |
 | `MONOBEHAVIOUR_FIELD_RESTORE` | `MONOBEHAVIOUR_FIELD_DROPPED` |
-| `GUID_REMAP` | Config-driven YAML GUID migration |
+| `GUID_REMAP` | Match DLL scripts by `(fromGuid, fromFileId)`. A GUID-only rule also matches other file IDs. Set `toFileId` if the target ID changes. |
 | Manual or agent triage | `DUMMY_SHADER_PRESENT`, `MATERIAL_SHADER_PROP_MISSING`, `TILE_EMPTY_SPRITE`, `SHADER_FIND_MISSING`, `SHADER_RUNTIME_KEYWORD_STRIPPED`, `MATERIAL_ALPHATEST_CUTOFF_ONE`, `SHADER_DOUBLE_VERTEX_COLOR`, `SHADER_SPRITE_MISSING_RENDERER_COLOR`, `SHADER_UI_MISSING_PER_RENDERER_DATA` |
 | Manual or agent triage | `ANIM_EVENT_MISSING_RECEIVER`, `UNITY_EVENT_BROKEN_BINDING`, `CONTROLLER_BROKEN_REF`, `ADDRESSABLE_GUID_MISSING`, `QUALITY_STANDALONE_MISMATCH`, `RUNTIME_INIT_ON_LOAD_MISSING` |
 | Manual or agent triage | `SPINE_PMA_ALPHA_IS_TRANSPARENCY`, `TEXTURE3D_ZERO_FLIPBOOK`, `WAV_INVALID_HEADER`, `SHIM_SCRIPT_AMBIGUOUS`, `SHIM_FIELD_UNREAD`, `CLIP_TRANSITION_EARLY_END`, `MANIFEST_FILE_MISSING`, `MANIFEST_HASH_MISMATCH`, `MANIFEST_UNEXPECTED_FILE` |
@@ -51,7 +67,7 @@ For a read-only audit, skip step 1. Use `cpp2cs audit-assets --project DIR --rep
 
 - **`audit-assets` vs `repair-assets`:** `audit-assets` is strictly read-only and exits 2 when findings exist. `repair-assets` stages a copy and fixes supported defects (exiting 0). `repair-assets --dry-run` checks the exact repair pipeline without copying or modifying files. With `--original`, `audit-assets` also reports `TMP_ATLAS_MISSING`, `RESOURCE_PATH_MISPLACED` and `MONOBEHAVIOUR_FIELD_DROPPED`.
 - **Runtime `AddComponent` animation receivers:** `audit-assets` suppresses `ANIM_EVENT_MISSING_RECEIVER` when project C# scripts attach a compatible receiver via `AddComponent` (or a generic wrapper around `AddComponent`). Remaining items indicate a missing method name or an incompatible parameter signature.
-- **Missing `Library/PackageCache`:** Clean archived projects often omit `Library/PackageCache`. `audit-assets` resolves built-in `com.unity.ugui` and `com.unity.textmeshpro` script GUIDs automatically when `Packages/manifest.json` or `Packages/packages-lock.json` declares those packages. For other UPM packages, pass `--package-cache DIR` pointing to a cached package directory.
+- **Missing `Library/PackageCache`:** `audit-assets` recognizes built-in script GUIDs for `com.unity.ugui` and `com.unity.textmeshpro` when the project declares those packages. For other packages, point `--package-cache` to a project's `Library/PackageCache` after Unity resolves its dependencies, or to a symlink-free package directory with `package.json`. Avoid Editor directories that contain symlinks. The audit resolves the `--package-cache` path. It rejects any symlink or other reparse point it encounters during the scan, before it filters packages by dependency. Within the project, `Packages`, `Library` and `Library/PackageCache` must not be symlinks.
 - **Stale material properties:** Switching a material away from a shader such as `Standard` leaves unused entries in `m_SavedProperties`. When the active shader body is complete, `MATERIAL_SHADER_PROP_MISSING` reports only undeclared properties that the shader code or bracketed render state actually references. When body evidence is incomplete (for example, an unresolved `#include` or `UsePass`), it falls back to reporting undeclared saved properties without proving use.
 - **Intentional shim field omissions:** `SHIM_FIELD_UNREAD` flags serialized YAML fields that a replacement shim script never reads. Confirm whether the omission is intentional (for example, editor-only or unsupported middleware telemetry) before adding fields back.
 
@@ -241,6 +257,8 @@ Static code parity and static asset audits do not prove runtime equivalence. Run
 6. **Target-GPU visual verification and DXBC-vs-ShaderLab fidelity**: Render scenes on the target GPU backend. Compare reconstructed ShaderLab passes, blend states, stencil ops, render queues and keywords against the original compiled shader bytecode.
 7. **Save round-trip diffing**: Capture a serialized save payload before deserialization, load it in the recovered build, re-save it and diff the raw payloads to catch silent field drops or defaults.
 8. **OSS-first middleware and platform porting**: Prefer upstream open-source packages over custom shims when binary-compatible. For mobile or WebGL IL2CPP targets, audit `link.xml` preservation rules, AOT generic instantiations and platform plugin boundaries.
+9. **Unity Audio**: After replacing a native audio engine with Unity Audio, check that `ProjectSettings/AudioManager.asset` contains `m_DisableAudio: 0`.
+10. **QA/E2E probes**: Compile runtime probes only for test builds. Set their symbols with `BuildPlayerOptions.extraScriptingDefines`, never in `ProjectSettings/`. Check the release binaries. They must contain no types, strings or `RuntimeInitializeOnLoadMethod` hooks from the probes.
 
 ### Runtime mechanism and asset verification
 

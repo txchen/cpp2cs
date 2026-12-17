@@ -1,6 +1,8 @@
 # cpp2cs
 
-cpp2cs recovers C# source and managed assemblies from a Windows x86-64 PE or Linux x86-64 ELF IL2CPP image and its matching `global-metadata.dat`, without executing the image. **Verified** means the selected scope compiled against its references, every required body was accounted for, and the enabled parity checks and native evidence requirements passed.
+**Unity assets and shaders:** For Mono, standalone Unity projects or asset-only work, use [`inspect-shaders`](#inspect-serialized-shaders), [`repair-assets` or `audit-assets`](skills/cpp2cs/REFERENCE.md#asset-repair-and-audit). No IL2CPP inputs are required. Skip `inspect`, `dummy`, `scaffold`, `lift`, `slice`, `apply` and `verify`.
+
+**IL2CPP code recovery:** cpp2cs reads a Windows x86-64 PE or Linux x86-64 ELF image and its matching `global-metadata.dat`. It recovers C# source and managed assemblies without executing the image. **Verified** means the selected scope compiled against its references, every required body was accounted for, and the enabled parity checks and native evidence requirements passed.
 
 [![Release](https://img.shields.io/github/v/release/txchen/cpp2cs)](https://github.com/txchen/cpp2cs/releases)
 [![.NET 11](https://img.shields.io/badge/.NET-11-512BD4)](https://dotnet.microsoft.com/download)
@@ -87,7 +89,13 @@ cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src \
   --identity-map work/script-identity-map.json --original player-data --report repairs.json
 ```
 
-Use a new or empty output directory separate from all inputs. Omit `--original player-data` if the original serialized assets are unavailable; Sprite padding restoration needs that input.
+Use a new or empty output directory separate from all inputs. To keep existing scripts, omit `--code` and `--identity-map`. If several scripts share one DLL GUID, use `--guid-remap` with an exact `(fromGuid, fromFileId)` pair per script. Never remap that DLL by GUID alone.
+
+Omit `--original` if you lack the original player data. For `SPRITE_PADDING`, the recursive scan selects only `.assets` and `.bundle` files. It reads Unity serialized files (format 22) directly or inside UnityFS bundles. The player metadata reader also checks extensionless files by header.
+
+Both readers support uncompressed, LZ4 and LZ4HC UnityFS data, not LZMA. For packed UI sprites, [use a scratch copy of the player data](skills/cpp2cs/REFERENCE.md#original-player-data) as `--original`. Rename supported extensionless `StreamingAssets` bundles to end in `.bundle`. Keep only one copy of each bundle in the scan tree. Duplicate entries can prevent a unique texture match.
+
+For LZMA bundles, use Unity `WebExtract` first. Give the serialized `CAB-*` files an `.assets` suffix under `--original` to recover padding or metadata.
 
 To check texture compression before staging, run:
 
@@ -123,7 +131,11 @@ For integer calls, `verify` compares a direct value with the same value plus or 
 cpp2cs inspect-shaders --in raw-project/Assets --shader Example --disasm --out shaders.json
 ```
 
-Pass one serialized shader YAML file or scan a directory recursively for `.shader` files. The optional filter matches a case-insensitive name substring. Read pass state, tags, texture references, duplicate names and GUIDs, and DXBC signatures and reflection when present. Add `--disasm` for SM4/SM5 instructions. Omit `--out` for stdout. A `.json` suffix selects JSON. ShaderLab source is not serialized bytecode.
+Pass one serialized shader YAML file, including an AssetRipper class-48 `.asset` export. A recursive directory scan checks only `.shader` files. For a batch, copy each `.asset` as `.shader` and its `.asset.meta` as `.shader.meta` to a scratch directory outside the project. Scan that directory to retain GUIDs and texture bindings. Use serialized YAML, not ShaderLab source.
+
+`--shader` matches a case-insensitive name substring. Omit `--out` for stdout. A `.json` suffix selects JSON.
+
+If DXBC lacks `RDEF`, empty reflection does not mean zero uniforms. Read CBuffer byte offsets, texture slots and pass states from the YAML `m_ParsedForm`. Use them with the SM4/SM5 instructions from `--disasm`. Before merging shaders with the same name, compare compiled programs and keyword sets. One shader can have an extra `INSTANCING_ON` variant.
 
 ## Command overview
 
