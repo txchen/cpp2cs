@@ -1,6 +1,6 @@
 # cpp2cs architecture
 
-cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. v0.10.0 covers PE32+ x86-64 (including MSVC FH4 `__CxxFrameHandler4` try/catch decoding), Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and the v27–v31 metadata family. Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
+cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. The reader supports PE32+ x86-64 (including MSVC FH4 `__CxxFrameHandler4` try/catch decoding), Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and metadata versions 27–31 and 39 (Unity 6.3). Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
 
 **Verified** means the selected scope compiled against the declared references, all required bodies were accounted for, the enabled parity checks passed and every required native contract fact was discharged. This is an evidence-based claim about a particular input, configuration and output. Compilation alone establishes syntax, types and accessibility. Missing evidence, an unsupported instruction with observable effects, an unpaired required body or an opaque exception region leaves the body in review. Behavioral equivalence for arbitrary machine code is beyond this verifier.
 
@@ -143,7 +143,7 @@ Keep three platform seams. `IBinaryImage` maps a virtual address or RVA to bound
 
 Use a read-only mapping for each native file. Keep its lifetime longer than any borrowed span. `Il2CppMetadataReader` targets roughly 400 lines for table views and index access. Registration discovery, CIL, and instruction analysis have separate owners. Read little-endian integers at explicit offsets. Check multiply/add overflow, byte extents, row divisibility, index ranges and string bounds before slicing. This matters when two plausible strides divide a table or a pointer lands in a zero-filled section tail.
 
-`global-metadata.dat` begins with `0xFAB11BAF` at 0 and a 32-bit version at 4. The researched prefix starting at 8 comprises **60 little-endian uint32 words**, i.e. 30 offset/byte-size pairs. Treat this as a prefix. Use the selected layout and the first payload offset to bound the actual header. Sizes are bytes. Do not assume the entire header is 248 bytes. These offsets address the first word of each pair.
+`global-metadata.dat` begins with `0xFAB11BAF` at 0 and a 32-bit version at 4. For v27–v31, the prefix starting at 8 comprises **60 little-endian uint32 words**, i.e. 30 offset/byte-size pairs. Treat this as a prefix. Use the selected layout and the first payload offset to bound the actual header. Sizes are bytes. Do not assume the entire header is 248 bytes. These offsets address the first word of each pair.
 
 | Table | Header offset | Row or lookup |
 |---|---:|---|
@@ -154,7 +154,19 @@ Use a read-only mapping for each native file. Keep its lifetime longer than any 
 | Vtable methods | `0x90` | 4-byte encoded entries. Use each type's vtable start/count. |
 | Type definitions / images | `0xA0` / `0xA8` | 88 / 40 bytes |
 
-For a method row of stride `s`, name index, declaring type and return type are the first three int32 fields. Read parameter start at `s-20`, generic container at `s-16`, token at `s-12` and four uint16 values (flags, implementation flags, slot, parameter count) at `s-8`. This preserves the v31 extra word ahead of the tail. Validate token kind/RID, owning type's method interval, parameter ranges, image/type runs and heap names together. Allow defined negative sentinels for absent indexes. Validate type starts/counts in the same way. A version family selects candidate layouts. Subversions can share a header integer. Use structurally unique candidates for minor variants, including any intermediate version in range. Return an unsupported-layout diagnostic on no match or ambiguity. The brief establishes the 27/29/31 layouts and provides no independent 28/30 stride specification. The release gate requires evidence for every layout advertised.
+For a v27–v31 method row of stride `s`, name index, declaring type and return type are the first three int32 fields. Read parameter start at `s-20`, generic container at `s-16`, token at `s-12` and four uint16 values (flags, implementation flags, slot, parameter count) at `s-8`. This preserves the v31 extra word ahead of the tail. Validate token kind/RID, owning type's method interval, parameter ranges, image/type runs and heap names together. Allow defined negative sentinels for absent indexes. Validate type starts/counts in the same way. A version family selects candidate layouts. Subversions can share a header integer. Use structurally unique candidates for minor variants, including any intermediate version in range. Return an unsupported-layout diagnostic on no match or ambiguity. The brief establishes the 27/29/31 layouts and provides no independent 28/30 stride specification. The release gate requires evidence for every layout advertised.
+
+#### Metadata v39
+
+The 380-byte header contains 31 triples of 32-bit values after the magic and version: offset, byte size and count. The sections follow the v31 order. Allow padding between sections. For each fixed-stride table, require `size == count * stride`. The string heaps count strings, not bytes.
+
+Type definition, generic container and parameter indexes use the count of the corresponding table. Use one byte through 255 rows, two through 65,535 and four above that. All bits set means −1. Infer the runtime type index width from all tables that use it. Check the result against the registered runtime type count. If all these tables are empty, the width is unknown.
+
+- String literal rows contain 4-byte offsets. Subtract adjacent offsets to get each byte length. The last offset marks the end of the blob.
+- Method rows use 20 bytes plus one index of each width. Read the return parameter token after the return type. Clear the native `0x8000` bit in the implementation flags.
+- Type definitions omit `elementTypeIndex`. For enums, `parentIndex` gives the underlying type. Use the core library's `System.Enum` as the base. For other types, the element is the type itself. Nested type indexes still use four bytes.
+- In the type bitfield, bit 11 selects default class size. Bits 12–15 give the specified packing code. Bit 16 marks a by-ref-like type.
+- Image rows use 32 bytes plus two type definition indexes. Assembly rows use 68 bytes. A module token at offset 8 moves the reference range to offset 12 and the assembly name data to offset 20.
 
 ### Registration discovery without symbols
 
@@ -171,7 +183,7 @@ For a referenced eight-byte global slot accept the pre-initialization encoding o
 | Kind | Resolution |
 |---|---|
 | 3, MethodDef | Index the method definition table and resolve declaring type, image, signature and token. |
-| 5, StringLiteral | At row `8*index` read uint32 length and data offset. Decode exactly that many bytes from the literal blob as UTF-8, including any embedded NUL. |
+| 5, StringLiteral | For v27–v31, read the length and data offset at `8*index`. For v39, read the two adjacent offsets at `4*index`. Decode exactly that many bytes from the literal blob as UTF-8, including any embedded NUL. |
 | 6, MethodSpec | At registration table row `12*index` read three int32 values (method definition, class instantiation, method instantiation). An absent instantiation uses the negative sentinel. For each present instantiation dereference its entry in `genericInsts`, read argc at 0 and the type-pointer array at +8. Recursively resolve class/value type (0x12/0x11), generic instance (0x15), arrays (including SZARRAY 0x1D) and VAR/MVAR (0x13/0x1E). Preserve generic argument order. |
 
 Bound recursive type walks by visited descriptors. Record unrecognized kind, invalid index or unresolved type as unknown at its use site. Never reinterpret an initialized pointer as an encoded string.
@@ -218,7 +230,7 @@ A flag test and a shared call identify an initialization candidate, not the effe
 
 ## Scaffold and tiered code generation
 
-For v29–31 metadata, read each attribute range in its image. Use the constructor index, typed fixed arguments and named fields or properties to write the ECMA-335 custom attribute. For earlier layouts with code-based attributes, require supplied declaration evidence.
+For v29–v31 and v39 metadata, read each attribute range in its image. Use the constructor index, typed fixed arguments and named fields or properties to write the ECMA-335 custom attribute. For earlier layouts with code-based attributes, require supplied declaration evidence.
 
 Join native definitions with dummy ECMA-335 metadata by image, enclosing type chain, metadata name and member signature. Check token annotations when present. Reject ambiguous matches. Use the managed handle only to read that DLL. Keep native keys in the report and omit dummy annotations from source. Read base types, layout, constants, field order, attributes, ImplMap/PInvoke flags, property/event semantics, generic constraints, parameter modifiers and defaults. Derive virtual/override/abstract/sealed from Virtual/NewSlot/Final and the base declaration. Preserve enum values, delegate shapes, visibility and serialized field names. Carry legal attributes from the declared reference set. Resolve inaccessible native-inlined private field accesses through an evidenced accessible member or leave the body in review. Roslyn must compile the complete declaration set for scaffold success.
 

@@ -9,6 +9,7 @@ sealed class BinarySample
     public byte[] Image;
     public readonly List<byte>[] Tables;
     public int Version;
+    public int[]? SectionCounts;
     public static int Int(byte[] bytes, int p) => BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(p));
     public static void Put(byte[] bytes, int p, int value) => BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(p), value);
     public static byte[] Words(params int[] words)
@@ -32,14 +33,17 @@ sealed class BinarySample
     }
     public byte[] Metadata()
     {
-        var data = new byte[256 + Tables.Sum(t => t.Count)];
+        int sectionSize = SectionCounts == null ? 8 : 12;
+        int offset = 8 + sectionSize * Tables.Length;
+        var data = new byte[offset + Tables.Sum(t => t.Count)];
         Put(data, 0, unchecked((int)0xFAB11BAF));
         Put(data, 4, Version);
-        int offset = 256;
         for (int i = 0; i < Tables.Length; i++)
         {
-            Put(data, 8 + 8 * i, offset);
-            Put(data, 12 + 8 * i, Tables[i].Count);
+            int p = 8 + sectionSize * i;
+            Put(data, p, offset);
+            Put(data, p + 4, Tables[i].Count);
+            if (SectionCounts != null) Put(data, p + 8, SectionCounts[i]);
             Tables[i].CopyTo(data, offset);
             offset += Tables[i].Count;
         }

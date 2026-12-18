@@ -97,9 +97,11 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
             if (t.Container >= 0) generics.Add((type, t.Container));
             if (runtime.Declaring(i) is int owner && owner >= 0) builder.AddNestedType(type, (TypeDefinitionHandle)Definition(owner));
             foreach (int n in Indices(t.Interfaces)) builder.AddInterfaceImplementation(type, TypeHandle(catalog.Interfaces[n]));
-            int packCode = (int)(t.Bits >> 13 & 15);
+            int packShift = catalog.Version == 39 ? 12 : 13;
+            int classSizeDefaultBit = catalog.Version == 39 ? 11 : 12;
+            int packCode = (int)(t.Bits >> packShift & 15);
             if (packCode > 8) throw Invalid("packing size");
-            int size = (t.Flags & 24) != 0 && (t.Bits & 1 << 12) == 0 ? runtime.DeclarationSize(i) ?? 0 : 0;
+            int size = (t.Flags & 24) != 0 && (t.Bits & 1 << classSizeDefaultBit) == 0 ? runtime.DeclarationSize(i) ?? 0 : 0;
             if (size != 0 || packCode != 0) builder.AddTypeLayout(type, (ushort)(packCode == 0 ? 0 : 1 << (packCode - 1)), (uint)size);
             foreach (int n in Indices(t.Fields))
             {

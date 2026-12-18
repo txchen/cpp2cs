@@ -126,6 +126,8 @@ static class Registrations
             pointers[i] = pe.Word(q + 8);
             counts[i] = Array(pe, pe.Word(q), pointers[i], i is 2 or 4 ? 12 : 8, "metadata registration");
         }
+        if (m.Version == 39 && m.TypeIndexSize > 0 && Metadata.IndexSize(counts[3]) != m.TypeIndexSize)
+            throw Invalid("runtime types");
         HashSet<int> usedTypes = [];
         void Type(int index, bool optional = false)
         {

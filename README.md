@@ -11,7 +11,7 @@
 
 ## Highlights
 
-- Read Windows PE64 and Linux ELF64 SysV images with IL2CPP metadata (v27–v31), native EH landing pads (including PE64 MSVC FH4 try/catch metadata) and P/Invoke evidence directly. Emit declaration DLLs with `dummy` without Cpp2IL or Unity Editor.
+- Read Windows PE64 and Linux ELF64 SysV images with IL2CPP metadata (v27–v31 and v39), native EH landing pads (including PE64 MSVC FH4 try/catch metadata) and P/Invoke evidence directly. Emit declaration DLLs with `dummy` without Cpp2IL or Unity Editor.
 - Compare CIL against native evidence with 74 parity rules. Scope iterative checks with `verify --type` or `--type-prefix`. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
 - Recover deterministic Tier-0 bodies offline with `lift --tier 0`, or fill only remaining `NotImplementedException` placeholders in a partially recovered workspace with `--fill-stubs`. A self-verifying gate rejects any lifted body that fails compilation or parity.
 - Reuse a logged-in `codex`, `claude` or `pi` CLI, select one with `auto`, or use local `ollama`. No additional API key is needed. Submit your own edits with `apply`.
@@ -28,18 +28,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.10.0-$rid.tar.gz"
+archive="cpp2cs-v0.11.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.10.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.11.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.10.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.11.0 --source ./packages
 ```
 
 ### Agent skill
@@ -62,7 +62,7 @@ dotnet run --project src/Cpp2Cs -c Release --no-build -- --help
 
 ## End-to-end workflow
 
-Work outside the checkout. Put `GameAssembly.dll` and `global-metadata.dat` in the current directory. Use the exact target image name from `inspect` in place of `Assembly-CSharp.dll`. cpp2cs accepts [recognized layouts](docs/m4.md#evidence) with metadata headers 27–31.
+Work outside the checkout. Put `GameAssembly.dll` and `global-metadata.dat` in the current directory. Use the exact target image name from `inspect` in place of `Assembly-CSharp.dll`. cpp2cs accepts [recognized layouts](docs/architecture.md#file-layout) with metadata headers 27–31 and 39 (Unity 6.3).
 
 **1. Generate dummy DLLs for AssetRipper.**
 
