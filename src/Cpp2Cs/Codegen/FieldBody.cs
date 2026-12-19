@@ -115,6 +115,9 @@ static class FieldBody
     {
         var receiver = abi.Argument(0, false).Register;
         if (block.Instructions.Length < 2 || contract.Fields.Length == 0) return null;
+        bool classConstructor = method.MethodKind == MethodKind.Constructor && method.ContainingType.TypeKind == TypeKind.Class;
+        if (classConstructor && (method.Parameters.Length != 0 || method.ContainingType.BaseType?.SpecialType != SpecialType.System_Object ||
+            contract.Unknowns.Length != 0 || contract.Predicates.Length != 0)) return null;
         if (method.MethodKind != MethodKind.Constructor && block.Instructions.Length > 32) return null;
         if (contract.Unknowns.Any(u => u.Reason != "return value")) return null;
 
@@ -148,7 +151,7 @@ static class FieldBody
         Dictionary<long, Register> shadowSpills = [];
         Dictionary<Register, string> regOrigin = [];
         if (!SeedParameterRegisters(method, regOrigin, abi)) return null;
-        int pendingBarriers = 0;
+        Queue<string> pendingBarriers = new();
         List<string> statements = [];
 
         foreach (var op in block.Instructions)
@@ -159,10 +162,10 @@ static class FieldBody
                 if (op.IP != lastOp.IP) return null;
                 continue;
             }
-            if (barrierSites.ContainsKey(op.IP))
+            if (barrierSites.TryGetValue(op.IP, out var barrier))
             {
-                if (pendingBarriers <= 0) return null;
-                pendingBarriers--;
+                if (!pendingBarriers.TryDequeue(out var fieldName) ||
+                    classConstructor && !TypedReturn.MarksField(barrier.RuntimeHelper, fieldName)) return null;
                 if (op.FlowControl == FlowControl.UnconditionalBranch)
                 {
                     if (!tailBarrier || stack != 0 || saved.Count != 0 || shadowSpills.Count != 0) return null;
@@ -182,6 +185,7 @@ static class FieldBody
             {
                 stack -= 8;
                 saved.Pop();
+                regOrigin.Remove(op.Op0Register);
                 continue;
             }
             if (op.Op0Register == Register.RSP && op.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64 && op.Mnemonic is Mnemonic.Sub or Mnemonic.Add)
@@ -204,6 +208,7 @@ static class FieldBody
             {
                 long slot = unchecked((long)op.MemoryDisplacement64) - stack;
                 if (!shadowSpills.Remove(slot, out var spilled) || spilled != op.Op0Register) return null;
+                regOrigin.Remove(op.Op0Register);
                 continue;
             }
 
@@ -233,12 +238,14 @@ static class FieldBody
                 if (write.Coalesced || write.Receiver != "this" || write.Access != OpAccess.Write) return null;
                 var targetField = method.ContainingType.GetMembers(write.Field).OfType<IFieldSymbol>().SingleOrDefault();
                 if (targetField == null || targetField.IsStatic) return null;
+                if (classConstructor && (write.DeclaringType != contract.Identity.DeclaringType ||
+                    DeclarationJoin.NativeFieldType(targetField) != write.Type)) return null;
                 if (!MatchesStore(op, targetField.Type)) return null;
                 if (StorageName(targetField, method, allowReadOnly: method.MethodKind == MethodKind.Constructor) is not string targetName) return null;
 
                 string? rhs = ResolveWriteValue(op, targetField.Type, method, regOrigin);
                 if (rhs == null) return null;
-                if (targetField.Type.IsReferenceType && rhs != "null") pendingBarriers++;
+                if (targetField.Type.IsReferenceType && rhs != "null") pendingBarriers.Enqueue(targetField.Name);
                 statements.Add(targetName + " = " + rhs + ";");
                 continue;
             }
@@ -294,8 +301,8 @@ static class FieldBody
             return null;
         }
 
-        if (statements.Count == 0 || stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers != 0) return null;
-        if (method.MethodKind == MethodKind.Constructor && (method.ContainingType.TypeKind != TypeKind.Struct ||
+        if (statements.Count == 0 || stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers.Count != 0) return null;
+        if (method.MethodKind == MethodKind.Constructor && !classConstructor && (method.ContainingType.TypeKind != TypeKind.Struct ||
             method.ContainingType.GetMembers().OfType<IFieldSymbol>().Any(f => !f.IsStatic && !contract.Fields.Any(w => w.Field == f.Name))))
             return null;
         return " { " + string.Join(' ', statements) + " }";
@@ -397,9 +404,8 @@ static class FieldBody
             if (constOp.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && constOp.Op0Kind == OpKind.Register && constOp.Op1Kind == OpKind.Register && constOp.Op0Register == constOp.Op1Register)
                 constText = isSingle ? "0f" : "0d";
             else if (constOp.Mnemonic == (isSingle ? Mnemonic.Movss : Mnemonic.Movsd) && constOp.Op0Kind == OpKind.Register && constOp.IsIPRelativeMemoryOperand &&
-                contract.Literals.SingleOrDefault(l => l.Site == constOp.IP) is { } lit &&
-                ((isSingle && lit.Text.EndsWith('f')) || (!isSingle && lit.Text.EndsWith('d'))))
-                constText = lit.Text;
+                contract.Literals.SingleOrDefault(l => l.Site == constOp.IP) is { } lit)
+                constText = FiniteScalar(field.Type, lit.Text);
             if (constText == null || StorageName(field, method, allowReadOnly: true) is not string name) return null;
             var fieldReg = fieldOp.Op0Register;
             var constReg = constOp.Op0Register;
@@ -737,14 +743,22 @@ static class FieldBody
         op.Op1Register is not (Register.AH or Register.BH or Register.CH or Register.DH) &&
         FieldLayout(type).Width is > 0 and var width && op.MemorySize.GetSize() == width;
 
+    internal static string? FiniteScalar(ITypeSymbol type, string text) => type.SpecialType switch
+    {
+        SpecialType.System_Single when text.EndsWith('f') &&
+            float.TryParse(text.AsSpan()[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out float f) && float.IsFinite(f) => text,
+        SpecialType.System_Double when text.EndsWith('d') &&
+            double.TryParse(text.AsSpan()[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d) => text,
+        _ => null
+    };
+
     static string? FormatKnownValue(string value, ITypeSymbol fieldType, IMethodSymbol method)
     {
         if (value.StartsWith("arg", StringComparison.Ordinal) && int.TryParse(value.AsSpan(3), out int idx) &&
             (uint)idx < method.Parameters.Length && method.Parameters[idx].RefKind == RefKind.None &&
             TypedReturn.IsAssignableReference(method.Parameters[idx].Type, fieldType))
             return "@" + method.Parameters[idx].Name;
-        if (fieldType.SpecialType == SpecialType.System_Single && value.EndsWith('f')) return value;
-        if (fieldType.SpecialType == SpecialType.System_Double && value.EndsWith('d')) return value;
+        if (fieldType.SpecialType is SpecialType.System_Single or SpecialType.System_Double) return FiniteScalar(fieldType, value);
         if (fieldType.SpecialType == SpecialType.System_Boolean && value is "true" or "false") return value;
         if (fieldType.IsReferenceType && value == "null") return "null";
         if (long.TryParse(value, CultureInfo.InvariantCulture, out long signedVal))
@@ -770,11 +784,7 @@ static class FieldBody
             if (origin.StartsWith("string:", StringComparison.Ordinal) && fieldType.SpecialType == SpecialType.System_String)
                 return SymbolDisplay.FormatLiteral(origin[7..], true);
             if (origin.StartsWith("scalar:", StringComparison.Ordinal))
-            {
-                string s = origin[7..];
-                if (fieldType.SpecialType == SpecialType.System_Single && s.EndsWith('f')) return s;
-                if (fieldType.SpecialType == SpecialType.System_Double && s.EndsWith('d')) return s;
-            }
+                return FiniteScalar(fieldType, origin[7..]);
             if (origin.StartsWith("imm:", StringComparison.Ordinal) && ulong.TryParse(origin.AsSpan(4), CultureInfo.InvariantCulture, out ulong immBits))
             {
                 if (fieldType.IsReferenceType) return immBits == 0 ? "null" : null;

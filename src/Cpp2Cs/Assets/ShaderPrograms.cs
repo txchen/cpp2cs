@@ -8,7 +8,7 @@ namespace Cpp2Cs.Assets;
 static class ShaderPrograms
 {
     static readonly Regex StringsAndComments = new(""" "(?:\\.|[^"\r\n])*"|'(?:\\.|[^'\r\n])*'|//[^\r\n]*|/\*[\s\S]*?(?:\*/|$) """, RegexOptions.IgnorePatternWhitespace);
-    static readonly Regex Blocks = new(@"(?m)^[ \t]*(CG|HLSL)(PROGRAM|INCLUDE)\b([\s\S]*?)^[ \t]*END\1\b");
+    static readonly Regex Blocks = new(@"\b(CG|HLSL)(PROGRAM|INCLUDE)\b([\s\S]*?)\bEND\1\b");
     static readonly Regex Include = new("""(?m)^[ \t]*#[ \t]*include(_with_pragmas)?[ \t]*["<]([^">\r\n]+)[">]""");
     static readonly Regex IncludeDirective = new(@"(?m)^[ \t]*#[ \t]*include(?:_with_pragmas)?\b");
     static readonly Regex FunctionBody = new(@"\b\w+\s+\w+\s*\([^;{}]*\)\s*(?::\s*\w+)?\s*\{");
@@ -80,6 +80,54 @@ static class ShaderPrograms
         }
         foreach (var block in blocks) ReadPart(block.Text, path, true, 0);
         return new(string.Join('\n', code), string.Join('\n', pragmas), complete, program.SpritePass, program.Start);
+    }
+
+    static readonly Regex Property = new(@"\b([A-Za-z_]\w*)\s*\(\s*,\s*(2DArray|2DShadow|2D|Cube|3D|Float|Range|Int|Integer|Vector|Color)\b");
+    static readonly Regex Declaration = new("""
+        (?m)^[ \t]*\#[^\r\n]* | [(){}] |
+        \b(?<macro>UNITY_DECLARE_TEX(?:2D|2DARRAY|3D|CUBE)|TEXTURE(?:2D|2D_ARRAY|3D|CUBE)(?:_SHADOW)?)\s*\(\s*(?<name>\w+)\s*\) |
+        \b(?<local>(?:static|const)\s+)*(?:uniform\s+)?
+        (?<type>(?<texture>(?:sampler|Texture)(?:2DArray|2D|3D|Cube|CUBE)(?:_float|_half)?)|(?:float|half|fixed|int|uint|bool)(?<vector>[234])?)
+        \s+(?<name>[A-Za-z_]\w*)(?:\s*,\s*(?<name>[A-Za-z_]\w*))*\s*;
+        """, RegexOptions.IgnorePatternWhitespace);
+
+    internal static IEnumerable<string> PropertyMismatches(string block, Program[] programs)
+    {
+        var properties = Property.Matches(MaskStrings(block)).ToLookup(m => m.Groups[1].Value, m => m.Groups[2].Value);
+        if (properties.Count == 0) yield break;
+        HashSet<string> reported = [];
+        foreach (var program in programs)
+        {
+            Dictionary<string, string?> conflicts = [];
+            int depth = 0;
+            foreach (Match match in Declaration.Matches(program.Code))
+            {
+                if (match.ValueSpan is "{" or "(") { depth++; continue; }
+                if (match.ValueSpan is "}" or ")") { if (depth > 0) depth--; continue; }
+                if (depth != 0 || match.Groups["local"].Success || !match.Groups["name"].Success) continue;
+                bool texture = match.Groups["texture"].Success || match.Groups["macro"].Success;
+                bool vector = match.Groups["vector"].Success;
+                foreach (Capture capture in match.Groups["name"].Captures)
+                {
+                    string name = capture.Value;
+                    if (properties[name].ToArray() is not [var property]) continue;
+                    bool matches = property switch
+                    {
+                        "Vector" or "Color" => vector,
+                        "Float" or "Range" or "Int" or "Integer" => !texture && !vector,
+                        _ => texture
+                    };
+                    if (matches) conflicts[name] = null;
+                    else
+                    {
+                        string type = match.Groups["macro"].Success ? match.Groups["macro"].Value : match.Groups["type"].Value;
+                        conflicts.TryAdd(name, $"{name}: Properties declares {property}. The program declares {type}.");
+                    }
+                }
+            }
+            foreach (var (name, detail) in conflicts)
+                if (detail != null && reported.Add(name)) yield return detail;
+        }
     }
 
     static readonly Regex DefineDirective = new(@"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?:\(([^)]*)\))?[ \t]*([^\r\n]*)");

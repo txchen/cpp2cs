@@ -120,6 +120,20 @@ static class CalleeEquivalence
         return false;
     }
 
+    internal static bool IsAwaitableStart(string callee) =>
+        TrySplitCallee(callee, out var image, out var type, out var name) &&
+        image is "UnityEngine.CoreModule.dll" or "UnityEngine.dll" &&
+        (type.SequenceEqual("UnityEngine.AwaitableAsyncMethodBuilder") ||
+         type.StartsWith("UnityEngine.AwaitableAsyncMethodBuilder`1<", StringComparison.Ordinal)) &&
+        name.SequenceEqual("Start") && callee.EndsWith("&)->System.Void", StringComparison.Ordinal);
+
+    internal static bool IsAwaitableStartEffect(string callee) =>
+        NormalizeBcl(callee) is "mscorlib.dll!System.Threading.Thread::get_CurrentThread()->System.Threading.Thread" or
+            "System.Threading.Thread.dll!System.Threading.Thread::get_CurrentThread()->System.Threading.Thread" ||
+        TrySplitCallee(callee, out var image, out var type, out var name) &&
+        image is "UnityEngine.CoreModule.dll" or "UnityEngine.dll" &&
+        type.SequenceEqual("UnityEngine.Awaitable") && name.SequenceEqual("set_CompletionThreadAffinity");
+
     static bool TryGetAsyncBuilderStartKey(string callee, out string? key)
     {
         key = null;

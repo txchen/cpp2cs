@@ -68,7 +68,7 @@ record ConstructorBody(string Initializer, string Body)
         Dictionary<long, Register> shadowSpills = [];
         Dictionary<Register, string> regOrigin = [];
         if (!FieldBody.SeedParameterRegisters(method, regOrigin, new Win64())) return null;
-        int pendingBarriers = 0;
+        Queue<string> pendingBarriers = new();
         List<string> statements = [];
 
         foreach (var op in block.Instructions)
@@ -83,17 +83,16 @@ record ConstructorBody(string Initializer, string Body)
             {
                 if (op.FlowControl == FlowControl.UnconditionalBranch)
                 {
-                    if (!tailChained || stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers != 0) return null;
+                    if (!tailChained || stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers.Count != 0) return null;
                     continue;
                 }
-                if (op.FlowControl != FlowControl.Call || pendingBarriers != 0) return null;
+                if (op.FlowControl != FlowControl.Call || pendingBarriers.Count != 0) return null;
                 ClobberVolatiles(regOrigin);
                 continue;
             }
-            if (barrierSites.ContainsKey(op.IP))
+            if (barrierSites.TryGetValue(op.IP, out var barrier))
             {
-                if (pendingBarriers <= 0) return null;
-                pendingBarriers--;
+                if (!pendingBarriers.TryDequeue(out var name) || !TypedReturn.MarksField(barrier.RuntimeHelper, name)) return null;
                 if (op.FlowControl == FlowControl.UnconditionalBranch)
                 {
                     if (!tailBarrier || stack != 0 || saved.Count != 0 || shadowSpills.Count != 0) return null;
@@ -113,6 +112,7 @@ record ConstructorBody(string Initializer, string Body)
             {
                 stack -= 8;
                 saved.Pop();
+                regOrigin.Remove(op.Op0Register);
                 continue;
             }
             if (op.Op0Register == Register.RSP && op.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64 && op.Mnemonic is Mnemonic.Sub or Mnemonic.Add)
@@ -135,6 +135,7 @@ record ConstructorBody(string Initializer, string Body)
             {
                 long slot = unchecked((long)op.MemoryDisplacement64) - stack;
                 if (!shadowSpills.Remove(slot, out var spilled) || spilled != op.Op0Register) return null;
+                regOrigin.Remove(op.Op0Register);
                 continue;
             }
 
@@ -145,13 +146,14 @@ record ConstructorBody(string Initializer, string Body)
                 if (op.IP < call.Site && !allowPreBaseWrites) return null;
                 var storage = method.ContainingType.GetMembers(field.Field).OfType<IFieldSymbol>().SingleOrDefault();
                 if (storage == null || storage.IsStatic || storage.IsConst || storage.IsVolatile ||
-                    !SyntaxFacts.IsValidIdentifier(storage.Name) || Name(storage.Type) != field.Type)
+                    !SyntaxFacts.IsValidIdentifier(storage.Name) || DeclarationJoin.NativeFieldType(storage) != field.Type ||
+                    field.DeclaringType != contract.Identity.DeclaringType)
                     return null;
 
                 if (!FieldBody.MatchesStore(op, storage.Type)) return null;
                 string? rhs = FieldBody.ResolveWriteValue(op, storage.Type, method, regOrigin);
                 if (rhs == null) return null;
-                if (storage.Type.IsReferenceType && rhs != "null") pendingBarriers++;
+                if (storage.Type.IsReferenceType && rhs != "null") pendingBarriers.Enqueue(storage.Name);
                 statements.Add("this.@" + storage.Name + " = " + rhs + ";");
                 continue;
             }
@@ -207,7 +209,7 @@ record ConstructorBody(string Initializer, string Body)
             return null;
         }
 
-        if (stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers != 0) return null;
+        if (stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers.Count != 0) return null;
 
         string initializer = " : " + chain + "(" + string.Join(", ", arguments) + ")";
         string body = statements.Count == 0 ? " { }" : " { " + string.Join(' ', statements) + " }";
@@ -236,8 +238,7 @@ record ConstructorBody(string Initializer, string Body)
         {
             "integer" when targetType.IsReferenceType && argument.Value.Bits == 0 => "(" + Declarations.Type(targetType) + ")null",
             "integer" => TypedReturn.FormatConstant(targetType, argument.Value.Bits),
-            "scalar" when targetType.SpecialType == SpecialType.System_Single && text.EndsWith('f') => text,
-            "scalar" when targetType.SpecialType == SpecialType.System_Double && text.EndsWith('d') => text,
+            "scalar" => FieldBody.FiniteScalar(targetType, text),
             "usage" when targetType.SpecialType == SpecialType.System_String &&
                 contract.Usages.Any(u => u.Usage.Kind == 5 && (ulong)u.Usage.Index == argument.Value.Bits && u.Usage.Value == text) =>
                 SymbolDisplay.FormatLiteral(text, true),

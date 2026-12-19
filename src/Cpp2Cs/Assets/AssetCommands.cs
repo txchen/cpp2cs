@@ -108,6 +108,7 @@ static class AssetCommands
                 ShaderAudit.Check(files, Add, audit.Sources, root, original, ui.Shaders);
                 if (portability) PortabilityAudit.Check(root, audit.Sources, Add);
             }
+            var shaderSources = repair ? GuidRemap.ShaderSources(rawFiles) : null;
             var pmaTextures = repair ? null : ImporterRules.PremultipliedTextures(files);
             Parallel.ForEach(files, path =>
             {
@@ -119,26 +120,14 @@ static class AssetCommands
                     return;
                 }
                 if (!repair && ext == ".wav" && AudioAudit.Wav(path) is { } waveIssue) Add(path, "WAV_INVALID_HEADER", waveIssue);
-                if (ext is not (".meta" or ".unity" or ".prefab" or ".controller" or ".asset" or ".anim" or ".mat")) return;
+                if (ext is not (".meta" or ".unity" or ".prefab" or ".controller" or ".asset" or ".anim" or ".mat" or ".vfx" or ".playable")) return;
+                if (!repair && ext is ".mat" or ".vfx") return;
                 using var reader = new StreamReader(path, new UTF8Encoding(false), true);
                 if (reader.Peek() is < 0 or 0) return;
                 string before = reader.ReadToEnd();
                 var encoding = reader.CurrentEncoding;
                 reader.Close();
                 if (before.Contains('\0') || before.Contains('\uFFFD')) return;
-                if (ext == ".mat")
-                {
-                    if (repair && guidRemap != null)
-                    {
-                        string remapped = guidRemap.Apply(before, out int count);
-                        if (count > 0)
-                        {
-                            if (!dryRun) File.WriteAllText(path, remapped, encoding);
-                            Add(path, "GUID_REMAP", $"Remapped {count} reference(s).");
-                        }
-                    }
-                    return;
-                }
                 if (audit != null)
                 {
                     if (ext == ".meta") ImporterRules.Audit(path, before, pmaTextures!, Add);
@@ -152,7 +141,7 @@ static class AssetCommands
                     if (padded != after) Add(path, repair ? "SPRITE_PADDING" : "SPRITE_ATLAS_PADDING_LOST", "");
                     after = padded;
                 }
-                if (ext != ".meta" && (after.Contains("m_Script:", StringComparison.Ordinal) || after.Contains("script:", StringComparison.Ordinal)))
+                if (ext is not (".meta" or ".mat" or ".vfx") && (after.Contains("m_Script:", StringComparison.Ordinal) || after.Contains("script:", StringComparison.Ordinal)))
                 {
                     if (!repair) foreach (var guid in scripts.Missing(after)) Add(path, "UNRESOLVED_SCRIPT_GUID", guid);
                     else
@@ -170,6 +159,12 @@ static class AssetCommands
                         Add(path, "GUID_REMAP", $"Remapped {count} reference(s).");
                         after = remapped;
                     }
+                }
+                if (shaderSources != null && ext is ".mat" or ".vfx" or ".prefab" or ".unity" or ".asset" &&
+                    (after.Contains("4800000", StringComparison.Ordinal) || after.Contains("7200000", StringComparison.Ordinal)))
+                {
+                    after = shaderSources.Apply(after, out int count);
+                    if (count > 0) Add(path, "SHADER_REFERENCE_TYPE", $"Changed {count} reference(s) from type 2 to type 3.");
                 }
                 if (repair && before != after)
                 {

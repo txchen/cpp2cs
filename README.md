@@ -28,18 +28,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.12.0-$rid.tar.gz"
+archive="cpp2cs-v0.13.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.12.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.13.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.12.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.13.0 --source ./packages
 ```
 
 ### Agent skill
@@ -80,7 +80,7 @@ cpp2cs scaffold --binary GameAssembly.dll --metadata global-metadata.dat --assem
 cpp2cs lift --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work --tier 0
 ```
 
-Read `work/needs-review.json` on exit 2. Use `slice` to inspect an open method and `apply` to check an edit. On a partially recovered workspace (including split `partial class` files), run `lift --tier 0 --fill-stubs` to replace only exact `NotImplementedException` placeholders without touching recovered methods. Tier 0 also checks scaled integer arguments and two-field integer expressions. A compiling stub is not a recovered body.
+Read `work/needs-review.json` on exit 2. Use `slice` to inspect an open method and `apply` to check an edit. On a partially recovered workspace (including split `partial class` files), run `lift --tier 0 --fill-stubs` to replace only exact `NotImplementedException` placeholders without touching recovered methods. Tier 0 also checks scaled integer arguments and two-field integer expressions. It recovers constant field defaults in straight-line parameterless constructors, even when the compiler removes the `System.Object` call. A compiling stub is not a recovered body.
 
 **3. Repair and stage the Unity project.**
 
@@ -90,6 +90,8 @@ cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src \
 ```
 
 Use a new or empty output directory separate from all inputs. To keep existing scripts, omit `--code` and `--identity-map`. If several scripts share one DLL GUID, use `--guid-remap` with an exact `(fromGuid, fromFileId)` pair per script. Never remap that DLL by GUID alone.
+
+Script remapping includes Timeline `.playable` files. If you replace a serialized shader with `.shader` or `.compute` source, keep its GUID. Use `--dry-run --report preview.json` instead of `--out` to preview reference changes from type 2 to type 3.
 
 Omit `--original` if you lack the original player data. For `SPRITE_PADDING`, the recursive scan selects only `.assets` and `.bundle` files. It reads Unity serialized files (format 22) directly or inside UnityFS bundles. The player metadata reader also checks extensionless files by header.
 
@@ -117,9 +119,11 @@ Use `--report -` or `--json` for one JSON report on stdout without file writes. 
 
 Check each result separately. Omit `--original` here too if unavailable. During iterative recovery, add repeatable `--type NAME` or `--type-prefix PREFIX` on `verify` to check only selected types and their nested children without publishing `verified/`. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with bounded two-level inline checks. For `DUMMY_SHADER_PRESENT`, reconstruct the shader from authorized source or material requirements, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
 
+`SHADER_PROPERTY_TYPE_MISMATCH` means a ShaderLab property and a program declaration disagree on texture, scalar or vector storage. Check local includes as well as the shader.
+
 `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
 
-`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. Policy `cpp2cs.m4.12` invalidates earlier baselines. Review the findings before you write a new baseline.
+`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. Policy `cpp2cs.m4.13` invalidates earlier baselines. Review the findings before you write a new baseline.
 
 For integer calls, `verify` compares a direct value with the same value plus or minus one. It checks aligned `int` arguments and `Int32.ToString` receivers. It skips loops and unknown sources.
 

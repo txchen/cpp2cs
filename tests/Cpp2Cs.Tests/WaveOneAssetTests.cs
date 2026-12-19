@@ -47,6 +47,52 @@ public sealed class WaveOneAssetTests : IDisposable
         return codes;
     }
 
+    [Fact]
+    public void CompareOnlyDeclaredShaderPropertiesAndGlobalUniforms()
+    {
+        Write("Assets/Common.hlsl", "CBUFFER_START(UnityPerMaterial)\nhalf _Tint;\nfloat _Scale;\nCBUFFER_END");
+        Write("Assets/Effects/Maps.cginc", "uniform float4 _Map;\nsamplerCUBE _Sky;\n");
+        Write("Assets/Effects/Tint.shader", """
+            Shader "Sample/Tint" {
+            Properties {
+                [NoScaleOffset] _Map ("Map, primary", 2D) = "white" {}
+                _Tint ("Tint", Color) = (1,1,1,1)
+                _Axis ("Axis", Vector) = (0,0,1,0)
+                _Scale ("Scale", Range(0,1)) = 1
+                _Count ("Count", Integer) = 0
+                _Sky ("Sky", Cube) = "" {}
+                _Layers ("Layers", 2DArray) = "" {}
+                _Mask ("Mask", 2DShadow) = "" {}
+                _Volume ("Volume", 3D) = "" {}
+                _Unused ("Unused", Float) = 0
+            }
+            SubShader {
+                CGPROGRAM
+                #include "Maps.cginc"
+                uniform half _Axis;
+                sampler2D _Count;
+                UNITY_DECLARE_TEX2D(_Mask);
+                float4 frag(float _Sky) : SV_Target { float4 _Scale; return _Scale; }
+                ENDCG
+                HLSLPROGRAM
+                #include "Assets/Common.hlsl"
+                TEXTURE2D_ARRAY(_Layers);
+                TEXTURE3D(_Volume);
+                #if USE_SHADOW
+                TEXTURE2D(_Mask);
+                #else
+                float _Mask;
+                #endif
+                // float _Sky;
+                struct Input { float _Map; };
+                ENDHLSL
+            }}
+            """);
+        Assert.All(Audit(), code => Assert.Equal("SHADER_PROPERTY_TYPE_MISMATCH", code));
+        var items = Reports.Load<Assets.AssetReport>(Report).Items;
+        Assert.Equal(["_Axis", "_Count", "_Map", "_Tint"], items.Select(i => i.Detail.Split(':')[0]));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

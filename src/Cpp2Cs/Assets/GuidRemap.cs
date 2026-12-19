@@ -11,9 +11,33 @@ sealed class GuidRemap
 
     sealed record Rule(string FromGuid, long? FromFileId, string ToGuid, long? ToFileId);
 
-    readonly Dictionary<(string Guid, long? FileId), Rule> rules;
+    readonly Dictionary<(string Guid, long? FileId), Rule> rules = [];
+    readonly Dictionary<string, long>? shaderIds;
 
     GuidRemap(Dictionary<(string, long?), Rule> rules) => this.rules = rules;
+    GuidRemap(Dictionary<string, long> shaderIds) => this.shaderIds = shaderIds;
+
+    public static GuidRemap? ShaderSources(string[] files)
+    {
+        if (!files.Any(p => Path.GetExtension(p).ToLowerInvariant() is ".shader" or ".compute")) return null;
+        var ids = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (var group in UnityAssetAudit.AssetsByGuid(files))
+        {
+            if (group.Count() != 1 || group.Key.All(c => c == '0')) continue;
+            string path = group.Single();
+            long id = Path.GetExtension(path).ToLowerInvariant() switch
+            {
+                ".shader" => 4800000,
+                ".compute" => 7200000,
+                _ => 0
+            };
+            if (id == 0 || !File.Exists(path)) continue;
+            string? first = File.ReadLines(path).FirstOrDefault(line => !string.IsNullOrWhiteSpace(line))?.TrimStart();
+            if (first == null || first.StartsWith("%YAML", StringComparison.Ordinal) || first.StartsWith("--- !u!", StringComparison.Ordinal)) continue;
+            ids.Add(group.Key, id);
+        }
+        return ids.Count == 0 ? null : new GuidRemap(ids);
+    }
 
     public static GuidRemap Load(string path)
     {
@@ -481,6 +505,7 @@ sealed class GuidRemap
         long? fileId = null;
         string? guid = null;
         bool hasType3 = false;
+        int type2Offset = -1;
         bool seenFileId = false, seenGuid = false, seenType = false;
         var entries = new List<(string RawKey, string Key, string Value, bool QuotedValue)>();
 
@@ -494,6 +519,7 @@ sealed class GuidRemap
             if (!keyQuoted && p + 1 < inner.Length && inner[p + 1] is not (' ' or '\t' or '\r' or '\n' or ',')) return false;
             p++; // consume ':'
             SkipWsAndComments();
+            int valueStart = p;
             if (!ReadScalar(stopAtColon: false, out string val, out bool valQuoted)) return false;
 
             if (!TryDecodeScalar(rawKey, keyQuoted, out string key)) return false;
@@ -515,6 +541,7 @@ sealed class GuidRemap
                     if (seenType || valQuoted) return false;
                     seenType = true;
                     hasType3 = val == "3";
+                    if (val == "2") type2Offset = valueStart;
                     break;
             }
 
@@ -526,7 +553,14 @@ sealed class GuidRemap
             }
         }
 
-        if (!hasType3 || fileId == null || guid == null) return false;
+        if (fileId == null || guid == null) return false;
+        if (shaderIds != null)
+        {
+            if (type2Offset < 0 || entries.Count != 3 || !shaderIds.TryGetValue(guid, out long id) || fileId != id) return false;
+            rewritten = inner[..type2Offset] + "3" + inner[(type2Offset + 1)..];
+            return true;
+        }
+        if (!hasType3) return false;
         if (!rules.TryGetValue((guid, fileId.Value), out var rule) && !rules.TryGetValue((guid, null), out rule))
             return false;
 

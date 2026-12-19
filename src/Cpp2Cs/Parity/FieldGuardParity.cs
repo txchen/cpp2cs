@@ -29,19 +29,26 @@ static class FieldGuardParity
     public static IEnumerable<Finding> Compare(MethodContract original, MethodContract candidate, ulong imageBase)
     {
         if (!original.CompleteExtent || !candidate.CompleteExtent || original.OpaqueHandler || candidate.OpaqueHandler) yield break;
-        foreach (var test in original.FieldTests)
+        var compared = candidate.FieldTests.ToLookup(t => (t.Field, t.Type, t.Constant));
+        foreach (var group in original.FieldTests.GroupBy(t => (t.Field, t.Type, t.Constant)))
         {
+            var test = group.First();
             Finding Difference(string code, string severity, string expected, string actual) => new(code, severity, $"0x{test.Site - imageBase:X8}", $"{test.Field}: {expected}", actual, Reports.Fingerprint(new[] { original.Key, code, test.Field, expected, actual }), false);
-            bool Same(FieldTest t) => test.Field == t.Field && test.Type == t.Type && test.Constant == t.Constant;
-            if (original.FieldTests.Count(Same) != 1) continue;
-            if (candidate.FieldTests.Where(Same).ToArray() is not [var peer])
+            var matches = compared[group.Key];
+            bool id = int.TryParse(test.Constant, out int value) && value is >= 2 and <= 0x0fffffff && test.Type is not ("System.Single" or "System.Double");
+            if (!matches.Any())
             {
-                bool id = int.TryParse(test.Constant, out int value) && value is >= 2 and <= 0x0fffffff && test.Type is not ("System.Single" or "System.Double");
-                if (id && candidate.FieldTests.Where(t => t.Field == test.Field && t.Type == test.Type).ToArray() is [{ Constant: { } changed }] && int.TryParse(changed, out _))
+                if (id)
                 {
-                    yield return Difference("FIELD_ID_COMPARE_MISSING", "HIGH", $"compare with {value}", $"compare with {changed}");
-                    continue;
+                    var values = candidate.FieldTests.Where(t => t.Field == test.Field && t.Type == test.Type && int.TryParse(t.Constant, out _))
+                        .Select(t => t.Constant).Distinct().Order(StringComparer.Ordinal).ToArray();
+                    if (values.Length != 0)
+                    {
+                        yield return Difference("FIELD_ID_COMPARE_MISSING", "HIGH", $"compare with {value}", $"compare with {string.Join(", ", values)}");
+                        continue;
+                    }
                 }
+                else if (group.Count() != 1) continue;
                 if (candidate.Flow is not [{ Edges.Length: 0 }] || candidate.Predicates.Length != 0 || candidate.Operations.Any(op => op.Operator is not ("add" or "sub" or "mul" or "div")) || candidate.Calls.Any(c => c.Candidates is not [var name] || c.Result?.Type != "System.Void" || !original.Calls.Any(o => o.Candidates.Contains(name)))) continue;
                 bool effect = original.Predicates.FirstOrDefault(p => p.Site == test.Site) is { } guard && original.Flow.Where(b => b.Start == guard.Taken || b.Start == guard.Fallthrough).Any(b => original.Calls.Any(c => b.Sites.Contains(c.Site) && c.Result?.Type == "System.Void") || original.Fields.Any(f => b.Sites.Contains(f.Site) && f.Access == OpAccess.Write));
                 if (test.Constant == "0" && test.Type is "System.Single" or "System.Double") yield return Difference("FLOAT_ZERO_GUARD_MISSING", effect ? "HIGH" : "MEDIUM", "compare with zero", "no guard");
@@ -49,6 +56,8 @@ static class FieldGuardParity
                 else if (effect && Snapshot(original, test) == true) yield return Difference("EDGE_GUARD_MISSING", "HIGH", "compare the pre-write value", "no guard");
                 continue;
             }
+            if (group.Count() != 1 || matches.Count() != 1) continue;
+            var peer = matches.Single();
             if (Snapshot(original, test) == true && Snapshot(candidate, peer) == false) yield return Difference("EDGE_GUARD_MISSING", "HIGH", "read before write", "read after write");
             if (test.Constant == null || test.Type is not ("System.Single" or "System.Double")) continue;
             var a = original.Predicates.FirstOrDefault(p => p.Site == test.Site); var b = candidate.Predicates.FirstOrDefault(p => p.Site == peer.Site);

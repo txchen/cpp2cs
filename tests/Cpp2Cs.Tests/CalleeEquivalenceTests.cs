@@ -101,6 +101,25 @@ public class CalleeEquivalenceTests
     }
 
     [Fact]
+    public void OnlyAwaitableStartExplainsThreadAffinityAndCurrentThread()
+    {
+        const string start = "UnityEngine.CoreModule.dll!UnityEngine.AwaitableAsyncMethodBuilder::Start<State>(State&)->System.Void";
+        var native = NativeContract(
+            "UnityEngine.CoreModule.dll!UnityEngine.Awaitable::set_CompletionThreadAffinity(UnityEngine.Awaitable+AwaiterCompletionThreadAffinity)->System.Void",
+            "mscorlib.dll!System.Threading.Thread::get_CurrentThread()->System.Threading.Thread",
+            "mscorlib.dll!System.Threading.Thread::get_ManagedThreadId()->System.Int32");
+        using var pe = Compile("class Runner { public void Test() {} }");
+        string[] Missing(string target)
+        {
+            var candidate = NativeContract(target);
+            return IlCalls.Compare(native, BinarySample.Base, pe, Token(pe, "Test"), direct: candidate)
+                .Where(f => f.Code == "CALLEE_MISSING").Select(f => f.Expected).ToArray();
+        }
+        Assert.EndsWith("::get_ManagedThreadId()->System.Int32", Assert.Single(Missing(start)));
+        Assert.Equal(3, Missing(start.Replace("AwaitableAsync", "AsyncTask")).Length);
+    }
+
+    [Fact]
     public void ReconcilesAnonymousTypeAndClosureConstructorsByKind()
     {
         const string source = """

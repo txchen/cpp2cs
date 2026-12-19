@@ -56,6 +56,8 @@ Target `net11.0` and RyuJIT. Publish each supported host RID with `dotnet publis
 | Repair code | Audit code |
 |---|---|
 | SCRIPT_REMAP | UNRESOLVED_SCRIPT_GUID |
+| SHADER_REFERENCE_TYPE | No separate audit code |
+| No automatic repair | SHADER_PROPERTY_TYPE_MISMATCH |
 | SPRITE_PADDING | SPRITE_ATLAS_PADDING_LOST |
 | OGG_HEADER_CRC | AUDIO_OGG_CHANNEL_OR_CRC |
 | AUDIO_QUALITY_META | AUDIO_META_QUALITY_ZERO |
@@ -82,6 +84,8 @@ Use PNG and TGA dimensions. Limit the point-filter heuristic to 512 pixels per s
 
 The Sprite reader supports the v22 SerializedFile Sprite layout and uncompressed or LZ4 UnityFS blocks. It reads standalone metadata and Sprite objects by file offset. It skips resource nodes in bundles and decompresses only blocks needed by serialized nodes. Individual metadata and object slices, serialized bundle nodes and decoded blocks have a 512 MiB limit. A repair requires a matching render data key. Ogg repair checks the CRC on the Vorbis identification page. It changes a mono channel byte only when the setup packet and available CRC evidence establish a replacement count. If the setup excludes mono but permits several counts, the audit reports the file and repair leaves it unchanged. The tool does not transcode audio.
 
+Match script GUID and file ID pairs in Timeline `.playable` files as in scenes and prefabs. For `.mat`, `.vfx`, `.prefab`, `.unity` and `.asset` references, change only the type digit from 2 to 3 when a unique GUID identifies shader source. Require file ID 4800000 for `.shader` or 7200000 for `.compute`. Use the same YAML mapping parser for preview and repair.
+
 The script audit resolves external type 3 references against project metadata and installed scripts in `Packages` and `Library/PackageCache`. Package lookup skips directories whose names start with `.` or end with `~`. Package files are not audit targets.
 
 The asset audit is static. It does not compile shaders, run scripts or prove rendering or audio parity. It has no effect on the source verification report.
@@ -89,6 +93,8 @@ The asset audit is static. It does not compile shaders, run scripts or prove ren
 Audit mode checks the CRC of every Ogg page, validates the three Vorbis header packets, and requires an end page for each logical stream. It supports sequential chains and buffers only the current header packet. The WAV audit checks RIFF chunk bounds, format fields and the data chunk. For PCM and float it checks frame alignment and sampler loop bounds. It supports PCM, IEEE float, A-law, mu-law, Microsoft ADPCM, IMA ADPCM, MPEG, and MP3.
 
 The Addressables check runs when the project contains an Addressables group asset or when you supply `--addressables-spec`. It resolves each `m_AssetGUID` against existing project assets and the GUIDs in the specification. Supply a JSON array of 32-digit hexadecimal GUIDs or an object with a `guids` array. An object can also supply `groups[].entries[]` with `guid`, `disk_guid`, or an `orig_guids` array.
+
+Compare ShaderLab `Properties` with global declarations in each CG or HLSL program and its resolved includes. Search relative to the including file, then the project root. Report only known texture, scalar or vector category conflicts. Ignore local variables and missing declarations.
 
 The shader audit checks keyword declarations in each program and follows resolved includes. A program with an unresolved include has incomplete evidence. Animation event checks use scene or prefab bindings when they can resolve them. Listener checks leave unresolved types and base classes open. Independently check UnityEvent `m_TargetAssemblyTypeName` in scenes, prefabs and `.asset` files against project and package assembly definitions, managed DLLs and standard runtime assemblies.
 
@@ -245,7 +251,7 @@ Apply the first **proved** Tier-0 shape below. Project out only proven runtime s
 | T0c | A proved single constant return of a non-default scalar (including 8-bit boolean immediates), enum or literal, emitted at its exact type and width. This design assigns the unused T0c label to the constant-return capability. The census gave it no separate count. |
 | T0d | A genuinely empty void body (`ret` or `ret 0` with no `out` parameters) or a proved default return (`0`, `0f`, `0d`, `false`, `null`) after transparent guards. Require the right return register/value, reachable exit and absence of other effects. |
 | T0e | Typed instance and static field/backing-property getters and setters (all primitive widths, enums and references with verified GC write barriers), negated bool getters, and single-block proven field comparisons (preserving signed/unsigned semantics, raw null checks via `is null`/`is not null` for overloaded equality types, and NaN-safe float comparisons). Preserve accessor visibility, storage identity and layout. |
-| T0f | Straight-line instance/static constructors with proven defaults, shadow-space saves, write-barrier stores and direct/tail-call `base(...)`/`this(...)` chaining (pre-`base` initializers only for parameterless `System.Object` or `System.ValueType` constructors). Standard C# compiler-generated event `add_`/`remove_` CAS loops (`Delegate.Combine`/`Delegate.Remove` + `lock cmpxchg` helper) require the same backing address, replacement, comparand and returned reference on every retry. Explicit `Interlocked.CompareExchange` loops compare references with `System.Object.ReferenceEquals`. A string-to-delegate registration table qualifies only if all keys, targets, captures and order are resolved. Otherwise draft the whole table. |
+| T0f | Straight-line instance/static constructors with proven defaults, shadow-space saves, write-barrier stores and direct/tail-call `base(...)`/`this(...)` chaining (pre-`base` initializers only for parameterless `System.Object` or `System.ValueType` constructors). A parameterless class constructor can omit the native call to `System.Object::.ctor()`. Require typed constants on the entry receiver and a matching write barrier for each string literal. Reject unknown effects. Standard C# compiler-generated event `add_`/`remove_` CAS loops (`Delegate.Combine`/`Delegate.Remove` + `lock cmpxchg` helper) require the same backing address, replacement, comparand and returned reference on every retry. Explicit `Interlocked.CompareExchange` loops compare references with `System.Object.ReferenceEquals`. A string-to-delegate registration table qualifies only if all keys, targets, captures and order are resolved. Otherwise draft the whole table. |
 | T0g | Zero user branches (excluding proven `[null-trap]` receiver dereference guards) and straight-line 1–3 call forwarders (ordinary methods, properties, events and tail calls) or multi-field setters. Compose typed expressions, calls and assignments in evaluation order. For an Int32 return, accept a single 32-bit LEA on known argument registers or two ordered Int32 field reads combined in EAX. Preserve the low 32 bits with `unchecked`. Abstain on any ambiguity, unsealed virtual or side-effecting reorder. |
 | T0h | At most two user branches, at most 18 normalized operations, no back edge. Reconstruct a proven diamond, early return, short circuit or conditional expression with complete joins. |
 
@@ -274,7 +280,11 @@ For `MoveNext`, lambdas and local functions, group by enclosing type and origina
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.12
+### Comparison evidence in policy cpp2cs.m4.13
+
+- Match each native field ID against all constants compared with that receiver, field and type in CIL. Include branch and value comparisons. Require unique sites for order checks.
+- Exclude exact `NotImplementedException` placeholders from overload comparisons. Keep their body obligations open.
+- A direct Unity 6 `AwaitableAsyncMethodBuilder::Start` call explains the inlined `UnityEngine.Awaitable::set_CompletionThreadAffinity` and `System.Threading.Thread::get_CurrentThread` calls.
 
 - For a scalar float comparison, keep four outcomes: less, equal, greater and unordered. Align the operands and the two exits before comparing outcome masks. Show the unordered path in the draft. Render `andps` or `andpd` as an absolute value only if every lane clears only the sign bit. For a direct scalar return, preserve the operand order of `minss` and `maxss`.
 - A signed bitwise AND can produce a negative value. Compare a nonzero test with a positive test only when the operands match and the sign bit can survive.

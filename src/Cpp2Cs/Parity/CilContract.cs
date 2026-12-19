@@ -135,6 +135,19 @@ static class CilContract
                 }
                 return value;
             }
+            void RecordFieldTest(FrameValue? lhs, FrameValue? rhs, int outcome)
+            {
+                fieldTests.Remove(at);
+                static ulong? Read(FrameValue? value) => value?.Kind == "scalar field" ? value.Bits : value?.FieldRead;
+                bool reversed = Read(lhs) == null;
+                var field = reversed ? rhs : lhs;
+                var other = reversed ? lhs : rhs;
+                if (field == null || Read(field) is not ulong read) return;
+                string? constant = other is { Kind: "scalar", Bits: 0 } ? "0" : other is { Kind: "integer" } ? other.Text : null;
+                fieldTests[at] = new(site, read, field.Origin, field.Text, constant, reversed ? FieldGuardParity.Reverse(outcome) : outcome);
+                if (field.Text is "System.Single" or "System.Double" && other is { Kind: "scalar" })
+                    RecordFloatThresholdCompare(floatThresholdCompares, at, site, field, other);
+            }
             int Index() => char.IsAsciiDigit(name[^1]) ? name[^1] - '0' : (int)i.Bits;
             if (name.Contains("loc", StringComparison.Ordinal) && (name.StartsWith("ldloc", StringComparison.Ordinal) || name.StartsWith("stloc", StringComparison.Ordinal)) && (uint)Index() >= (uint)locals.Length) throw new BadImageFormatException("Invalid CIL local index.");
             void Literal(string kind, string text, long bits, int width)
@@ -170,22 +183,7 @@ static class CilContract
                             floatBranches[at] = new(site, x, y, outcome);
                         if (shortOp is "bgt" or "ble" && lhs is { Kind: "expression" } && rhs is { Kind: "integer", Bits: 0 })
                             maskTests[at] = new(site, lhs.Text, "0", shortOp == "bgt" ? 2 : 5);
-                        FrameValue? Field(FrameValue? v)
-                        {
-                            if (v?.Kind == "scalar field") return v;
-                            if (v is { Kind: "receiver" } && fields.Values.Where(f => f.Access == OpAccess.Read && f.Receiver + "." + f.Field == v.Origin && f.Type == v.Text).Take(2).ToArray() is [var load]) return new("scalar field", v.Text, load.Site, v.Origin);
-                            return null;
-                        }
-                        var first = Field(lhs);
-                        bool reversed = first == null;
-                        if ((first ?? Field(rhs)) is { } field)
-                        {
-                            var other = reversed ? lhs : rhs;
-                            string? constant = other is { Kind: "scalar", Bits: 0 } ? "0" : other is { Kind: "integer" } ? other.Text : null;
-                            fieldTests[at] = new(site, field.Bits, field.Origin, field.Text, constant, reversed ? FieldGuardParity.Reverse(outcome) : outcome);
-                            if (field.Text is "System.Single" or "System.Double" && other is { Kind: "scalar" } sc)
-                                RecordFloatThresholdCompare(floatThresholdCompares, at, site, field, sc);
-                        }
+                        RecordFieldTest(lhs, rhs, outcome);
                         if (shortOp is "beq" or "bne.un")
                         {
                             var (valOp, constOp) = lhs is { Kind: "integer" } && rhs != null && rhs.Kind != "integer" ? (rhs, lhs)
@@ -429,7 +427,12 @@ static class CilContract
                         string vecSource = ResolveCilVectorSource(receiver, origin, locals, calls);
                         if (vecSource.Length != 0 && vecSource != "?") vectorReads[site] = (vecSource, field);
                     }
-                    stack.Add(receiver == null ? null : !name.EndsWith('a') && fieldType is "System.Single" or "System.Double" or "System.Int32" ? new("scalar field", fieldType, site, origin + "." + field) : new("receiver", fieldType, Bits: name.EndsWith('a') ? 1UL : 0UL, Origin: origin + "." + field));
+                    bool address = name.EndsWith('a');
+                    string path = origin + "." + field;
+                    stack.Add(receiver == null ? null :
+                        !address && fieldType is "System.Single" or "System.Double" or "System.Int32"
+                            ? new("scalar field", fieldType, site, path)
+                            : new("receiver", fieldType, address ? 1UL : 0UL, path) { FieldRead = address ? null : site });
                 }
             }
             else if (operations.ContainsKey(at))
@@ -445,10 +448,7 @@ static class CilContract
                 ulong exprBits = 0;
                 if (name is "clt" or "clt.un" or "cgt" or "cgt.un" or "ceq")
                 {
-                    var (fld, sc) = lhs is { Kind: "scalar field", Text: "System.Single" or "System.Double" } && rhs is { Kind: "scalar" } ? (lhs, rhs)
-                        : rhs is { Kind: "scalar field", Text: "System.Single" or "System.Double" } && lhs is { Kind: "scalar" } ? (rhs, lhs) : (null, null);
-                    if (fld != null && sc != null)
-                        RecordFloatThresholdCompare(floatThresholdCompares, at, site, fld, sc);
+                    RecordFieldTest(lhs, rhs, name switch { "ceq" => 2, "clt" => 1, "clt.un" => 9, "cgt" => 4, _ => 12 });
                     if (name is "clt" or "clt.un" or "cgt" or "cgt.un" &&
                         TryReadVectorOperand(lhs, vectorReads, out var vl) && TryReadVectorOperand(rhs, vectorReads, out var vr) &&
                         (vl.Axis.Length != 0 || vr.Axis.Length != 0))

@@ -66,6 +66,32 @@ public partial class ParityTests
         Assert.Equal(codes[1], Assert.Single(FieldGuardParity.Compare(Read("Id"), Read("Stub"), 0)).Code);
     }
 
+    [Fact]
+    public void CompareAllIdsOnEachFieldIncludingTheFinalEquality()
+    {
+        using var pe = Compile("""
+            enum Mode { First = 3, Second = 17, Third = 90 }
+            class Query {
+                Mode Current, Other;
+                int Id;
+                bool Match() => Current == Mode.First || Current == Mode.Second || Current == Mode.Third || Id == 400 || Id == 900;
+                bool Changed() => Current == Mode.First || Other == Mode.Second || Current == Mode.Third || Id == 400 || Id == 901;
+            }
+            """);
+        MethodContract Read(string name) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff));
+        var expected = Body(1) with
+        {
+            FieldTests = [
+                new(128, 0, "this.Current", "Mode", "17", 2),
+                new(129, 0, "this.Current", "Mode", "90", 2),
+                new(130, 0, "this.Id", "System.Int32", "900", 2)
+            ]
+        };
+        Assert.Empty(FieldGuardParity.Compare(expected, Read("Match"), 0));
+        Assert.Equal(["this.Current: compare with 17", "this.Id: compare with 900"],
+            FieldGuardParity.Compare(expected, Read("Changed"), 0).Select(f => f.Expected));
+    }
+
     [CatalogTheory]
     [InlineData("DIV_OP_MISSING", "ARITH_SIGN_MISMATCH")]
     public void MatchScalarOperationsAtTheObservedWidth(params string[] codes)
@@ -216,6 +242,8 @@ public partial class ParityTests
         var body = CilFamilies.Read(valid).Single(f => f.Owner.Contains("::Read(System.Int32)")).Bodies.Single();
         var original = body with { Fields = [new FieldAccess(0, "this", "count", "System.Int32", OpAccess.Read, null) { DeclaringType = "Sample" }], Calls = [new CallSite(0, ["Example.dll!Sample::Step()->System.Int32"]) { Result = new("System.Int32", Register.EAX, false, null) }] };
         Assert.Empty(OverloadCoverage.Compare(valid, (int)body.Identity.Token, original));
+        using var stub = Compile(source.Replace("=> Split();", "=> throw new System.NotImplementedException();"));
+        Assert.Empty(OverloadCoverage.Compare(stub, (int)body.Identity.Token, original));
         var findings = OverloadCoverage.Compare(changed, (int)body.Identity.Token, original);
         Assert.Equal(2, findings.Length);
         Assert.All(findings, f => { Assert.Equal(code, f.Code); Assert.Contains("Read(System.Int32)", f.Expected); });
@@ -278,6 +306,11 @@ public partial class ParityTests
             var peer = Assert.Single(CilFamilies.Read(after), other => other.Owner == f.Owner).Bodies.Single();
             return ComparisonParity.Compare(body.Key, before, (int)body.Identity.Token, after, (int)peer.Identity.Token, true);
         }).ToArray();
+        using var partial = Compile(source.Replace("|| now <= end", "|| now < end")
+            .Replace("IsInRange(now, 22, 3)", "throw new System.NotImplementedException()")
+            .Replace("IsInRange(int.Parse(now))", "throw new System.NotImplementedException()"));
+        Assert.Equal("NUMERIC_CMP_OP_MISMATCH", Assert.Single(ComparisonParity.Compare(clock.Key, before,
+            (int)clock.Identity.Token, partial, (int)clock.Identity.Token, true)).Code);
         Assert.Equal(["NUMERIC_CMP_OP_MISMATCH", "OVERLOAD_PARITY"], findings.Select(f => f.Code));
         Assert.All(findings, f => Assert.Contains("IsInRange(System.Int32,System.Int32,System.Int32)->System.Boolean (0,1,0)", f.Expected));
     }

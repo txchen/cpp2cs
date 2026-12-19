@@ -73,6 +73,8 @@ static class IlCalls
         var repeated = CallMultiplicity.Compare(contract, imageBase, direct, decoded, new CallNames(reader), options);
         bool Owned(CallSite c) => contract.CompleteExtent || c.Site >= imageBase && contract.Fragments.Any(f => c.Site - imageBase >= f.Begin && c.Site - imageBase < f.End);
         var required = contract.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null && Owned(c)).GroupBy(c => ParentingCall.Normalize(c.Candidates[0].Split(" slot ", StringSplitOptions.None)[0])).ToArray();
+        if (contract.CompleteExtent && direct.Calls.Any(c => c.Candidates is [var target] && CalleeEquivalence.IsAwaitableStart(target)))
+            required = required.Where(g => !CalleeEquivalence.IsAwaitableStartEffect(g.Key)).ToArray();
         if (contract.OpaqueHandler || !direct.CompleteExtent || direct.Calls.Any(c => c.Candidates.Length != 1))
             return [.. repeated, .. CompareOpaqueVirtualCalls(contract, imageBase, pe, handle, decoded, required, options, sameVirtualSlot, resolveOriginal)];
         var calls = direct.Calls.SelectMany(c => c.Candidates).Select(ParentingCall.Normalize).ToHashSet();

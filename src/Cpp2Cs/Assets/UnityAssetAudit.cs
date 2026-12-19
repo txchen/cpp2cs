@@ -39,13 +39,16 @@ sealed class UnityAssetAudit
     sealed record SceneObject(string Kind, string Body);
     sealed record AnimationTarget(string Site, INamedTypeSymbol?[] Components);
 
-    public UnityAssetAudit(string root, string[] files, string? spec, Action<string, string, string> finding, string? packageCache)
-    {
-        assets = files.Where(path => path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) &&
+    internal static ILookup<string, string> AssetsByGuid(string[] files) =>
+        files.Where(path => path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) &&
             (File.Exists(path[..^5]) || Directory.Exists(path[..^5])))
             .Select(path => (Guid: MetaGuid.Match(File.ReadAllText(path)).Groups[1].Value, Path: path[..^5]))
             .Where(entry => entry.Guid.Length != 0)
             .ToLookup(entry => entry.Guid, entry => entry.Path, StringComparer.OrdinalIgnoreCase);
+
+    public UnityAssetAudit(string root, string[] files, string? spec, Action<string, string, string> finding, string? packageCache)
+    {
+        assets = AssetsByGuid(files);
         addressables = spec != null || files.Any(path =>
             Path.GetFileName(Path.GetDirectoryName(path)) == "AssetGroups" &&
             Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(path))) is "AddressableAssetsData" or "AddressableAssetData" &&

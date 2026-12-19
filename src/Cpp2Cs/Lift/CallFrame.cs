@@ -5,6 +5,7 @@ namespace Cpp2Cs;
 record FrameValue(string Kind, string Text, ulong Bits = 0, string Origin = "", ulong? LiteralSite = null)
 {
     public FrameValue? IntegerValue { get; init; }
+    internal ulong? FieldRead { get; init; }
 }
 record InterfaceBinding(int Method, int Slot, FrameValue Receiver, FrameValue? Buffer);
 

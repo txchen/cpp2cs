@@ -377,6 +377,9 @@ public static class ShaderAudit
     static void CheckSemantics(Shader shader, ShaderPrograms.Program[] programs, HashSet<string> runtimeKeywords, bool boundToUi,
         Action<string, string, string> finding)
     {
+        foreach (string detail in ShaderPrograms.PropertyMismatches(shader.PropertyBlock, programs))
+            finding(shader.Path, "SHADER_PROPERTY_TYPE_MISMATCH", detail);
+
         bool ui = boundToUi || shader.Name?.StartsWith("UI/", StringComparison.Ordinal) == true || ShaderPrograms.HasGuiZTest(shader.Text) ||
             programs.Any(program => program.HasIdentifier("UNITY_UI_CLIP_RECT") || program.HasIdentifier("unity_GUIZTestMode"));
         var spritePrograms = programs.Where(program => program.SpritePass || program.HasIdentifier("unity_SpriteProps")).ToArray();

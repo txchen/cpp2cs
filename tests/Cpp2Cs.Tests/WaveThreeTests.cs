@@ -19,6 +19,54 @@ public sealed class WaveThreeTests : IDisposable
     }
 
     [Fact]
+    public void PreviewTimelineAndShaderRepairsWithoutChangingTheExport()
+    {
+        const string shader = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const string compute = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const string script = "cccccccccccccccccccccccccccccccc";
+        const string library = "dddddddddddddddddddddddddddddddd";
+        WriteText(Project, "Assets/Tint.shader", "Shader \"Sample/Tint\" {}");
+        WriteText(Project, "Assets/Tint.shader.meta", $"guid: {shader}\n");
+        WriteText(Project, "Assets/Blend.compute", "#pragma kernel Blend\n");
+        WriteText(Project, "Assets/Blend.compute.meta", $"guid: {compute}\n");
+        const string duplicate = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        WriteText(Project, "Assets/Shared.shader", "Shader \"Sample/Shared\" {}");
+        WriteText(Project, "Assets/Shared.shader.meta", $"guid: {duplicate}\n");
+        WriteText(Project, "Assets/Shared.asset", "%YAML 1.1\n");
+        WriteText(Project, "Assets/Shared.asset.meta", $"guid: {duplicate}\n");
+        WriteText(Project, "Assets/Tracks.dll.meta", $"guid: {library}\n");
+        WriteText(Project, "Assets/Clip.cs", "public class Clip {}");
+        WriteText(Project, "Assets/Clip.cs.meta", $"guid: {script}\n");
+        string map = Path.Combine(root, "map.json");
+        Reports.Save(map, new ScriptIdentityMap(1, [new("Tracks.dll", "", "Clip", script, 11500000)]));
+        int id = Assets.ScriptFileId.For("", "Clip");
+        WriteText(Project, "Assets/Clip.playable", $"m_Script: {{fileID: {id}, guid: {library}, type: 3}}\n");
+        string material = $"m_Shader: {{fileID: 4800000, guid: {shader}, type: 2}}\r\n";
+        string effect = $"kernel: {{guid: {compute}, type: 2, fileID: 7200000}}\n";
+        string unchanged = $$"""
+            ambiguous: {fileID: 4800000, guid: {{duplicate}}, type: 2}
+            wrongKind: {fileID: 4800000, guid: {{compute}}, type: 2}
+            missing: {fileID: 7200000, guid: {{script}}, type: 2}
+            note: "{fileID: 4800000, guid: {{shader}}, type: 2}"
+            """;
+        WriteText(Project, "Assets/Tint.mat", material);
+        WriteText(Project, "Assets/Blend.vfx", effect + unchanged);
+
+        string preview = Path.Combine(root, "preview.json");
+        string[] args = ["repair-assets", "--raw", Project, "--identity-map", map];
+        Assert.Equal(0, Program.Main([.. args, "--dry-run", "--report", preview]));
+        Assert.Equal(material, File.ReadAllText(Path.Combine(Project, "Assets/Tint.mat")));
+        Assert.Equal(0, Program.Main([.. args, "--out", Out, "--report", Report]));
+        Assert.Equal(File.ReadAllBytes(preview), File.ReadAllBytes(Report));
+        Assert.Equal(["SCRIPT_REMAP", "SHADER_REFERENCE_TYPE", "SHADER_REFERENCE_TYPE"],
+            Reports.Load<Assets.AssetReport>(Report).Items.Select(i => i.Code));
+        string Read(string name) => File.ReadAllText(Path.Combine(Out, "Assets", name));
+        Assert.Equal($"m_Script: {{fileID: 11500000, guid: {script}, type: 3}}\n", Read("Clip.playable"));
+        Assert.Equal(material.Replace("type: 2", "type: 3"), Read("Tint.mat"));
+        Assert.Equal(effect.Replace("type: 2", "type: 3") + unchanged, Read("Blend.vfx"));
+    }
+
+    [Fact]
     public void InspectCouplingComputesDirectMethodsAndReverseCallerClosure()
     {
         // Build 3-method sample: Caller (0) -> SdkLeaf (1, returns System.Double), Unrelated (2)

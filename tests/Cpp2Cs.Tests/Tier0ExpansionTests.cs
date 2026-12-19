@@ -630,6 +630,7 @@ public class Tier0ExpansionTests
         foreach (int w in derivedType) s.Tables[19].AddRange(BitConverter.GetBytes(w));
         s.Set(20, 12, 2);
 
+        s.Data(272, 8 << 16);
         s.Tables[11].AddRange(BinarySample.Words(s.Name("Level"), 0, 0x04000001));
         s.Word(208, 2); s.Pointer(216, 2300);
         s.Pointer(2300, 2320); s.Pointer(2308, 2324);
@@ -672,6 +673,16 @@ public class Tier0ExpansionTests
             return 0;
         });
 
+        Convert.FromHexString("534883EC204889CBE8D3FFFFFFC74310050000004883C4205BC3").CopyTo(s.Image, 512 + 0x20);
+        s.Read((binPe, meta) =>
+        {
+            var reg = Registrations.Find(binPe, meta);
+            var rt = new RuntimeTypes(binPe, meta, reg);
+            var contract = Slice.Extract(binPe, meta, reg, rt, "Sample.dll!0x06000002")[0];
+            Assert.Equal(new ConstructorBody(" : base()", " { this.@Level = 5; }"), ConstructorBody.Prove(contract, derivedCtor, meta, rt));
+            return 0;
+        });
+
         // Pure tail-call with zero pre-base writes on UserBase IS safe!
         // xor edx, edx; jmp 0x1000 (rel = 0x1000 - 0x1027 = -0x27 = 0xFFFFFFD9)
         Array.Clear(s.Image, 512 + 0x20, 16);
@@ -696,6 +707,61 @@ public class Tier0ExpansionTests
         });
     }
 
+    [Theory]
+    [InlineData("float", "System.Single", "F30F100500000000F30F114110C3", float.NegativeInfinity)]
+    [InlineData("double", "System.Double", "F20F100500000000F20F114110C3", double.NaN)]
+    public void RejectNonFiniteRipRelativeConstructorDefaults(string type, string nativeType, string code, double value)
+    {
+        var ctor = Compile($"public class Widget {{ public {type} Limit; }}")
+            .GetTypeByMetadataName("Widget")!.InstanceConstructors.Single();
+        var ops = Decoder.Create(64, Convert.FromHexString(code), 0x1000).ToArray();
+        int width = ops[0].MemorySize.GetSize();
+        string? Prove(double number)
+        {
+            ulong bits = width == 4 ? BitConverter.SingleToUInt32Bits((float)number) : BitConverter.DoubleToUInt64Bits(number);
+            var contract = MakeContract(ops,
+                fields: [new(ops[1].IP, "this", "Limit", nativeType, OpAccess.Write, null) { DeclaringType = "Widget" }],
+                literals: [new(ops[0].IP, width, bits, Slice.Immediate(nativeType, bits, width)!)]);
+            return FieldBody.Prove(contract, ctor);
+        }
+        Assert.NotNull(Prove(1.5));
+        Assert.Null(Prove(value));
+    }
+
+    [Fact]
+    public void LiftTypedDefaultsWhenTheObjectConstructorIsInlined()
+    {
+        var type = Compile("""
+            public enum Mode { Active = 7 }
+            public class Widget {
+                public readonly bool Ready;
+                public float Scale;
+                public double Limit;
+                public Mode State;
+                public string Label;
+                public int Unchanged;
+            }
+            """).GetTypeByMetadataName("Widget")!;
+        var ctor = type.InstanceConstructors.Single();
+        var ops = Decoder.Create(64, Convert.FromHexString(
+            "C6411001" + "C741140000003F" + "48B80000000000000440" + "48894118" +
+            "C7412007000000" + "488B0500000000" + "48894128" + "4883C128" + "E900000000"), 0x1000).ToArray();
+        FieldAccess Store(int index, string name, string fieldType) =>
+            new(ops[index].IP, "this", name, fieldType, OpAccess.Write, null) { DeclaringType = "Widget" };
+        var contract = MakeContract(ops, edges: [new("tail call", ops[^1].NearBranchTarget, [])],
+            fields: [Store(0, "Ready", "System.Boolean"), Store(1, "Scale", "System.Single"),
+                Store(3, "Limit", "System.Double"), Store(4, "State", "Mode"), Store(6, "Label", "System.String")],
+            calls: [new(ops[^1].IP, []) { IsRuntimeHelper = true, RuntimeHelper = "helper il2cpp_gc_wbarrier_mark(this.Label)" }])
+            with { Usages = [new(ops[5].IP, new(5, 0, "a\"b"))] };
+        Assert.Equal(""" { this.@Ready = true; this.@Scale = 0.5f; this.@Limit = 2.5d; this.@State = (global::Mode)7; this.@Label = "a\"b"; }""",
+            FieldBody.Prove(contract, ctor));
+        Assert.Null(FieldBody.Prove(contract with { Usages = [] }, ctor));
+        var wrongMark = contract.Calls[0] with { RuntimeHelper = "helper il2cpp_gc_wbarrier_mark(this.Other)" };
+        Assert.Null(FieldBody.Prove(contract with { Calls = [wrongMark] }, ctor));
+        Assert.Null(FieldBody.Prove(contract with { Calls = [new(ops[^1].IP, ["Synthetic.dll!Widget::Run()->System.Void"])] }, ctor));
+        Assert.Null(FieldBody.Prove(contract with { Blocks = [.. contract.Blocks, new(0x2000, [], [])] }, ctor));
+    }
+
     [Fact]
     public void AcceptProvenConstructorWithoutPublishingMissingAttributesAndRejectExtraInitializer()
     {
@@ -705,15 +771,22 @@ public class Tier0ExpansionTests
         sample.Set(5, 0, sample.Name(".ctor"));
         sample.Set(5, 24, 0x1886);
         sample.Data(272, 1 << 16);
-
-        sample.Image[512] = 0xc3;
+        sample.Tables[19][68] = 1;
+        sample.Tables[11].AddRange(BinarySample.Words(sample.Name("Count"), 3, 0x04000001));
+        sample.Word(176, 4);
+        sample.Pointer(360, 912);
+        sample.Data(912, 0, 0, (8 << 16) | 6);
+        sample.Pointer(280, 960);
+        sample.Data(960, 16);
+        sample.Data(304, 24, 0, 0, 0);
+        Convert.FromHexString("C741102A000000C3").CopyTo(sample.Image, 512);
         sample.Files((binary, metadata) =>
         {
             string work = Path.Combine(Path.GetDirectoryName(binary)!, "work");
             string refs = Path.Combine(AppContext.BaseDirectory, "reference");
             string dummy = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(binary)!, "dummy")).FullName;
             var declaration = CSharpCompilation.Create("Sample",
-                [CSharpSyntaxTree.ParseText("[assembly: System.CLSCompliant(true)] public class Sample { public Sample() { } }")],
+                [CSharpSyntaxTree.ParseText("[assembly: System.CLSCompliant(true)] public class Sample { public int Count; public Sample() { } }")],
                 [MetadataReference.CreateFromFile(Path.Combine(refs, "System.Runtime.dll"))],
                 new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
             Assert.True(declaration.Emit(Path.Combine(dummy, "Sample.dll")).Success);
@@ -727,7 +800,7 @@ public class Tier0ExpansionTests
             {
                 File.WriteAllText(path, original);
                 Assert.Equal(2, Program.Main(fill ? ["lift", "--fill-stubs", .. args] : ["lift", .. args]));
-                Assert.DoesNotContain("NotImplementedException", File.ReadAllText(path));
+                Assert.Contains("this.@Count = 42;", File.ReadAllText(path));
                 var report = Report();
                 Assert.Equal(0, report.Passed);
                 var review = Assert.Single(report.Items, i => i.Method == Small.Key);

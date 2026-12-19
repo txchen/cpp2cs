@@ -17,6 +17,9 @@ static class TypedReturn
         (name == "il2cpp_gc_wbarrier_mark" || name.StartsWith("il2cpp_gc_wbarrier_mark(", StringComparison.Ordinal) ||
          name == "il2cpp_gc_wbarrier_set_field" || name.StartsWith("il2cpp_gc_wbarrier_set_field(", StringComparison.Ordinal));
 
+    public static bool MarksField(string? helper, string field) =>
+        HelperName(helper) == $"il2cpp_gc_wbarrier_mark(this.{field})";
+
     public static bool IsMetadataInitHelper(string? helper) =>
         HelperName(helper) is { } name &&
         (name == "il2cpp_metadata_init" || name.StartsWith("il2cpp_metadata_init(", StringComparison.Ordinal));

@@ -39,7 +39,9 @@ For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `
 
 | Repair code or action | Audit code |
 |---|---|
-| `SCRIPT_REMAP` | `UNRESOLVED_SCRIPT_GUID` |
+| `SCRIPT_REMAP` | `UNRESOLVED_SCRIPT_GUID` (includes Timeline `.playable` files) |
+| `SHADER_REFERENCE_TYPE` | Keep the original GUID on the replacement source. Check type 2 → 3 for `.shader` (4800000) and `.compute` (7200000). |
+| Manual shader repair | `SHADER_PROPERTY_TYPE_MISMATCH` |
 | `SPRITE_PADDING` | `SPRITE_ATLAS_PADDING_LOST` |
 | `OGG_HEADER_CRC` | `AUDIO_OGG_CHANNEL_OR_CRC` |
 | `AUDIO_QUALITY_META` | `AUDIO_META_QUALITY_ZERO` |
@@ -67,6 +69,7 @@ For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `
 - **Portability:** Review the reported player lines. Replace unsupported threading and synchronous StreamingAssets URL reads. Guard missing input devices. Check resolution changes and assumptions about physical asset directories. The scan processes separate player branches, not Editor or standalone branches. It cannot resolve all aliases, project defines or runtime guards.
 - **Unity object lifetime:** Replace direct construction of MonoBehaviour or ScriptableObject subclasses with `AddComponent` or `CreateInstance`. Move engine calls from finalizers to main-thread cleanup.
 - **Shared data:** Check that each Localization `m_SharedData` GUID identifies one live project asset. Restore its matching metadata.
+- **Shader property types:** Match texture properties to samplers or texture macros, scalar properties to scalars, and Color or Vector to vectors. Check declarations in CG and HLSL programs and local `.hlsl` and `.cginc` includes.
 - **Shader textures:** Supply original `.shader` and `.shader.meta` files under `--original`. Preserve each non-modifiable property and texture reference.
 - **WAV:** For PCM and IEEE float, check complete frames and `smpl` bounds: `start < end <= dataBytes / blockAlign`.
 
@@ -84,7 +87,7 @@ Supported Tier-0 shapes include:
 - Scalar, 8-bit boolean, float/double zero, enum, string and `null` constant returns.
 - Unchecked Int32 returns from a proven `lea` on register arguments or two ordered instance field reads combined by addition, subtraction, multiplication or bitwise operations. Unknown registers and ambiguous fields stay open.
 - Empty void methods (`ret` or `ret 0`, excluding methods with `out` parameters).
-- Straight-line constructors with direct or tail-call `base(...)` / `this(...)` chaining, shadow-space saves, field defaults and GC write-barrier stores (pre-`base` initializers are lifted only for proven pure base types).
+- Straight-line constructors with direct or tail-call `base(...)` / `this(...)` chaining, shadow-space saves, field defaults and GC write-barrier stores (pre-`base` initializers require a proven pure base type). A parameterless constructor can recover Boolean, integer, float, double, enum and string defaults even if the compiler removes the `System.Object` call.
 - Instance and static field getters, single/multi-field setters (including MSVC GC write barriers), negated boolean getters and single-block field comparisons (preserving signed/unsigned semantics, raw null checks via `is null`/`is not null` for overloaded equality types and NaN-safe float comparisons).
 - Compiler-generated event `add_`/`remove_` CAS loops (`Delegate.Combine`/`Delegate.Remove` with a proven `lock cmpxchg` helper), emitted as field-like events when both accessors prove on the same-named backing field, or as explicit `Interlocked.CompareExchange` loops for distinct backing fields.
 - Straight-line 1–3 call forwarders (ordinary methods, properties, events and tail calls) with proven `[null-trap]` receiver dereference guards.
@@ -178,7 +181,7 @@ The tables list 74 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `INLINED_FOREIGN_FIELD_READ_MISSING` | H | A field chain used as the receiver of a getter is replaced by another receiver. |
 | `FLOAT_ZERO_GUARD_MISSING` | H/M | A proven field-versus-zero float guard is absent. H when it controls an observable effect, M for other proven guards. |
 | `FLOAT_THRESHOLD_COMPARE_MISSING` | H | A pre-write non-trivial float or double threshold comparison on a mutated field disappears or moves after the write. |
-| `FIELD_ID_COMPARE_MISSING` | H | A typed enum or ID field comparison against 2 through 0x0FFFFFFF loses its field/value pair. |
+| `FIELD_ID_COMPARE_MISSING` | H | An expected ID from 2 through 0x0FFFFFFF is absent from all comparisons on that typed field. |
 
 | Literals and math | Severity | Report when |
 |---|---|---|
@@ -195,9 +198,9 @@ The tables list 74 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 
 | Calls, delegates and ABI slots | Severity | Report when |
 |---|---|---|
-| `CALLEE_MISSING` | H/M | A direct, spec, interface or virtual call disappears after inlining checks. H for critical effects, stubs or a proven call count deficit. M for other omissions. |
+| `CALLEE_MISSING` | H/M | A direct, spec, interface or virtual call disappears after inlining checks. Unity 6 `AwaitableAsyncMethodBuilder::Start` can supply the affinity setter and current thread getter. H for critical effects, stubs or a proven call count deficit. M for other omissions. |
 | `EXTRA_CRITICAL_CALL` | H | A bounded native body with resolved callees has no counterpart to a fabricated base call, critical mutation, or opted-in same-assembly game call. |
-| `OVERLOAD_PARITY` | H | An individually signature-matched overload lacks its own fields or calls despite aggregate coverage. |
+| `OVERLOAD_PARITY` | H | An implemented overload lacks fields or calls found in another implementation. Throwing placeholders do not count. |
 | `DELEGATE_MISSING` | H | A bound MethodInfo target has no matching ldftn/ldvirtftn target or proved wrapper lambda. |
 | `DELEGATE_INVOKE_MISSING` | H | A bounded native body invokes a proven delegate/event field (`method_ptr`/`invoke_impl` indirect call or tail jump) and candidate CIL never invokes that delegate field directly or through a called helper. |
 | `DELEGATE_ORDER_MISMATCH` | H | Delegate registrations swap straight-line order or change the key-to-target binding. |

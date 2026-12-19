@@ -24,6 +24,8 @@ static class ComparisonParity
         string subject = $"{left.Name} ({string.Join(',', args)})";
         string before = $"{subject}: {IntegerPredicate.Evaluate(original.Instructions, args, instance)!.Value.Result}", after = $"{subject}: {IntegerPredicate.Evaluate(candidate.Instructions, args, instance)!.Value.Result}";
         Finding Report(string code) => new(code, "HIGH", null, before, after, Reports.Fingerprint(new[] { key, code, before, after }), false);
-        return overload ? [Report("NUMERIC_CMP_OP_MISMATCH"), Report("OVERLOAD_PARITY")] : [Report("NUMERIC_CMP_OP_MISMATCH")];
+        return overload && OverloadCoverage.ImplementedSiblings(actual, actualToken).Any()
+            ? [Report("NUMERIC_CMP_OP_MISMATCH"), Report("OVERLOAD_PARITY")]
+            : [Report("NUMERIC_CMP_OP_MISMATCH")];
     }
 }
