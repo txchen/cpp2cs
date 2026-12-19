@@ -11,6 +11,15 @@ interface INativeDisassembler
 
 sealed class Amd64 : INativeDisassembler
 {
+    public static ulong? FieldOffset(Instruction op)
+    {
+        if (!op.Op0Register.IsGPR64()) return null;
+        if (op.Code is Code.Add_rm64_imm8 or Code.Add_rm64_imm32) return op.GetImmediate(1);
+        if (op.Code is Code.Sub_rm64_imm8 or Code.Sub_rm64_imm32 && unchecked(0UL - op.GetImmediate(1)) is > 0 and < 4096 and var distance)
+            return distance;
+        return null;
+    }
+
     public Instruction Decode(ReadOnlySpan<byte> code, ulong address) =>
         Iced.Intel.Decoder.Create(64, code.ToArray(), address).Decode();
 }

@@ -32,13 +32,12 @@ static class FieldBarrier
             {
                 ulong? offset = null;
                 if (first is { Code: Code.Mov_rm64_r64, Op0Kind: OpKind.Memory, Op1Register: Register.RDX, MemoryBase: Register.RCX, MemoryIndex: Register.None, SegmentPrefix: Register.None } &&
-                    second is { Code: Code.Add_rm64_imm8 or Code.Add_rm64_imm32, Op0Register: Register.RCX } &&
-                    second.GetImmediate(1) == first.MemoryDisplacement64)
+                    second.Op0Register == Register.RCX && Amd64.FieldOffset(second) == first.MemoryDisplacement64)
                     offset = first.MemoryDisplacement64;
                 else if (second is { Code: Code.Mov_rm64_r64, Op0Kind: OpKind.Memory, Op1Register: Register.RDX, MemoryBase: Register.RCX, MemoryIndex: Register.None, MemoryDisplacement64: 0, SegmentPrefix: Register.None })
                 {
-                    if (first is { Code: Code.Add_rm64_imm8 or Code.Add_rm64_imm32, Op0Register: Register.RCX })
-                        offset = first.GetImmediate(1);
+                    if (first.Op0Register == Register.RCX && Amd64.FieldOffset(first) is ulong distance)
+                        offset = distance;
                     else if (first is { Code: Code.Lea_r64_m, Op0Register: Register.RCX, MemoryBase: Register.RCX, MemoryIndex: Register.None, SegmentPrefix: Register.None })
                         offset = first.MemoryDisplacement64;
                 }
@@ -60,7 +59,7 @@ static class FieldBarrier
                 {
                     ulong? offset = addr switch
                     {
-                        { Code: Code.Add_rm64_imm8 or Code.Add_rm64_imm32, Op0Register: Register.RCX } => addr.GetImmediate(1),
+                        { Op0Register: Register.RCX } when Amd64.FieldOffset(addr) is ulong distance => distance,
                         { Code: Code.Lea_r64_m, Op0Register: Register.RCX, MemoryBase: Register.RCX, MemoryIndex: Register.None, SegmentPrefix: Register.None } => addr.MemoryDisplacement64,
                         _ => null
                     };

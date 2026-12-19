@@ -7,8 +7,10 @@ namespace Cpp2Cs;
 
 record ConstructorBody(string Initializer, string Body)
 {
-    public static ConstructorBody? Prove(MethodContract contract, IMethodSymbol method, Metadata catalog, RuntimeTypes runtime)
+    public static ConstructorBody? Prove(MethodContract contract, IMethodSymbol method, Metadata catalog, RuntimeTypes runtime,
+        Dictionary<int, string>? fieldInitializers = null, ILookup<string, int>? signatures = null)
     {
+        contract = ControlFlow.Linear(contract);
         if (method.MethodKind != MethodKind.Constructor || method.IsStatic || method.ContainingType.TypeKind != TypeKind.Class ||
             contract.OpaqueHandler || !contract.CompleteExtent || contract.Unknowns.Length != 0 ||
             contract.Blocks is not [var block] || block.Instructions.Length == 0)
@@ -31,7 +33,7 @@ record ConstructorBody(string Initializer, string Body)
         bool tailBarrier = barrierSites.ContainsKey(lastOp.IP) && lastOp.FlowControl == FlowControl.UnconditionalBranch && block.Edges is [{ Kind: "tail call" }];
         if (!TypedReturn.IsReturn(lastOp) && !tailChained && !tailBarrier) return null;
 
-        var targets = Enumerable.Range(0, catalog.Methods.Length)
+        var targets = (signatures?[signature] ?? Enumerable.Range(0, catalog.Methods.Length))
             .Where(i => catalog.Methods[i].Name == ".ctor" && (catalog.Methods[i].Flags & 16) == 0 && runtime.Method(i) == signature)
             .Take(2)
             .ToArray();
@@ -58,7 +60,11 @@ record ConstructorBody(string Initializer, string Body)
             arguments.Add(formatted);
         }
 
-        bool allowPreBaseWrites = chain == "base" && arguments.Count == 0 && targetOwner?.SpecialType is SpecialType.System_Object or SpecialType.System_ValueType;
+        bool allowPreBaseWrites = chain == "base" && arguments.Count == 0;
+        bool useInitializers = targetOwner?.SpecialType is not (SpecialType.System_Object or SpecialType.System_ValueType);
+        Dictionary<int, string> defaults = [];
+        bool beforeBase = true;
+        string? optionalBarrier = null;
         var fieldsBySite = contract.Fields.ToLookup(f => f.Site);
         var literalsBySite = contract.Literals.ToDictionary(l => l.Site);
         var usagesBySite = contract.Usages.ToDictionary(u => u.Site);
@@ -81,6 +87,8 @@ record ConstructorBody(string Initializer, string Body)
             }
             if (op.IP == call.Site)
             {
+                beforeBase = false;
+                optionalBarrier = null;
                 if (op.FlowControl == FlowControl.UnconditionalBranch)
                 {
                     if (!tailChained || stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers.Count != 0) return null;
@@ -92,7 +100,8 @@ record ConstructorBody(string Initializer, string Body)
             }
             if (barrierSites.TryGetValue(op.IP, out var barrier))
             {
-                if (!pendingBarriers.TryDequeue(out var name) || !TypedReturn.MarksField(barrier.RuntimeHelper, name)) return null;
+                if (optionalBarrier != null && TypedReturn.MarksField(barrier.RuntimeHelper, optionalBarrier)) optionalBarrier = null;
+                else if (!pendingBarriers.TryDequeue(out var name) || !TypedReturn.MarksField(barrier.RuntimeHelper, name)) return null;
                 if (op.FlowControl == FlowControl.UnconditionalBranch)
                 {
                     if (!tailBarrier || stack != 0 || saved.Count != 0 || shadowSpills.Count != 0) return null;
@@ -143,7 +152,7 @@ record ConstructorBody(string Initializer, string Body)
             if (siteFields.Length != 0)
             {
                 if (siteFields is not [{ Coalesced: false, Receiver: "this", Access: OpAccess.Write } field]) return null;
-                if (op.IP < call.Site && !allowPreBaseWrites) return null;
+                if (beforeBase && !allowPreBaseWrites) return null;
                 var storage = method.ContainingType.GetMembers(field.Field).OfType<IFieldSymbol>().SingleOrDefault();
                 if (storage == null || storage.IsStatic || storage.IsConst || storage.IsVolatile ||
                     !SyntaxFacts.IsValidIdentifier(storage.Name) || DeclarationJoin.NativeFieldType(storage) != field.Type ||
@@ -154,7 +163,13 @@ record ConstructorBody(string Initializer, string Body)
                 string? rhs = FieldBody.ResolveWriteValue(op, storage.Type, method, regOrigin);
                 if (rhs == null) return null;
                 if (storage.Type.IsReferenceType && rhs != "null") pendingBarriers.Enqueue(storage.Name);
-                statements.Add("this.@" + storage.Name + " = " + rhs + ";");
+                optionalBarrier = storage.Type.IsReferenceType && rhs == "null" ? storage.Name : null;
+                if (beforeBase && useInitializers)
+                {
+                    if (fieldInitializers == null || method.ContainingType.InstanceConstructors.Length != 1 ||
+                        rhs.StartsWith('@') || !defaults.TryAdd(storage.MetadataToken, rhs)) return null;
+                }
+                else statements.Add("this.@" + storage.Name + " = " + rhs + ";");
                 continue;
             }
 
@@ -199,8 +214,7 @@ record ConstructorBody(string Initializer, string Body)
                 regOrigin[dest] = "fieldaddr";
                 continue;
             }
-            if (op.Mnemonic == Mnemonic.Add && op.Op0Register.GetSize() == 8 &&
-                op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 &&
+            if (Amd64.FieldOffset(op) != null &&
                 regOrigin.GetValueOrDefault(dest) == "this")
             {
                 regOrigin[dest] = "fieldaddr";
@@ -211,6 +225,7 @@ record ConstructorBody(string Initializer, string Body)
 
         if (stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers.Count != 0) return null;
 
+        foreach (var (token, value) in defaults) fieldInitializers!.Add(token, value);
         string initializer = " : " + chain + "(" + string.Join(", ", arguments) + ")";
         string body = statements.Count == 0 ? " { }" : " { " + string.Join(' ', statements) + " }";
         return new(initializer, body);

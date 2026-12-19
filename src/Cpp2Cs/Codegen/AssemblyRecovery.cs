@@ -18,7 +18,7 @@ static class AssemblyRecovery
         review.Reason == "unknown" && review.Findings.Length == 0 && review.Diagnostics.Length == 0 &&
         review.Unresolved is [BodyParity.DeclarationObligation or AssemblyObligation];
 
-    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null, IReadOnlyList<string>? typeFilters = null, IReadOnlyList<string>? typePrefixFilters = null, bool fillStubs = false)
+    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null, IReadOnlyList<string>? typeFilters = null, IReadOnlyList<string>? typePrefixFilters = null, bool fillStubs = false, int deterministicTier = 0)
     {
         bool hasTypeFilter = typeFilters is { Count: > 0 } || typePrefixFilters is { Count: > 0 };
         bool isScoped = scope != null || hasTypeFilter;
@@ -116,6 +116,7 @@ static class AssemblyRecovery
         var barrier = new Lazy<ulong?>(() => RuntimeExports.Entry(pe, "il2cpp_gc_wbarrier_set_field"));
         var mark = new Lazy<ulong?>(() => barrier.Value is ulong export ? RuntimeExports.BarrierMark(pe, export, entries) : null);
         var signatures = new Lazy<ILookup<string, int>>(() => Enumerable.Range(0, catalog.Methods.Length).ToLookup(i => runtime.Method(i)));
+        IMethodSymbol? ResolveMethod(string signature) => signatures.Value[signature].Take(2).ToArray() is [var index] ? MethodAt(index) : null;
         IMethodSymbol? MethodAt(int index)
         {
             var row = catalog.Methods[index];
@@ -455,7 +456,7 @@ static class AssemblyRecovery
                                 bodies.Add(member.MetadataToken, eventProof.ExplicitBody);
                             }
                         }
-                        else if (abi is Win64 && ConstructorBody.Prove(contract, member, catalog, runtime) is { } constructor)
+                        else if (abi is Win64 && member.MethodKind == MethodKind.Constructor && ConstructorBody.Prove(contract, member, catalog, runtime, fillStubs ? null : initializers, signatures.Value) is { } constructor)
                         {
                             tiers[key] = "T0f";
                             bodies.Add(member.MetadataToken, constructor.Body);
@@ -471,7 +472,21 @@ static class AssemblyRecovery
                             tiers[key] = member.MethodKind == MethodKind.Constructor ? "T0f" : contract.Fields.Length == 1 ? "T0e" : "T0g";
                             bodies.Add(member.MetadataToken, access);
                         }
-                        else if (abi is Win64 && StraightCalls.Prove(contract, member, signature => signatures.Value[signature].ToArray() is [int index] ? MethodAt(index) : null) is string calls) { expressions.Add(j); tiers[key] = "T0g"; bodies.Add(member.MetadataToken, calls); }
+                        else if (abi is Win64 && StraightCalls.Prove(contract, member, ResolveMethod, context.GetTypeByMetadataName,
+                            deterministicTier >= 1 || verb == "verify", storageOffset.Value, (t, offset) => FieldAt(t, offset, true)) is string calls)
+                        {
+                            expressions.Add(j);
+                            tiers[key] = "T0g";
+                            bodies.Add(member.MetadataToken, calls);
+                        }
+                        else if (abi is Win64 && (deterministicTier >= 1 || verb == "verify") &&
+                            StructuredBody.Prove(contract, member, ResolveMethod, context.GetTypeByMetadataName,
+                                storageOffset.Value, (t, offset) => FieldAt(t, offset, true)) is { } structured)
+                        {
+                            expressions.Add(j);
+                            tiers[key] = structured.TierTag;
+                            bodies.Add(member.MetadataToken, structured.Body);
+                        }
                         else if ((repair != null || verb is "verify" or "apply") && (IntegerBody.Prove(trace, reg.Entries[j], member, abi, comparison: true) ?? SwitchBody.Proof(trace, reg.Entries[j], member, abi) ?? (ControlFlow.HasCycle(contract.Flow) ? IntegerGraph.Proof(trace, reg.Entries[j], member, abi) : null)) is string proof)
                         {
                             proofs[member.MetadataToken] = proof;
@@ -520,7 +535,10 @@ static class AssemblyRecovery
             HashSet<string> omissions = [];
             bool useSourceProofs = fillStubs || verb == "verify" && supplied == null && selectedMethods != null;
             List<StubEdit>? activeStubEdits = null;
+            bool offlineLift = verb == "lift" && repair == null && supplied == null;
             Func<int, SyntaxTree>? regenerateFreshTree = null;
+            Dictionary<int, Func<SyntaxTree>> proofSources = [];
+            var proofBodies = proofs.Count == 0 ? bodies : bodies.Concat(proofs).ToDictionary();
             if (verb == "lift" && fillStubs)
             {
                 string assemblySourceDir = Path.Combine(dir, "src", folder);
@@ -625,7 +643,9 @@ static class AssemblyRecovery
                         }
                     }
                     else if (verb == "verify" && supplied == null) throw new InvalidDataException("Missing candidate source.");
-                    generatedTrees.Add(proofs.Count == 0 ? generated : Source(bodies.Concat(proofs).ToDictionary()));
+                    int treeIndex = topIndex;
+                    proofSources[treeIndex] = () => BuildTopTree(treeIndex, proofBodies);
+                    generatedTrees.Add(proofs.Count == 0 ? generated : Source(proofBodies));
                     originals.Add(verb == "lift" ? initial : tree);
                     trees.Add(tree);
                     paths.Add(path);
@@ -678,18 +698,68 @@ static class AssemblyRecovery
                 var names = roots.Select(NativeName).ToHashSet(StringComparer.Ordinal);
                 foreach (var tree in originals)
                     generatedTrees.Add(WithoutProofTypes(baselineCompilation, tree, names));
-                var combined = proofs.Count == 0 ? bodies : bodies.Concat(proofs).ToDictionary();
                 var templates = roots.Select(symbol => (symbol, tree: Declarations.Source(symbol,
                     initializers: initializers, imports: imports, fieldLikeEvents: fieldLikeEvents))).ToArray();
                 var attributes = compilerContext.AddSyntaxTrees(generatedTrees).AddSyntaxTrees(templates.Select(t => t.tree));
                 foreach (var (symbol, template) in templates)
                 {
-                    var source = Declarations.Source(symbol, combined, initializers, imports, fieldLikeEvents: fieldLikeEvents);
-                    generatedTrees.Add(Declarations.BindGeneratedCode(attributes, template, source, symbol, detail =>
-                    {
-                        if (omissions.Add(detail)) Console.Error.WriteLine(detail);
-                    }));
+                    SyntaxTree ProofSource() => Declarations.BindGeneratedCode(attributes, template,
+                        Declarations.Source(symbol, proofBodies, initializers, imports, fieldLikeEvents: fieldLikeEvents), symbol, detail =>
+                        {
+                            if (omissions.Add(detail)) Console.Error.WriteLine(detail);
+                        });
+                    proofSources[generatedTrees.Count] = ProofSource;
+                    generatedTrees.Add(ProofSource());
                 }
+            }
+            bool RemoveErrors(CSharpCompilation compilation, IEnumerable<Diagnostic> diagnostics, bool proof)
+            {
+                var sources = proof ? generatedTrees : trees;
+                HashSet<int> changed = [];
+                foreach (var error in diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error))
+                {
+                    if (error.Location.SourceTree is not { } tree) continue;
+                    int ti = sources.IndexOf(tree);
+                    if (!proofSources.ContainsKey(ti)) continue;
+                    var node = tree.GetRoot().FindToken(error.Location.SourceSpan.Start).Parent?.AncestorsAndSelf()
+                        .FirstOrDefault(n => n is MethodDeclarationSyntax or AccessorDeclarationSyntax or ConstructorDeclarationSyntax);
+                    if (node == null || compilation.GetSemanticModel(tree).GetDeclaredSymbol(node) is not IMethodSymbol declared) continue;
+                    string owner = NativeName(declared.ContainingType);
+                    if (methods.Where(m => m.Method.MetadataName == declared.MetadataName && m.Method.IsStatic == declared.IsStatic &&
+                        runtime.Name(catalog.Methods[m.Index].Owner) == owner && Matches(declared, m.Method, runtime.Signature(m.Index))).Take(2).ToArray() is not [var bad]) continue;
+                    int token = bad.Method.MetadataToken;
+                    string key = $"{image.Name}!0x{catalog.Methods[bad.Index].Token:X8}";
+                    if (!bodies.Remove(token)) continue;
+                    if (proofs.Count != 0) proofBodies.Remove(token);
+                    initializers.Remove(token);
+                    expressions.Remove(bad.Index);
+                    tiers[key] = "unclassified";
+                    if (offlineLift && Selected(key)) revertedBodyCount++;
+                    changed.Add(ti);
+                }
+                foreach (int ti in changed)
+                {
+                    generatedTrees[ti] = proofSources[ti]();
+                    if (offlineLift && regenerateFreshTree != null) trees[ti] = regenerateFreshTree(ti);
+                }
+                return changed.Count != 0;
+            }
+
+            using var expressionBytes = new MemoryStream();
+            while (expressions.Count != 0)
+            {
+                var proofCompilation = baselineCompilation.RemoveAllSyntaxTrees().AddSyntaxTrees(generatedTrees);
+                var emission = proofCompilation.Emit(expressionBytes);
+                if (emission.Success) break;
+                if ((offlineLift || verb == "verify") && RemoveErrors(proofCompilation, emission.Diagnostics, proof: true))
+                {
+                    expressionBytes.SetLength(0);
+                    continue;
+                }
+                compileErrors = [.. emission.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)
+                    .Select(d => "Expression proof: " + d)];
+                failedImage = image.Name;
+                return;
             }
             if (verb == "lift" && fillStubs)
             {
@@ -704,7 +774,8 @@ static class AssemblyRecovery
                 foreach (var group in activeStubEdits.GroupBy(e => e.TreeIndex))
                     trees[group.Key] = StubFiller.Apply(originals[group.Key], [.. group]);
             }
-            var edits = supplied == null ? AssemblyEdits.Emit(baselineCompilation, trees) : new AssemblyEditResult(baselineCompilation, [], []);
+            var edits = supplied == null ? AssemblyEdits.Emit(baselineCompilation, trees,
+                offlineLift && !fillStubs ? (batch, errors) => RemoveErrors(batch, errors, proof: false) : null) : new AssemblyEditResult(baselineCompilation, [], []);
             if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
             if (verb == "lift" && fillStubs && activeStubEdits != null && edits.Rejected.Count != 0)
             {
@@ -733,22 +804,12 @@ static class AssemblyRecovery
                 edits = AssemblyEdits.Emit(baselineCompilation, trees);
                 if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
             }
-            using var expressionBytes = new MemoryStream();
-            var expressionCompilation = baselineCompilation.RemoveAllSyntaxTrees().AddSyntaxTrees(generatedTrees);
-            if (expressions.Count != 0 && expressionCompilation.Emit(expressionBytes) is { Success: false } failedProof)
-            {
-                compileErrors = [.. failedProof.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)
-                    .Select(d => "Expression proof: " + d)];
-                failedImage = image.Name;
-                return;
-            }
             using var expressionPe = expressions.Count != 0 ? new System.Reflection.PortableExecutable.PEReader(new MemoryStream(expressionBytes.ToArray())) : null;
             var expressionRef = expressionPe == null ? null : MetadataReference.CreateFromImage(expressionBytes.ToArray());
             var expressionReader = expressionRef == null ? null : CSharpCompilation.Create("ExpressionReader", references: deps.Append(expressionRef), options: options);
             var expressionAssembly = expressionReader?.GetAssemblyOrModuleSymbol(expressionRef!) as IAssemblySymbol;
             var families = methods.Where(m => (verb != "verify" || Selected($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")) && slices.HasGeneratedChildren(m.Index)).Select(m => Group($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).Where(g => g.Length > 1).ToArray();
             var simpleOriginal = new Lazy<bool>(() => SimpleScope.Matches(originalPe, catalog, image, runtime));
-            bool tierZeroLift = verb == "lift" && repair == null && supplied == null;
             var candidateReader = CSharpCompilation.Create("CandidateReader", references: deps, options: options);
             if ((repair != null || submission != null) && applyModel)
             {
@@ -820,9 +881,9 @@ static class AssemblyRecovery
             var candidateRef = MetadataReference.CreateFromImage(bytes);
             HashSet<(string Method, string Code)> imageChecks = [];
 
-            var imageCheck = CheckImage(bytes, candidateRef, scope, selectedMethods, selectedTypes, imageChecks, compilation, probe: false, stageDrafts: !tierZeroLift);
+            var imageCheck = CheckImage(bytes, candidateRef, scope, selectedMethods, selectedTypes, imageChecks, compilation, probe: false, stageDrafts: !offlineLift);
 
-            if (tierZeroLift)
+            if (offlineLift)
             {
                 int ProposedCount() => methods.Count(m => bodies.ContainsKey(m.Method.MetadataToken) &&
                     Selected($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")) + fieldLikeEventTokens.Count;
@@ -1129,7 +1190,7 @@ static class AssemblyRecovery
                             simpleBody = empty.Contains(j) ? il.Length == 1 && il.ReadByte() == (byte)ILOpCode.Ret : ScalarParity.Read(il, runtime.Type(catalog.Methods[j].Result)) != null;
                         }
                     }
-                    if ((!simpleBody || tierZeroLift) && !method.IsAbstract && !method.IsExtern)
+                    if ((!simpleBody || offlineLift) && !method.IsAbstract && !method.IsExtern)
                     {
                         contract = Contract(key);
                         var comparison = comparisons.GetValueOrDefault(key);
@@ -1160,7 +1221,7 @@ static class AssemblyRecovery
                             var target = candidate.GetTypeByMetadataName(paired.Identity.DeclaringType)?.GetMembers().OfType<IMethodSymbol>().SingleOrDefault(m => m.MetadataToken == paired.Identity.Token);
                             if (encoded != null && target != null && Matches(target, encoded, runtime.Signature(childIndex))) (pairedCalls ??= [])[encoded.MetadataToken] = target.MetadataToken;
                         }
-                    bool equalExpression = proof != null && actual != null && IntegerParity.Matches(expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken, pairedCalls, allowTypedLocals: tables.ContainsKey(j));
+                    bool equalExpression = proof != null && actual != null && IntegerParity.Matches(expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken, pairedCalls, allowTypedLocals: tables.ContainsKey(j) || bodies.ContainsKey(method.MetadataToken) || deterministicTier >= 1);
                     if (!equalExpression && fieldLeaves.Contains(j) && proof != null && actual != null && FieldParity.MissingSetterStore(key, reg.Entries[j] - pe.Base, expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken) is { } storeFinding)
                         findings = [.. findings, storeFinding];
                     if (!equalExpression && proof != null && actual != null) findings = [.. findings, .. ComparisonParity.Compare(key, expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken, actual.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>().Skip(1).Any())];
@@ -1177,9 +1238,9 @@ static class AssemblyRecovery
                     bool matchedBody = actual != null && (simpleBody || equalExpression) && findings.Length == 0 &&
                         (review == null || DeclarationOnly(review));
                     string[] pending = contract == null ? [] : [.. OpenEvidence.For(contract, tables.ContainsKey(j), matchedBody)];
-                    if (tierZeroLift && matchedBody && contract != null && pending.Length == 0 && !familyObligations.ContainsKey(key))
+                    if (offlineLift && matchedBody && contract != null && pending.Length == 0 && !familyObligations.ContainsKey(key))
                         provenBodies.Add(key);
-                    if (review == null && (familyObligations.ContainsKey(key) || tierZeroLift && pending.Length != 0))
+                    if (review == null && (familyObligations.ContainsKey(key) || offlineLift && pending.Length != 0))
                         review = new(key, "unknown", 0, draft, [], [], []);
                     if (review != null)
                     {

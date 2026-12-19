@@ -10,6 +10,8 @@ static class FieldBody
     public static string? Prove(MethodContract contract, IMethodSymbol method, ulong? staticFieldsOffset = null, Func<INamedTypeSymbol, ulong, IFieldSymbol?>? staticFieldAt = null, RuntimeTypes? runtime = null, IAbiLowering? abi = null)
     {
         abi ??= new Win64();
+        if (abi is not Win64 && (IsFloatPair(method.ReturnType) || method.Parameters.Any(p => IsFloatPair(p.Type)))) return null;
+        contract = ControlFlow.Linear(contract);
         if (!contract.CompleteExtent || contract.OpaqueHandler) return null;
         if (!method.IsStatic && contract.Blocks is [var singleBlock])
         {
@@ -36,6 +38,8 @@ static class FieldBody
         return (field.IsStatic ? Declarations.Type(method.ContainingType) : "this") + "." + Declarations.Id(field.Name);
     }
 
+    static bool IsFloatPair(ITypeSymbol type) => type is { TypeKind: TypeKind.Struct, SpecialType: SpecialType.None } && FieldLayout(type).Width == 8;
+
     internal static (int Width, bool Signed, bool IsFloat) FieldLayout(ITypeSymbol type)
     {
         if (type.IsReferenceType) return (8, false, false);
@@ -54,6 +58,10 @@ static class FieldBody
             SpecialType.System_Int64 => (8, true, false),
             SpecialType.System_Single => (4, true, true),
             SpecialType.System_Double => (8, true, true),
+            SpecialType.None when type is INamedTypeSymbol { TypeKind: TypeKind.Struct, IsGenericType: false, IsRefLikeType: false } pair &&
+                LayoutAttributes.Type(pair).Length == 0 && !pair.GetAttributes().Any(a => a.AttributeClass?.Name is "StructLayoutAttribute" or "InlineArrayAttribute") &&
+                pair.GetMembers().OfType<IFieldSymbol>().Where(f => !f.IsStatic).ToArray() is
+                    [{ Type.SpecialType: SpecialType.System_Single }, { Type.SpecialType: SpecialType.System_Single }] => (8, false, false),
             _ => (0, false, false)
         };
     }
@@ -152,6 +160,7 @@ static class FieldBody
         Dictionary<Register, string> regOrigin = [];
         if (!SeedParameterRegisters(method, regOrigin, abi)) return null;
         Queue<string> pendingBarriers = new();
+        string? optionalBarrier = null;
         List<string> statements = [];
 
         foreach (var op in block.Instructions)
@@ -164,7 +173,8 @@ static class FieldBody
             }
             if (barrierSites.TryGetValue(op.IP, out var barrier))
             {
-                if (!pendingBarriers.TryDequeue(out var fieldName) ||
+                if (optionalBarrier != null && TypedReturn.MarksField(barrier.RuntimeHelper, optionalBarrier)) optionalBarrier = null;
+                else if (!pendingBarriers.TryDequeue(out var fieldName) ||
                     classConstructor && !TypedReturn.MarksField(barrier.RuntimeHelper, fieldName)) return null;
                 if (op.FlowControl == FlowControl.UnconditionalBranch)
                 {
@@ -245,6 +255,7 @@ static class FieldBody
 
                 string? rhs = ResolveWriteValue(op, targetField.Type, method, regOrigin);
                 if (rhs == null) return null;
+                optionalBarrier = targetField.Type.IsReferenceType && rhs == "null" ? targetField.Name : null;
                 if (targetField.Type.IsReferenceType && rhs != "null") pendingBarriers.Enqueue(targetField.Name);
                 statements.Add(targetName + " = " + rhs + ";");
                 continue;
@@ -291,8 +302,7 @@ static class FieldBody
                 regOrigin[dest] = "fieldaddr";
                 continue;
             }
-            if (op.Mnemonic == Mnemonic.Add && op.Op0Register.GetSize() == 8 &&
-                op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 &&
+            if (Amd64.FieldOffset(op) != null &&
                 regOrigin.GetValueOrDefault(dest) == "this")
             {
                 regOrigin[dest] = "fieldaddr";
@@ -487,7 +497,8 @@ static class FieldBody
 
     static string? ProveStaticAccess(MethodContract contract, IMethodSymbol method, ulong staticFieldsOffset, Func<INamedTypeSymbol, ulong, IFieldSymbol?> staticFieldAt, RuntimeTypes runtime, IAbiLowering abi)
     {
-        if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertyGet or MethodKind.PropertySet)) return null;
+        bool initializer = method.MethodKind == MethodKind.StaticConstructor;
+        if (!initializer && method.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertyGet or MethodKind.PropertySet)) return null;
         if (contract.Blocks.Length is 0 or > 5) return null;
 
         var format = SymbolDisplayFormat.FullyQualifiedFormat.WithMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.None);
@@ -589,8 +600,9 @@ static class FieldBody
         if (!TypedReturn.IsReturn(lastOp) && !tailBarrier) return null;
 
         string? returnExpr = null;
-        string? writeStatement = null;
+        List<string> writes = [];
         int pendingBarriers = 0;
+        string? optionalBarrier = null;
 
         foreach (var op in bodyOps)
         {
@@ -602,8 +614,11 @@ static class FieldBody
             }
             if (callsBySite.TryGetValue(op.IP, out var call))
             {
-                if (!call.IsRuntimeHelper || !TypedReturn.IsWriteBarrierHelper(call.RuntimeHelper) || pendingBarriers <= 0) return null;
-                pendingBarriers--;
+                if (!call.IsRuntimeHelper || !TypedReturn.IsWriteBarrierHelper(call.RuntimeHelper)) return null;
+                if (optionalBarrier != null && call.RuntimeHelper == $"helper il2cpp_gc_wbarrier_mark(static.{optionalBarrier})")
+                    optionalBarrier = null;
+                else if (pendingBarriers > 0) pendingBarriers--;
+                else return null;
                 if (op.FlowControl == FlowControl.UnconditionalBranch)
                 {
                     if (!tailBarrier || stack != 0 || saved.Count != 0 || shadowSpills.Count != 0) return null;
@@ -635,6 +650,12 @@ static class FieldBody
             }
             if (op.Op0Kind == OpKind.Register && (op.Op0Register.GetSize() < 4 || returnExpr != null)) return null;
             if (ConsumePrologue(op)) continue;
+            if (initializer && op.Code == Code.Mov_r64_rm64 && op.IsIPRelativeMemoryOperand && op.SegmentPrefix == Register.None &&
+                runtime.Slot(op.IPRelativeMemoryAddress) is { Kind: 5 } literal)
+            {
+                regOrigin[op.Op0Register.GetFullRegister()] = "string:" + literal.Value;
+                continue;
+            }
 
             if (op.Code == Code.Mov_r64_rm64 && op.IsIPRelativeMemoryOperand && op.SegmentPrefix == Register.None &&
                 runtime.Slot(op.IPRelativeMemoryAddress) is { Kind: 1 } typeSlot && typeSlot.Value == ownerName)
@@ -655,16 +676,15 @@ static class FieldBody
                 regOrigin[op.Op0Register.GetFullRegister()] = "staticaddr:" + op.MemoryDisplacement64.ToString(CultureInfo.InvariantCulture);
                 continue;
             }
-            if (op.Mnemonic == Mnemonic.Add && op.Op0Kind == OpKind.Register && op.Op0Register.GetSize() == 8 &&
-                op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 &&
+            if (Amd64.FieldOffset(op) is ulong offset &&
                 regOrigin.GetValueOrDefault(op.Op0Register.GetFullRegister()) == "static:" + ownerName)
             {
-                regOrigin[op.Op0Register.GetFullRegister()] = "staticaddr:" + op.GetImmediate(1).ToString(CultureInfo.InvariantCulture);
+                regOrigin[op.Op0Register.GetFullRegister()] = "staticaddr:" + offset.ToString(CultureInfo.InvariantCulture);
                 continue;
             }
             if (op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None &&
                 regOrigin.GetValueOrDefault(op.MemoryBase.GetFullRegister()) == "static:" + ownerName &&
-                returnExpr == null && writeStatement == null && !method.ReturnsVoid)
+                returnExpr == null && writes.Count == 0 && !method.ReturnsVoid)
             {
                 var field = staticFieldAt(method.ContainingType, op.MemoryDisplacement64);
                 if (field == null || !field.IsStatic || !SymbolEqualityComparer.Default.Equals(method.ReturnType, field.Type)) return null;
@@ -674,7 +694,7 @@ static class FieldBody
             }
             if (op.Op0Kind == OpKind.Memory && op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None &&
                 op.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd &&
-                method.ReturnsVoid && !method.Parameters.Any(p => p.RefKind == RefKind.Out) && writeStatement == null && returnExpr == null)
+                method.ReturnsVoid && !method.Parameters.Any(p => p.RefKind == RefKind.Out) && (initializer || writes.Count == 0) && returnExpr == null)
             {
                 string? baseOrigin = regOrigin.GetValueOrDefault(op.MemoryBase.GetFullRegister());
                 ulong? fieldOffset = null;
@@ -686,11 +706,12 @@ static class FieldBody
                 var field = staticFieldAt(method.ContainingType, disp);
                 if (field == null || !field.IsStatic) return null;
                 if (!MatchesStore(op, field.Type)) return null;
-                if (StorageName(field, method, allowReadOnly: false) is not string name) return null;
+                if (StorageName(field, method, allowReadOnly: initializer) is not string name) return null;
                 string? rhs = ResolveWriteValue(op, field.Type, method, regOrigin);
                 if (rhs == null) return null;
+                optionalBarrier = field.Type.IsReferenceType && rhs == "null" ? field.Name : null;
                 if (field.Type.IsReferenceType && rhs != "null") pendingBarriers++;
-                writeStatement = name + " = " + rhs + ";";
+                writes.Add(name + " = " + rhs + ";");
                 continue;
             }
             if (op.Mnemonic is Mnemonic.Xor or Mnemonic.Xorps or Mnemonic.Xorpd && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Register && op.Op0Register == op.Op1Register)
@@ -709,7 +730,7 @@ static class FieldBody
 
         if (stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers != 0) return null;
         if (returnExpr != null) return " { return " + returnExpr + "; }";
-        if (writeStatement != null) return " { " + writeStatement + " }";
+        if (writes.Count != 0) return " { " + string.Join(' ', writes) + " }";
         return null;
     }
 

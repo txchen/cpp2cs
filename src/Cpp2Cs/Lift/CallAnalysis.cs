@@ -426,11 +426,10 @@ static class CallAnalysis
                 bool isStatic = leaRecv.Kind == "static fields";
                 fieldReceiver = new("field address", leaField.Name, (ulong)(uint)leaDecl | (isStatic ? 1UL << 32 : 0UL), leaRecv.Origin);
             }
-            else if (op.Mnemonic == Mnemonic.Add && op.Op0Kind == OpKind.Register && op.Op0Register.GetSize() == 8 &&
-                op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64 &&
+            else if (Amd64.FieldOffset(op) is ulong displacement &&
                 frame.Value(op.Op0Register) is { Kind: "receiver" or "static fields" } addRecv &&
                 typeNames.TryGetValue(addRecv.Text, out int addDecl) && metadata.Types[addDecl].Container < 0 &&
-                types.FieldAt(addDecl, op.GetImmediate(1), addRecv.Kind == "static fields") is { } addField && types.IsReference(addField.Type))
+                types.FieldAt(addDecl, displacement, addRecv.Kind == "static fields") is { } addField && types.IsReference(addField.Type))
             {
                 bool isStatic = addRecv.Kind == "static fields";
                 fieldReceiver = new("field address", addField.Name, (ulong)(uint)addDecl | (isStatic ? 1UL << 32 : 0UL), addRecv.Origin);
@@ -555,6 +554,7 @@ static class CallAnalysis
             ResultBinding Result(string type, bool hidden) => new(type, type == "System.Void" ? Register.None : !hidden && Classify(type).Kind is ParamClass.Float or ParamClass.PackedVector3 ? Register.XMM0 : Register.RAX, hidden, hidden ? frame.Value(abi.HiddenBufferRegister) : null);
             List<BoundArgument> arguments = [];
             string[] genericArguments = [];
+            string? genericDefinition = null;
             if (candidates.Length != 0)
             {
                 if (signatures.Length > 1 || signatures[0].Spec >= 0 ||
@@ -567,6 +567,7 @@ static class CallAnalysis
                 {
                     candidates = [selected.Sig.ToString()];
                     genericArguments = selected.Sig.Arguments;
+                    if (genericArguments.Length != 0) genericDefinition = types.Method(selected.Id);
                     var row = metadata.Methods[selected.Id];
                     if (Buffer(selected.Id, selected.Sig) is bool hidden)
                     {
@@ -667,7 +668,7 @@ static class CallAnalysis
                 : null;
             bool isRuntimeHelper = runtimeHelper != null || (candidates.Length == 0 && op.FlowControl != FlowControl.IndirectCall &&
                 isKnownRuntimeHelper?.Invoke(resolvedCallTarget) == true);
-            calls.Add(new(op.IP, candidates) { Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments, IsRuntimeHelper = isRuntimeHelper, RuntimeHelper = runtimeHelper });
+            calls.Add(new(op.IP, candidates) { Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments, GenericDefinition = genericDefinition, IsRuntimeHelper = isRuntimeHelper, RuntimeHelper = runtimeHelper });
         }
         // A spilled receiver can lose its type. Reuse only the target identity, not the argument bindings.
         var invokers = calls.Where(c => c is { Dispatch.TableBase: null, Result.Type: "System.Void", Candidates.Length: 1 })

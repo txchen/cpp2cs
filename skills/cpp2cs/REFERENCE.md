@@ -79,20 +79,22 @@ For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `
 - **Stale material properties:** Switching a material away from a shader such as `Standard` leaves unused entries in `m_SavedProperties`. When the active shader body is complete, `MATERIAL_SHADER_PROP_MISSING` reports only undeclared properties that the shader code or bracketed render state actually references. When body evidence is incomplete (for example, an unresolved `#include` or `UsePass`), it falls back to reporting undeclared saved properties without proving use.
 - **Intentional shim field omissions:** `SHIM_FIELD_UNREAD` flags serialized YAML fields that a replacement shim script never reads. Confirm whether the omission is intentional (for example, editor-only or unsupported middleware telemetry) before adding fields back.
 
-## Deterministic Tier-0 lifting and incremental stub-filling
+## Offline recovery and incremental stub filling
 
-`lift --tier 0 --out DIR` recovers proven bodies offline without a model. Every lifted body must compile cleanly with Roslyn and pass all 74 parity rules with zero findings on that method; any body that fails either check is automatically reverted to its throwing placeholder.
+`lift --tier 0 --out DIR` and `lift --tier 1 --out DIR` run offline without a model. Every lifted body must compile cleanly with Roslyn and pass all 74 parity rules with zero findings on that method; any body that fails either check is automatically reverted to its throwing placeholder.
 
 Supported Tier-0 shapes include:
 - Scalar, 8-bit boolean, float/double zero, enum, string and `null` constant returns.
 - Unchecked Int32 returns from a proven `lea` on register arguments or two ordered instance field reads combined by addition, subtraction, multiplication or bitwise operations. Unknown registers and ambiguous fields stay open.
 - Empty void methods (`ret` or `ret 0`, excluding methods with `out` parameters).
-- Straight-line constructors with direct or tail-call `base(...)` / `this(...)` chaining, shadow-space saves, field defaults and GC write-barrier stores (pre-`base` initializers require a proven pure base type). A parameterless constructor can recover Boolean, integer, float, double, enum and string defaults even if the compiler removes the `System.Object` call.
+- Straight-line constructors with direct or tail-call `base(...)` / `this(...)` chaining, shadow-space saves, field defaults and GC write-barrier stores (for a custom parameterless base, use field initializers only when one instance constructor owns the defaults). A parameterless constructor can recover Boolean, integer, float, double, enum and string defaults even if the compiler removes the `System.Object` call.
 - Instance and static field getters, single/multi-field setters (including MSVC GC write barriers), negated boolean getters and single-block field comparisons (preserving signed/unsigned semantics, raw null checks via `is null`/`is not null` for overloaded equality types and NaN-safe float comparisons).
 - Compiler-generated event `add_`/`remove_` CAS loops (`Delegate.Combine`/`Delegate.Remove` with a proven `lock cmpxchg` helper), emitted as field-like events when both accessors prove on the same-named backing field, or as explicit `Interlocked.CompareExchange` loops for distinct backing fields.
 - Straight-line 1–3 call forwarders (ordinary methods, properties, events and tail calls) with proven `[null-trap]` receiver dereference guards.
 
-On an existing partially recovered workspace, run `lift --tier 0 --fill-stubs --out DIR` (optionally with `--assembly` and parity switches such as `--check-extra-game-calls`). `--fill-stubs` loads all `.cs` files in each target assembly's source directory (including split `partial class` files), replaces only exact `throw new NotImplementedException();` placeholders (and auto-property `{ _ = field; throw new NotImplementedException(); }` stubs) via Roslyn syntax-tree rewriting, preserves all recovered bodies, comments, `using` directives and formatting, and automatically reverts any newly filled method that causes a compile error or parity finding.
+Tier 1 first runs Tier 0. On Win64 it can also recover longer call chains and bounded acyclic control flow. The summary reports early returns (`T1a`), short-circuit and conditional returns (`T1b`), diamonds (`T1c`), lazy caches (`T1d`) and switches (`T1e`). The structured pass accepts up to six branches, 32 blocks, 160 instructions and 12 non-barrier calls. Check `needs-review.json` for unresolved helpers, unsupported effects and failed proofs. Both tiers compare the emitted CIL with the deterministic proof and require all native evidence to be accounted for.
+
+On an existing partially recovered workspace, run `lift --tier 1 --fill-stubs --out DIR` or `lift --tier 0 --fill-stubs --out DIR` (optionally with `--assembly` and parity switches such as `--check-extra-game-calls`). `--fill-stubs` loads all `.cs` files in each target assembly's source directory (including split `partial class` files), replaces only exact `throw new NotImplementedException();` placeholders (and auto-property `{ _ = field; throw new NotImplementedException(); }` stubs) via Roslyn syntax-tree rewriting, preserves all recovered bodies, comments, `using` directives and formatting, and automatically reverts any newly filled method that causes a compile error or parity finding.
 
 ## Scoped verification and slice idioms
 
@@ -118,7 +120,7 @@ For batch input, replace `--method` and `--candidate` with `--candidates FILE`. 
 
 A failed item does not undo accepted siblings. Check `needs-review.json` after exit 2. Verify the complete assembly set after editing.
 
-For tiers 1 and 2, use `--chat-client auto` to select codex, claude or pi on PATH, in that order. Select the name directly to require one CLI. Omit `--model` for its configured default. For a loopback Ollama server, use `--chat-client ollama --model ID`. Set `OLLAMA_HOST` to change the default port 11434.
+For model repair at tier 1 or 2, omit `--fill-stubs`. Tier 1 with a provider runs Tier 0 followed by acyclic model repair. Tier 2 requires a provider. Use `--chat-client auto` to select codex, claude or pi on PATH, in that order. Select the name directly to require one CLI. Omit `--model` for its configured default. For a loopback Ollama server, use `--chat-client ollama --model ID`. Set `OLLAMA_HOST` to change the default port 11434.
 
 Use `--tier 1` or `--tier 2` with `--chat-client openai --model ID`. Set `OPENAI_API_KEY` for remote calls. It is optional on loopback. `OPENAI_BASE_URL` defaults to `https://api.openai.com/v1`. Use HTTPS for remote services. Confirm permission to send declarations and native slices before calling a provider.
 

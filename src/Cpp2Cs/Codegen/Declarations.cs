@@ -236,7 +236,9 @@ static class Declarations
                 if (f.ContainingType.GetMembers().OfType<IPropertySymbol>().Any(p => SymbolEqualityComparer.Default.Equals(Backing(p), f))) return "";
                 if (f.IsFixedSizeBuffer && f.Type is IPointerTypeSymbol buffer) return LayoutAttributes.Field(f) + Attributes(f) + Access(f) + "fixed " + Type(buffer.PointedAtType) + " " + Id(f.Name) + "[" + f.FixedSize + "];";
                 if (f.ContainingType.GetMembers(f.Name).OfType<IEventSymbol>().Any(e => !e.IsAbstract && SymbolEqualityComparer.Default.Equals(e.Type, f.Type))) return "";
-                return LayoutAttributes.Field(f) + Attributes(f) + (f.IsStatic && f.ContainingType.MetadataName == "<PrivateImplementationDetails>" && f.Type.DeclaredAccessibility == Accessibility.Private ? "private " : Access(f)) + (f.IsConst ? "const " : (f.IsStatic ? "static " : "") + (f.IsReadOnly ? "readonly " : f.IsVolatile ? "volatile " : "")) + Type(f.Type) + " " + Id(f.Name) + (f.HasConstantValue ? " = " + Constant(f.Type, f.ConstantValue) : "") + ";";
+                return LayoutAttributes.Field(f) + Attributes(f) + (f.IsStatic && f.ContainingType.MetadataName == "<PrivateImplementationDetails>" && f.Type.DeclaredAccessibility == Accessibility.Private ? "private " : Access(f)) + (f.IsConst ? "const " : (f.IsStatic ? "static " : "") + (f.IsReadOnly ? "readonly " : f.IsVolatile ? "volatile " : "")) + Type(f.Type) + " " + Id(f.Name) + (f.HasConstantValue ? " = " + Constant(f.Type, f.ConstantValue) :
+                    initializers?.GetValueOrDefault(f.MetadataToken) is string value && f.ContainingType.InstanceConstructors is [var ctor] &&
+                    bodies?.ContainsKey(ctor.MetadataToken) == true ? " = " + value : "") + ";";
             case IPropertySymbol p:
                 var backing = Backing(p);
                 string pending = backing == null ? Throw : " { _ = field; throw new global::System.NotImplementedException(); }";

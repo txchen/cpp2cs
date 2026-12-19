@@ -68,6 +68,27 @@ static class BodyEdits
 
     public static SyntaxTree Merge(SyntaxTree current, SyntaxTree scaffold, SyntaxTree generated, SyntaxTree selected, string[] localNames, string[]? recorded, BodyScope? scope, BodyScope? replacement = null)
     {
+        static IEnumerable<VariableDeclaratorSyntax> Fields(SyntaxTree tree) => tree.GetRoot().DescendantNodes()
+            .OfType<FieldDeclarationSyntax>().Where(f => !f.Modifiers.Any(SyntaxKind.StaticKeyword) && !f.Modifiers.Any(SyntaxKind.ConstKeyword))
+            .SelectMany(f => f.Declaration.Variables);
+        static string FieldKey(VariableDeclaratorSyntax field) => TypePath(field) + ":" + field.Identifier.Text;
+        var defaults = Fields(generated).Where(f => f.Initializer != null).ToDictionary(FieldKey, f => f.Initializer!);
+        if (defaults.Count != 0)
+        {
+            var present = Fields(current).Where(f => f.Initializer != null).Select(FieldKey).ToHashSet();
+            var proposedDefaults = Fields(selected).Where(f => f.Initializer != null).Select(FieldKey).ToHashSet();
+            var stubTypes = current.GetRoot().DescendantNodes().OfType<ConstructorDeclarationSyntax>()
+                .Where(c => !c.Modifiers.Any(SyntaxKind.StaticKeyword) && IsScaffoldThrow(c.Body)).Select(TypePath).ToHashSet();
+            SyntaxTree ApplyDefaults(SyntaxTree tree)
+            {
+                var targets = Fields(tree).Where(f => f.Initializer == null && defaults.ContainsKey(FieldKey(f)) &&
+                    (present.Contains(FieldKey(f)) || replacement == null && proposedDefaults.Contains(FieldKey(f)) && stubTypes.Contains(TypePath(f))));
+                var updated = tree.GetRoot().ReplaceNodes(targets, (f, _) => f.WithInitializer(defaults[FieldKey(f)].WithLeadingTrivia(SyntaxFactory.Space)));
+                return tree.WithRootAndOptions(updated, tree.Options);
+            }
+            scaffold = ApplyDefaults(scaffold);
+            current = ApplyDefaults(current);
+        }
         var root = current.GetRoot();
         var members = root.DescendantNodes().OfType<MethodDeclarationSyntax>().ToArray();
         HashSet<SyntaxNode> regenerated = [];

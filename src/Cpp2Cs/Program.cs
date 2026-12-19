@@ -120,7 +120,7 @@ public static class Program
                 $"cpp2cs {verb} --binary FILE --metadata FILE {(verb == "dummy" ? "" : "[--reference DIR] [--dummy DIR] ")}{(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
             );
             if (verb == "lift")
-                Console.WriteLine("Use --tier 0 --fill-stubs to compile and check offline candidates, including integer field and argument expressions, in existing placeholders.");
+                Console.WriteLine("Use --tier 0 for offline leaves or --tier 1 for offline structured bodies. Use --tier 0 --fill-stubs or --tier 1 --fill-stubs to replace only existing placeholders. Chat repair requires --tier 1 or 2 and --chat-client.");
             if (verb == "verify")
                 Console.WriteLine("Compare integer offsets at calls. Check up to two levels of small same-assembly helpers for missing calls and optional extra game calls.");
             return 0;
@@ -195,7 +195,10 @@ public static class Program
         string tier = Arg("--tier") ?? "0";
         bool fillStubs = values.ContainsKey("--fill-stubs");
         if (tier is not ("0" or "1" or "2") || Arg("--attempts") is not (null or "2" or "3")) throw new InvalidDataException("Select tier 0, 1 or 2 and two or three attempts.");
-        if (fillStubs && tier != "0") throw new InvalidDataException("Use --fill-stubs with tier 0.");
+        bool hasChatOptions = new[] { "--attempts", "--chat-client", "--model", "--cache" }.Any(values.ContainsKey);
+        if (tier == "0" && hasChatOptions) throw new InvalidDataException("Chat options require tier 1 or 2.");
+        bool offlineTier1 = tier == "1" && !hasChatOptions;
+        if (fillStubs && tier != "0" && !offlineTier1) throw new InvalidDataException("Use --fill-stubs with offline tier 0 or tier 1.");
         if (verb is "scaffold" or "lift" or "apply" || verb == "verify" && Arg("--assemblies") == null)
         {
             string workspace = Need("--out");
@@ -204,9 +207,8 @@ public static class Program
             if (fillStubs && !Directory.Exists(src))
                 throw new InvalidDataException("Use --fill-stubs on an existing recovery workspace with a src directory.");
         }
-        if (tier == "0" && new[] { "--attempts", "--chat-client", "--model", "--cache" }.Any(values.ContainsKey)) throw new InvalidDataException("Chat options require tier 1 or 2.");
-        if (tier != "0" && (Arg("--model") != null || Need("--chat-client") is not ("auto" or "codex" or "pi" or "claude")) && string.IsNullOrWhiteSpace(Need("--model"))) throw new InvalidDataException("Select a model.");
-        using var provider = tier == "0" ? null : loadProvider(Need("--chat-client"));
+        if (!offlineTier1 && tier != "0" && (Arg("--model") != null || Need("--chat-client") is not ("auto" or "codex" or "pi" or "claude")) && string.IsNullOrWhiteSpace(Need("--model"))) throw new InvalidDataException("Select a model.");
+        using var provider = tier == "0" || offlineTier1 ? null : loadProvider(Need("--chat-client"));
         var repair = provider == null ? null : new RepairSession(provider, Arg("--model"), Arg("--cache") ?? Path.Combine(Need("--out"), "cache.sqlite"), int.Parse(Arg("--attempts") ?? "2"), int.Parse(tier), cancellation);
         string? submission = null;
         Dictionary<string, string>? submissions = null;
@@ -395,7 +397,7 @@ public static class Program
         if (batch)
         {
             var batchInput = new Input(Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes), Reports.Digest(dependencies));
-            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs);
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs, deterministicTier: offlineTier1 ? 1 : 0);
         }
         if (g == null)
         {

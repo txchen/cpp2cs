@@ -11,6 +11,24 @@ record BasicBlock(ulong Start, Instruction[] Instructions, FlowEdge[] Edges)
 
 static class ControlFlow
 {
+    public static MethodContract Linear(MethodContract contract)
+    {
+        if (contract.Blocks.Length < 2) return contract;
+        var blocks = contract.Blocks.ToDictionary(b => b.Start);
+        List<Instruction> ops = [];
+        ulong next = contract.Entry;
+        while (blocks.Remove(next, out var block))
+        {
+            ops.AddRange(block.Instructions);
+            if (blocks.Count == 0 && block.Edges is [] or [{ Kind: "tail call" }])
+                return contract with { Blocks = [new(contract.Entry, [.. ops], block.Edges)] };
+            if (block.Edges is not [{ Kind: "next" or "goto" } edge]) break;
+            if (block.Instructions is [.., { FlowControl: FlowControl.UnconditionalBranch }]) ops.RemoveAt(ops.Count - 1);
+            next = edge.Target;
+        }
+        return contract;
+    }
+
     public static bool HasCycle(ContractBlock[] blocks)
     {
         var incoming = blocks.ToDictionary(b => b.Start, _ => 0);

@@ -13,6 +13,7 @@ sealed class CallFrame
 {
     readonly Dictionary<Register, FrameValue> registers = [];
     readonly Dictionary<Register, FrameValue> byteRegisters = [];
+    readonly Dictionary<Register, FrameValue> wordRegisters = [];
     readonly Dictionary<long, (FrameValue Value, int Width)> stack = [];
     readonly Dictionary<long, int> escapedStack = [];
     readonly InstructionInfoFactory info = new();
@@ -42,6 +43,7 @@ sealed class CallFrame
         var copy = new CallFrame { depth = depth, frameOffset = frameOffset, Flags = Flags };
         foreach (var pair in registers) copy.registers.Add(pair.Key, pair.Value);
         foreach (var pair in byteRegisters) copy.byteRegisters.Add(pair.Key, pair.Value);
+        foreach (var pair in wordRegisters) copy.wordRegisters.Add(pair.Key, pair.Value);
         foreach (var pair in stack) copy.stack.Add(pair.Key, pair.Value);
         foreach (var pair in escapedStack) copy.escapedStack.Add(pair.Key, pair.Value);
         return copy;
@@ -84,6 +86,12 @@ sealed class CallFrame
                 changed = true;
             }
         }
+        foreach (var key in wordRegisters.Keys.ToArray())
+            if (incoming.wordRegisters.GetValueOrDefault(key) != wordRegisters[key])
+            {
+                wordRegisters.Remove(key);
+                changed = true;
+            }
         foreach (var key in byteRegisters.Keys.ToArray())
         {
             var left = byteRegisters[key];
@@ -136,6 +144,7 @@ sealed class CallFrame
         var full = register.GetFullRegister();
         registers[full] = value;
         byteRegisters.Remove(full);
+        wordRegisters.Remove(full);
     }
 
     public void EntryLocation(ArgumentLocation location, FrameValue value, int width)
@@ -152,7 +161,12 @@ sealed class CallFrame
 
     public FrameValue? LocationValue(ArgumentLocation location, int width = 8) =>
         location.Register != Register.None
-            ? Value(location.Register) ?? (width == 1 ? byteRegisters.GetValueOrDefault(location.Register.GetFullRegister()) : null)
+            ? Value(location.Register) ?? (width switch
+            {
+                1 => byteRegisters.GetValueOrDefault(location.Register.GetFullRegister()),
+                2 => wordRegisters.GetValueOrDefault(location.Register.GetFullRegister()),
+                _ => null
+            })
             : depth is long offset && stack.TryGetValue(offset + location.StackOffset, out var saved) && saved.Width >= width ? saved.Value : null;
 
     public static bool TryParseStackAddress(string bufferText, out long address)
@@ -251,6 +265,7 @@ sealed class CallFrame
                 var full = r.GetFullRegister();
                 registers.Remove(full);
                 byteRegisters.Remove(full);
+                wordRegisters.Remove(full);
             }
             Flags = null;
             if (outgoingStackBytes is int knownOutgoing && depth is long d)
@@ -356,6 +371,7 @@ sealed class CallFrame
             var full = r.Register.GetFullRegister();
             registers.Remove(full);
             byteRegisters.Remove(full);
+            wordRegisters.Remove(full);
             if (full == Register.RBP) frameOffset = nextFrameOffset;
             if (full == Register.RSP)
             {
@@ -392,6 +408,11 @@ sealed class CallFrame
             }
         }
         if (value == null || i.Op0Kind != OpKind.Register || i.Mnemonic == Mnemonic.Movss && value.Kind == "scalar" && !value.Text.EndsWith('f')) return;
+        if (i.Mnemonic == Mnemonic.Mov && i.Op0Register.IsGPR16() && i.Op1Kind == OpKind.Immediate16)
+        {
+            wordRegisters[i.Op0Register.GetFullRegister()] = value;
+            return;
+        }
         if (IsTrackedLowByteArgRegister(i.Op0Register))
         {
             if (value.Kind == "integer" && value.Bits <= 1)

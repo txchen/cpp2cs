@@ -7,24 +7,33 @@ record AssemblyEditResult(CSharpCompilation Compilation, byte[] Bytes, Dictionar
 
 static class AssemblyEdits
 {
-    public static AssemblyEditResult Emit(CSharpCompilation baseline, IReadOnlyList<SyntaxTree> proposed)
+    public static AssemblyEditResult Emit(CSharpCompilation baseline, IReadOnlyList<SyntaxTree> proposed,
+        Func<CSharpCompilation, IEnumerable<Diagnostic>, bool>? isolate = null)
     {
         var original = baseline.SyntaxTrees.ToArray();
         var batch = baseline;
         List<int> changed = [];
         for (int i = 0; i < original.Length; i++)
             if (!ReferenceEquals(original[i], proposed[i])) { batch = batch.ReplaceSyntaxTree(original[i], proposed[i]); changed.Add(i); }
-        static (byte[] Bytes, string[] Errors) Try(CSharpCompilation compilation)
+        static (byte[] Bytes, Diagnostic[] Errors) Try(CSharpCompilation compilation)
         {
             using var buffer = new MemoryStream();
             var emit = compilation.Emit(buffer);
-            return emit.Success ? (buffer.ToArray(), []) : ([], emit.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Select(d => d.ToString()).ToArray());
+            return emit.Success ? (buffer.ToArray(), []) : ([], emit.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).ToArray());
         }
+        static string[] Messages(Diagnostic[] errors) => [.. errors.Select(d => d.ToString())];
         var all = Try(batch);
         if (all.Errors.Length == 0) return new(batch, all.Bytes, []);
-        if (changed.Count == 0) return new(baseline, [], [], all.Errors);
+        while (isolate != null && isolate(batch, all.Errors))
+        {
+            batch = baseline;
+            foreach (int i in changed) batch = batch.ReplaceSyntaxTree(original[i], proposed[i]);
+            all = Try(batch);
+            if (all.Errors.Length == 0) return new(batch, all.Bytes, []);
+        }
+        if (changed.Count == 0) return new(baseline, [], [], Messages(all.Errors));
         var initial = Try(baseline);
-        if (initial.Errors.Length != 0) return new(baseline, [], [], initial.Errors);
+        if (initial.Errors.Length != 0) return new(baseline, [], [], Messages(initial.Errors));
         Dictionary<int, string[]> rejected = [];
         byte[] accepted = initial.Bytes;
         foreach (int i in changed)
@@ -32,7 +41,7 @@ static class AssemblyEdits
             var candidate = baseline.ReplaceSyntaxTree(original[i], proposed[i]);
             var attempt = Try(candidate);
             if (attempt.Errors.Length == 0) { baseline = candidate; accepted = attempt.Bytes; }
-            else rejected.Add(i, attempt.Errors);
+            else rejected.Add(i, Messages(attempt.Errors));
         }
         return new(baseline, accepted, rejected);
     }

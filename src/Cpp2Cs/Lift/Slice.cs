@@ -1340,7 +1340,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                         catch (InvalidDataException) { unknowns.Add(new(i.IP, "unreadable packed mask")); }
                     }
                     int width = i.MemorySize.GetSize();
-                    if (i.Mnemonic is Mnemonic.Movsd or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd or Mnemonic.Movss or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss or Mnemonic.Ucomiss or Mnemonic.Ucomisd or Mnemonic.Comiss or Mnemonic.Comisd && i.Op1Kind == OpKind.Memory && i.IsIPRelativeMemoryOperand && i.SegmentPrefix == Register.None && width is 4 or 8)
+                    if (i.Mnemonic is Mnemonic.Movsd or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd or Mnemonic.Movss or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Ucomiss or Mnemonic.Ucomisd or Mnemonic.Comiss or Mnemonic.Comisd && i.Op1Kind == OpKind.Memory && i.IsIPRelativeMemoryOperand && i.SegmentPrefix == Register.None && width is 4 or 8)
                     {
                         try
                         {
@@ -1355,6 +1355,44 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             }
             var abi = Abi.For(image.Format);
             var firstArgReg = abi.Argument(0, false).Register;
+            IEnumerable<Register> CallInputs(Instruction op)
+            {
+                if (op.FlowControl == FlowControl.IndirectCall || abi is not Win64) return abi.VolatileRegisters;
+                var candidates = targets[op.NearBranchTarget].ToArray();
+                if (candidates.Length == 0)
+                {
+                    if (MatchesHelperExport(op.NearBranchTarget, classInit.Value) || IsBarrierMarkTarget(op.NearBranchTarget))
+                        return [firstArgReg];
+                    return abi.VolatileRegisters;
+                }
+                HashSet<Register> inputs = [];
+                foreach (var t in candidates)
+                {
+                    var row = metadata.Methods[t.Method];
+                    var cursor = new AbiCursor(abi);
+                    if (types.NeedsBuffer(row.Result) != false) inputs.Add(cursor.Next(ParamClass.Integer).Location.Register);
+                    if ((row.Flags & 16) == 0) inputs.Add(cursor.Next(ParamClass.Integer).Location.Register);
+                    foreach (var parameter in types.Signature(t.Method, t.ClassInstance, t.MethodInstance).Parameters)
+                        inputs.Add(cursor.Next(parameter is "System.Single" or "System.Double" ? ParamClass.Float : ParamClass.Integer).Location.Register);
+                    if (t.Spec >= 0 || row.Container >= 0) inputs.Add(cursor.Next(ParamClass.Integer).Location.Register);
+                }
+                return inputs;
+            }
+            var init = RuntimeGuards.Find(blocks, physical.Handler, a => !entries.Contains(a), types.Slot, _ => false, classInit.Value,
+                forwardsToClassInit: a => MatchesHelperExport(a, classInit.Value), receiver: firstArgReg)
+                .Where(g => RuntimeGuards.MetadataContinuation(blocks, g.UserPath, types.Type(method.Result), abi, CallInputs)).ToList();
+            var metadataGuards = RuntimeGuards.MetadataGuards(blocks, image.IsWritableFlag, a => types.Slot(a) != null, a => !entries.Contains(a)).ToArray();
+            foreach (var guard in metadataGuards)
+            {
+                if (!physical.Handler && guard.TaggedSlots && guard.Slots.All(a => image.IsWritableFlag(a) && image.IsWritableFlag(a + 7)) &&
+                    (MatchesHelperExport(guard.Helper, metadataInit.Value) || ResolvesTypes(guard.Helper) && guard.Slots.All(a => types.Slot(a)?.Kind == 2)) &&
+                    RuntimeGuards.MetadataContinuation(blocks, guard.Projection.UserPath, types.Type(method.Result), abi, CallInputs))
+                    init.Add(guard.Projection);
+                else
+                    foreach (ulong site in guard.Calls) unknowns.Add(new(site, "prove the metadata initialization helper and its effects"));
+            }
+            var initProjected = RuntimeGuards.Project(blocks, [.. init], entry);
+            HashSet<ulong> staticLoads = [];
             var branches = blocks.Where(b => b.Instructions[^1].FlowControl == FlowControl.ConditionalBranch).ToDictionary(b => b.Instructions[^1].IP, b => b.Edges);
             var nullTrapBlocks = blocks.Where(b => RuntimeGuards.IsNullTrapBlock(b, a => !entries.Contains(a), firstArgReg, forwardsToNullThrow: a => (exceptions ??= new(image, sorted)).NullThrow(a))).Select(b => b.Start).ToHashSet();
             Dictionary<ulong, string?> nullTestOrigins = [];
@@ -1377,8 +1415,11 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             var blockStarts = blocks.Select(b => b.Start).ToHashSet();
             Dictionary<ulong, Dictionary<Register, int>> blockEntryInts = [];
             List<(ulong Site, string Origin, string DelegateType)> rawDelegateInvokes = [];
-            var calls = CallAnalysis.Analyze(metadata, types, reg, m, blocks, literalBySite, targets, owners, InterfaceMethods, (i, frame) =>
+            var calls = CallAnalysis.Analyze(metadata, types, reg, m, initProjected, literalBySite, targets, owners, InterfaceMethods, (i, frame) =>
             {
+                if (i.Code == Code.Mov_r64_rm64 && i.Op1Kind == OpKind.Memory && i.MemoryIndex == Register.None &&
+                    i.SegmentPrefix == Register.None && i.MemoryDisplacement64 == staticFields.Value && frame.Value(i.MemoryBase)?.Kind == "type")
+                    staticLoads.Add(i.IP);
                 if (blockStarts.Contains(i.IP) && !blockEntryInts.ContainsKey(i.IP))
                 {
                     Dictionary<Register, int> ints = [];
@@ -1620,7 +1661,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                         10 or 11 or 14 or 28 => 8,
                         _ => 0
                     };
-                if (i.Mnemonic == Mnemonic.Test && frame.Value(i.Op0Register)?.Kind == "receiver") receiverTests.Add(i.IP);
+                if (RuntimeGuards.IsNullTest(i, out var receiverReg) && frame.Value(receiverReg)?.Kind == "receiver") receiverTests.Add(i.IP);
                 if (i.FlowControl == FlowControl.Return)
                 {
                     string result = types.Type(method.Result);
@@ -1817,7 +1858,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     }
                 }
                 fields.Add(new(i.IP, receiver.Origin, field.Name, types.Type(field.Type), memory[0].Access, value) { DeclaringType = types.Name(t), StorageType = fieldStorageType, RmwOp = rmwOp });
-            }, method.Name == ".cctor" ? staticFields.Value : null, Abi.For(image.Format), vtableBase.Value, IsRegisterOnlyRuntimeHelper, IsKnownRuntimeHelper, (site, target, frame) => ResolveRuntimeHelper(site, target, frame, abi));
+            }, staticFields.Value, abi, vtableBase.Value, IsRegisterOnlyRuntimeHelper, IsKnownRuntimeHelper, (site, target, frame) => ResolveRuntimeHelper(site, target, frame, abi));
             if (stackImm32BySite.Count != 0)
             {
                 var rawBlockBySite = blocks.SelectMany(b => b.Instructions.Select(ins => (ins.IP, Block: b))).ToDictionary(p => p.IP, p => p.Block);
@@ -1908,26 +1949,27 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     for (int n = 0; n < block.Instructions.Length; n++)
                         if (getters.Contains(block.Instructions[n].IP) && VectorLanes.Read(block.Instructions.AsSpan(n + 1)) is string axis) vectors.Add(new(block.Instructions[n].IP, axis));
             var memoryFacts = fields.Select(f => f.Site).Concat(literals.Select(l => l.Site)).Concat(usages.Select(s => s.Site)).ToHashSet();
+            foreach (var table in physical.Tables)
+                if (table.LoadSite is ulong site) memoryFacts.Add(site);
             foreach (var i in physical.Instructions.Where(i => i.FlowControl == FlowControl.Next))
             {
-                if (i.Mnemonic == Mnemonic.Nop || memoryFacts.Contains(i.IP)) continue;
+                if (i.Mnemonic == Mnemonic.Nop || memoryFacts.Contains(i.IP) || staticLoads.Contains(i.IP)) continue;
+                if (i.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && i.Op0Register == i.Op1Register && i.Op1Kind == OpKind.Register) continue;
+                if (i.Mnemonic == Mnemonic.Movaps && (i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register ||
+                    abi is Win64 && i.MemoryBase == Register.RSP && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None &&
+                    (i.Op0Register is >= Register.XMM6 and <= Register.XMM15 || i.Op1Register is >= Register.XMM6 and <= Register.XMM15))) continue;
                 if (info.GetInfo(i).GetUsedMemory().Any(m => m.Base != Register.RSP)) unknowns.Add(new(i.IP, "unresolved memory access"));
-                else if (i.Mnemonic is not (Mnemonic.Mov or Mnemonic.Movsx or Mnemonic.Movsxd or Mnemonic.Movzx or Mnemonic.Lea or Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Bt or Mnemonic.Add or Mnemonic.Sub or Mnemonic.Inc or Mnemonic.Dec or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor or Mnemonic.Sete or Mnemonic.Setne or Mnemonic.Push or Mnemonic.Pop)) unknowns.Add(new(i.IP, "unresolved native effect"));
+                else if (i.Mnemonic is not (Mnemonic.Mov or Mnemonic.Movsx or Mnemonic.Movsxd or Mnemonic.Movzx or Mnemonic.Lea or
+                    Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Bt or Mnemonic.Add or Mnemonic.Sub or Mnemonic.Inc or Mnemonic.Dec or
+                    Mnemonic.And or Mnemonic.Or or Mnemonic.Xor or Mnemonic.Sete or Mnemonic.Setne or Mnemonic.Setl or Mnemonic.Setle or
+                    Mnemonic.Setg or Mnemonic.Setge or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Comiss or Mnemonic.Ucomiss or
+                    Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Push or Mnemonic.Pop))
+                    unknowns.Add(new(i.IP, "unresolved native effect"));
             }
             foreach (var trap in physical.Instructions.Where(i => i.Code is Code.Int3 or Code.Ud2))
                 unknowns.Add(new(trap.IP, "identify the cold fault"));
-            var metadataGuards = RuntimeGuards.MetadataGuards(blocks, image.IsWritableFlag, a => types.Slot(a) != null, a => !entries.Contains(a));
-            List<GuardProjection> init = [];
-            foreach (var guard in metadataGuards)
-            {
-                if (!physical.Handler && guard.TaggedSlots && guard.Slots.All(a => image.IsWritableFlag(a) && image.IsWritableFlag(a + 7)) &&
-                    (RuntimeExports.ForwardsTo(image, guard.Helper, metadataInit.Value, sorted) || ResolvesTypes(guard.Helper) && guard.Slots.All(a => types.Slot(a)?.Kind == 2)) &&
-                    RuntimeGuards.MetadataContinuation(blocks.Single(b => b.Start == guard.Projection.UserPath), types.Type(method.Result)))
-                    init.Add(guard.Projection);
-                else
-                    foreach (ulong site in guard.Calls) unknowns.Add(new(site, "prove the metadata initialization helper and its effects"));
-            }
-            var faults = RuntimeGuards.Find(blocks, physical.Handler, a => !entries.Contains(a), types.Slot, i => receiverTests.Contains(i.IP), classInit.Value, forwardsToNullThrow: a => (exceptions ??= new(image, sorted)).NullThrow(a),
+            var faults = RuntimeGuards.Find(initProjected, physical.Handler, a => !entries.Contains(a), types.Slot, i => receiverTests.Contains(i.IP),
+                receiver: firstArgReg, receiverCall: op => calls.Any(c => c.Site == op.IP && c.Arguments is [{ Role: "receiver" }, ..]), forwardsToNullThrow: a => (exceptions ??= new(image, sorted)).NullThrow(a),
                 arrayElementSize: i => arrayTests.GetValueOrDefault(i.IP), boundsThrow: a => (exceptions ??= new(image, sorted)).BoundsThrow(a));
             GuardProjection[] guards = [.. faults, .. init];
             var projected = RuntimeGuards.Project(blocks, guards, entry);

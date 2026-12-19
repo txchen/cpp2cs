@@ -13,7 +13,7 @@
 
 - Read Windows PE64 and Linux ELF64 SysV images with IL2CPP metadata (v27–v31, v39 and v108), native EH landing pads (including PE64 MSVC FH4 try/catch metadata) and P/Invoke evidence directly. Emit declaration DLLs with `dummy` without Cpp2IL or Unity Editor.
 - Compare CIL against native evidence with 74 parity rules. Scope iterative checks with `verify --type` or `--type-prefix`. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
-- Recover deterministic Tier-0 bodies offline with `lift --tier 0`, or fill only remaining `NotImplementedException` placeholders in a partially recovered workspace with `--fill-stubs`. A self-verifying gate rejects any lifted body that fails compilation or parity.
+- Run `lift --tier 1` offline to recover Tier-0 bodies and small Win64 branches and switches. Add `--fill-stubs` to change only exact placeholders. Each new body must compile, match its CIL proof and pass the parity and evidence checks.
 - Reuse a logged-in `codex`, `claude` or `pi` CLI, select one with `auto`, or use local `ollama`. No additional API key is needed. Submit your own edits with `apply`.
 - Stage and repair an AssetRipper export with `repair-assets` (including BC6H/HDR OpenEXR decoding, TMP atlas PNG reconstruction, ResourceManager path restoration, MonoBehaviour field restoration and `--guid-remap`). Audit scripts, shaders, sprites, audio, shims and snapshot manifests with `audit-assets`.
 
@@ -28,18 +28,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.14.0-$rid.tar.gz"
+archive="cpp2cs-v0.15.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.14.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.15.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.14.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.15.0 --source ./packages
 ```
 
 ### Agent skill
@@ -77,10 +77,10 @@ Use the declaration DLLs with AssetRipper and export to `raw-project/`. Keep its
 
 ```sh
 cpp2cs scaffold --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work --script-identity-map
-cpp2cs lift --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work --tier 0
+cpp2cs lift --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work --tier 1
 ```
 
-Read `work/needs-review.json` on exit 2. Use `slice` to inspect an open method and `apply` to check an edit. On a partially recovered workspace (including split `partial class` files), run `lift --tier 0 --fill-stubs` to replace only exact `NotImplementedException` placeholders without touching recovered methods. Tier 0 also checks scaled integer arguments and two-field integer expressions. It recovers constant field defaults in straight-line parameterless constructors, even when the compiler removes the `System.Object` call. A compiling stub is not a recovered body.
+Read `work/needs-review.json` on exit 2. Use `slice` to inspect an open method and `apply` to check an edit. On a partially recovered workspace (including split `partial class` files), run `lift --tier 1 --fill-stubs` to replace only exact `NotImplementedException` placeholders without touching recovered methods. Tier 0 also checks scaled integer arguments and two-field integer expressions. It recovers constant field defaults in straight-line parameterless constructors, even when the compiler removes the `System.Object` call. A compiling stub is not a recovered body.
 
 **3. Repair and stage the Unity project.**
 
@@ -161,12 +161,13 @@ If DXBC lacks `RDEF`, empty reflection does not mean zero uniforms. Read CBuffer
 | Mode | When to use it |
 |---|---|
 | `lift --tier 0` | Deterministic offline recovery with compile and parity self-verification. Add `--fill-stubs` on an existing workspace to fill only `NotImplementedException` stubs. No model or credentials. |
+| `lift --tier 1` | Offline Tier 0 plus longer call sequences, guards, conditional returns, diamonds, lazy caches and switches on Win64. Use `lift --tier 1 --fill-stubs` to keep manual edits. No provider or cache. |
 | `lift --tier 1 --chat-client auto` | Use the first installed CLI in order: `codex`, `claude`, `pi`. Select a name directly to require that CLI. |
 | `lift --tier 1 --chat-client ollama --model ID` | Use a model on a local Ollama server. |
 | `lift --tier 1 --chat-client openai --model ID` | Use a trusted OpenAI-compatible endpoint. Set `OPENAI_API_KEY` for remote calls. |
 | `cpp2cs apply` | Supply a body with `--method KEY --candidate FILE`, or a batch with `--candidates FILE`. No provider call. |
 
-Use `--tier 2` for loops and generated method families. Authorize disclosure before sending code or native slices to a provider.
+With `--chat-client`, Tier 1 runs Tier 0 and model repair for acyclic methods. Use `--tier 2 --chat-client SPEC` for loops and generated method families. Do not combine chat options with `--fill-stubs`. Authorize disclosure before sending code or native slices to a provider.
 
 ## Exit codes
 

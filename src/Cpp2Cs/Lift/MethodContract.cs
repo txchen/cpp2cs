@@ -21,6 +21,7 @@ record CallSite(ulong Site, string[] Candidates)
     public DispatchWitness? Dispatch { get; init; }
     public ResultBinding? Result { get; init; }
     public string[] GenericArguments { get; init; } = [];
+    public string? GenericDefinition { get; init; }
     public bool IsRuntimeHelper { get; init; }
     public string? RuntimeHelper { get; init; }
 }

@@ -3,7 +3,10 @@ using Iced.Intel;
 
 namespace Cpp2Cs;
 
-record TableDispatch(ulong Site, ulong[] Targets, long Low, ulong Default);
+record TableDispatch(ulong Site, ulong[] Targets, long Low, ulong Default)
+{
+    public ulong? LoadSite { get; init; }
+}
 record PhysicalMethod(Instruction[] Instructions, RuntimeFunction[] Fragments, bool Complete, bool Handler)
 {
     public IReadOnlyDictionary<ulong, ulong> TailTargets { get; init; } = new Dictionary<ulong, ulong>();
@@ -240,7 +243,7 @@ static class PhysicalMethods
         }
         catch (InvalidDataException) { return null; }
         hoistedBases.AddRange(pendingHoisted);
-        return new(jump.IP, targets, low, ops[guardAt].NearBranchTarget);
+        return new(jump.IP, targets, low, ops[guardAt].NearBranchTarget) { LoadSite = load.IP };
     }
 
     static bool ValidateHoistedBases(IBinaryImage image, SortedDictionary<ulong, Instruction> decoded, List<(ulong LeaIp, Register Reg, ulong JumpIp)> hoistedBases, ulong[] sortedEntries)
