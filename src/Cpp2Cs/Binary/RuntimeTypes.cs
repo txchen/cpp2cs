@@ -140,7 +140,7 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
             for (int s = 0; s < row.Vtable.Count; s++)
             {
                 uint raw = metadata.Vtable[row.Vtable.Start + s];
-                if ((raw >> 29) != 3) continue;
+                if (metadata.CanonicalUsageKind((int)(raw >> 29)) != 3) continue;
                 int m = (int)((raw & 0x1ffffffe) >> 1);
                 if ((uint)m >= (uint)metadata.Methods.Length) continue;
                 string full = Method(m);
@@ -238,10 +238,24 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
     ulong Descriptor(int i) => (uint)i < registration.TypeCount ? pe.Word(registration.Types + 8UL * (uint)i) : throw Invalid("runtime types");
     public string Type(int i) => Decode(Descriptor(i), [], []);
 
-    public StorageType DeclarationSignature(int type) => ReadSignature(type, true) ?? throw Invalid("declaration signatures");
-    public StorageType? StorageSignature(int type) => ReadSignature(type, false);
+    public StorageType DeclarationSignature(int type) => ReadSignature(Descriptor(type), true) ?? throw Invalid("declaration signatures");
+    public StorageType? StorageSignature(int type) => ReadSignature(Descriptor(type), false);
 
-    StorageType? ReadSignature(int type, bool declaration)
+    public StorageType ConstructedType(int definition, int classInst)
+    {
+        int container = metadata.Types[definition].Container;
+        if (container < 0 || (uint)classInst >= registration.InstanceCount) throw Invalid("generic instances");
+        ulong instance = pe.Word(registration.Instances + 8UL * (uint)classInst);
+        int count = Integer(instance);
+        if (count < 1 || count != metadata.Containers[container].Parameters.Count) throw Invalid("generic instances");
+        ulong array = pe.Word(instance + 8);
+        var args = new StorageType[count];
+        for (int i = 0; i < count; i++)
+            args[i] = ReadSignature(pe.Word(array + 8u * (uint)i), true) ?? throw Invalid("generic arguments");
+        return new(0x15, definition, args);
+    }
+
+    StorageType? ReadSignature(ulong root, bool declaration)
     {
         int visited = 0;
         StorageType? Read(ulong descriptor, int depth)
@@ -300,7 +314,7 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
             }
             return new(code, definition.Definition, args);
         }
-        return Read(Descriptor(type), 0);
+        return Read(root, 0);
     }
 
     public bool IsReference(int type)
@@ -331,7 +345,7 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
 
     public int? DeclarationSize(int definition)
     {
-        ulong sizes = pe.Word(registration.MetadataAddress + 104);
+        ulong sizes = registration.TypeSizes;
         ulong row = pe.Word(sizes + 8u * (uint)definition);
         if (row == 0) return null;
         int boxed = Integer(row);
@@ -624,7 +638,7 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
         ulong raw = pe.Word(address);
         if (raw >> 32 != 0 || (raw & 1) == 0)
             return null;
-        int kind = (int)(raw >> 29), index = (int)((raw & 0x1ffffffe) >> 1);
+        int kind = metadata.CanonicalUsageKind((int)(raw >> 29)), index = (int)((raw & 0x1ffffffe) >> 1);
         try { return UsageAt(kind, index); }
         catch (InvalidDataException) { return null; }
     }

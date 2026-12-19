@@ -64,10 +64,12 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
         return memberReferences[key] = builder.AddMemberReference(parent, name, signature);
     }
 
-    EntityHandle Constructor(int index)
+    EntityHandle Constructor(int index, StorageType? declaringType = null)
     {
-        if (methods.TryGetValue(index, out var handle)) return handle;
         var m = catalog.Methods[index];
+        if (declaringType != null)
+            return MemberReference(TypeSpecification(declaringType), Text(m.Name), MethodSignature(m));
+        if (methods.TryGetValue(index, out var handle)) return handle;
         return methods[index] = MemberReference(Definition(m.Owner), Text(m.Name), MethodSignature(m));
     }
 
@@ -97,8 +99,8 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
             if (t.Container >= 0) generics.Add((type, t.Container));
             if (runtime.Declaring(i) is int owner && owner >= 0) builder.AddNestedType(type, (TypeDefinitionHandle)Definition(owner));
             foreach (int n in Indices(t.Interfaces)) builder.AddInterfaceImplementation(type, TypeHandle(catalog.Interfaces[n]));
-            int packShift = catalog.Version == 39 ? 12 : 13;
-            int classSizeDefaultBit = catalog.Version == 39 ? 11 : 12;
+            int packShift = catalog.Version >= 39 ? 12 : 13;
+            int classSizeDefaultBit = catalog.Version >= 39 ? 11 : 12;
             int packCode = (int)(t.Bits >> packShift & 15);
             if (packCode > 8) throw Invalid("packing size");
             int size = (t.Flags & 24) != 0 && (t.Bits & 1 << classSizeDefaultBit) == 0 ? runtime.DeclarationSize(i) ?? 0 : 0;

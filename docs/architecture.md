@@ -1,6 +1,6 @@
 # cpp2cs architecture
 
-cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. The reader supports PE32+ x86-64 (including MSVC FH4 `__CxxFrameHandler4` try/catch decoding), Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and metadata versions 27–31 and 39 (Unity 6.3). Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
+cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching `global-metadata.dat` to C# source, managed assemblies and a record of the evidence each body satisfies. The tool analyzes files without executing the native image or recovered assemblies. The reader supports PE32+ x86-64 (including MSVC FH4 `__CxxFrameHandler4` try/catch decoding), Linux ELF64 SysV x86-64 (with `.eh_frame`/LSDA landing pads and SysV ABI lowering), and metadata versions 27–31, 39 (Unity 6.3) and 108 (Unity 6.6). Android ELF AArch64 and iOS Mach-O arm64 are planned future targets. The prebuilt CLI and CI target macOS Arm64 (`osx-arm64`) and Linux x64 (`linux-x64`). Other hosts can try a source build with the .NET 11 SDK; CI does not test them.
 
 **Verified** means the selected scope compiled against the declared references, all required bodies were accounted for, the enabled parity checks passed and every required native contract fact was discharged. This is an evidence-based claim about a particular input, configuration and output. Compilation alone establishes syntax, types and accessibility. Missing evidence, an unsupported instruction with observable effects, an unpaired required body or an opaque exception region leaves the body in review. Behavioral equivalence for arbitrary machine code is beyond this verifier.
 
@@ -174,7 +174,27 @@ Type definition, generic container and parameter indexes use the count of the co
 - In the type bitfield, bit 11 selects default class size. Bits 12–15 give the specified packing code. Bit 16 marks a by-ref-like type.
 - Image rows use 32 bytes plus two type definition indexes. Assembly rows use 68 bytes. A module token at offset 8 moves the reference range to offset 12 and the assembly name data to offset 20.
 
+#### Metadata v108
+
+Unity 6.6 uses a 500-byte header with 41 offset, byte size and count triples. Section 20 holds inline array lengths. It moves the old sections 20–30 to 21–31. Images, assemblies, attribute data and attribute ranges are now sections 21, 22, 25 and 26. The reader maps these sections back to their v39 table numbers when it reads the header.
+
+Use the v39 width and sentinel rules for 17 index types. Derive 13 widths from section counts. Both interface starts use the interface offset count, not the interface count. The default value data count is a byte count. The generic method index uses the sum of the three method spec counts. The adjustor thunk index uses the count of section 36.
+
+Infer the runtime type and generic instance widths from all rows that use them. Check both against the metadata registration. Check the possible method pointer and invoker width pairs against sections 35–37. The pair can be ambiguous when section 37 is empty. Decode function rows only after the code registration supplies both counts.
+
+- Type rows use compact starts except for the four-byte vtable start. Nested and exported type entries remain four bytes. Bit 17 marks an inline array. Packing and default size use the v39 bits.
+- A generic container stores a four-byte owner, a two-byte argument count, a one-byte method flag and a compact generic parameter start. Property and event accessors use the method index width.
+- An image row uses 44 bytes plus three type definition indexes and one method index. The method index gives the entry point. The last type definition index gives the static constructor start.
+- Sections 32–34 form one method spec array. They supply class arguments only, method arguments only, then both. Sections 35 and 36 store generic functions without and with adjustor thunks.
+- Sections 37–40 store invoker indexes, 12-byte RGCTX ranges, five-byte RGCTX values and static constructor type indexes. Each RGCTX value has a one-byte kind and four bytes of data.
+
 ### Registration discovery without symbols
+
+For v108, the 112-byte metadata registration starts 48 bytes before the field offset count. Its seven count and pointer pairs identify generic classes, generic instances, runtime types, field offsets, type sizes, metadata usages and always-initialized usages. Store the type size table pointer at offset 72. The older layouts store it at offset 104.
+
+The v108 code registration is 136 bytes. Relative to the module count, read the generic method pointer count at −104, the adjustor thunk pointer at −88 and the invoker count at −80. Validate each spec, function, invoker and thunk index. Size the thunk array from the highest referenced index. The 88-byte module retains the same name and method pointer prefix. Use the module and alias rules in steps 2 and 5 below.
+
+For v27–v31 and v39:
 
 1. For each aligned type-count hit in readable `.rdata` or `.data`, view 14 uint64 words at `hit - 0x50`. Words 10 and 12 must both equal the TypeDef count (field-offset and type-size tables in the candidate prefix). Validate each of the seven count/pointer pairs against mapped section extents and its table element size. Permit a null table only for zero count. Words 2/3 give generic instantiations, 4/5 generic method functions, 6/7 types and 8/9 method specs. Validate sampled or referenced rows against the metadata indexes before accepting a unique MetadataRegistration. An address within the preferred image-base range alone proves nothing.
 2. Find an aligned 64-bit image count in those sections. At `hit+8` dereference the module pointer array. Each module begins with name pointer, method pointer count and method pointer array. Require bounded terminated DLL names matching the metadata images and valid arrays for their counts. Match by image identity. For an ordinary MethodDef use `(token & 0x00FFFFFF)-1` in its module array. A zero pointer can represent a declaration, generic sharing or missing code. Use flags and registration evidence to distinguish them.
@@ -186,11 +206,13 @@ Type definition, generic container and parameter indexes use the count of the co
 
 For a referenced eight-byte global slot accept the pre-initialization encoding only when `raw >> 32 == 0` and `(raw & 1) == 1`. Compute `kind = (raw >> 29) & 7` and `index = (raw & 0x1FFFFFFE) >> 1`.
 
+For v108, normalize usage kinds before resolving slots, vtable entries and attribute constructors. Kind 1 stays 1. Raw kinds 2–6 map to 3–7. Raw 0 and 7 are invalid. Unity removed the separate type handle kind. The table uses the normalized kinds.
+
 | Kind | Resolution |
 |---|---|
 | 3, MethodDef | Index the method definition table and resolve declaring type, image, signature and token. |
-| 5, StringLiteral | For v27–v31, read the length and data offset at `8*index`. For v39, read the two adjacent offsets at `4*index`. Decode exactly that many bytes from the literal blob as UTF-8, including any embedded NUL. |
-| 6, MethodSpec | At registration table row `12*index` read three int32 values (method definition, class instantiation, method instantiation). An absent instantiation uses the negative sentinel. For each present instantiation dereference its entry in `genericInsts`, read argc at 0 and the type-pointer array at +8. Recursively resolve class/value type (0x12/0x11), generic instance (0x15), arrays (including SZARRAY 0x1D) and VAR/MVAR (0x13/0x1E). Preserve generic argument order. |
+| 5, StringLiteral | For v27–v31, read the length and data offset at `8*index`. For v39 and v108, read the two adjacent offsets at `4*index`. Decode exactly that many bytes from the literal blob as UTF-8, including any embedded NUL. |
+| 6, MethodSpec | For v108, use the combined method spec array. For earlier layouts, at registration table row `12*index` read three int32 values (method definition, class instantiation, method instantiation). An absent instantiation uses the negative sentinel. For each present instantiation dereference its entry in `genericInsts`, read argc at 0 and the type-pointer array at +8. Recursively resolve class/value type (0x12/0x11), generic instance (0x15), arrays (including SZARRAY 0x1D) and VAR/MVAR (0x13/0x1E). Preserve generic argument order. |
 
 Bound recursive type walks by visited descriptors. Record unrecognized kind, invalid index or unresolved type as unknown at its use site. Never reinterpret an initialized pointer as an encoded string.
 
@@ -236,7 +258,9 @@ A flag test and a shared call identify an initialization candidate, not the effe
 
 ## Scaffold and tiered code generation
 
-For v29–v31 and v39 metadata, read each attribute range in its image. Use the constructor index, typed fixed arguments and named fields or properties to write the ECMA-335 custom attribute. For earlier layouts with code-based attributes, require supplied declaration evidence.
+For v29–v31, v39 and v108 metadata, read each attribute range in its image. Use the constructor index, typed fixed arguments and named fields or properties to write the ECMA-335 custom attribute. For earlier layouts with code-based attributes, require supplied declaration evidence.
+
+In v108, decode each constructor as an `EncodedMethodIndex`. A MethodDef identifies a constructor directly. A MethodRef selects a method spec. For a generic attribute, emit a member reference on the constructed type and use its class arguments to decode values. An inherited named argument identifies its declaring type by runtime `TypeIndex`, not by type definition index. Check the base chain before using its member index.
 
 Join native definitions with dummy ECMA-335 metadata by image, enclosing type chain, metadata name and member signature. Check token annotations when present. Reject ambiguous matches. Use the managed handle only to read that DLL. Keep native keys in the report and omit dummy annotations from source. Read base types, layout, constants, field order, attributes, ImplMap/PInvoke flags, property/event semantics, generic constraints, parameter modifiers and defaults. Derive virtual/override/abstract/sealed from Virtual/NewSlot/Final and the base declaration. Preserve enum values, delegate shapes, visibility and serialized field names. Escape reserved keywords and the restricted contextual type names `file`, `required`, `scoped` and `extension`. Leave ordinary type names unescaped so Unity can bind scripts. In accessors, distinguish an explicit `@field` from the implicit C# 14 backing field. Carry legal attributes from the declared reference set. Resolve inaccessible native-inlined private field accesses through an evidenced accessible member or leave the body in review. Roslyn must compile the complete declaration set for scaffold success.
 

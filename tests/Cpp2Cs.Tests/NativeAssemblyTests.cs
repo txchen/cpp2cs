@@ -102,7 +102,7 @@ public class NativeAssemblyTests
         sample.Data(416, 0, 0, 0x060006);
         sample.Read((pe, catalog) =>
         {
-            var runtime = new RuntimeTypes(pe, catalog, new(pe.Base + 8192 + 128, 0, pe.Base + 8192 + 336, 4, 0, 0, [], [], [], [[0, 18]], 30, 0, 0));
+            var runtime = new RuntimeTypes(pe, catalog, new(pe.Base + 8192 + 128, 0, pe.Base + 8192 + 336, 4, 0, 0, [], [], [], [[0, 18]], 30, 0, 0, TypeSizes: pe.Base + 8192 + 288));
             using var output = new PEReader(new MemoryStream(NativeAssembly.Emit(catalog.Images[0], catalog, runtime)));
             var reader = output.GetMetadataReader();
             var type = reader.GetTypeDefinition(reader.TypeDefinitions.Last());

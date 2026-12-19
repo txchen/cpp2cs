@@ -217,7 +217,7 @@ public class DeclarationJoinTests
         var field = reader.FieldDefinitions.Select(reader.GetFieldDefinition).Single(f => reader.StringComparer.Equals(f.Name, "Item"));
         sample.Read((pe, m) =>
         {
-            var runtime = new RuntimeTypes(pe, m, new(pe.Base + 8192 + 128, 0, pe.Base + 8192 + 336, 3, 0, 0, [], [], [], [[16], []], 30, 0, 0));
+            var runtime = new RuntimeTypes(pe, m, new(pe.Base + 8192 + 128, 0, pe.Base + 8192 + 336, 3, 0, 0, [], [], [], [[16], []], 30, 0, 0, TypeSizes: pe.Base + 8192 + 288));
             Assert.Equal(0, runtime.FieldOffset(0, 0));
             var signature = reader.GetBlobReader(field.Signature);
             Assert.Equal(6, signature.ReadByte());

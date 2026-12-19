@@ -32,6 +32,11 @@ sealed partial class NativeAssembly
         var s = runtime.DeclarationSignature(native);
         if (s.Code is 0x11 or 0x12) return Definition(s.Definition);
         if (s.Code is >= 1 and <= 14 or 0x16 or 0x18 or 0x19 or 0x1c) return s.Definition >= 0 ? Definition(s.Definition) : Primitive(runtime.Type(native));
+        return TypeSpecification(s);
+    }
+
+    TypeSpecificationHandle TypeSpecification(StorageType s)
+    {
         var sig = new BlobBuilder();
         WriteType(sig, s);
         var blob = builder.GetOrAddBlob(sig);
@@ -86,7 +91,13 @@ sealed partial class NativeAssembly
                 var indices = reader.Take(count * 4);
                 for (int i = 0; i < count; i++)
                 {
-                    int method = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(indices[(4 * i)..]);
+                    uint raw = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(indices[(4 * i)..]);
+                    if (!catalog.TryDecodeAttributeConstructor(raw, out int method, out bool isSpec)) continue;
+                    if (isSpec)
+                    {
+                        if ((uint)method >= catalog.MethodSpecs.Length) continue;
+                        method = catalog.MethodSpecs[method].Method;
+                    }
                     if ((uint)method >= catalog.Methods.Length) continue;
                     var owner = catalog.Types[catalog.Methods[method].Owner];
                     if (owner is { Name: "IsReadOnlyAttribute", Namespace: "System.Runtime.CompilerServices" })

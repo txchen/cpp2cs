@@ -21,10 +21,19 @@ record EventRow(string Name, int Type, int Add, int Remove, int Raise, uint Toke
 
 sealed class Metadata
 {
-    static readonly string[] Names = ["string literals", "literal data", "strings", "events", "properties", "methods", "parameter defaults", "field defaults", "default data", "marshaled sizes", "parameters", "fields", "generic parameters", "generic constraints", "generic containers", "nested types", "interfaces", "vtable", "interface offsets", "types", "images", "assemblies", "field references", "referenced assemblies"];
+    static readonly string[] Names = [
+        "string literals", "literal data", "strings", "events", "properties", "methods", "parameter defaults", "field defaults",
+        "default data", "marshaled sizes", "parameters", "fields", "generic parameters", "generic constraints", "generic containers",
+        "nested types", "interfaces", "vtable", "interface offsets", "types", "images", "assemblies", "field references", "referenced assemblies",
+        "attribute data", "attribute ranges", "unresolved parameter types", "unresolved parameter ranges", "Windows Runtime type names",
+        "Windows Runtime strings", "exported types", "typeInlineArrays", "methodSpecsOnGenericType", "genericMethodSpecsOnType",
+        "methodSpecs", "genericMethodFunctionsDefinitions", "genericMethodFunctionsDefinitionsWithAdjustor", "invokerIndices",
+        "rgctxRanges", "rgctxValues", "staticConstructorTypeIndices"];
     readonly MappedFile file;
     readonly Rows[] tables;
-    public readonly int Version, MethodStride, TypeIndexSize;
+    readonly int[] counts;
+    public readonly int Version, MethodStride, TypeIndexSize, GenericInstIndexSize, GenericStride;
+    public readonly MethodSpec[] MethodSpecs;
     public readonly ImageRow[] Images;
     public readonly AssemblyRow[] Assemblies;
     public readonly int[] ReferencedAssemblies;
@@ -71,7 +80,7 @@ sealed class Metadata
     Rows[] ReadLiterals(int stride)
     {
         int count = Count(0, stride);
-        if (Version == 39 && count > 0)
+        if (Version >= 39 && count > 0)
         {
             count--;
             if (Int(tables[0].Start + count * stride) != tables[1].Count)
@@ -81,9 +90,9 @@ sealed class Metadata
         for (int i = 0; i < count; i++)
         {
             int p = tables[0].Start + i * stride;
-            int start = Int(Version == 39 ? p : p + 4);
+            int start = Int(Version >= 39 ? p : p + 4);
             if (start < 0) throw Invalid(0);
-            int length = Version == 39 ? Int(p + 4) - start : Int(p);
+            int length = Version >= 39 ? Int(p + 4) - start : Int(p);
             result[i] = Range(start, length, tables[1].Count, 0);
         }
         return result;
@@ -128,10 +137,11 @@ sealed class Metadata
         if (file.Length < 8 || Int(0) != unchecked((int)0xFAB11BAF))
             throw new InvalidDataException("Invalid metadata header magic.");
         Version = Int(4);
-        bool compact = Version == 39;
-        if (Version is not (>= 27 and <= 31 or 39) || file.Length < (compact ? 380 : 248))
+        bool compact = Version is 39 or 108;
+        bool v108 = Version == 108;
+        int header = v108 ? 500 : compact ? 380 : 248;
+        if (Version is not (>= 27 and <= 31 or 39 or 108) || file.Length < header)
             throw new InvalidDataException("Unsupported metadata header layout.");
-        int header = 380;
         if (!compact)
         {
             header = Int(8);
@@ -142,10 +152,12 @@ sealed class Metadata
         }
         int sectionSize = compact ? 12 : 8;
         tables = new Rows[(header - 8) / sectionSize];
-        var counts = new int[tables.Length];
-        for (int t = 0; t < tables.Length; t++)
+        counts = new int[tables.Length];
+        for (int section = 0; section < tables.Length; section++)
         {
-            int p = 8 + sectionSize * t;
+            // Keep the v39 table numbers. Unity inserted typeInlineArrays before images in v108.
+            int t = v108 ? section switch { 20 => 31, >= 21 and <= 31 => section - 1, _ => section } : section;
+            int p = 8 + sectionSize * section;
             int start = Int(p), size = Int(p + 4);
             if (compact) counts[t] = Int(p + 8);
             if (start < 0 || size < 0 || counts[t] < 0 || (long)start + size > file.Length || size > 0 && start < header)
@@ -162,37 +174,45 @@ sealed class Metadata
         int definitionWidth = compact ? IndexSize(counts[19]) : 4;
         int containerWidth = compact ? IndexSize(counts[14]) : 4;
         int parameterWidth = compact ? IndexSize(counts[10]) : 4;
+        int Width(int table) => v108 ? IndexSize(counts[table]) : 4;
+        int genericParameterWidth = Width(12), interfaceWidth = Width(18);
+        int eventWidth = Width(3), propertyWidth = Width(4), nestedWidth = Width(15);
+        int fieldWidth = Width(11), dataWidth = Width(8), methodWidth = Width(5);
+        int startsSize = fieldWidth + methodWidth + eventWidth + propertyWidth + nestedWidth + 2 * interfaceWidth + 4;
         int Stride(int t, int typeWidth) => t switch
         {
             0 => compact ? 4 : 8,
-            3 => 20 + typeWidth,
-            4 => 20,
+            3 => 8 + typeWidth + 3 * methodWidth,
+            4 => 12 + 2 * methodWidth,
             5 => compact ? 20 + definitionWidth + typeWidth + parameterWidth + containerWidth : MethodStride,
-            6 => 4 + parameterWidth + typeWidth,
-            7 or 9 or 10 or 11 => 8 + typeWidth,
+            6 => parameterWidth + typeWidth + dataWidth,
+            7 => fieldWidth + typeWidth + dataWidth,
+            8 when v108 => 1,
+            9 => fieldWidth + typeWidth + 4,
+            10 or 11 => 8 + typeWidth,
             12 => 12 + containerWidth,
             13 or 16 or 26 => typeWidth,
-            14 => 16,
+            14 => v108 ? 7 + genericParameterWidth : 16,
             15 or 17 or 23 or 30 => 4,
-            18 or 22 or 28 => 4 + typeWidth,
-            19 => compact ? 68 + 3 * typeWidth + containerWidth : 88,
-            20 => 32 + 2 * definitionWidth,
+            18 or 28 or 31 => 4 + typeWidth,
+            19 => compact ? 36 + startsSize + 3 * typeWidth + containerWidth : 88,
+            20 => v108 ? 44 + 3 * definitionWidth + methodWidth : 32 + 2 * definitionWidth,
             21 => compact ? 68 : 64,
+            22 => typeWidth + fieldWidth,
             25 or 27 => 8,
+            38 => 12,
+            39 => 5,
+            40 => definitionWidth,
             _ => 0
         };
-        int InferTypeIndexSize()
+        TypeIndexSize = compact ? InferWidth(0, tables.Length - 1, Stride) : 4;
+        if (v108)
         {
-            List<int> widths = [1, 2, 4];
-            for (int t = 0; t < tables.Length; t++)
-            {
-                if (Stride(t, 1) == 0) continue;
-                widths.RemoveAll(width => (long)counts[t] * Stride(t, width) != tables[t].Count);
-                if (widths.Count == 0) throw Invalid(t);
-            }
-            return widths.Count == 1 ? widths[0] : 0;
+            (GenericInstIndexSize, MethodSpecs) = ReadMethodSpecs(methodWidth);
+            GenericStride = ValidateFunctionWidths();
         }
-        TypeIndexSize = compact ? InferTypeIndexSize() : 4;
+        else MethodSpecs = [];
+
         int RowCount(int t) => compact ? counts[t] : Count(t, Stride(t, TypeIndexSize));
         T[] Read<T>(int t, Func<int, T> read)
         {
@@ -205,8 +225,8 @@ sealed class Metadata
         Fields = Read(11, p => new MemberRow(Text(p), TypeIndex(p + 4), (uint)Int(p + 4 + TypeIndexSize)));
         Parameters = Read(10, p => new MemberRow(Text(p), TypeIndex(p + 8), (uint)Int(p + 4)));
         DefaultRow Default(int p, int count, int t, int width) => new(
-            Index(ReadIndex(p, width), count, t), TypeIndex(p + width), Index(Int(p + width + TypeIndexSize), tables[8].Count, t, true));
-        FieldDefaults = Read(7, p => Default(p, Fields.Length, 7, 4));
+            Index(ReadIndex(p, width), count, t), TypeIndex(p + width), Index(ReadIndex(p + width + TypeIndexSize, dataWidth), tables[8].Count, t, true));
+        FieldDefaults = Read(7, p => Default(p, Fields.Length, 7, fieldWidth));
         ParameterDefaults = Read(6, p => Default(p, Parameters.Length, 6, parameterWidth));
         if (FieldDefaults.DistinctBy(r => r.Member).Count() != FieldDefaults.Length)
             throw Invalid(7);
@@ -225,25 +245,44 @@ sealed class Metadata
                 Range((short)Short(name + 4), compact ? (short)count : count, Constraints.Length, 12),
                 Short(name + 8), Short(name + 10));
         });
-        Containers = Read(14, p => new ContainerRow(Int(p), Int(p + 8) switch { 0 => false, 1 => true, _ => throw Invalid(14) }, Range(Int(p + 12), Int(p + 4), GenericParameters.Length, 14)));
+        Containers = Read(14, p =>
+        {
+            int kind = v108 ? file.Bytes[p + 6] : Int(p + 8);
+            int count = v108 ? Short(p + 4) : Int(p + 4);
+            int start = v108 ? ReadIndex(p + 7, genericParameterWidth) : Int(p + 12);
+            return new ContainerRow(Int(p), kind switch { 0 => false, 1 => true, _ => throw Invalid(14) },
+                Range(start, count, GenericParameters.Length, 14));
+        });
         Types = Read(19, p =>
         {
             int self = TypeIndex(p + 8);
             int container = p + 8 + 3 * TypeIndexSize + (compact ? 0 : 4);
-            int starts = container + containerWidth + 4;
-            Rows Members(int start, int count, int table) =>
-                Range(Int(starts + start * 4), Short(starts + 32 + count * 2), RowCount(table), table);
+            int cursor = container + containerWidth + 4;
+            int lengths = cursor + startsSize;
+            Rows Members(int width, int count, int table)
+            {
+                int start = ReadIndex(cursor, width);
+                cursor += width;
+                int length = Short(lengths + 2 * count);
+                return table == 5 ? new(start, length) : Range(start, length, RowCount(table), table);
+            }
             return new TypeRow(Text(p), Text(p + 4), self, TypeIndex(p + 8 + TypeIndexSize), TypeIndex(p + 8 + 2 * TypeIndexSize), compact ? self : Int(p + 20),
                 Index(ReadIndex(container, containerWidth), Containers.Length, 19, true), (uint)Int(container + containerWidth),
-                Members(0, 2, 11), new(Int(starts + 4), Short(starts + 32)),
-                Members(2, 3, 3), Members(3, 1, 4), Members(4, 4, 15), Members(5, 6, 16),
-                Members(6, 5, 17), Members(7, 7, 18), (uint)Int(starts + 48), (uint)Int(starts + 52));
+                Members(fieldWidth, 2, 11), Members(methodWidth, 0, 5), Members(eventWidth, 3, 3), Members(propertyWidth, 1, 4),
+                Members(nestedWidth, 4, 15), Members(interfaceWidth, 6, 16), Members(4, 5, 17), Members(interfaceWidth, 7, 18),
+                (uint)Int(lengths + 16), (uint)Int(lengths + 20));
         });
-        Properties = Read(4, p => new PropertyRow(Text(p), Int(p + 4), Int(p + 8), (uint)Int(p + 12), (uint)Int(p + 16)));
+        int MethodIndex(int p) => ReadIndex(p, methodWidth);
+        Properties = Read(4, p =>
+        {
+            int flags = p + 4 + 2 * methodWidth;
+            return new PropertyRow(Text(p), MethodIndex(p + 4), MethodIndex(p + 4 + methodWidth), (uint)Int(flags), (uint)Int(flags + 4));
+        });
         Events = Read(3, p =>
         {
             int add = p + 4 + TypeIndexSize;
-            return new EventRow(Text(p), TypeIndex(p + 4), Int(add), Int(add + 4), Int(add + 8), (uint)Int(add + 12));
+            return new EventRow(Text(p), TypeIndex(p + 4), MethodIndex(add), MethodIndex(add + methodWidth),
+                MethodIndex(add + 2 * methodWidth), (uint)Int(add + 3 * methodWidth));
         });
         Assemblies = Read(21, p =>
         {
@@ -261,7 +300,13 @@ sealed class Metadata
         });
         Images = Read(20, p =>
         {
-            int attributes = p + 24 + 2 * definitionWidth;
+            int attributes = p + 20 + 2 * definitionWidth + methodWidth;
+            if (v108)
+            {
+                Range(Int(attributes + 8), 0, counts[37], 37);
+                Range(Int(attributes + 12), Int(attributes + 16), counts[38], 38);
+                Range(ReadIndex(attributes + 20, definitionWidth), Int(attributes + 20 + definitionWidth), counts[40], 40);
+            }
             return new ImageRow(Text(p), Index(Int(p + 4), Assemblies.Length, 20),
                 Range(ReadIndex(p + 8, definitionWidth), Int(p + 8 + definitionWidth), Types.Length, 20),
                 Int(attributes + 4), Int(attributes));
@@ -360,6 +405,90 @@ sealed class Metadata
         ReferencedAssemblies = Read(23, p => Index(Int(p), Assemblies.Length, 23));
     }
 
+    bool Matches(int table, int stride) => (long)counts[table] * stride == tables[table].Count;
+
+    int InferWidth(int first, int last, Func<int, int, int> stride)
+    {
+        List<int> widths = [1, 2, 4];
+        for (int t = first; t <= last; t++)
+        {
+            if (stride(t, 1) == 0) continue;
+            widths.RemoveAll(width => !Matches(t, stride(t, width)));
+            if (widths.Count == 0) throw Invalid(t);
+        }
+        return widths.Count == 1 ? widths[0] : 0;
+    }
+
+    (int Width, MethodSpec[] Specs) ReadMethodSpecs(int methodWidth)
+    {
+        int Stride(int table, int width) => methodWidth + (table == 34 ? 2 : 1) * width;
+        int instanceWidth = InferWidth(32, 34, Stride);
+        var specs = new MethodSpec[counts[32] + counts[33] + counts[34]];
+        int next = 0;
+        for (int t = 32; t <= 34; t++)
+        {
+            int stride = Stride(t, instanceWidth);
+            for (int i = 0; i < counts[t]; i++)
+            {
+                int p = tables[t].Start + i * stride;
+                specs[next++] = new(ReadIndex(p, methodWidth),
+                    t == 33 ? -1 : ReadIndex(p + methodWidth, instanceWidth),
+                    t == 32 ? -1 : ReadIndex(p + stride - instanceWidth, instanceWidth));
+            }
+        }
+        return (instanceWidth, specs);
+    }
+
+    int ValidateFunctionWidths()
+    {
+        int[] widths = [1, 2, 4];
+        var pairs = (from pointer in widths from invoker in widths select (pointer, invoker)).ToList();
+        for (int t = 35; t <= 37; t++)
+        {
+            pairs.RemoveAll(pair => !Matches(t, FunctionStride(t, pair.pointer, pair.invoker)));
+            if (pairs.Count == 0) throw Invalid(t);
+        }
+        return counts[35] > 0 ? tables[35].Count / counts[35] : counts[36] > 0 ? tables[36].Count / counts[36] : 0;
+    }
+
+    int FunctionStride(int table, int pointerWidth, int invokerWidth) => table == 37 ? invokerWidth :
+        IndexSize(MethodSpecs.Length) + pointerWidth + invokerWidth + (table == 36 ? IndexSize(counts[36]) : 0);
+
+    public GenericFunction[] ReadGenericFunctions(int pointerWidth, int invokerWidth)
+    {
+        if (Version != 108 || pointerWidth is not (1 or 2 or 4) || invokerWidth is not (1 or 2 or 4))
+            throw Invalid(35);
+        for (int t = 35; t <= 37; t++)
+            if (!Matches(t, FunctionStride(t, pointerWidth, invokerWidth))) throw Invalid(t);
+        int specWidth = IndexSize(MethodSpecs.Length), thunkWidth = IndexSize(counts[36]);
+        var result = new GenericFunction[counts[35] + counts[36]];
+        int next = 0;
+        for (int t = 35; t <= 36; t++)
+        {
+            int stride = FunctionStride(t, pointerWidth, invokerWidth);
+            for (int i = 0; i < counts[t]; i++)
+            {
+                int p = tables[t].Start + i * stride;
+                result[next++] = new(ReadIndex(p, specWidth), ReadIndex(p + specWidth, pointerWidth),
+                    ReadIndex(p + specWidth + pointerWidth, invokerWidth),
+                    t == 35 ? -1 : Index(ReadIndex(p + stride - thunkWidth, thunkWidth), counts[36], t, true));
+            }
+        }
+        return result;
+    }
+
+    public int CanonicalUsageKind(int rawKind) => Version == 108
+        ? rawKind switch { 1 => 1, >= 2 and <= 6 => rawKind + 1, _ => 0 }
+        : rawKind;
+
+    public bool TryDecodeAttributeConstructor(uint raw, out int index, out bool isSpec)
+    {
+        int kind = Version == 108 ? CanonicalUsageKind((int)(raw >> 29)) : 3;
+        index = Version == 108 ? (int)((raw & 0x1ffffffe) >> 1) : (int)raw;
+        isSpec = kind == 6;
+        return kind is 3 or 6;
+    }
+
     void ResolveEnumParents()
     {
         int enumType = Enumerable.Range(0, Types.Length)
@@ -418,7 +547,8 @@ sealed class Metadata
             if (start < 0 || end > tables[24].Count || (long)end - start != 8) return null;
             var bytes = file.Bytes.Slice(tables[24].Start + start, 8);
             if (bytes[0] != 1 || bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0) return null;
-            int method = Int(tables[24].Start + start + 1);
+            if (!TryDecodeAttributeConstructor(BinaryPrimitives.ReadUInt32LittleEndian(bytes[1..]), out int method, out bool isSpec) || isSpec)
+                return null;
             return (uint)method < Methods.Length && Methods[method] is { Name: ".ctor", Parameters.Count: 0, Container: < 0 } ctor && (ctor.Flags & 16) == 0 ? method : null;
         }
         return null;

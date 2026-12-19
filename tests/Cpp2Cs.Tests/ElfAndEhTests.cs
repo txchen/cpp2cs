@@ -245,7 +245,7 @@ public sealed class ElfAndEhTests
     public void Elf64RelocationBackedMethodTableAndNullOrOutOfBoundsLsda()
     {
         // 1. Relocation-backed method pointer table (raw bytes = 0, populated via R_X86_64_RELATIVE)
-        var (elfBytes, metaBytes) = BuildElfSample(relocateMethodPointer: true);
+        var (elfBytes, metaBytes) = BuildElfSample(relativePointers: [72]);
         string dir = Directory.CreateTempSubdirectory().FullName;
         try
         {
@@ -399,10 +399,11 @@ public sealed class ElfAndEhTests
         });
     }
 
-    static (byte[] Elf, byte[] Metadata) BuildElfSample(bool relocateMethodPointer = false, bool zeroLsda = false, bool oobLsda = false)
+    internal static (byte[] Elf, byte[] Metadata) BuildElfSample(bool zeroLsda = false, bool oobLsda = false,
+        BinarySample? sample = null, params int[] relativePointers)
     {
         // Reuse BinarySample's metadata & registration table layout, relocated to ELF64 base 0x400000
-        var peSample = new BinarySample();
+        var peSample = sample ?? new BinarySample();
         const ulong elfBase = 0x400000UL;
         const ulong codeVAddr = elfBase + 0x1000;
         const ulong rodataVAddr = elfBase + 0x2000;
@@ -485,27 +486,19 @@ public sealed class ElfAndEhTests
         BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(dynsymOff + 48), 29);
         elf[dynsymOff + 48 + 4] = 0x12;
 
-        // .rela.plt at 0x2D00 (entry 0: JUMP_SLOT for __errno_location; optional entry 1: R_X86_64_RELATIVE for method pointer)
         int relaOff = 0x2D00;
         BinaryPrimitives.WriteUInt64LittleEndian(elf.AsSpan(relaOff), dataVAddr);
         BinaryPrimitives.WriteUInt64LittleEndian(elf.AsSpan(relaOff + 8), (2UL << 32) | 7UL);
-        ulong relaSize = 24;
-        if (relocateMethodPointer)
+        int relaSize = 24;
+        foreach (int offset in relativePointers)
         {
-            // Find the method pointer slot in .rodata pointing to codeVAddr (0x401000), zero its raw bytes,
-            // and supply it purely via an R_X86_64_RELATIVE relocation (addend = 0x1000).
-            for (int off = 0; off < 2500; off += 8)
-            {
-                if (BinaryPrimitives.ReadUInt64LittleEndian(elf.AsSpan(0x2000 + off)) == codeVAddr)
-                {
-                    BinaryPrimitives.WriteUInt64LittleEndian(elf.AsSpan(0x2000 + off), 0);
-                    BinaryPrimitives.WriteUInt64LittleEndian(elf.AsSpan(relaOff + 24), rodataVAddr + (ulong)off);
-                    BinaryPrimitives.WriteUInt64LittleEndian(elf.AsSpan(relaOff + 32), 8UL); // R_X86_64_RELATIVE
-                    BinaryPrimitives.WriteInt64LittleEndian(elf.AsSpan(relaOff + 40), (long)codeVAddr);
-                    relaSize = 48;
-                    break;
-                }
-            }
+            var slot = elf.AsSpan(0x2000 + offset, 8);
+            var row = elf.AsSpan(relaOff + relaSize, 24);
+            BinaryPrimitives.WriteUInt64LittleEndian(row, rodataVAddr + (uint)offset);
+            BinaryPrimitives.WriteUInt64LittleEndian(row[8..], 8); // R_X86_64_RELATIVE
+            slot.CopyTo(row[16..]);
+            slot.Clear();
+            relaSize += 24;
         }
 
         // .shstrtab at 0x2D80
@@ -563,7 +556,7 @@ public sealed class ElfAndEhTests
         WriteShdr(3, 17, 1, 2, lsdaVAddr, (ulong)lsdaOff, (ulong)lsda.Length, 0, 0); // .gcc_except_table
         WriteShdr(4, 35, 3, 2, rodataVAddr + 0xC00, (ulong)dynstrOff, (ulong)dynstr.Length, 0, 0); // .dynstr
         WriteShdr(5, 43, 11, 2, rodataVAddr + 0xC80, (ulong)dynsymOff, 72, 4, 24); // .dynsym
-        WriteShdr(6, 51, 4, 2, rodataVAddr + 0xD00, (ulong)relaOff, relaSize, 5, 24);    // .rela.plt
+        WriteShdr(6, 51, 4, 2, rodataVAddr + 0xD00, (ulong)relaOff, (ulong)relaSize, 5, 24);    // .rela.plt
         WriteShdr(7, 61, 3, 0, 0, (ulong)shstrOff, (ulong)shstr.Length, 0, 0);     // .shstrtab
 
         return (elf, peSample.Metadata());

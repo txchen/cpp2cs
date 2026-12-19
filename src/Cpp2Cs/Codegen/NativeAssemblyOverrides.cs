@@ -22,8 +22,9 @@ sealed partial class NativeAssembly
                 if (offset < 0 || slot >= type.Vtable.Count) throw Invalid("interface slot");
                 uint entry = catalog.Vtable[type.Vtable.Start + (int)slot];
                 int target = (int)((entry & 0x1ffffffe) >> 1);
-                if (entry >> 29 == 6) target = runtime.SpecMethod(target);
-                else if (entry >> 29 != 3) continue;
+                int kind = catalog.CanonicalUsageKind((int)(entry >> 29));
+                if (kind == 6) target = runtime.SpecMethod(target);
+                else if (kind != 3) continue;
                 if ((uint)target >= catalog.Methods.Length) throw Invalid("interface method index");
                 var body = catalog.Methods[target];
                 if (body.Owner != index || target == d || (body.Name == declaration.Name && (body.Flags & 7) == (ushort)MethodAttributes.Public)) continue;

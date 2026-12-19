@@ -1,6 +1,5 @@
 using System.Reflection;
 using System.Reflection.Metadata;
-using System.Reflection.PortableExecutable;
 using Xunit;
 using static Cpp2Cs.Tests.BinarySample;
 
@@ -49,17 +48,6 @@ public class Metadata39Tests
         counts[25] = tables[25].Count / 8;
     }
 
-    static void CheckDummy(BinarySample sample, Action<MetadataReader> check)
-    {
-        sample.Read((pe, m) =>
-        {
-            var runtime = new RuntimeTypes(pe, m, Registrations.Find(pe, m));
-            using var output = new PEReader(new MemoryStream(NativeAssembly.Emit(m.Images[0], m, runtime)));
-            check(output.GetMetadataReader());
-            return 0;
-        });
-    }
-
     [Fact]
     public void EmptyHeaderHasNoRuntimeTypeWidth()
     {
@@ -81,7 +69,7 @@ public class Metadata39Tests
     {
         var sample = new BinarySample();
         Pack(sample);
-        foreach (int version in Enumerable.Range(32, 7).Append(108))
+        foreach (int version in Enumerable.Range(32, 7).Append(40).Append(107).Append(109))
         {
             sample.Version = version;
             Assert.Equal("Unsupported metadata header layout.", Assert.Throws<InvalidDataException>(() => sample.Read((_, m) => m.Version)).Message);

@@ -12,7 +12,7 @@ static class NativeAttributes
     static InvalidDataException Invalid() => new("Invalid or unsupported custom attribute data.");
     static readonly UTF8Encoding Utf8 = new(false, true);
 
-    public static void Emit(MetadataBuilder builder, ImageRow image, Metadata catalog, RuntimeTypes runtime, Func<int, EntityHandle> constructor, Func<uint, EntityHandle> parent)
+    public static void Emit(MetadataBuilder builder, ImageRow image, Metadata catalog, RuntimeTypes runtime, Func<int, StorageType?, EntityHandle> constructor, Func<uint, EntityHandle> parent)
     {
         if (image.AttributeCount == 0) return;
         if (catalog.Version < 29) throw new InvalidDataException("Custom attribute values require metadata version 29 or later.");
@@ -52,13 +52,16 @@ static class NativeAttributes
             return assembly == null ? name : name + ", " + assembly;
         }
         StorageType Storage(int i) => runtime.StorageSignature(i) ?? throw Invalid();
-        Kind Declared(StorageType t) => t.Code switch
+        Kind Declared(StorageType t, StorageType[]? arguments = null) => t.Code switch
         {
             >= 2 and <= 14 => new(t.Code), 28 => new(0x51),
             0x12 when runtime.Name(t.Definition) == "System.Type" => new(0x50),
             0x11 when (catalog.Types[t.Definition].Bits & 2) != 0 => new(0x55, Qualified(t), new(Storage(catalog.Types[t.Definition].Element).Code)),
-            0x1d => new(0x1d, Element: Declared(t.Arguments![0])), _ => throw Invalid()
+            0x13 when arguments != null && (uint)t.Definition < arguments.Length => Declared(arguments[t.Definition]),
+            0x1d => new(0x1d, Element: Declared(t.Arguments![0], arguments)), _ => throw Invalid()
         };
+        Kind Expected(int type, StorageType[]? arguments) => arguments == null
+            ? Declared(Storage(type)) : Declared(runtime.DeclarationSignature(type), arguments);
         List<(EntityHandle Parent, EntityHandle Constructor, BlobHandle Value)> attributes = [];
         var ranges = catalog.AttributeRanges(image);
         for (int r = 0; r < ranges.Count; r++)
@@ -71,8 +74,18 @@ static class NativeAttributes
             var indices = reader.Take(count * 4);
             for (int i = 0; i < count; i++)
             {
-                int method = BinaryPrimitives.ReadInt32LittleEndian(indices[(4 * i)..]);
+                uint raw = BinaryPrimitives.ReadUInt32LittleEndian(indices[(4 * i)..]);
+                if (!catalog.TryDecodeAttributeConstructor(raw, out int method, out bool isSpec)) throw Invalid();
+                MethodSpec? spec = null;
+                if (isSpec)
+                {
+                    if ((uint)method >= catalog.MethodSpecs.Length) throw Invalid();
+                    spec = catalog.MethodSpecs[method];
+                    if (spec.MethodInst != -1) throw Invalid();
+                    method = spec.Method;
+                }
                 if ((uint)method >= catalog.Methods.Length || catalog.Methods[method] is not { Name: ".ctor", Container: < 0 } ctor || (ctor.Flags & 16) != 0) throw Invalid();
+                var constructed = spec == null ? null : runtime.ConstructedType(ctor.Owner, spec.ClassInst);
                 int args = reader.Count(), fields = reader.Count(), properties = reader.Count();
                 if (args != ctor.Parameters.Count || (long)fields + properties > ushort.MaxValue) throw Invalid();
                 var blob = new BlobBuilder();
@@ -82,7 +95,8 @@ static class NativeAttributes
                     if (a == args) blob.WriteUInt16((ushort)(fields + properties));
                     var value = reader.Argument(i => Declared(Storage(i)), i => Qualified(runtime.DeclarationSignature(i)));
                     Kind expected;
-                    if (a < args) expected = Declared(Storage(catalog.Parameters[ctor.Parameters.Start + a].Type));
+                    var arguments = constructed?.Arguments;
+                    if (a < args) expected = Expected(catalog.Parameters[ctor.Parameters.Start + a].Type, arguments);
                     else
                     {
                         int member = reader.Integer(), declaring = ctor.Owner;
@@ -90,11 +104,18 @@ static class NativeAttributes
                         {
                             member = ~member;
                             int ancestor = reader.Count();
+                            if (catalog.Version == 108)
+                            {
+                                var baseSignature = runtime.DeclarationSignature(ancestor);
+                                if (baseSignature.Code is not (0x12 or 0x15)) throw Invalid();
+                                ancestor = baseSignature.Definition;
+                                arguments = baseSignature.Arguments;
+                            }
                             HashSet<int> path = [];
                             while (declaring != ancestor)
                             {
                                 if (!path.Add(declaring) || catalog.Types[declaring].Parent is not (>= 0 and var baseType)) throw Invalid();
-                                declaring = Storage(baseType).Definition;
+                                declaring = runtime.DeclarationSignature(baseType).Definition;
                                 if ((uint)declaring >= catalog.Types.Length) throw Invalid();
                             }
                         }
@@ -107,14 +128,14 @@ static class NativeAttributes
                         if (field)
                         {
                             name = catalog.Fields[index].Name;
-                            expected = Declared(Storage(catalog.Fields[index].Type));
+                            expected = Expected(catalog.Fields[index].Type, arguments);
                         }
                         else
                         {
                             var property = catalog.Properties[index];
                             if (property.Set < 0 || catalog.Methods[type.Methods.Start + property.Set].Parameters is not { Count: 1 } parameters) throw Invalid();
                             name = property.Name;
-                            expected = Declared(Storage(catalog.Parameters[parameters.Start].Type));
+                            expected = Expected(catalog.Parameters[parameters.Start].Type, arguments);
                         }
                         blob.WriteByte(field ? (byte)0x53 : (byte)0x54);
                         WriteKind(blob, expected);
@@ -123,7 +144,7 @@ static class NativeAttributes
                     WriteValue(blob, expected, value);
                 }
                 if (fields + properties == 0) blob.WriteUInt16(0);
-                var handle = constructor(method);
+                var handle = constructor(method, constructed);
                 if (handle.IsNil) throw Invalid();
                 attributes.Add((owner, handle, builder.GetOrAddBlob(blob)));
             }

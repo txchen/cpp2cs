@@ -30,7 +30,7 @@ public class NativeAttributesTests
             var builder = new MetadataBuilder();
             builder.AddModule(0, builder.GetOrAddString("Sample"), default, default, default);
             NativeAttributes.Emit(builder, catalog.Images[0], catalog, new(pe, catalog, Registrations.Find(pe, catalog)),
-                i => MetadataTokens.MethodDefinitionHandle(i + 1), token => MetadataTokens.EntityHandle((int)token));
+                (i, _) => MetadataTokens.MethodDefinitionHandle(i + 1), token => MetadataTokens.EntityHandle((int)token));
             var output = new BlobBuilder();
             new MetadataRootBuilder(builder).Serialize(output, 0, 0);
             using var provider = MetadataReaderProvider.FromMetadataImage(output.ToImmutableArray());
@@ -70,7 +70,7 @@ public class NativeAttributesTests
             var builder = new MetadataBuilder();
             builder.AddModule(0, builder.GetOrAddString("Sample"), default, default, default);
             NativeAttributes.Emit(builder, catalog.Images[0], catalog, new(pe, catalog, Registrations.Find(pe, catalog)),
-                i => MetadataTokens.MethodDefinitionHandle(i + 1), parent => MetadataTokens.EntityHandle((int)parent));
+                (i, _) => MetadataTokens.MethodDefinitionHandle(i + 1), parent => MetadataTokens.EntityHandle((int)parent));
             var output = new BlobBuilder();
             new MetadataRootBuilder(builder).Serialize(output, 0, 0);
             using var provider = MetadataReaderProvider.FromMetadataImage(output.ToImmutableArray());

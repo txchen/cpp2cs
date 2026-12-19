@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Text;
 
 namespace Cpp2Cs.Tests;
@@ -7,7 +9,7 @@ sealed class BinarySample
 {
     public const ulong Base = 0x180000000;
     public byte[] Image;
-    public readonly List<byte>[] Tables;
+    public List<byte>[] Tables;
     public int Version;
     public int[]? SectionCounts;
     public static int Int(byte[] bytes, int p) => BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(p));
@@ -124,6 +126,18 @@ sealed class BinarySample
         Word(1296, 0xc0000001);
         Word(1304, 0x100000001);
     }
+
+    public static void CheckDummy(BinarySample sample, Action<MetadataReader> check)
+    {
+        sample.Read((pe, m) =>
+        {
+            var runtime = new RuntimeTypes(pe, m, Registrations.Find(pe, m));
+            using var output = new PEReader(new MemoryStream(NativeAssembly.Emit(m.Images[0], m, runtime)));
+            check(output.GetMetadataReader());
+            return 0;
+        });
+    }
+
     public MethodContract Root() => Read((pe, metadata) =>
     {
         var registration = Registrations.Find(pe, metadata);

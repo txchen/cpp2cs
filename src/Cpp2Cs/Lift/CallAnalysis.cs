@@ -495,7 +495,7 @@ static class CallAnalysis
                 for (int s = 0; s < vtable.Count; s++)
                 {
                     uint raw = metadata.Vtable[vtable.Start + s];
-                    if ((raw >> 29) != 3) continue;
+                    if (metadata.CanonicalUsageKind((int)(raw >> 29)) != 3) continue;
                     int target = (int)((raw & 0x1ffffffe) >> 1);
                     if ((uint)target >= (uint)metadata.Methods.Length) continue;
                     var row = metadata.Methods[target];
