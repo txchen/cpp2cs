@@ -5,32 +5,44 @@ namespace Cpp2Cs.Assets;
 static class ShaderInspection
 {
     sealed record Shader(string Path, string Name, string Guid, List<SubShader> SubShaders, ShaderTexture[] NonModifiableTextures,
-        ShaderBlock[] Blocks, List<ShaderProgram> Programs, List<string> Warnings);
+        List<ShaderBlock> Blocks, List<ShaderProgram> Programs, List<string> Warnings);
+
+    static bool ShaderFile(string path)
+    {
+        if (path.EndsWith(".shader", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".compute", StringComparison.OrdinalIgnoreCase))
+            return File.Exists(path);
+        if (!path.EndsWith(".asset", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return false;
+        using var reader = File.OpenText(path);
+        Span<char> header = stackalloc char[256];
+        ReadOnlySpan<char> prefix = header[..reader.ReadBlock(header)];
+        return prefix.Contains("--- !u!48 ", StringComparison.Ordinal) || prefix.Contains("--- !u!72 ", StringComparison.Ordinal) ||
+            prefix.StartsWith("ComputeShader:");
+    }
 
     public static int Run(string input, string? filter, bool disasm, string? output)
     {
         input = AssetPaths.Resolve(input);
         bool directory = Directory.Exists(input);
         string root = directory ? input : Path.GetDirectoryName(input)!;
-        string[] files = directory ? [.. AssetPaths.Entries(root).Where(p => p.EndsWith(".shader", StringComparison.OrdinalIgnoreCase) && File.Exists(p)).Order(StringComparer.Ordinal)] : [input];
+        string[] files = directory ? [.. AssetPaths.Entries(root).Where(ShaderFile).Order(StringComparer.Ordinal)] : [input];
         List<Shader> shaders = [];
         foreach (string path in files)
         {
             string text = File.ReadAllText(path);
-            if (!text.Contains("m_ParsedForm:", StringComparison.Ordinal) && !text.Contains("compressedBlob:", StringComparison.Ordinal)) continue;
+            bool compute = text.StartsWith("ComputeShader:", StringComparison.Ordinal) || text.Contains("\nComputeShader:", StringComparison.Ordinal);
+            if (!compute && !text.Contains("compressedBlob:", StringComparison.Ordinal) && !text.Contains("m_ParsedForm:", StringComparison.Ordinal)) continue;
             string name = ShaderYaml.Name(text);
             if (filter != null && !name.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
             if (new FileInfo(path + ".meta").LinkTarget != null) throw new InvalidDataException("Use a shader metadata file without links.");
             string meta = File.Exists(path + ".meta") ? File.ReadAllText(path + ".meta") : "";
-            var (blocks, blob) = ShaderYaml.Programs(text);
+            List<ShaderBlock> blocks = [];
             List<ShaderProgram> programs = [];
-            for (int i = 0; i < blocks.Length; i++)
+            foreach (var (block, code) in ShaderYaml.DecodedBlocks(text, compute))
             {
-                var block = blocks[i];
-                var bytes = SpriteBundle.DecodeLz4(blob.AsMemory(block.Offset, block.CompressedLength), block.DecompressedLength);
-                programs.AddRange(Dxbc.Read(bytes, i, disasm));
+                programs.AddRange(Dxbc.Read(code.Span, blocks.Count, disasm));
+                blocks.Add(block);
             }
-            shaders.Add(new(Path.GetRelativePath(root, path), name, ShaderYaml.Guid(meta), ShaderYaml.SubShaders(text),
+            shaders.Add(new(Path.GetRelativePath(root, path), name, ShaderYaml.Guid(meta), compute ? [] : ShaderYaml.SubShaders(text),
                 [.. ShaderYaml.Textures(text).Concat(ShaderYaml.Textures(meta)).Distinct()], blocks, programs, []));
         }
         if (shaders.Count == 0) throw new InvalidDataException("No matching serialized shader YAML found.");
@@ -74,7 +86,10 @@ static class ShaderInspection
                 }
             }
             foreach (var (i, block) in shader.Blocks.Index())
-                writer.WriteLine($"  Block {i} platform {block.Platform} at {block.Offset}: {block.CompressedLength} -> {block.DecompressedLength} bytes");
+            {
+                string kernel = block.Kernel == null ? "" : $" kernel {block.Kernel} variant {block.Variant}";
+                writer.WriteLine($"  Block {i} platform {block.Platform}{kernel} at {block.Offset}: {block.CompressedLength} -> {block.DecompressedLength} bytes");
+            }
             writer.WriteLine($"  DXBC programs: {shader.Programs.Count}");
             foreach (var program in shader.Programs)
             {

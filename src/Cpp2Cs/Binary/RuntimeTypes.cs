@@ -14,10 +14,13 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
 {
     readonly Lazy<ulong[]> nativeEntries = new(() => registration.Entries.Concat(registration.SpecEntries).Where(e => e != 0).Distinct().Order().ToArray());
     readonly Lazy<ulong?> storeLastError = new(() => RuntimeExports.Entry(pe, "il2cpp_codegen_marshal_store_last_error"));
+    static bool KernelModule(string module) => module.Equals("kernel32.dll", StringComparison.OrdinalIgnoreCase) ||
+        module.Equals("kernelbase.dll", StringComparison.OrdinalIgnoreCase);
+
     readonly Lazy<HashSet<ulong>> lastErrorImports = new(() => pe.ImportSlots("GetLastError", module =>
-        module.Equals("kernel32.dll", StringComparison.OrdinalIgnoreCase) ||
-        module.Equals("kernelbase.dll", StringComparison.OrdinalIgnoreCase) ||
-        module.StartsWith("api-ms-win-core-errorhandling-", StringComparison.OrdinalIgnoreCase)));
+        KernelModule(module) || module.StartsWith("api-ms-win-core-errorhandling-", StringComparison.OrdinalIgnoreCase)));
+    readonly Lazy<HashSet<ulong>> tlsImports = new(() => pe.ImportSlots("TlsGetValue", module =>
+        KernelModule(module) || module.StartsWith("api-ms-win-core-processthreads-", StringComparison.OrdinalIgnoreCase)));
     readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, bool?> lastErrorHelpers = [];
     readonly System.Collections.Concurrent.ConcurrentDictionary<int, PInvokeInfo?> imports = [];
 
@@ -187,7 +190,7 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
         return imports.GetOrAdd(index, m => PInvokeMetadata.For(pe,
             (physical ?? PhysicalMethods.Trace(pe, registration.Entries[m], nativeEntries.Value)).Instructions,
             address => lastErrorHelpers.GetOrAdd(address, target => target == storeLastError.Value ? true :
-                pe.Format == BinaryFormat.Pe64Win64 ? PInvokeMetadata.StoresWin64LastError(pe, nativeEntries.Value, target, lastErrorImports.Value) : null)));
+                pe.Format == BinaryFormat.Pe64Win64 ? PInvokeMetadata.StoresWin64LastError(pe, nativeEntries.Value, target, lastErrorImports.Value, tlsImports.Value) : null)));
     }
 
     static InvalidDataException Invalid(string table) => new($"Invalid {table} index or type cycle.");

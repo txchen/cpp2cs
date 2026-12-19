@@ -7,7 +7,13 @@ static class Declarations
 {
     internal const string GeneratedCode = "System.CodeDom.Compiler.GeneratedCodeAttribute";
     const string Throw = " { throw new global::System.NotImplementedException(); }";
-    public static string Id(string name) => SyntaxFacts.IsValidIdentifier(name) || SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None ? "@" + name : "@__metadata_" + Convert.ToHexStringLower(System.Text.Encoding.UTF8.GetBytes(name));
+    static string Identifier(string name) => SyntaxFacts.IsValidIdentifier(name) || SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None
+        ? name : "__metadata_" + Convert.ToHexStringLower(System.Text.Encoding.UTF8.GetBytes(name));
+
+    public static string Id(string name) => "@" + Identifier(name);
+    static string TypeId(string name) => SyntaxFacts.GetKeywordKind(name) == SyntaxKind.None &&
+        name is not ("file" or "required" or "scoped" or "extension") ? Identifier(name) : Id(name);
+
     static string AttributeValue(TypedConstant value) => value switch
     {
         { IsNull: true, Type: { } type } => "(" + Type(type) + ")null",
@@ -190,7 +196,7 @@ static class Declarations
         IReadOnlyDictionary<int, string>? initializers, IReadOnlyDictionary<int, PInvokeInfo?>? imports,
         IReadOnlySet<int>? fieldLikeEvents)
     {
-        string name = Id(t.Name) + Generics(t.TypeParameters);
+        string name = TypeId(t.Name) + Generics(t.TypeParameters);
         string prefix = LayoutAttributes.Type(t) + Attributes(t) + (t.IsSerializable && t.TypeKind is TypeKind.Class or TypeKind.Struct ? "[global::System.Serializable] " : "") + Access(t);
         if (t.GetMembers().Any(Unsafe)) prefix += "unsafe ";
         if (t.TypeKind == TypeKind.Delegate && t.DelegateInvokeMethod is { } invoke)
@@ -248,9 +254,9 @@ static class Declarations
             case IMethodSymbol m when m.AssociatedSymbol != null || m.ContainingType.GetMembers().OfType<IPropertySymbol>().Any(p => p.GetMethod?.MetadataToken == m.MetadataToken || p.SetMethod?.MetadataToken == m.MetadataToken): return "";
             case IMethodSymbol { MethodKind: MethodKind.Destructor } m:
                 bool externalFinalizer = m.IsExtern || m.MethodImplementationFlags.HasFlag(System.Reflection.MethodImplAttributes.InternalCall);
-                return Attributes(m) + (externalFinalizer ? "extern ~" : "~") + Id(m.ContainingType.Name) + "()" + (externalFinalizer ? ";" : bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
+                return Attributes(m) + (externalFinalizer ? "extern ~" : "~") + TypeId(m.ContainingType.Name) + "()" + (externalFinalizer ? ";" : bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
             case IMethodSymbol m when m.MethodKind is MethodKind.Constructor or MethodKind.StaticConstructor:
-                return Attributes(m) + (m.IsStatic ? "static " : Access(m)) + Id(m.ContainingType.Name) + "(" + Parameters(m.Parameters) + ")" + (initializers?.GetValueOrDefault(m.MetadataToken) ?? StubInitializer(m)) + (bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
+                return Attributes(m) + (m.IsStatic ? "static " : Access(m)) + TypeId(m.ContainingType.Name) + "(" + Parameters(m.Parameters) + ")" + (initializers?.GetValueOrDefault(m.MetadataToken) ?? StubInitializer(m)) + (bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
             case IMethodSymbol m when m.MethodKind is MethodKind.UserDefinedOperator or MethodKind.Conversion:
                 var format = SymbolDisplayFormat.FullyQualifiedFormat.WithMemberOptions(SymbolDisplayMemberOptions.IncludeType | SymbolDisplayMemberOptions.IncludeParameters).WithParameterOptions(SymbolDisplayParameterOptions.IncludeType | SymbolDisplayParameterOptions.IncludeName | SymbolDisplayParameterOptions.IncludeParamsRefOut);
                 return Attributes(m) + Access(m) + Flags(m) + m.ToDisplayString(format) + (m.IsAbstract ? ";" : bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);

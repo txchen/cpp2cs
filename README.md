@@ -28,18 +28,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.11.0-$rid.tar.gz"
+archive="cpp2cs-v0.12.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.11.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.12.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.11.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.12.0 --source ./packages
 ```
 
 ### Agent skill
@@ -131,7 +131,7 @@ For integer calls, `verify` compares a direct value with the same value plus or 
 cpp2cs inspect-shaders --in raw-project/Assets --shader Example --disasm --out shaders.json
 ```
 
-Pass one serialized shader YAML file, including an AssetRipper class-48 `.asset` export. A recursive directory scan checks only `.shader` files. For a batch, copy each `.asset` as `.shader` and its `.asset.meta` as `.shader.meta` to a scratch directory outside the project. Scan that directory to retain GUIDs and texture bindings. Use serialized YAML, not ShaderLab source.
+Pass serialized Shader (class 48) or ComputeShader (class 72) YAML, not ShaderLab or HLSL source. A directory scan checks `.shader`, `.compute` and shader `.asset` files recursively. For inline compute code, each block identifies the kernel and variant.
 
 `--shader` matches a case-insensitive name substring. Omit `--out` for stdout. A `.json` suffix selects JSON.
 

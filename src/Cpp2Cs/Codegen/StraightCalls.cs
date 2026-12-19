@@ -292,7 +292,7 @@ static class StraightCalls
                     field.Name == "<" + ownerProp.Name + ">k__BackingField" &&
                     field.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.CompilerGeneratedAttribute");
                 if (!backing && !SyntaxFacts.IsValidIdentifier(field.Name)) return null;
-                string fieldName = backing ? "field" : "this.@" + field.Name;
+                string fieldName = backing ? "field" : "this." + Declarations.Id(field.Name);
 
                 if (fieldAccess.Access == OpAccess.Read && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Memory &&
                     op.MemoryIndex == Register.None && regValues.GetValueOrDefault(op.MemoryBase.GetFullRegister()) is { Kind: "expr", Expr: "this" })

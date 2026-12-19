@@ -49,6 +49,9 @@ public sealed class PInvokeTests
     [InlineData("unknown-helper", null)]
     [InlineData("long-epilogue", null)]
     [InlineData("bss", true)]
+    [InlineData("tls-import", true)]
+    [InlineData("tls-import-clobbered", null)]
+    [InlineData("tls-import-wrong-api", null)]
     [InlineData("tls-cleared", null)]
     [InlineData("tls-may-clear", null)]
     [InlineData("tls-preserved-on-both-exits", true)]
@@ -289,6 +292,7 @@ public sealed class PInvokeTests
         {
             "jump-to-return" => [0x65, 0x8b, 0x04, 0x25, 0x68, 0, 0, 0, 0x8b, 0xc8, 0xe9, 0, 0, 0, 0, 0xc3],
             "unknown-helper" => [0xff, 0xd2, 0xc3],
+            "tls-import" or "tls-import-clobbered" or "tls-import-wrong-api" => ImportedTlsStore(sample, variant),
             "tls-cleared" => [.. tlsStore, .. clearTls, 0xc3],
             "tls-may-clear" => [.. tlsStore, 0x85, 0xc0, 0x74, 0x01, 0xc3, .. clearTls, 0xc3],
             "tls-preserved-on-both-exits" => [.. tlsStore, 0x85, 0xc0, 0x74, 0x01, 0xc3, 0xc3],
@@ -298,6 +302,42 @@ public sealed class PInvokeTests
         return sample;
     }
 
+    static void AddRelative(List<byte> code, int rva, int target, params byte[] opcode)
+    {
+        code.AddRange(opcode);
+        code.AddRange(BinarySample.Words(target - (rva + code.Count + 4)));
+    }
+
+    static byte[] ImportedTlsStore(BinarySample sample, string variant)
+    {
+        const int data = 0x2000, slots = data + 2664, thunk = 0x11c0;
+        BinarySample.Words(data + 2600, 40).CopyTo(sample.Image, 152 + 120);
+        sample.Data(2600, slots - 8, 0, 0, data + 2640, slots - 8);
+        "kernel32.dll\0"u8.CopyTo(sample.Image.AsSpan(1024 + 2640));
+        sample.Word(2656, data + 4090);
+        "Get\0"u8.CopyTo(sample.Image.AsSpan(1024 + 4092));
+        sample.Word(2664, data + 2688);
+        sample.Word(2672, data + 2712);
+        "GetLastError\0"u8.CopyTo(sample.Image.AsSpan(1024 + 2690));
+        (variant == "tls-import-wrong-api" ? "TlsSetValue\0"u8 : "TlsGetValue\0"u8).CopyTo(sample.Image.AsSpan(1024 + 2714));
+        byte[] jump = [0xff, 0x25, .. BinarySample.Words(slots - (thunk + 6))];
+        jump.CopyTo(sample.Image, 512 + thunk - 4096);
+
+        List<byte> code = [0x48, 0x89, 0x5c, 0x24, 8, 0x48, 0x83, 0xec, 0x28];
+        void Relative(int target, params byte[] opcode) => AddRelative(code, ErrorRva, target, opcode);
+        Relative(thunk, 0xe8);
+        code.AddRange([0x8b, 0xf8]);
+        Relative(data + 2752, 0x8b, 0x1d);
+        code.AddRange([0x0f, 0xb7, 0xeb, 0xc1, 0xeb, 16]);
+        Relative(data + 2760, 0x8b, 0x0d);
+        Relative(slots + 8, 0xff, 0x15);
+        code.AddRange([0x48, 0x8b, 0xf0, 0x48, 0x85, 0xc0, 0x75, 6]);
+        Relative(slots, 0xff, 0x15);
+        if (variant == "tls-import-clobbered") code.AddRange([0x33, 0xff]);
+        return [.. code, 0x48, 0x8b, 0x04, 0xde, 0x48, 0x8b, 0x14, 0xe8, 0x89, 0x3a,
+            0x48, 0x83, 0xc4, 0x28, 0x48, 0x8b, 0x5c, 0x24, 8, 0xc3];
+    }
+
     static void WriteStub(BinarySample sample, int rva, int moduleRva, string module, int entryRva, string entry,
         bool lastError = false, bool wrongRegister = false, bool cached = false, string variant = "")
     {
@@ -305,11 +345,7 @@ public sealed class PInvokeTests
         Encoding.UTF8.GetBytes(entry + "\0").CopyTo(sample.Image, 1024 + entryRva - 8192);
         const int cache = 0x4000;
         List<byte> code = [0x48, 0x83, 0xec, 0x58];
-        void Relative(int target, params byte[] opcode)
-        {
-            code.AddRange(opcode);
-            code.AddRange(BinarySample.Words(target - (rva + code.Count + 4)));
-        }
+        void Relative(int target, params byte[] opcode) => AddRelative(code, rva, target, opcode);
         int skipResolver = 0;
         if (cached)
         {

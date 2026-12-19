@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace Cpp2Cs.Assets;
@@ -6,7 +7,13 @@ namespace Cpp2Cs.Assets;
 sealed record ShaderPass(string Name, Dictionary<string, string> State, Dictionary<string, string> Tags);
 sealed record SubShader(Dictionary<string, string> Tags, List<ShaderPass> Passes);
 sealed record ShaderTexture(string Name, string Guid, string FileId);
-sealed record ShaderBlock(int Platform, int Offset, int CompressedLength, int DecompressedLength);
+sealed record ShaderBlock(int Platform, int Offset, int CompressedLength, int DecompressedLength)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Kernel { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Variant { get; init; }
+}
 
 static class ShaderYaml
 {
@@ -122,6 +129,72 @@ static class ShaderYaml
         return result;
     }
 
+    static byte[] Blob(string hex)
+    {
+        try { return Convert.FromHexString(Scalar(hex)); }
+        catch (FormatException) { throw new InvalidDataException("Invalid shader blob hex data."); }
+    }
+
+    public static IEnumerable<(ShaderBlock Block, ReadOnlyMemory<byte> Code)> DecodedBlocks(string text, bool compute)
+    {
+        if (!compute || text.Contains("compressedBlob:", StringComparison.Ordinal))
+        {
+            var (blocks, blob) = Programs(text);
+            foreach (var block in blocks)
+            {
+                var data = blob.AsMemory(block.Offset, block.CompressedLength);
+                bool raw = compute && block.CompressedLength == block.DecompressedLength && data.Span.StartsWith("DXBC"u8);
+                yield return (block, raw ? data : SpriteBundle.DecodeLz4(data, block.DecompressedLength));
+            }
+        }
+        if (!compute) yield break;
+
+        int renderer = 0, kernelsIndent = -1, kernelIndent = -1, variant = 0;
+        string? kernel = null;
+        using var reader = new StringReader(text);
+        while (reader.ReadLine() is { } line)
+        {
+            string entry = line.TrimStart();
+            int indent = line.Length - entry.Length;
+            if (entry.StartsWith("- ", StringComparison.Ordinal))
+            {
+                entry = entry[2..];
+                indent += 2;
+            }
+            int colon = entry.IndexOf(':');
+            if (colon < 0) continue;
+            string key = entry[..colon];
+            if (indent <= kernelsIndent)
+            {
+                kernelsIndent = -1;
+                kernel = null;
+            }
+            if (key == "targetRenderer")
+            {
+                if (!int.TryParse(entry.AsSpan(colon + 1), out renderer))
+                    throw new InvalidDataException("Invalid compute shader renderer.");
+            }
+            if (key == "kernels")
+            {
+                kernelsIndent = indent;
+                kernelIndent = -1;
+                continue;
+            }
+            if (kernelsIndent < 0) continue;
+            if (kernelIndent < 0) kernelIndent = indent;
+            if (key == "name" && indent == kernelIndent)
+            {
+                kernel = Scalar(entry[(colon + 1)..]);
+                variant = 0;
+            }
+            else if (key == "code" && kernel != null)
+            {
+                byte[] code = Blob(entry[(colon + 1)..]);
+                yield return (new ShaderBlock(renderer, 0, code.Length, code.Length) { Kernel = kernel, Variant = variant++ }, code);
+            }
+        }
+    }
+
     public static (ShaderBlock[] Blocks, byte[] Blob) Programs(string text)
     {
         Dictionary<string, List<string>> tables = new();
@@ -142,8 +215,7 @@ static class ShaderYaml
             string key = value[..colon];
             if (key == "compressedBlob")
             {
-                try { blob = Convert.FromHexString(Scalar(value[(colon + 1)..])); }
-                catch (FormatException) { throw new InvalidDataException("Invalid shader blob hex data."); }
+                blob = Blob(value[(colon + 1)..]);
                 continue;
             }
             if (key is not ("platforms" or "offsets" or "compressedLengths" or "decompressedLengths")) continue;

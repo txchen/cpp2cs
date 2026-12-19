@@ -578,6 +578,43 @@ public sealed class WaveOneAssetTests : IDisposable
     }
 
     [Fact]
+    public void CheckUnityEventAssembliesEvenWhenTheReceiverCannotResolve()
+    {
+        Write("Assets/Runtime/Scripts.asmdef", """{"name":"Example.Runtime"}""");
+        string cache = Directory.CreateDirectory(Path.Combine(root, "cache")).FullName;
+        File.WriteAllText(Path.Combine(cache, "Package.asmdef"), """{"name":"Example.Package"}""");
+        Write("Assets/Bindings.prefab", """
+            MonoBehaviour:
+              m_PersistentCalls:
+                m_Calls:
+                - m_Target: {fileID: 42, guid: 11111111111111111111111111111111, type: 3}
+                  m_TargetAssemblyTypeName: 'Example.Listener,
+                    Old.Runtime, Version=1.0.0.0'
+                  m_MethodName: Receive
+                - m_TargetAssemblyTypeName: Example.Listener, Example.Runtime
+                - m_TargetAssemblyTypeName: Example.Button, Example.Package
+                - m_TargetAssemblyTypeName: UnityEngine.GameObject, UnityEngine.CoreModule
+                - m_TargetAssemblyTypeName: Example.Other, Assembly-CSharp-firstpass
+            """);
+        Assert.Equal(["UNITY_EVENT_MISSING_ASSEMBLY"], Audit("--package-cache", cache));
+        Assert.Equal("UnityEvent target Example.Listener references missing assembly Old.Runtime.", Assert.Single(Findings()).Detail);
+    }
+
+    [Fact]
+    public void CheckTheOuterAssemblyOfAWrappedGenericUnityEventTarget()
+    {
+        Write("Assets/Listener.asset", """
+            MonoBehaviour:
+              m_TargetAssemblyTypeName: 'Example.Listener`1[[Example.Message, Assembly-CSharp,
+                Version=1.0.0.0, Culture=neutral, PublicKeyToken=null]],
+                Old.Runtime'
+              m_MethodName: Receive
+            """);
+        Assert.Equal(["UNITY_EVENT_MISSING_ASSEMBLY"], Audit());
+        Assert.EndsWith("references missing assembly Old.Runtime.", Assert.Single(Findings()).Detail);
+    }
+
+    [Fact]
     public void ResolveStaticAndInstanceUnityEventsWithSerializedArgumentTypes()
     {
         Write("Assets/Listener.cs", """

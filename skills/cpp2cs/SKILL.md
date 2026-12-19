@@ -9,9 +9,9 @@ After the version check, choose the workflow:
 
 **Mono, standalone Unity projects or assets only:** Use `inspect-shaders`, `repair-assets` or `audit-assets` without IL2CPP inputs. Skip `inspect`, `dummy`, `scaffold`, `lift`, `slice`, `apply` and `verify`.
 
-- **Inspect shaders:** Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. See [Shader inspection](REFERENCE.md#shader-inspection) for batch input and stripped reflection.
+- **Inspect shaders:** Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. See [Shader inspection](REFERENCE.md#shader-inspection) for class-48 Shader and class-72 ComputeShader disassembly.
 - **Repair assets:** Follow [Asset repair and audit](REFERENCE.md#asset-repair-and-audit). If one DLL GUID covers multiple script file IDs, use `--guid-remap` with exact `(fromGuid, fromFileId)` pairs. Never remap that DLL by GUID alone.
-- **Audit assets:** Run `cpp2cs audit-assets --project DIR --report -` or use `--json`. Add `--portability` before WebGL or mobile ports. Check RGB24/RGBA32 expansion and block alignment. Preview compression changes with `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json` before staging.
+- **Audit assets:** Check [atlases, lifecycle placeholders and UnityEvent bindings before opening scenes](REFERENCE.md#before-opening-scenes-in-unity-editor). Run `cpp2cs audit-assets --project DIR --report -` or use `--json`. Add `--portability` before WebGL or mobile ports. Check RGB24/RGBA32 expansion and block alignment. Preview compression changes with `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json` before staging.
 
 **IL2CPP code recovery:**
 
@@ -23,7 +23,7 @@ After the version check, choose the workflow:
 
 For each native recovery verb, pass `--binary GameAssembly.dll --metadata global-metadata.dat`. Select `--assembly NAME` for each recovery target. Use `dummy --out DIR` for declaration DLLs only. Supply `--reference DIR` or `--dummy DIR` to override native reference or declaration synthesis. Supply dummy evidence for pre-v29 custom attributes.
 
-1. Run `cpp2cs --version`. Use the v0.11.0 release binary or .NET tool. Check for `0.11.0` and exit 0.
+1. Run `cpp2cs --version`. Use the v0.12.0 release binary or .NET tool. Check for `0.12.0` and exit 0.
 2. Run `cpp2cs inspect` with the input options. Check for a supported Windows AMD64 PE (`PE32+ AMD64`) or Linux AMD64 ELF (`ELF64 AMD64 SysV`), matching metadata (27–31 or 39) and the requested image. Copy exact method keys from stdout. Add `--project DIR [--out DIR]` to compute a scene-rooted stub `Frontier:`, or repeat `--coupling PREFIX` to query SDK coupling and transitive caller closure.
 3. Run `scaffold` with those inputs and `--out DIR` outside the checkout. Add `--script-identity-map` for script identities. Check for source in `DIR/src` and the requested map. Reuse DIR only for the same binary and metadata. Keep edits: if lift reports a conflict, verify the edited source or lift into a fresh directory.
 4. Run `lift --tier 0 --out DIR` with the same inputs. Deterministic Tier-0 lifting covers constants, empty void methods, straight-line constructors, write-barrier and static field getters/setters, field comparisons, scaled integer arguments, two-field integer expressions, compiler-generated event CAS loops and 1–3 call forwarders, with an automatic compile and 74-rule parity gate. On an existing partially recovered workspace (including multi-file `partial class` splits), run `lift --tier 0 --fill-stubs --out DIR` to replace only exact `NotImplementedException` placeholders without altering recovered bodies or sibling files. Inspect `needs-review.json` for open bodies. A throwing placeholder can compile. It is not a recovered body.

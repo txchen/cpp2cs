@@ -95,7 +95,7 @@ public static class Program
         {
             if (verb == "inspect-shaders")
             {
-                Console.WriteLine("cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]\nRead serialized shader YAML or scan a directory for .shader files. Filter by name substring. Use --disasm for DXBC instructions and .json for JSON output.");
+                Console.WriteLine("cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]\nRead serialized Shader or ComputeShader YAML. Scan .shader, .compute and shader .asset files. Filter by name substring. Use --disasm for DXBC instructions and .json for JSON output.");
                 return 0;
             }
             if (verb is "repair-assets" or "audit-assets")

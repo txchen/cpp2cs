@@ -282,29 +282,52 @@ static class PInvokeMetadata
 
     static bool? Agree(bool? first, bool? second) => first == second ? first : null;
 
-    internal static bool? StoresWin64LastError(IBinaryImage image, ulong[] entries, ulong address, HashSet<ulong> imports)
+    enum TlsValue { Unknown, Error, Vector, Index, Root, PageIndex, SlotIndex, Page, Data }
+
+    static ulong? ImportSlot(IBinaryImage image, ulong[] entries, Instruction call)
+    {
+        if (call.FlowControl == FlowControl.Call)
+        {
+            if (RuntimeExports.Instructions(image, call.NearBranchTarget, entries, limit: 1) is not
+                [{ Code: Code.Jmp_rm64 } thunk]) return null;
+            call = thunk;
+        }
+        return call.IsIPRelativeMemoryOperand && call.SegmentPrefix == Register.None ? call.IPRelativeMemoryAddress : null;
+    }
+
+    internal static bool? StoresWin64LastError(IBinaryImage image, ulong[] entries, ulong address,
+        HashSet<ulong> lastErrorImports, HashSet<ulong> tlsImports)
     {
         var info = new InstructionInfoFactory();
         int blocks = 12;
-        bool? Follow(ulong start, Dictionary<Register, string> values, bool stored)
+        bool? Follow(ulong start, Dictionary<Register, (TlsValue Kind, ulong Source)> values, bool stored, bool tlsLookup)
         {
             if (--blocks < 0) return null;
-            var code = RuntimeExports.Instructions(image, start, entries, indirectCalls: true);
+            var code = RuntimeExports.Instructions(image, start, entries, indirectCalls: true, limit: 24);
             foreach (var op in code)
             {
-                string? Value(Register register) => values.GetValueOrDefault(register.GetFullRegister());
+                (TlsValue Kind, ulong Source) Value(Register register) => values.GetValueOrDefault(register.GetFullRegister());
                 if (op.FlowControl == FlowControl.Return && op.Mnemonic == Mnemonic.Ret) return stored;
-                if (op.FlowControl == FlowControl.UnconditionalBranch) return Follow(op.NearBranchTarget, values, stored);
+                if (op.FlowControl == FlowControl.UnconditionalBranch) return Follow(op.NearBranchTarget, values, stored, tlsLookup);
                 if (op.FlowControl == FlowControl.ConditionalBranch)
                 {
-                    bool? fallthrough = Follow(op.NextIP, new(values), stored);
-                    return fallthrough.HasValue ? Agree(fallthrough, Follow(op.NearBranchTarget, values, stored)) : null;
+                    bool? fallthrough = Follow(op.NextIP, new(values), stored, tlsLookup);
+                    return fallthrough.HasValue ? Agree(fallthrough, Follow(op.NearBranchTarget, values, stored, tlsLookup)) : null;
                 }
-                if (op.FlowControl == FlowControl.IndirectCall && op.IsIPRelativeMemoryOperand &&
-                    op.SegmentPrefix == Register.None && imports.Contains(op.IPRelativeMemoryAddress))
+                if (op.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
                 {
+                    if (ImportSlot(image, entries, op) is not ulong slot) return null;
                     foreach (var register in Win64Volatile) values.Remove(register);
-                    values[Register.RAX] = "error";
+                    if (lastErrorImports.Contains(slot))
+                    {
+                        if (!tlsLookup) values[Register.RAX] = (TlsValue.Error, 0);
+                    }
+                    else if (tlsImports.Contains(slot) && !tlsLookup && values.ContainsValue((TlsValue.Error, 0)))
+                    {
+                        tlsLookup = true;
+                        values[Register.RAX] = (TlsValue.Root, 0);
+                    }
+                    else return null;
                     continue;
                 }
                 if (op.FlowControl != FlowControl.Next) return null;
@@ -313,46 +336,63 @@ static class PInvokeMetadata
                     (memory.Base != Register.RSP || memory.Index != Register.None || memory.Segment != Register.SS)))
                 {
                     if (stored || op.Code != Code.Mov_rm32_r32 || op.Op0Kind != OpKind.Memory || op.MemoryIndex != Register.None ||
-                        op.SegmentPrefix != Register.None || Value(op.MemoryBase) != "tls data" || Value(op.Op1Register) != "error")
+                        op.SegmentPrefix != Register.None || op.MemoryBase.GetSize() != 8 ||
+                        Value(op.MemoryBase).Kind is not (TlsValue.Data or TlsValue.Root) || Value(op.Op1Register).Kind != TlsValue.Error)
                         return null;
                     stored = true;
                     continue;
                 }
                 if (use.GetUsedRegisters().Any(register => Writes(register.Access) && register.Register.GetFullRegister() == Register.RSP) &&
                     !AdjustsStack(op)) return null;
-                string? value = null;
+                if (op.Code == Code.Mov_rm64_r64 && op.Op0Kind == OpKind.Memory && op.MemoryBase == Register.RSP &&
+                    op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None) continue;
+                (TlsValue Kind, ulong Source) value = default;
                 if (op.Mnemonic == Mnemonic.Mov && op.Op0Kind == OpKind.Register)
                 {
                     if (op.Op1Kind == OpKind.Register && op.Op1Register.GetSize() >= 4)
                     {
                         value = Value(op.Op1Register);
-                        if (value is "tls vector" or "tls data" && op.Op0Register.GetSize() != 8) value = null;
+                        if (op.Op0Register.GetSize() != 8 && value.Kind is TlsValue.Vector or TlsValue.Root or TlsValue.Page or TlsValue.Data)
+                            value = default;
                     }
                     else if (op.SegmentPrefix == Register.GS && op.MemoryBase == Register.None && op.MemoryIndex == Register.None)
                     {
                         // The Windows TEB holds the TLS vector at GS:58h and LastErrorValue at GS:68h.
                         value = (op.MemoryDisplacement64, op.Op0Register.GetSize()) switch
                         {
-                            (0x68, 4) => "error",
-                            (0x58, 8) => "tls vector",
-                            _ => null
+                            (0x68, 4) when !tlsLookup => (TlsValue.Error, 0),
+                            (0x58, 8) => (TlsValue.Vector, 0),
+                            _ => default
                         };
                     }
                     else if (op.IsIPRelativeMemoryOperand && op.SegmentPrefix == Register.None && op.Op0Register.GetSize() == 4)
-                        value = "tls index";
+                        value = (TlsValue.Index, op.IPRelativeMemoryAddress);
                     else if (op.Code == Code.Mov_r64_rm64 && op.SegmentPrefix == Register.None && op.MemoryDisplacement64 == 0 &&
-                        Value(op.MemoryBase) == "tls vector" && Value(op.MemoryIndex) == "tls index" && op.MemoryIndexScale == 8)
-                        value = "tls data";
+                        op.MemoryBase.GetSize() == 8 && op.MemoryIndexScale == 8)
+                        value = (Value(op.MemoryBase), Value(op.MemoryIndex)) switch
+                        {
+                            ((TlsValue.Vector, _), (TlsValue.Index, _)) => (TlsValue.Data, 0),
+                            ((TlsValue.Root, _), (TlsValue.PageIndex, var source)) => (TlsValue.Page, source),
+                            ((TlsValue.Page, var page), (TlsValue.SlotIndex, var slot)) when page == slot => (TlsValue.Data, 0),
+                            _ => default
+                        };
                 }
+                // Unity splits the thread-static index into two 16-bit indexes.
+                else if (op.Code == Code.Movzx_r32_rm16 && op.Op1Kind == OpKind.Register &&
+                    Value(op.Op1Register) is (TlsValue.Index, var low))
+                    value = (TlsValue.SlotIndex, low);
+                else if (op.Code == Code.Shr_rm32_imm8 && op.Op0Kind == OpKind.Register && op.Immediate8 == 16 &&
+                    Value(op.Op0Register) is (TlsValue.Index, var high))
+                    value = (TlsValue.PageIndex, high);
                 else if (op.Mnemonic is not (Mnemonic.Nop or Mnemonic.Endbr64 or Mnemonic.Add or Mnemonic.Sub or
                     Mnemonic.Push or Mnemonic.Pop or Mnemonic.Lea or Mnemonic.Xor or Mnemonic.Cmp or Mnemonic.Test)) return null;
                 foreach (var register in use.GetUsedRegisters())
                     if (Writes(register.Access)) values.Remove(register.Register.GetFullRegister());
-                if (value != null) values[op.Op0Register.GetFullRegister()] = value;
+                if (value.Kind != TlsValue.Unknown) values[op.Op0Register.GetFullRegister()] = value;
             }
             return null;
         }
-        return Follow(address, [], false);
+        return Follow(address, [], false, false);
     }
 
     static bool AdjustsStack(Instruction op) => op.Mnemonic == Mnemonic.Push ||

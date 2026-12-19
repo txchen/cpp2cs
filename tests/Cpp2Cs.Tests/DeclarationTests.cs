@@ -338,6 +338,37 @@ public class DeclarationTests
         Assert.False(DeclarationMetadata.Matches(original, fieldChange));
     }
 
+    [Fact]
+    public void EscapeOnlyReservedTypeNames()
+    {
+        var source = CSharpSyntaxTree.ParseText("""
+            public class Component
+            {
+                public struct field { }
+                public interface IReader { }
+                public enum State { Ready }
+                public delegate void Callback();
+                public class @class { }
+                public class @file { }
+                public class @required { }
+                public class @scoped { }
+                public class @extension { public @extension() { } ~@extension() { } }
+            }
+            """);
+        var assembly = CSharpCompilation.Create("Types", [source], [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var tree = Declarations.Source(assembly.GetTypeByMetadataName("Component")!);
+        string text = tree.ToString();
+        Assert.Contains("class Component", text);
+        Assert.Contains("struct field", text);
+        Assert.Contains("interface IReader", text);
+        Assert.Contains("enum State", text);
+        Assert.Contains("delegate void Callback", text);
+        Assert.Contains("class @class", text);
+        var emit = assembly.ReplaceSyntaxTree(source, tree).Emit(Stream.Null);
+        Assert.DoesNotContain(emit.Diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+    }
+
     [Theory]
     [InlineData("Amount", "public struct Amount { public static Amount operator +(Amount x, Amount y) => x; public static implicit operator int(Amount x) => 0; public static explicit operator Amount(int x) => default; }")]
     [InlineData("INumber`1", "public interface INumber<T> where T : INumber<T> { static abstract T operator +(T x, T y); static virtual implicit operator int(T x) => 0; }")]
@@ -543,7 +574,7 @@ public class DeclarationTests
         var trees = dummy.GlobalNamespace.GetTypeMembers().Select(t => Declarations.Source(t)).ToArray();
 
         // Verify the private nested <>c lambda helper retains internal accessibility so OuterWithLambda can call it.
-        var outerTree = trees.Single(t => t.ToString().Contains("class @OuterWithLambda", StringComparison.Ordinal)).ToString();
+        var outerTree = trees.Single(t => t.ToString().Contains("class OuterWithLambda", StringComparison.Ordinal)).ToString();
         Assert.Contains("internal int @__metadata_", outerTree);
 
         // Emit the scaffolded assembly and verify a caller can invoke Invoke(flag: true) using the preserved default!

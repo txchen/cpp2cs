@@ -4,8 +4,7 @@
 
 Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. Filter by a case-insensitive name substring. Keep the output outside the input. Omit `--out` for stdout. Use `.json` for a `shaders` array.
 
-- **One file:** Pass serialized shader YAML with any suffix, including an AssetRipper class-48 `.asset`. The reader looks for `m_ParsedForm:` or `compressedBlob:`.
-- **Directory:** The recursive scan selects only `.shader` files, ignoring case. For a batch of class-48 exports, copy the files to a scratch directory outside the project. Rename each copy from `.asset` to `.shader`. Copy its `.asset.meta` as `.shader.meta` to retain the GUID and texture bindings.
+- **Inputs:** Run `cpp2cs inspect-shaders --in PATH --disasm` on both class-48 Shader and class-72 ComputeShader YAML. Pass one file with any suffix or scan a directory for `.shader`, `.compute` and shader `.asset` files. Match each compute program to its kernel and variant by block number.
 - **Duplicate names or GUIDs:** Compare subshader tags, pass states and non-modifiable texture bindings. Compare compiled programs and YAML keyword sets before merging. Two shaders with the same name can differ by an `INSTANCING_ON` variant.
 - **DXBC:** Block offsets refer to the compressed blob. Program offsets refer to the decoded block. Check each program's buffer names, byte offsets, sizes, types, resource slots and semantic masks. If `RDEF` is absent, empty reflection does not mean zero uniforms. Read CBuffer byte offsets, texture slots and pass states from the YAML `m_ParsedForm`. Match the bindings to SM4/SM5 instructions from `--disasm`. Hex words preserve unsupported instructions. No DXBC does not imply an empty shader.
 
@@ -16,8 +15,14 @@ Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. 
 For a read-only audit, skip step 1. Use `cpp2cs audit-assets --project DIR --report -` or `--json`. Parse stdout as one AssetReport on exit 0 or 2. Do not combine stdout with `--write-manifest`. Add `--original DIR` for texture format evidence. Add `--portability` before WebGL, Android or iOS work.
 
 1. Run `cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src --identity-map work/script-identity-map.json --original player-data [--guid-remap remaps.json] --report repairs.json`. Select a new or empty output directory. Pass `--dry-run` (omitting `--out`) to preview every repair in `--report repairs.json` without copying or modifying project files. Use source from the same recovery as the map. Omit the code options to keep existing scripts. Omit the original directory to skip Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager path restoration and MonoBehaviour field restoration.
-2. Run `cpp2cs audit-assets --project repaired-project [--original player-data] [--built-data built-player-data] [--package-cache DIR] [--shim-dir Assets/Shims] [--addressables-spec spec.json] [--write-manifest manifest.json | --verify-manifest manifest.json] --report audit.json`. Keep the audit report outside the project. Pass `--package-cache DIR` to index external UPM package `.cs.meta` and `.dll.meta` files when `Library/PackageCache` is absent. On exit 2, use each item's project-relative path to locate the finding.
+2. Run `cpp2cs audit-assets --project repaired-project [--original player-data] [--built-data built-player-data] [--package-cache DIR] [--shim-dir Assets/Shims] [--addressables-spec spec.json] [--write-manifest manifest.json | --verify-manifest manifest.json] --report audit.json`. Keep the audit report outside the project. Pass `--package-cache DIR` to index external UPM package `.asmdef`, `.cs.meta` and `.dll.meta` files when `Library/PackageCache` is absent. On exit 2, use each item's project-relative path to locate the finding.
 3. Triage the remaining items. For missing scripts, check source, DLL and installed package metadata. For dummy shaders, prioritize by material reference count. Reconstruct the shader from authorized source or known material requirements. Preserve its metadata GUID and property names. Test the result in the target renderer and repeat the audit.
+
+### Before opening scenes in Unity Editor
+
+- Before rebuilding SpriteAtlas packables, check `m_PackedSprites` in the retail CAB and the original `m_SpritePackerMode`. If the atlases are empty and no code handles `SpriteAtlasManager.atlasRequested`, keep the original mode. Do not combine `SpriteAtlasV2Build` with `includeInBuild=false`.
+- Replace throwing lifecycle placeholders on `[ExecuteAlways]` and `[ExecuteInEditMode]` components. Check `Awake`, `OnEnable` and `Update` first. Keep temporary empty bodies in review.
+- After merging or renaming middleware `.asmdef` files, rerun `cpp2cs audit-assets --project DIR`. For each `UNITY_EVENT_MISSING_ASSEMBLY`, restore the assembly or update the UnityEvent `m_TargetAssemblyTypeName` binding. Repeat until the finding clears.
 
 ### Original player data
 
@@ -50,7 +55,7 @@ For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `
 | `MONOBEHAVIOUR_FIELD_RESTORE` | `MONOBEHAVIOUR_FIELD_DROPPED` |
 | `GUID_REMAP` | Match DLL scripts by `(fromGuid, fromFileId)`. A GUID-only rule also matches other file IDs. Set `toFileId` if the target ID changes. |
 | Manual or agent triage | `DUMMY_SHADER_PRESENT`, `MATERIAL_SHADER_PROP_MISSING`, `TILE_EMPTY_SPRITE`, `SHADER_FIND_MISSING`, `SHADER_RUNTIME_KEYWORD_STRIPPED`, `MATERIAL_ALPHATEST_CUTOFF_ONE`, `SHADER_DOUBLE_VERTEX_COLOR`, `SHADER_SPRITE_MISSING_RENDERER_COLOR`, `SHADER_UI_MISSING_PER_RENDERER_DATA` |
-| Manual or agent triage | `ANIM_EVENT_MISSING_RECEIVER`, `UNITY_EVENT_BROKEN_BINDING`, `CONTROLLER_BROKEN_REF`, `ADDRESSABLE_GUID_MISSING`, `QUALITY_STANDALONE_MISMATCH`, `RUNTIME_INIT_ON_LOAD_MISSING` |
+| Manual or agent triage | `ANIM_EVENT_MISSING_RECEIVER`, `UNITY_EVENT_BROKEN_BINDING`, `UNITY_EVENT_MISSING_ASSEMBLY`, `CONTROLLER_BROKEN_REF`, `ADDRESSABLE_GUID_MISSING`, `QUALITY_STANDALONE_MISMATCH`, `RUNTIME_INIT_ON_LOAD_MISSING` |
 | Manual or agent triage | `SPINE_PMA_ALPHA_IS_TRANSPARENCY`, `TEXTURE3D_ZERO_FLIPBOOK`, `WAV_INVALID_HEADER`, `SHIM_SCRIPT_AMBIGUOUS`, `SHIM_FIELD_UNREAD`, `CLIP_TRANSITION_EARLY_END`, `MANIFEST_FILE_MISSING`, `MANIFEST_HASH_MISMATCH`, `MANIFEST_UNEXPECTED_FILE` |
 | Manual or agent triage | `UNITY_OBJECT_NEW`, `UNITY_FINALIZER_API`, `SHADER_NON_MODIFIABLE_TEXTURE_MISSING`, `LOCALIZATION_SHARED_DATA_MISSING` |
 

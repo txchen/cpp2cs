@@ -75,6 +75,25 @@ public class FieldBodyTests
     }
 
     [Fact]
+    public void EscapeAnExplicitFieldInPropertyAccessors()
+    {
+        var source = CSharpSyntaxTree.ParseText("class Sample { int field; public int Count { get => @field; set => @field = value; } }");
+        var type = CSharpCompilation.Create("Example", [source], [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)])
+            .GetTypeByMetadataName("Sample")!;
+        var property = type.GetMembers("Count").OfType<IPropertySymbol>().Single();
+        string? Body(IMethodSymbol method, byte[] bytes, OpAccess access)
+        {
+            var ops = Decoder.Create(64, bytes, 0x1000).ToArray();
+            var field = new FieldAccess(0x1000, "this", "field", "System.Int32", access, access == OpAccess.Write ? "arg0" : null);
+            MethodContract contract = new("Example.dll!0x06000001", "", 0x1000, new("Example.dll", "Sample", 0x06000001, 0, null))
+                { CompleteExtent = true, Blocks = [new(0x1000, ops, [])], Fields = [field] };
+            return FieldBody.Prove(contract, method);
+        }
+        Assert.Equal(" { return this.@field; }", Body(property.GetMethod!, [0x8b, 0x41, 0x10, 0xc3], OpAccess.Read));
+        Assert.Equal(" { this.@field = @value; }", Body(property.SetMethod!, [0x89, 0x51, 0x10, 0xc3], OpAccess.Write));
+    }
+
+    [Fact]
     public void EmitOnlyTypedGetterOnThisReceiver()
     {
         var method = Sample().GetMembers("Read").OfType<IMethodSymbol>().Single();

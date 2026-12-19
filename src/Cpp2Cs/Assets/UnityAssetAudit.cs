@@ -15,6 +15,10 @@ sealed class UnityAssetAudit
     static readonly Regex Motion = new(@"(?m)^[ \t]*(?:- )?m_Motion:[ \t]*(\{[^}]*\})");
     readonly ILookup<string, string> assets;
     readonly HashSet<string> specGuids = new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> eventAssemblies = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Assembly-CSharp", "Assembly-CSharp-firstpass", "mscorlib", "netstandard"
+    };
     readonly bool addressables;
     readonly string qualityPath;
     readonly bool completeSources;
@@ -35,7 +39,7 @@ sealed class UnityAssetAudit
     sealed record SceneObject(string Kind, string Body);
     sealed record AnimationTarget(string Site, INamedTypeSymbol?[] Components);
 
-    public UnityAssetAudit(string root, string[] files, string? spec, Action<string, string, string> finding)
+    public UnityAssetAudit(string root, string[] files, string? spec, Action<string, string, string> finding, string? packageCache)
     {
         assets = files.Where(path => path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) &&
             (File.Exists(path[..^5]) || Directory.Exists(path[..^5])))
@@ -54,6 +58,18 @@ sealed class UnityAssetAudit
             references: CoreRef == null ? [] : [CoreRef]);
         var assemblies = files.Where(path => path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase))
             .Select(path => (Directory: Path.GetDirectoryName(path)!, Name: AssemblyName(path))).ToArray();
+        eventAssemblies.UnionWith(assemblies.Select(entry => entry.Name));
+        var packages = BuiltInPackageGuids.SelectProjectPackageFiles(root, packageCache);
+        foreach (string path in files.Where(path => Ends(path, ".dll")).Concat(packages))
+        {
+            if (Ends(path, ".asmdef")) eventAssemblies.Add(AssemblyName(path));
+            if (!Ends(path, ".dll")) continue;
+            try
+            {
+                if (System.Reflection.AssemblyName.GetAssemblyName(path).Name is string name) eventAssemblies.Add(name);
+            }
+            catch (BadImageFormatException) { }
+        }
         List<(INamedTypeSymbol Type, string Assembly)> types = [];
         List<IMethodSymbol> methods = [];
         foreach (var tree in trees)
@@ -197,7 +213,7 @@ sealed class UnityAssetAudit
     {
         try
         {
-            using var json = JsonDocument.Parse(File.ReadAllBytes(path));
+            using var json = JsonDocument.Parse(File.ReadAllText(path));
             if (json.RootElement.ValueKind == JsonValueKind.Object && json.RootElement.TryGetProperty("name", out var name) &&
                 name.ValueKind == JsonValueKind.String) return name.GetString() ?? "";
         }
@@ -257,6 +273,8 @@ sealed class UnityAssetAudit
             }
 
         if (path == qualityPath) CheckQuality(text, Add);
+        if (extension is (".unity" or ".prefab" or ".asset") && text.Contains("m_TargetAssemblyTypeName:", StringComparison.Ordinal))
+            CheckEventAssemblies(text, Add);
         if (text.Contains("m_PersistentCalls:", StringComparison.Ordinal)) CheckEvents(text, Add);
     }
 
@@ -356,6 +374,23 @@ sealed class UnityAssetAudit
 
     static IEnumerable<string> ComponentIds(string owner) =>
         Blocks(owner, "m_Component").SelectMany(ListItems).Select(ReferenceId);
+
+    void CheckEventAssemblies(string text, Action<string, string> add)
+    {
+        const string pattern = @"(?m)^([ \t]*)(?:- )?m_TargetAssemblyTypeName:[ \t]*(?<part>[^\r\n]*)(?:\r?\n\1[ \t]+(?<part>[^:\r\n]+)\r?$)*";
+        foreach (Match match in Regex.Matches(text, pattern))
+        {
+            string target = Scalar(string.Join(' ', match.Groups["part"].Captures.Select(part => part.Value.Trim())));
+            int comma = target.IndexOf(',', target.LastIndexOf(']') + 1);
+            if (comma <= 0) continue;
+            string assembly = target[(comma + 1)..].Split(',', 2)[0].Trim();
+            if (assembly.Length == 0 || eventAssemblies.Contains(assembly) ||
+                assembly.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase) ||
+                assembly.StartsWith("Unity.", StringComparison.OrdinalIgnoreCase) ||
+                assembly.StartsWith("System", StringComparison.OrdinalIgnoreCase)) continue;
+            add("UNITY_EVENT_MISSING_ASSEMBLY", $"UnityEvent target {target[..comma]} references missing assembly {assembly}.");
+        }
+    }
 
     void CheckEvents(string text, Action<string, string> add)
     {

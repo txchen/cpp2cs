@@ -59,6 +59,13 @@ sealed class PeImage : IBinaryImage
     public EhTryBlock[] TryBlocks(ulong functionStart) =>
         tryBlocks.TryGetValue(functionStart, out var blocks) ? blocks : [];
 
+    bool MatchesName(ulong address, byte[] expected)
+    {
+        for (int i = 0; i < expected.Length; i++)
+            if (Read(address + (uint)i, 1, SectionCharacteristics.MemRead)[0] != expected[i]) return false;
+        return true;
+    }
+
     public ulong? TryResolveSymbol(string exportName)
     {
         var directory = Exports;
@@ -76,9 +83,7 @@ sealed class PeImage : IBinaryImage
             for (uint i = 0; i < count; i++)
             {
                 ulong p = Base + ReadWord(names + 4 * i);
-                int n = 0;
-                while (n < name.Length && Read(p + (uint)n, 1, read)[0] == name[n]) n++;
-                if (n != name.Length) continue;
+                if (!MatchesName(p, name)) continue;
                 ushort ordinal = BinaryPrimitives.ReadUInt16LittleEndian(Read(ordinals + 2 * i, 2, read));
                 if (ordinal >= functions || found != null) return null;
                 ulong target = Base + ReadWord(entries + 4u * ordinal);
@@ -123,8 +128,7 @@ sealed class PeImage : IBinaryImage
                     ulong entry = Word(Base + lookup + slot * 8);
                     if (entry == 0) break;
                     if (entry > uint.MaxValue - 2) continue;
-                    if (Read(Base + entry + 2, expected.Length, SectionCharacteristics.MemRead).SequenceEqual(expected))
-                        result.Add(Base + imports + slot * 8);
+                    if (MatchesName(Base + entry + 2, expected)) result.Add(Base + imports + slot * 8);
                 }
             }
         }

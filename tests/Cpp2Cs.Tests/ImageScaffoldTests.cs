@@ -146,10 +146,10 @@ public class ImageScaffoldTests
             string depDir = Path.Combine(workspace, "src", "Dependent.dll");
             string depPrimary = Path.Combine(depDir, "Dependent.cs");
             string depOriginal = File.ReadAllText(depPrimary);
-            Assert.Contains("public static class @Dependent", depOriginal);
-            File.WriteAllText(depPrimary, "public static partial class @Dependent\n{\n}\n");
+            Assert.Contains("public static class Dependent", depOriginal);
+            File.WriteAllText(depPrimary, "public static partial class Dependent\n{\n}\n");
             string depPart = Path.Combine(depDir, "Dependent.Part2.cs");
-            File.WriteAllText(depPart, depOriginal.Replace("public static class @Dependent", "public static partial class @Dependent", StringComparison.Ordinal));
+            File.WriteAllText(depPart, depOriginal.Replace("public static class Dependent", "public static partial class Dependent", StringComparison.Ordinal));
             Assert.Equal(0, Run("verify"));
             Assert.True(File.Exists(Path.Combine(workspace, "verified", "src", "Dependent.dll", "Dependent.cs")));
             Assert.True(File.Exists(Path.Combine(workspace, "verified", "src", "Dependent.dll", "Dependent.Part2.cs")));
@@ -160,7 +160,7 @@ public class ImageScaffoldTests
             string outsideDir = Path.Combine(root, "outside");
             Directory.CreateDirectory(outsideDir);
             string outsideFile = Path.Combine(outsideDir, "Outside.cs");
-            File.WriteAllText(outsideFile, "public static partial class @Dependent {}");
+            File.WriteAllText(outsideFile, "public static partial class Dependent {}");
             string linkedDir = Path.Combine(depDir, "linked-sub");
             Directory.CreateSymbolicLink(linkedDir, outsideDir);
             Assert.Equal(1, Run("verify"));

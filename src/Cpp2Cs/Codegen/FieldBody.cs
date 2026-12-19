@@ -33,7 +33,7 @@ static class FieldBody
             field.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.CompilerGeneratedAttribute");
         if (!backing && !SyntaxFacts.IsValidIdentifier(field.Name)) return null;
         if (backing) return "field";
-        return field.IsStatic ? Declarations.Type(method.ContainingType) + ".@" + field.Name : "this.@" + field.Name;
+        return (field.IsStatic ? Declarations.Type(method.ContainingType) : "this") + "." + Declarations.Id(field.Name);
     }
 
     internal static (int Width, bool Signed, bool IsFloat) FieldLayout(ITypeSymbol type)
