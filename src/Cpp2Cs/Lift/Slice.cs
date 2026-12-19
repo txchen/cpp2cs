@@ -11,6 +11,11 @@ namespace Cpp2Cs;
 
 sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, IReadOnlySet<string>? vectorConsumers = null, IReadOnlySet<string>? assemblies = null)
 {
+    static readonly (Register, int)[] Win64Inputs =
+    [
+        (Register.RCX, 8), (Register.RDX, 8), (Register.R8, 8), (Register.R9, 8),
+        (Register.ZMM0, 8), (Register.ZMM1, 8), (Register.ZMM2, 8), (Register.ZMM3, 8)
+    ];
     readonly Dictionary<string, int> indices = Enumerable.Range(0, metadata.Methods.Length)
         .Where(m => InScope(metadata, m, assemblies)).ToDictionary(m => Key(metadata, m));
     static bool InScope(Metadata metadata, int method, IReadOnlySet<string>? assemblies) =>
@@ -227,7 +232,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
 
     enum FuncletValKind { TypeSlotAddress, TypeInfo }
 
-    readonly Dictionary<ulong, bool> metadataSlotResolvers = [];
+    readonly Dictionary<(ulong Target, bool Project), bool> metadataSlotResolvers = [];
     bool objectClassResolved;
     ulong? objectClassGlobal;
 
@@ -241,16 +246,14 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         return objectClassGlobal;
     }
 
-    bool IsMetadataSlotResolver(ulong target)
+    bool IsMetadataSlotResolver(ulong target, bool project = false)
     {
-        if (metadataSlotResolvers.TryGetValue(target, out bool cached)) return cached;
-        metadataSlotResolvers[target] = false;
-        bool result = CheckMetadataSlotResolver(target);
-        metadataSlotResolvers[target] = result;
-        return result;
+        if (metadataSlotResolvers.TryGetValue((target, project), out bool cached)) return cached;
+        metadataSlotResolvers[(target, project)] = false;
+        return metadataSlotResolvers[(target, project)] = CheckMetadataSlotResolver(target, project);
     }
 
-    bool CheckMetadataSlotResolver(ulong target)
+    bool CheckMetadataSlotResolver(ulong target, bool project)
     {
         if (IsObjectNewTarget(target) || MatchesHelperExport(target, assignable.Value))
             return false;
@@ -258,11 +261,12 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         var arg0Reg = abi.Argument(0, false).Register.GetFullRegister();
         ulong cur = target;
         PhysicalMethod? trace = null;
+        bool bindsDl = false;
         for (int hop = 0; hop < 4; hop++)
         {
             cur = RuntimeExports.ResolveThunk(image, cur, sorted);
             if (entries.Contains(cur) || IsObjectNewTarget(cur) || MatchesHelperExport(cur, assignable.Value)) return false;
-            if (ResolvesTypes(cur)) return true;
+            if (ResolvesTypes(cur)) return !project;
             try { trace = PhysicalMethods.TraceFunclet(image, cur, sorted); }
             catch (InvalidDataException) { return false; }
             var ops = trace.Instructions;
@@ -271,11 +275,19 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 ops[^1].NearBranchTarget != cur &&
                 !ops[..^1].Any(o => o.Op0Kind == OpKind.Register && o.Op0Register.GetFullRegister() == arg0Reg && o.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push)))
             {
+                if (project && ops is not [{ Code: Code.Mov_r8_imm8, Op0Register: Register.DL, Immediate8: 1 }, _]) return false;
+                bindsDl = true;
                 cur = ops[^1].NearBranchTarget;
                 continue;
             }
             if (ops.Length is >= 2 and <= 8 && ops[^1].FlowControl == FlowControl.Return)
             {
+                if (project && ops is not [
+                    { Code: Code.Sub_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 },
+                    { Code: Code.Call_rel32_64 },
+                    { Mnemonic: Mnemonic.Or, HasLockPrefix: true, MemoryBase: Register.RSP, MemoryIndex: Register.None,
+                        SegmentPrefix: Register.None, MemoryDisplacement64: 0, Op1Kind: OpKind.Immediate8to32, Immediate8: 0 },
+                    { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 }, { Code: Code.Retnq }]) return false;
                 int callIdx = -1;
                 bool ok = true;
                 for (int idx = 0; idx < ops.Length - 1; idx++)
@@ -298,9 +310,14 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             break;
         }
         if (trace == null || trace.Instructions.Length == 0) return false;
-        if (ResolvesTypes(cur)) return true;
+        if (ResolvesTypes(cur)) return !project;
+        if (trace.Instructions[0].IP != cur) return false;
 
-        var blocks = ControlFlow.Split(trace, cur, entries).ToDictionary(b => b.Start);
+        if (project && (!trace.Complete || trace.Handler || trace.Instructions.Any(op =>
+            op.FlowControl == FlowControl.IndirectCall || op.FlowControl == FlowControl.Call && entries.Contains(op.NearBranchTarget)))) return false;
+        var resolverBlocks = ControlFlow.Split(trace, cur, entries);
+        if (project && !bindsDl && !RuntimeGuards.MetadataContinuation(resolverBlocks, cur, "System.Void", abi, preserved: [arg0Reg])) return false;
+        var blocks = resolverBlocks.ToDictionary(b => b.Start);
         if (!blocks.ContainsKey(cur)) return false;
         var volatileFull = abi.VolatileRegisters.Select(r => r.GetFullRegister()).ToHashSet();
 
@@ -308,6 +325,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         bool testedTagBit = false;
         bool decodedSlotTag = false;
         bool returnsLoadedSlot = false;
+        bool storedSlot = false;
 
         var queue = new Queue<(ulong Start, HashSet<Register> AddrRegs, HashSet<Register> ValRegs, HashSet<Register> TagRegs, bool Loaded, bool Tested)>();
         var visited = new HashSet<ulong>();
@@ -329,6 +347,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     addrRegs.Contains(op.MemoryBase.GetFullRegister()) &&
                     op.Op1Kind == OpKind.Register && op.Op1Register.GetSize() == 8)
                 {
+                    if (project && (!op.MemoryBase.IsGPR64() || !op.HasLockPrefix || op.SegmentPrefix != Register.None ||
+                        !AddsZero(blk.Instructions, op))) return false;
                     var dst = op.Op1Register.GetFullRegister();
                     valRegs.Add(dst);
                     tagRegs.Add(dst);
@@ -337,9 +357,16 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     loadedFromSlot = true;
                     continue;
                 }
+                if (project && op.Op0Kind == OpKind.Memory && op.MemoryBase != Register.RSP &&
+                    op.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Cmpxchg))
+                {
+                    if (!tested || op.Code != Code.Mov_rm64_r64 || !addrRegs.Contains(op.MemoryBase) ||
+                        op.MemoryIndex != Register.None || op.MemoryDisplacement64 != 0 || op.SegmentPrefix != Register.None) return false;
+                    storedSlot = true;
+                }
                 if (op.Mnemonic == Mnemonic.Mov && op.Op0Kind == OpKind.Register && op.Op0Register.GetSize() == 8 &&
                     op.Op1Kind == OpKind.Memory && op.MemoryIndex == Register.None && op.MemoryDisplacement64 == 0 &&
-                    addrRegs.Contains(op.MemoryBase.GetFullRegister()))
+                    (!project || op.MemoryBase.IsGPR64() && op.SegmentPrefix == Register.None) && addrRegs.Contains(op.MemoryBase.GetFullRegister()))
                 {
                     var dst = op.Op0Register.GetFullRegister();
                     valRegs.Add(dst);
@@ -368,7 +395,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 if (op.Mnemonic == Mnemonic.Shr && op.Op0Kind == OpKind.Register && tagRegs.Contains(op.Op0Register.GetFullRegister()))
                 {
                     var dst = op.Op0Register.GetFullRegister();
-                    if (op.Op1Kind == OpKind.Immediate8 && op.Immediate8 == 29)
+                    if (op.Op1Kind == OpKind.Immediate8 && op.Immediate8 == 29 && (!project || tested))
                         decodedSlotTag = true;
                     addrRegs.Remove(dst);
                     valRegs.Remove(dst);
@@ -380,14 +407,14 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     op.Op1Kind is OpKind.Immediate32 or OpKind.Immediate32to64 && unchecked((uint)op.GetImmediate(1)) == 0x0FFFFFFFu)
                 {
                     var dst = op.Op0Register.GetFullRegister();
-                    decodedSlotTag = true;
+                    if (!project) decodedSlotTag = true;
                     addrRegs.Remove(dst);
                     valRegs.Remove(dst);
                     tagRegs.Remove(dst);
                     continue;
                 }
                 if ((op.Mnemonic == Mnemonic.Test && op.Op0Kind == OpKind.Register && tagRegs.Contains(op.Op0Register.GetFullRegister()) &&
-                        op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate32 or OpKind.Immediate32to64 && (op.GetImmediate(1) & 1UL) == 1UL) ||
+                        op.Op1Kind is OpKind.Immediate8 or OpKind.Immediate32 or OpKind.Immediate32to64 && (project ? op.GetImmediate(1) == 1 : (op.GetImmediate(1) & 1UL) == 1UL)) ||
                     (op.Mnemonic == Mnemonic.Bt && op.Op0Kind == OpKind.Register && tagRegs.Contains(op.Op0Register.GetFullRegister()) &&
                         op.Op1Kind == OpKind.Immediate8 && op.Immediate8 == 0))
                 {
@@ -397,7 +424,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 }
                 if (op.FlowControl == FlowControl.Return)
                 {
-                    if (loaded && valRegs.Contains(Register.RAX))
+                    if (loaded && (!project || tested) && valRegs.Contains(Register.RAX))
                         returnsLoadedSlot = true;
                     continue;
                 }
@@ -420,7 +447,26 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     queue.Enqueue((edge.Target, addrRegs, valRegs, tagRegs, loaded, tested));
         }
 
-        return loadedFromSlot && testedTagBit && decodedSlotTag && returnsLoadedSlot;
+        return loadedFromSlot && testedTagBit && decodedSlotTag && returnsLoadedSlot && (!project || storedSlot);
+    }
+
+    static bool AddsZero(Instruction[] ops, Instruction add)
+    {
+        var info = new InstructionInfoFactory();
+        var source = add.Op1Register;
+        for (int i = Array.IndexOf(ops, add) - 1; i >= 0; i--)
+        {
+            var op = ops[i];
+            if (op.FlowControl != FlowControl.Next) return false;
+            if (!info.GetInfo(op).GetUsedRegisters().Any(r => r.Register.GetFullRegister() == source && r.Access != OpAccess.Read)) continue;
+            if (op.Op0Register.GetFullRegister() != source || op.Op0Register.GetSize() < 4) return false;
+            if (op.Mnemonic == Mnemonic.Xor && op.Op0Register == op.Op1Register) return true;
+            if (op.Mnemonic != Mnemonic.Mov) return false;
+            if (op.Op1Kind is OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64) return op.GetImmediate(1) == 0;
+            if (op.Op1Kind != OpKind.Register) return false;
+            source = op.Op1Register.GetFullRegister();
+        }
+        return false;
     }
 
     ulong? FindObjectClassGlobal()
@@ -1084,7 +1130,11 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             specific = false;
             return true;
         }
-        if (MatchesHelperExport(target, arrayNewSpecific.Value) || innerArrayNewSpecific.Value is ulong inns && RuntimeExports.ForwardsTo(image, target, inns, sorted))
+        if (MatchesHelperExport(target, arrayNewSpecific.Value) || innerArrayNewSpecific.Value is ulong inns &&
+            (RuntimeExports.ForwardsTo(image, target, inns, sorted) || Abi.For(image.Format) is Win64 &&
+             RuntimeExports.Instructions(image, target, sorted, limit: 2) is [
+                 { Mnemonic: Mnemonic.Mov, Op0Register: Register.EDX, Op1Register: Register.EDX },
+                 { FlowControl: FlowControl.UnconditionalBranch } jump] && RuntimeExports.ForwardsTo(image, jump.NearBranchTarget, inns, sorted)))
         {
             specific = true;
             return true;
@@ -1355,37 +1405,53 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             }
             var abi = Abi.For(image.Format);
             var firstArgReg = abi.Argument(0, false).Register;
-            IEnumerable<Register> CallInputs(Instruction op)
+            (Register, int)[] CallInputs(Instruction op)
             {
-                if (op.FlowControl == FlowControl.IndirectCall || abi is not Win64) return abi.VolatileRegisters;
-                var candidates = targets[op.NearBranchTarget].ToArray();
-                if (candidates.Length == 0)
+                if (abi is not Win64) return [.. abi.VolatileRegisters.Select(r => (r, 8))];
+                if (op.FlowControl == FlowControl.IndirectCall) return Win64Inputs;
+                ulong target = op.NearBranchTarget;
+                if (!targets.Contains(target))
                 {
-                    if (MatchesHelperExport(op.NearBranchTarget, classInit.Value) || IsBarrierMarkTarget(op.NearBranchTarget))
-                        return [firstArgReg];
-                    return abi.VolatileRegisters;
+                    exceptions ??= new(image, sorted);
+                    if (exceptions.NullThrow(target) || exceptions.BoundsThrow(target)) return [];
+                    if (MatchesHelperExport(target, classInit.Value) || IsBarrierMarkTarget(target) || IsObjectNewTarget(target) ||
+                        MatchesHelperExport(target, metadataInit.Value) || ResolvesTypes(target) || IsMetadataSlotResolver(target, project: true))
+                        return [(firstArgReg, 8)];
+                    if (IsArrayNewTarget(target, out _) || MatchesHelperExport(target, assignable.Value) || MatchesHelperExport(target, valueBox.Value))
+                        return [(Register.RCX, 8), (Register.RDX, 8)];
+                    if (IsWriteBarrierTarget(target)) return [(Register.RCX, 8), (Register.RDX, 8), (Register.R8, 8)];
+                    return Win64Inputs;
                 }
-                HashSet<Register> inputs = [];
-                foreach (var t in candidates)
+                if (image.Read(target, 1, SectionCharacteristics.MemExecute)[0] == 0xc3) return [];
+                Dictionary<Register, int> inputs = [];
+                foreach (var t in targets[target])
                 {
                     var row = metadata.Methods[t.Method];
+                    var sig = types.Signature(t.Method, t.ClassInstance, t.MethodInstance);
                     var cursor = new AbiCursor(abi);
-                    if (types.NeedsBuffer(row.Result) != false) inputs.Add(cursor.Next(ParamClass.Integer).Location.Register);
-                    if ((row.Flags & 16) == 0) inputs.Add(cursor.Next(ParamClass.Integer).Location.Register);
-                    foreach (var parameter in types.Signature(t.Method, t.ClassInstance, t.MethodInstance).Parameters)
-                        inputs.Add(cursor.Next(parameter is "System.Single" or "System.Double" ? ParamClass.Float : ParamClass.Integer).Location.Register);
-                    if (t.Spec >= 0 || row.Container >= 0) inputs.Add(cursor.Next(ParamClass.Integer).Location.Register);
+                    void Add(ParamClass kind = ParamClass.Integer, int width = 8)
+                    {
+                        var register = cursor.Next(kind).Location.Register.GetFullRegister();
+                        if (register != Register.None) inputs[register] = Math.Max(inputs.GetValueOrDefault(register), width);
+                    }
+                    if (CallAnalysis.NeedsBuffer(metadata, types, owners, t.Method, sig) != false) Add();
+                    if ((row.Flags & 16) == 0) Add();
+                    foreach (var parameter in sig.Parameters)
+                        Add(parameter is "System.Single" or "System.Double" ? ParamClass.Float : ParamClass.Integer, RuntimeGuards.ValueWidth(parameter));
+                    if (t.Spec >= 0 || row.Container >= 0) Add();
                 }
-                return inputs;
+                return [.. inputs.Select(p => (p.Key, p.Value))];
             }
             var init = RuntimeGuards.Find(blocks, physical.Handler, a => !entries.Contains(a), types.Slot, _ => false, classInit.Value,
                 forwardsToClassInit: a => MatchesHelperExport(a, classInit.Value), receiver: firstArgReg)
-                .Where(g => RuntimeGuards.MetadataContinuation(blocks, g.UserPath, types.Type(method.Result), abi, CallInputs)).ToList();
+                .Where(g => RuntimeGuards.MetadataContinuation(blocks, g.UserPath, types.Type(method.Result), abi, CallInputs,
+                    g.PreservedRegister == Register.None ? null : [g.PreservedRegister])).ToList();
             var metadataGuards = RuntimeGuards.MetadataGuards(blocks, image.IsWritableFlag, a => types.Slot(a) != null, a => !entries.Contains(a)).ToArray();
             foreach (var guard in metadataGuards)
             {
                 if (!physical.Handler && guard.TaggedSlots && guard.Slots.All(a => image.IsWritableFlag(a) && image.IsWritableFlag(a + 7)) &&
-                    (MatchesHelperExport(guard.Helper, metadataInit.Value) || ResolvesTypes(guard.Helper) && guard.Slots.All(a => types.Slot(a)?.Kind == 2)) &&
+                    (MatchesHelperExport(guard.Helper, metadataInit.Value) || abi is Win64 && IsMetadataSlotResolver(guard.Helper, project: true) ||
+                     ResolvesTypes(guard.Helper) && guard.Slots.All(a => types.Slot(a)?.Kind == 2)) &&
                     RuntimeGuards.MetadataContinuation(blocks, guard.Projection.UserPath, types.Type(method.Result), abi, CallInputs))
                     init.Add(guard.Projection);
                 else
@@ -1953,7 +2019,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 if (table.LoadSite is ulong site) memoryFacts.Add(site);
             foreach (var i in physical.Instructions.Where(i => i.FlowControl == FlowControl.Next))
             {
-                if (i.Mnemonic == Mnemonic.Nop || memoryFacts.Contains(i.IP) || staticLoads.Contains(i.IP)) continue;
+                if (i.Mnemonic == Mnemonic.Nop || memoryFacts.Contains(i.IP) || staticLoads.Contains(i.IP) ||
+                    i.Code == Code.Cdqe && physical.Tables.Any(t => t.LoadSite == i.NextIP)) continue;
                 if (i.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && i.Op0Register == i.Op1Register && i.Op1Kind == OpKind.Register) continue;
                 if (i.Mnemonic == Mnemonic.Movaps && (i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register ||
                     abi is Win64 && i.MemoryBase == Register.RSP && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None &&

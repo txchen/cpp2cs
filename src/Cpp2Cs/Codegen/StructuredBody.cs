@@ -9,8 +9,8 @@ static class StructuredBody
         Func<string, IMethodSymbol?> resolveMethod, Func<string, INamedTypeSymbol?> resolveType,
         ulong? staticOffset = null, Func<INamedTypeSymbol, ulong, IFieldSymbol?>? staticField = null)
     {
-        if (!BlockEvaluator.Supports(owner) || contract.Unknowns.Any(u => u.Reason != "return value") ||
-            StructuredCfg.Build(contract) is not { } regions) return null;
+        if (!BlockEvaluator.Supports(owner) || StructuredCfg.Build(contract, out var traps, out var trapSites) is not { } regions ||
+            contract.Unknowns.Any(u => u.Reason != "return value" && !(u.Reason == "identify the cold fault" && trapSites.Contains(u.Site)))) return null;
         var context = new EvalContext(contract, owner, resolveMethod, resolveType, staticOffset, staticField, true);
         bool early = false, diamond = false, cache = false, dispatch = false;
         int locals = 0;
@@ -43,6 +43,8 @@ static class StructuredBody
                 }
                 var type = values.FirstOrDefault(v => v.Type != null)?.Type;
                 if (type == null && reg == result) type = owner.ReturnType;
+                if (type == null && values.FirstOrDefault(v => v.Kind == EvalKind.Scalar) is { } scalar)
+                    type = resolveType(scalar.Width == 4 ? "System.Single" : "System.Double");
                 if (type == null && values.All(v => v.Kind == EvalKind.Immediate && v.Width >= 4)) type = resolveType("System.Int32");
                 if (type == null || values.Any(v => BlockEvaluator.Format(v, type) == null)) continue;
                 string name = "_phi" + locals++;
@@ -61,12 +63,12 @@ static class StructuredBody
                 if (ends) return false;
                 if (region is BlockRegion block)
                 {
-                    if (!BlockEvaluator.Run(context, state, block.Instructions, output)) return false;
+                    if (!BlockEvaluator.Run(context, state, block.Instructions, output, traps)) return false;
                     continue;
                 }
                 if (region is ReturnRegion ret)
                 {
-                    if (!BlockEvaluator.Run(context, state, ret.Instructions, output) || !BlockEvaluator.Finish(context, state, output, ret.TailCall)) return false;
+                    if (!BlockEvaluator.Run(context, state, ret.Instructions, output, traps) || !BlockEvaluator.Finish(context, state, output, ret.TailCall)) return false;
                     ends = true;
                     continue;
                 }

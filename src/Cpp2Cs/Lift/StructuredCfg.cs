@@ -48,12 +48,30 @@ static class StructuredCfg
         return Inputs(start);
     }
 
-    public static Region[]? Build(MethodContract contract)
+    public static Region[]? Build(MethodContract contract) => Build(contract, out _, out _);
+
+    public static Region[]? Build(MethodContract contract, out HashSet<ulong> nullTrapBranches, out HashSet<ulong> nullTrapSites)
     {
+        nullTrapBranches = [];
+        nullTrapSites = [];
         if (!contract.CompleteExtent || contract.OpaqueHandler || contract.Blocks.Length is 0 or > 32 ||
             contract.Blocks.Sum(b => b.Instructions.Length) > 160 || contract.Calls.Count(c => !TypedReturn.IsWriteBarrierHelper(c.RuntimeHelper)) > 12)
             return null;
         var blocks = contract.Blocks.ToDictionary(b => b.Start);
+        HashSet<ulong> traps = [];
+        foreach (var block in contract.Blocks)
+        {
+            if (block.Instructions is not [.., var test, { Mnemonic: Mnemonic.Je or Mnemonic.Jne } branch] ||
+                !RuntimeGuards.IsNullTest(test, out _) || block.Edges is not [{ Kind: "taken" } yes, { Kind: "otherwise" } no] ||
+                yes.Target != branch.NearBranchTarget || no.Target != branch.NextIP) continue;
+            var (cold, live) = branch.Mnemonic == Mnemonic.Je ? (yes, no) : (no, yes);
+            if (!blocks.TryGetValue(cold.Target, out var trap) || !TypedReturn.IsNullTrapBlock(contract, trap)) continue;
+            nullTrapBranches.Add(branch.IP);
+            foreach (var op in trap.Instructions) nullTrapSites.Add(op.IP);
+            traps.Add(trap.Start);
+            blocks[block.Start] = block with { Edges = [new("next", live.Target, [])] };
+        }
+        foreach (ulong trap in traps) blocks.Remove(trap);
         Dictionary<ulong, (Register Index, Register[] Clobbered)> switches = [];
         foreach (var map in contract.Switches)
             if (!NormalizeSwitch(blocks, map, switches)) return null;
@@ -88,9 +106,11 @@ static class StructuredCfg
             List<Instruction> prefix = [];
             while (start != stop)
             {
-                if (!visited.Remove(start) || !post[start].Contains(stop)) return null;
+                if (!post[start].Contains(stop)) return null;
                 var block = blocks[start];
                 var ops = block.Instructions;
+                if (!visited.Remove(start) && (block.Edges.Length != 0 || ops is not [.., var ret] ||
+                    !TypedReturn.IsReturn(ret) || ops[..^1].Any(i => i.FlowControl != FlowControl.Next || i.Op0Kind == OpKind.Memory))) return null;
                 if (block.Edges is [{ Kind: "next" or "goto" } edge])
                 {
                     prefix.AddRange(ops is [.., { FlowControl: FlowControl.UnconditionalBranch }] ? ops[..^1] : ops);
@@ -179,13 +199,25 @@ static class StructuredCfg
                 guard.NextIP != dispatch.Start || guard.NearBranchTarget != map.Default || cmp.Op0Kind != OpKind.Register ||
                 cmp.Op1Kind is not (OpKind.Immediate8to32 or OpKind.Immediate32 or OpKind.Immediate8to64 or OpKind.Immediate32to64)) return false;
             index = cmp.Op0Register;
+            var tableIndex = index.GetFullRegister();
+            Register copied = Register.None;
+            if (ops is [{ Mnemonic: Mnemonic.Lea }, { Mnemonic: Mnemonic.Cdqe }, _, _, _] && tableIndex == Register.RAX)
+                ops = [ops[0], .. ops[2..]];
+            else if (ops is [{ Mnemonic: Mnemonic.Mov or Mnemonic.Movsxd, Op1Kind: OpKind.Register } copy, _, _, _, _] &&
+                copy.Op1Register == index && copy.Op0Register.GetSize() >= 4)
+            {
+                copied = tableIndex = copy.Op0Register.GetFullRegister();
+                ops = ops[1..];
+            }
             if (ops is [{ Mnemonic: Mnemonic.Lea } address, { Mnemonic: Mnemonic.Mov or Mnemonic.Movsxd } load,
                 { Mnemonic: Mnemonic.Add } add, { FlowControl: FlowControl.IndirectBranch }] &&
-                load.MemoryIndex == index.GetFullRegister() && load.Op0Kind == OpKind.Register && add.Op0Kind == OpKind.Register && add.Op1Kind == OpKind.Register)
+                load.MemoryIndex == tableIndex && address.Op0Register.GetFullRegister() != tableIndex &&
+                load.Op0Kind == OpKind.Register && add.Op0Kind == OpKind.Register && add.Op1Kind == OpKind.Register)
             {
                 low = map.Arms.SelectMany(e => e.Cases).Min();
                 if (cmp.GetImmediate(1) + 1 != (ulong)map.Arms.Sum(e => e.Cases.Length)) return false;
                 killed = [address.Op0Register, load.Op0Register, add.Op0Register];
+                if (copied != Register.None) killed = [.. killed, copied];
             }
             else if (dispatch.Range is { } range && ops is [.., { Mnemonic: Mnemonic.Bt } bit, _] &&
                 (ops.Length == 2 || ops is [{ Mnemonic: Mnemonic.Mov, Op1Kind: OpKind.Immediate64 }, _, _]))

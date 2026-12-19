@@ -28,18 +28,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.15.0-$rid.tar.gz"
+archive="cpp2cs-v0.16.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.15.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.16.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.15.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.16.0 --source ./packages
 ```
 
 ### Agent skill
@@ -166,6 +166,8 @@ If DXBC lacks `RDEF`, empty reflection does not mean zero uniforms. Read CBuffer
 | `lift --tier 1 --chat-client ollama --model ID` | Use a model on a local Ollama server. |
 | `lift --tier 1 --chat-client openai --model ID` | Use a trusted OpenAI-compatible endpoint. Set `OPENAI_API_KEY` for remote calls. |
 | `cpp2cs apply` | Supply a body with `--method KEY --candidate FILE`, or a batch with `--candidates FILE`. No provider call. |
+
+On Win64, both offline tiers can recognize the internal Unity 6 metadata resolver without an export. They check the tagged slots and the registers used after the guard. They also handle calls to constructed generic base constructors and user-defined conversions. Tier 1 can follow shared return blocks and additional MSVC jump tables. Check the lifted and reverted counts separately. Open obligations still block verification.
 
 With `--chat-client`, Tier 1 runs Tier 0 and model repair for acyclic methods. Use `--tier 2 --chat-client SPEC` for loops and generated method families. Do not combine chat options with `--fill-stubs`. Authorize disclosure before sending code or native slices to a provider.
 

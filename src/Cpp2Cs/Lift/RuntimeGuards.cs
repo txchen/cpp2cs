@@ -2,7 +2,7 @@ using Iced.Intel;
 
 namespace Cpp2Cs;
 
-record GuardProjection(ulong Test, ulong UserPath, string Reason, ulong? CompareSite = null);
+record GuardProjection(ulong Test, ulong UserPath, string Reason, ulong? CompareSite = null, Register PreservedRegister = Register.None);
 record MetadataGuard(GuardProjection Projection, ulong Helper, ulong[] Slots, ulong[] Calls)
 {
     public bool TaggedSlots => Slots.Length == Calls.Length;
@@ -55,6 +55,22 @@ static class RuntimeGuards
         return blocks.Where(b => reached.Contains(b.Start)).Select(b => byStart[b.Start]).ToArray();
     }
 
+    static int Comparison(Instruction[] ops)
+    {
+        int i = ops.Length - 2;
+        while (i >= 0 && ops[i].FlowControl == FlowControl.Next && ops[i].RflagsModified == 0 && ops[i].RflagsRead == 0) i--;
+        return i;
+    }
+
+    static bool WritesTest(Instruction op, Instruction test)
+    {
+        if (op.Op0Kind != OpKind.Memory || op.MemoryBase != test.MemoryBase) return false;
+        ulong start = op.MemoryDisplacement64;
+        ulong address = test.MemoryDisplacement64;
+        return op.MemoryIndex != Register.None || unchecked(start - address) < (uint)test.MemorySize.GetSize() ||
+            unchecked(address - start) < (uint)op.MemorySize.GetSize();
+    }
+
     public static IEnumerable<MetadataGuard> MetadataGuards(BasicBlock[] blocks, Func<ulong, bool> flag, Func<ulong, bool> slot, Func<ulong, bool> unregistered)
     {
         var byStart = blocks.ToDictionary(b => b.Start);
@@ -65,10 +81,9 @@ static class RuntimeGuards
             if (ops is not [.., var branch] || branch.Mnemonic != Mnemonic.Jne || block.Edges.Length != 2 ||
                 !byStart.TryGetValue(branch.NextIP, out var cold) || incoming[cold.Start].Count() != 1 ||
                 cold.Edges is not [var join] || join.Target != branch.NearBranchTarget || !byStart.ContainsKey(join.Target)) continue;
-            int i = ops.Length - 2;
-            while (i >= 0 && ops[i].Mnemonic == Mnemonic.Mov && ops[i].Op0Kind == OpKind.Register && ops[i].Op1Kind == OpKind.Register) i--;
+            int i = Comparison(ops);
             if (i < 0 || ops[i] is not { Code: Code.Cmp_rm8_imm8, IsIPRelativeMemoryOperand: true, SegmentPrefix: Register.None, Immediate8: 0 } test ||
-                !flag(test.IPRelativeMemoryAddress)) continue;
+                !flag(test.IPRelativeMemoryAddress) || ops[(i + 1)..^1].Any(op => WritesTest(op, test))) continue;
             var work = cold.Instructions;
             if (work.Length < 3 || work.Length % 2 != 1 || work[^1] is not { Code: Code.Mov_rm8_imm8, IsIPRelativeMemoryOperand: true, SegmentPrefix: Register.None, Immediate8: 1 } set ||
                 set.IPRelativeMemoryAddress != test.IPRelativeMemoryAddress) continue;
@@ -85,37 +100,50 @@ static class RuntimeGuards
         }
     }
 
+    public static int ValueWidth(string type) => type switch
+    {
+        "System.Boolean" or "System.Byte" or "System.SByte" => 1,
+        "System.Int16" or "System.UInt16" or "System.Char" => 2,
+        "System.Int32" or "System.UInt32" or "System.Single" => 4,
+        _ => 8
+    };
+
     public static bool MetadataContinuation(BasicBlock block, string result) =>
         MetadataContinuation([block], block.Start, result, new Win64());
 
     public static bool MetadataContinuation(BasicBlock[] blocks, ulong userPath, string result, IAbiLowering abi,
-        Func<Instruction, IEnumerable<Register>>? arguments = null)
+        Func<Instruction, IEnumerable<(Register Register, int Width)>>? arguments = null, IEnumerable<Register>? preserved = null)
     {
         if (blocks.Length > 256) return false;
         var byStart = blocks.ToDictionary(b => b.Start);
         var info = new InstructionInfoFactory();
-        Dictionary<ulong, (HashSet<Register> Registers, RflagsBits Flags)> seen = [];
-        Queue<(ulong Start, HashSet<Register> Registers, RflagsBits Flags)> work = new();
-        work.Enqueue((userPath, [.. abi.VolatileRegisters.Select(r => r.GetFullRegister())], ~RflagsBits.None));
+        Dictionary<ulong, (Dictionary<Register, int> Registers, RflagsBits Flags)> seen = [];
+        Queue<(ulong Start, Dictionary<Register, int> Registers, RflagsBits Flags)> work = new();
+        var initial = abi.VolatileRegisters.ToDictionary(r => r.GetFullRegister(), _ => 0);
+        foreach (var r in preserved ?? []) initial.Remove(r.GetFullRegister());
+        work.Enqueue((userPath, initial, ~RflagsBits.None));
         while (work.TryDequeue(out var path))
         {
             if (!byStart.TryGetValue(path.Start, out var block)) return false;
             var changed = path.Registers;
+            bool Missing(Register reg, int width) =>
+                changed.TryGetValue(reg.GetFullRegister(), out int defined) && defined < (TypedReturn.IsHigh8(reg) ? 2 : width);
             var flags = path.Flags;
             if (seen.TryGetValue(path.Start, out var prior))
             {
-                if (changed.IsSubsetOf(prior.Registers) && (flags & ~prior.Flags) == 0) continue;
-                changed.UnionWith(prior.Registers);
+                if ((flags & ~prior.Flags) == 0 && changed.All(p => prior.Registers.TryGetValue(p.Key, out int w) && w <= p.Value)) continue;
+                foreach (var (reg, width) in prior.Registers)
+                    changed[reg] = Math.Min(width, changed.GetValueOrDefault(reg, width));
                 flags |= prior.Flags;
             }
-            seen[path.Start] = ([.. changed], flags);
+            seen[path.Start] = (new(changed), flags);
             bool done = false;
             foreach (var op in block.Instructions)
             {
                 if (op.Code == Code.Retnq)
                 {
                     var ret = result is "System.Single" or "System.Double" ? Register.XMM0 : Register.RAX;
-                    if (result != "System.Void" && changed.Contains(ret.GetFullRegister())) return false;
+                    if (result != "System.Void" && Missing(ret, ValueWidth(result))) return false;
                     done = true;
                     break;
                 }
@@ -123,23 +151,28 @@ static class RuntimeGuards
                 var used = info.GetInfo(op).GetUsedRegisters().ToArray();
                 bool zero = op.Mnemonic is Mnemonic.Xor or Mnemonic.Xorps or Mnemonic.Xorpd &&
                     op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Register && op.Op0Register == op.Op1Register;
-                if (!zero && used.Any(r => r.Access != OpAccess.Write && changed.Contains(r.Register.GetFullRegister()))) return false;
+                if (!zero && used.Any(r => r.Access != OpAccess.Write && Missing(r.Register, r.Register.GetSize()))) return false;
                 if (op.FlowControl is FlowControl.Call or FlowControl.IndirectCall ||
                     op.FlowControl == FlowControl.UnconditionalBranch && block.Edges is [{ Kind: "tail call" }])
                 {
-                    if (arguments?.Invoke(op).Any(r => changed.Contains(r.GetFullRegister())) == true) return false;
+                    if (arguments?.Invoke(op).Any(r => Missing(r.Register, r.Width)) == true) return false;
                     done = true;
                     break;
                 }
                 if (op.FlowControl is not (FlowControl.Next or FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch)) return false;
                 foreach (var r in used)
-                    if ((r.Access == OpAccess.Write || zero) && r.Register.GetSize() >= 4)
-                        changed.Remove(r.Register.GetFullRegister());
+                {
+                    var full = r.Register.GetFullRegister();
+                    if (r.Access != OpAccess.Write && !zero || TypedReturn.IsHigh8(r.Register) || !changed.TryGetValue(full, out int previous)) continue;
+                    int width = r.Register.GetSize();
+                    if (width >= 8 || width >= 4 && (r.Register.IsGPR() || zero)) changed.Remove(full);
+                    else changed[full] = Math.Max(previous, width);
+                }
                 flags &= ~(op.RflagsWritten | op.RflagsSet | op.RflagsCleared);
             }
             if (done) continue;
             if (block.Edges.Length == 0) return false;
-            foreach (var edge in block.Edges) work.Enqueue((edge.Target, [.. changed], flags));
+            foreach (var edge in block.Edges) work.Enqueue((edge.Target, new(changed), flags));
         }
         return true;
     }
@@ -178,17 +211,41 @@ static class RuntimeGuards
         bool Helper(Instruction i) => i.FlowControl == FlowControl.Call && unregistered(i.NearBranchTarget);
         bool Arm(ulong start, out BasicBlock block) => byStart.TryGetValue(start, out block!) && incoming[start].Count() == 1;
         bool Init(Instruction call) => Helper(call) && (call.NearBranchTarget == classInit || forwardsToClassInit?.Invoke(call.NearBranchTarget) == true);
-        bool LoadsClass(Instruction[] ops, Register klass)
+        var info = new InstructionInfoFactory();
+        bool Writes(Instruction op, Register reg) => info.GetInfo(op).GetUsedRegisters()
+            .Any(r => r.Register.GetFullRegister() == reg && r.Access is not (OpAccess.Read or OpAccess.CondRead));
+        static bool Reload(Instruction op, Register klass) => op.Code == Code.Mov_r64_rm64 && op.Op0Register == klass &&
+            op.IsIPRelativeMemoryOperand && op.SegmentPrefix == Register.None;
+        bool LoadsClass(Instruction[] ops, int before, Register klass, out ulong slotAddress)
         {
-            var info = new InstructionInfoFactory();
-            foreach (var op in ops.SkipLast(2).TakeLast(5).Reverse())
+            slotAddress = 0;
+            for (int i = before - 1; i >= Math.Max(0, before - 8); i--)
             {
+                var op = ops[i];
                 if (op.FlowControl != FlowControl.Next) return false;
-                if (op.Code == Code.Mov_r64_rm64 && op.Op0Register == klass && op.IsIPRelativeMemoryOperand && op.SegmentPrefix == Register.None)
-                    return usage(op.IPRelativeMemoryAddress) is { Kind: 1 or 2 };
-                if (info.GetInfo(op).GetUsedRegisters().Any(r => r.Register.GetFullRegister() == klass && r.Access != OpAccess.Read)) return false;
+                if (Reload(op, klass))
+                {
+                    slotAddress = op.IPRelativeMemoryAddress;
+                    return usage(slotAddress) is { Kind: 1 or 2 } && !ops[(i + 1)..^1].Any(next => WritesTest(next, op));
+                }
+                if (Writes(op, klass)) return false;
             }
             return false;
+        }
+        bool IsZeroedBefore(Instruction[] ops, int before, Register reg)
+        {
+            bool Zero(Instruction op) => op.Op0Register.GetFullRegister() == reg && op.Op0Register.GetSize() >= 4 &&
+                (op.Mnemonic == Mnemonic.Xor && op.Op0Register == op.Op1Register ||
+                 op.Mnemonic == Mnemonic.Mov && op.Op1Kind is OpKind.Immediate32 or OpKind.Immediate32to64 or OpKind.Immediate64 && op.GetImmediate(1) == 0);
+            bool nonvolatile = TypedReturn.IsNonvolatile(reg) && !(receiver == Register.RDI && reg is Register.RDI or Register.RSI);
+            for (int i = before - 1; i >= 0; i--)
+            {
+                if (Writes(ops[i], reg)) return Zero(ops[i]);
+                if (ops[i].FlowControl != FlowControl.Next && !nonvolatile) return false;
+            }
+            if (ops == blocks[0].Instructions || !nonvolatile || !blocks[0].Instructions.Any(Zero)) return false;
+            return blocks.All(b => b.Instructions.All(op => !Writes(op, reg) || Zero(op) ||
+                op.Mnemonic == Mnemonic.Pop && b.Edges.Length == 0));
         }
         foreach (var b in blocks)
         {
@@ -196,16 +253,26 @@ static class RuntimeGuards
             if (ops.Length < 2 || b.Edges.Length != 2) continue;
             var test = ops[^2]; var jump = ops[^1];
             var klass = test.MemoryBase;
-            if (jump.Mnemonic == Mnemonic.Jne && CompareZero(test) && test.MemorySize.GetSize() == 4 &&
-                test.MemoryDisplacement64 is 224 or 228 && test.MemoryIndex == Register.None && klass.IsGPR64() &&
+            int ci = Comparison(ops);
+            if (jump.Mnemonic == Mnemonic.Jne && ci >= 0 && ops[ci] is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory,
+                MemoryIndex: Register.None, MemoryDisplacement64: 224 or 228, SegmentPrefix: Register.None } check &&
+                check.MemorySize.GetSize() == 4 && check.MemoryBase.IsGPR64() &&
+                (CompareZero(check) || check.Op1Register.IsGPR32() && IsZeroedBefore(ops, ci, check.Op1Register.GetFullRegister())) &&
                 Arm(jump.NextIP, out var coldInit) && coldInit.Edges is [var edge] && edge.Target == jump.NearBranchTarget &&
-                byStart.ContainsKey(edge.Target) && LoadsClass(ops, klass))
+                byStart.ContainsKey(edge.Target) && LoadsClass(ops, ci, check.MemoryBase, out ulong slot) &&
+                !ops[(ci + 1)..^1].Any(op => Writes(op, check.MemoryBase) || WritesTest(op, check)))
             {
                 var body = coldInit.Instructions;
                 if (body is [.., { FlowControl: FlowControl.UnconditionalBranch }]) body = body[..^1];
-                if ((body.Length == 1 && klass == receiver || body is [{ Mnemonic: Mnemonic.Mov } arg, _] &&
-                    arg.Op0Register == receiver && arg.Op1Register == klass) && Init(body[^1]))
-                    guards.Add(new(b.Start, edge.Target, "runtime class init", test.IP));
+                var preserved = Register.None;
+                if (body is [.., var reload] && Reload(reload, check.MemoryBase) && reload.IPRelativeMemoryAddress == slot)
+                {
+                    preserved = check.MemoryBase;
+                    body = body[..^1];
+                }
+                if ((body.Length == 1 && check.MemoryBase == receiver || body is [{ Mnemonic: Mnemonic.Mov } arg, _] &&
+                    arg.Op0Register == receiver && arg.Op1Register == check.MemoryBase) && Init(body[^1]))
+                    guards.Add(new(b.Start, edge.Target, "runtime class init", check.IP, preserved));
             }
             if (jump.Mnemonic == Mnemonic.Je && test.Mnemonic == Mnemonic.Test && test.Op0Kind == OpKind.Memory
                 && klass.GetSize() == 8 && test.MemoryIndex == Register.None && test.MemoryDisplacement64 == 307

@@ -37,16 +37,34 @@ record ConstructorBody(string Initializer, string Body)
             .Where(i => catalog.Methods[i].Name == ".ctor" && (catalog.Methods[i].Flags & 16) == 0 && runtime.Method(i) == signature)
             .Take(2)
             .ToArray();
-        if (targets is not [int target]) return null;
-
-        string owner = runtime.Name(catalog.Methods[target].Owner);
-        var format = SymbolDisplayFormat.FullyQualifiedFormat.WithMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.None);
-        string? Name(ITypeSymbol? type) => type?.ToDisplayString(format).Replace("global::", "", StringComparison.Ordinal);
-        string? chain = owner == Name(method.ContainingType) ? "this" : owner == Name(method.ContainingType.BaseType) ? "base" : null;
-        if (chain == null || chain == "this" && DeclarationJoin.Matches(method, runtime.Signature(target))) return null;
-
-        var targetOwner = chain == "this" ? method.ContainingType : method.ContainingType.BaseType;
-        var targetCtor = targetOwner?.InstanceConstructors.SingleOrDefault(c => DeclarationJoin.Matches(c, runtime.Signature(target)));
+        string chain;
+        IMethodSymbol? targetCtor;
+        if (targets is [int target])
+        {
+            string owner = runtime.Name(catalog.Methods[target].Owner);
+            var format = SymbolDisplayFormat.FullyQualifiedFormat.WithMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.None);
+            string? Name(ITypeSymbol? type) => type?.ToDisplayString(format).Replace("global::", "", StringComparison.Ordinal);
+            if (owner == Name(method.ContainingType))
+            {
+                if (DeclarationJoin.Matches(method, runtime.Signature(target))) return null;
+                chain = "this";
+            }
+            else if (owner == Name(method.ContainingType.BaseType)) chain = "base";
+            else return null;
+            var targetOwner = chain == "this" ? method.ContainingType : method.ContainingType.BaseType;
+            targetCtor = targetOwner?.InstanceConstructors.SingleOrDefault(c => DeclarationJoin.Matches(c, runtime.Signature(target)));
+        }
+        else if (targets.Length == 0 && method.ContainingType.BaseType is { IsGenericType: true } genericBase)
+        {
+            string prefix = genericBase.ContainingAssembly.Name + ".dll!" + DeclarationJoin.NativeName(genericBase) + "::.ctor(";
+            if (!signature.StartsWith(prefix, StringComparison.Ordinal)) return null;
+            var matches = genericBase.InstanceConstructors.Where(c => c.Parameters.All(p => p.RefKind == RefKind.None) &&
+                signature == prefix + string.Join(",", c.Parameters.Select(p => DeclarationJoin.NativeName(p.Type))) + ")->System.Void");
+            if (matches.Take(2).ToArray() is not [var ctor]) return null;
+            targetCtor = ctor;
+            chain = "base";
+        }
+        else return null;
         if (targetCtor == null || !TypedReturn.IsMemberAccessible(targetCtor, method.ContainingType, isThisReceiver: true)) return null;
         if (targetCtor.Parameters.Any(p => p.RefKind != RefKind.None) || call.Arguments.Length != 1 + targetCtor.Parameters.Length) return null;
 
@@ -61,7 +79,7 @@ record ConstructorBody(string Initializer, string Body)
         }
 
         bool allowPreBaseWrites = chain == "base" && arguments.Count == 0;
-        bool useInitializers = targetOwner?.SpecialType is not (SpecialType.System_Object or SpecialType.System_ValueType);
+        bool useInitializers = targetCtor.ContainingType.SpecialType is not (SpecialType.System_Object or SpecialType.System_ValueType);
         Dictionary<int, string> defaults = [];
         bool beforeBase = true;
         string? optionalBarrier = null;
@@ -73,7 +91,8 @@ record ConstructorBody(string Initializer, string Body)
         Stack<(Register Register, long Depth)> saved = [];
         Dictionary<long, Register> shadowSpills = [];
         Dictionary<Register, string> regOrigin = [];
-        if (!FieldBody.SeedParameterRegisters(method, regOrigin, new Win64())) return null;
+        var abi = new Win64();
+        if (!FieldBody.SeedParameterRegisters(method, regOrigin, abi)) return null;
         Queue<string> pendingBarriers = new();
         List<string> statements = [];
 
@@ -201,9 +220,11 @@ record ConstructorBody(string Initializer, string Body)
                     regOrigin[dest] = "scalar:" + literal.Text;
                     continue;
                 }
-                if (op.Code == Code.Mov_r64_rm64 && op.IsIPRelativeMemoryOperand && usagesBySite.TryGetValue(op.IP, out var usage) && usage.Usage.Kind == 5)
+                if (op.Code == Code.Mov_r64_rm64 && op.IsIPRelativeMemoryOperand && usagesBySite.TryGetValue(op.IP, out var usage))
                 {
-                    regOrigin[dest] = "string:" + usage.Usage.Value;
+                    if (usage.Usage.Kind == 5) regOrigin[dest] = "string:" + usage.Usage.Value;
+                    else if (usage.Usage.Kind is 3 or 6 && abi.VolatileRegisters.Contains(dest)) regOrigin.Remove(dest);
+                    else return null;
                     continue;
                 }
                 return null;

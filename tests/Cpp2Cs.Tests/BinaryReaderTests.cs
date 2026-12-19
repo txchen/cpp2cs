@@ -73,7 +73,8 @@ public class BinaryReaderTests
     [Theory]
     [InlineData("NullReferenceException", true)]
     [InlineData("IndexOutOfRangeException", false)]
-    public void CheckTheExceptionTypeBeforeProjectingAThrow(string type, bool expected)
+    [InlineData("IndexOutOfRangeException", false, true)]
+    public void CheckTheExceptionTypeBeforeProjectingAThrow(string type, bool expected, bool zeroArgs = false)
     {
         var sample = new BinarySample();
         BinarySample.Put(sample.Image, 264, 0x2300);
@@ -98,7 +99,7 @@ public class BinaryReaderTests
         }
         Bytes("4883ec28"); Relative("e8", 0x10c0); Bytes("cc");
         pos = 704;
-        Bytes("4883ec2833c9"); Relative("e8", 0x1100); Bytes("488bc833d2"); Relative("e8", 0x1010); Bytes("cc");
+        Bytes(zeroArgs ? "4883ec28" : "4883ec2833c9"); Relative("e8", 0x1100); Bytes("488bc833d2"); Relative("e8", 0x1010); Bytes("cc");
         pos = 768;
         Bytes("4883ec28"); Relative("e8", 0x1030); Bytes("488bc8"); Relative("488d15", 0x2410); Relative("4c8d05", 0x2440);
         Bytes("4533c9"); Relative("e8", 0x1020); Bytes("4883c428c3");

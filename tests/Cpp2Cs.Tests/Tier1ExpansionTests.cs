@@ -21,6 +21,15 @@ public class Tier1ExpansionTests
             public class MonoBehaviour : Component { }
             public struct Vector2 { public float x, y; }
         }
+        public class SampleBase<T> { protected SampleBase() { } protected SampleBase(T value) { } }
+        public class Derived : SampleBase<int> { public Derived() { } }
+        public class SourceValue { public static implicit operator TargetValue(SourceValue value) => null; }
+        public class TargetValue { public static explicit operator TargetValue(SourceValue value) => null; }
+        public class Converted
+        {
+            public static implicit operator Converted(int value) => null;
+            public static explicit operator int(Converted value) => 1;
+        }
         public class Helper : UnityEngine.Object { public int Count; }
         public enum Choice { First, Second, Third, Last }
         public class Sample : UnityEngine.MonoBehaviour
@@ -40,35 +49,49 @@ public class Tier1ExpansionTests
             public Helper Lookup() => null;
             public static int Pick(int id) => 0;
             public void Select(Choice id) { }
+            public int ReadOther(Sample other) => 0;
+            public void Send(int x, int y, int z) { }
+            public void Scale(float factor) { }
+            public void Resize(double factor) { }
+            public static Converted Pack(int value) => null;
+            public static int Unpack(Converted value) => 0;
         }
         """;
     static readonly CSharpCompilation Compilation = CSharpCompilation.Create("Synthetic", [CSharpSyntaxTree.ParseText(Source)],
         [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)], new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
     static IMethodSymbol Method(string name) => Compilation.GetTypeByMetadataName(name switch
     {
-        "GetComponent" => "UnityEngine.Component", "op_Inequality" => "UnityEngine.Object", _ => "Sample"
+        "op_Implicit" or "op_Explicit" => "Converted", "GetComponent" => "UnityEngine.Component", "op_Inequality" => "UnityEngine.Object", _ => "Sample"
     })!.GetMembers(name).OfType<IMethodSymbol>().Single();
     static Instruction[] Decode(string hex) => Decoder.Create(64, Convert.FromHexString(hex), 0x1000).ToArray();
     static BasicBlock[] Split(Instruction[] ops) => ControlFlow.Split(new(ops, [], true, false), ops[0].IP, new HashSet<ulong>());
     static MethodContract Contract(Instruction[] ops, FieldAccess[]? fields = null, CallSite[]? calls = null) =>
         new("Synthetic.dll!0x06000001", "", ops[0].IP, new("Synthetic.dll", "Sample", 0x06000001, 0, null))
         {
-            CompleteExtent = true, Blocks = Split(ops), Fields = fields ?? [], Calls = calls ?? []
+            CompleteExtent = true, Fields = fields ?? [], Calls = calls ?? [],
+            Blocks = ControlFlow.Split(new(ops, [], true, false), ops[0].IP, new HashSet<ulong>(),
+                target => ops.Any(op => op.NearBranchTarget == target && calls?.Any(c => c.Site == op.IP) == true))
         };
     static FieldAccess Field(Instruction op, string name, bool write = false) =>
         new(op.IP, "this", name, name switch { "Flag" or "Other" => "System.Boolean", "Cached" => "Helper", "Point" => "UnityEngine.Vector2", _ => "System.Int32" },
             write ? OpAccess.Write : OpAccess.Read, null) { DeclaringType = "Sample" };
+    static CSharpCompilation Compile(string method, string body)
+    {
+        var tree = Compilation.SyntaxTrees.Single();
+        var root = tree.GetRoot();
+        var original = root.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == method);
+        var replacement = original.WithExpressionBody(null).WithSemicolonToken(default).WithBody((BlockSyntax)SyntaxFactory.ParseStatement(body));
+        var edited = Compilation.ReplaceSyntaxTree(tree, root.ReplaceNode(original, replacement).SyntaxTree);
+        Assert.Empty(edited.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        return edited;
+    }
+
     static string Check(MethodContract contract, string method, string tier)
     {
         var proof = StructuredBody.Prove(contract, Method(method), Method, Compilation.GetTypeByMetadataName);
         Assert.NotNull(proof);
         Assert.Equal(tier, proof.Value.TierTag);
-        var tree = Compilation.SyntaxTrees.Single();
-        var root = tree.GetRoot();
-        var original = root.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == method);
-        var replacement = original.WithExpressionBody(null).WithSemicolonToken(default).WithBody((BlockSyntax)SyntaxFactory.ParseStatement(proof.Value.Body));
-        var edited = Compilation.ReplaceSyntaxTree(tree, root.ReplaceNode(original, replacement).SyntaxTree);
-        Assert.Empty(edited.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        Compile(method, proof.Value.Body);
         return proof.Value.Body;
     }
 
@@ -85,7 +108,7 @@ public class Tier1ExpansionTests
         Assert.True(Safe("0F57C0C3", "System.Single"));
         Assert.True(Safe("660F57C0C3", "System.Double"));
         var call = Split(Decode("4889D9E810000000C3"));
-        Assert.False(RuntimeGuards.MetadataContinuation(call, 0x1000, "System.Void", new Win64(), _ => [Register.RCX, Register.RDX]));
+        Assert.False(RuntimeGuards.MetadataContinuation(call, 0x1000, "System.Void", new Win64(), _ => [(Register.RCX, 8), (Register.RDX, 8)]));
     }
 
     [Theory]
@@ -322,6 +345,20 @@ public class Tier1ExpansionTests
     }
 
     [Fact]
+    public void RecoverACacheAfterTheInternalResolver()
+    {
+        var projected = MetadataGuardProjectionTests.GuardedCache();
+        Assert.Equal("runtime metadata init", Assert.Single(projected.Guards).Reason);
+        var ops = projected.Blocks.SelectMany(b => b.Instructions).ToArray();
+        var call = new CallSite(ops[7].IP, ["GetComponent"]) { Arguments = [new(0, "receiver", "Sample", new("receiver", "Sample"))],
+            GenericArguments = ["Helper"], Result = new("Helper", Register.RAX, false, null) };
+        var mark = new CallSite(ops[10].IP, []) { IsRuntimeHelper = true, RuntimeHelper = "helper il2cpp_gc_wbarrier_mark(this.Cached)" };
+        var contract = Contract(ops, [Field(ops[3], "Cached"), Field(ops[8], "Cached", true), Field(ops[11], "Cached")], [call, mark])
+            with { Blocks = projected.Blocks };
+        Assert.Contains("@GetComponent<global::Helper>()", Check(contract, "Lookup", "T1d"));
+    }
+
+    [Fact]
     public void KeepTheGuardedCallAndTheFollowingCallSeparate()
     {
         var ops = Decode("534883EC204889CB80791000740731D2E8000100004889D931D2E8000100004883C4205BC3");
@@ -335,19 +372,177 @@ public class Tier1ExpansionTests
         Assert.Contains("this.@Trigger(); } this.@Trigger();", Check(c, "Run", "T1c"));
     }
 
-    [Fact]
-    public void GroupEnumCasesAndKeepTheirFieldWrites()
+    [Theory]
+    [InlineData("4C8D0500000000418B1480")]
+    [InlineData("4C8D05000000004898418B1480")]
+    [InlineData("4C63C84C8D0500000000438B1488")]
+    public void GroupEnumCasesAndKeepTheirFieldWrites(string dispatch)
     {
-        var ops = Decode("89D083F80377104C8D0500000000418B14804901D2FFE2" +
+        var ops = Decode("89D083F80377" + (dispatch.Length / 2 + 5).ToString("X2") + dispatch + "4C01C2FFE2" +
             "C7411400000000C3C7411401000000C3C7411802000000C3C7411803000000C3C7411404000000C3");
-        var table = new TableDispatch(ops[6].IP, [ops[9].IP, ops[11].IP, ops[13].IP, ops[15].IP], 0, ops[7].IP);
+        var arms = ops[^10..];
+        var table = new TableDispatch(ops[^11].IP, [arms[2].IP, arms[4].IP, arms[6].IP, arms[8].IP], 0, arms[0].IP);
         var blocks = ControlFlow.Split(new(ops, [], true, false) { Tables = [table] }, ops[0].IP, new HashSet<ulong>());
-        var c = Contract(ops, [Field(ops[7], "X", true), Field(ops[9], "X", true), Field(ops[11], "Y", true),
-            Field(ops[13], "Y", true), Field(ops[15], "X", true)]) with { Blocks = blocks, Switches = SwitchArms.Read(blocks, [table]) };
+        var c = Contract(ops, [Field(arms[0], "X", true), Field(arms[2], "X", true), Field(arms[4], "Y", true),
+            Field(arms[6], "Y", true), Field(arms[8], "X", true)]) with { Blocks = blocks, Switches = SwitchArms.Read(blocks, [table]) };
         Assert.True(StructuredCfg.Build(c) is [BlockRegion, SwitchRegion { Arms.Length: 5 }]);
         string proof = Check(c, "Select", "T1e");
         Assert.Contains("case (global::Choice)2:", proof);
         Assert.Contains("this.@Y = 3;", proof);
+    }
+
+    [Fact]
+    public void DischargeBothPolaritiesOfASharedTrapBeforeReturning()
+    {
+        MethodContract WithLoad(string load)
+        {
+            var ops = Decode("8079100074094885D27409" + load + "C34885D27506E800010000CC8B4218C3");
+            var raise = new CallSite(ops[8].IP, []) { IsRuntimeHelper = true, RuntimeHelper = "helper il2cpp_raise_null_reference_exception" };
+            return Contract(ops, [Field(ops[0], "Flag"), Field(ops[4], "X"), Field(ops[10], "Y")], [raise]) with
+            {
+                Unknowns = [new(ops[9].IP, "identify the cold fault")]
+            };
+        }
+        var contract = WithLoad("8B4214");
+        Assert.Contains("@other.@X", Check(contract, "ReadOther", "T1b"));
+        Assert.Null(StructuredBody.Prove(WithLoad("8B4114"), Method("ReadOther"), Method, Compilation.GetTypeByMetadataName));
+        Assert.Null(StructuredBody.Prove(contract with { Unknowns = [new(contract.Entry, "identify the cold fault")] },
+            Method("ReadOther"), Method, Compilation.GetTypeByMetadataName));
+    }
+
+    [Fact]
+    public void CompileSharedFieldReturnsInNestedScopes()
+    {
+        var ops = Decode("80791000740D80791100740BC74118010000008B4114C331C0C3");
+        var c = Contract(ops, [Field(ops[0], "Flag"), Field(ops[2], "Other"), Field(ops[4], "Y", true), Field(ops[5], "X")]);
+        Assert.Equal(2, Check(c, "Read", "T1a").Split("this.@X").Length - 1);
+    }
+
+    [Theory]
+    [InlineData("C3", "Run")]
+    [InlineData("31C0C3", "Read")]
+    public void RepeatOnlyAPureReturnForEarlyExits(string epilogue, string owner)
+    {
+        var ops = Decode("80791000741480791100740E4883EC28E8000100004883C428C3" + epilogue);
+        var call = new CallSite(ops[5].IP, ["Read"]) { Arguments = [new(0, "receiver", "Sample", null)],
+            Result = new("System.Int32", Register.RAX, false, null) };
+        var c = Contract(ops, [Field(ops[0], "Flag"), Field(ops[2], "Other")], [call]);
+        Assert.Contains("this.@Read()", Check(c, owner, "T1a"));
+    }
+
+    [Theory]
+    [InlineData("F3", "Scale", "System.Single", 4)]
+    [InlineData("F2", "Resize", "System.Double", 8)]
+    public void MergeScalarArgumentsBeforeACall(string prefix, string name, string type, int width)
+    {
+        string load = prefix + "0F100D00010000";
+        var ops = Decode("4883EC2880791000740A" + load + "EB08" + load + "E8000100004883C428C3");
+        var call = new CallSite(ops[6].IP, [name]) { Arguments = [new(0, "receiver", "Sample", null), new(1, "factor", type, null)],
+            Result = new("System.Void", Register.None, false, null) };
+        var contract = Contract(ops, [Field(ops[1], "Flag")], [call]) with
+        {
+            Literals = [new(ops[3].IP, width, 0, width == 4 ? "0f" : "0d"), new(ops[5].IP, width, 0, width == 4 ? "1f" : "1d")]
+        };
+        Assert.Contains("@" + name + "(_phi", Check(contract, "Run", "T1c"));
+    }
+
+    [Theory]
+    [InlineData("4883EC28", "00", "4883C428", true)]
+    [InlineData("4883EC28", "01", "4883C428", false)]
+    [InlineData("4883EC20", "00", "4883C420", false)]
+    [InlineData("534883EC20", "00", "4883C4205B", false)]
+    [InlineData("4883EC380F29742420", "00", "0F287424204883C438", false)]
+    public void AcceptOnlyAFreeStackSlotForTheHiddenMethod(string setup, string value, string restore, bool accepted)
+    {
+        var ops = Decode(setup + "31D24531C04531C948C7442420" + value + "000000E800010000" + restore + "C3");
+        var call = new CallSite(ops.Single(o => o.FlowControl == FlowControl.Call).IP, ["Send"])
+        {
+            Arguments = [new(0, "receiver", "Sample", null), new(1, "x", "System.Int32", null),
+                new(2, "y", "System.Int32", null), new(3, "z", "System.Int32", null)],
+            Result = new("System.Void", Register.None, false, null)
+        };
+        Assert.Equal(accepted ? " { this.@Send(0, 0, 0); }" : null, StraightCalls.Prove(Contract(ops, calls: [call]), Method("Run"), Method));
+    }
+
+    [Fact]
+    public void DiscardATailResultOnlyForAVoidOwner()
+    {
+        var ops = Decode("807910007405E900010000C3");
+        var call = new CallSite(ops[2].IP, ["Read"]) { Arguments = [new(0, "receiver", "Sample", null)],
+            Result = new("System.Int32", Register.RAX, false, null) };
+        var contract = Contract(ops, [Field(ops[0], "Flag")], [call]);
+        Assert.Contains("this.@Read(); return;", Check(contract, "Run", "T1a"));
+    }
+
+    [Fact]
+    public void RejectCompetingConversionsOnSourceAndTarget()
+    {
+        var source = Compilation.GetTypeByMetadataName("SourceValue")!;
+        var conversion = source.GetMembers("op_Implicit").OfType<IMethodSymbol>().Single();
+        Assert.Null(StraightCalls.FormatInvocation("", conversion, ["value"], source, false));
+    }
+
+    [Theory]
+    [InlineData("Pack", "op_Implicit")]
+    [InlineData("Unpack", "op_Explicit")]
+    [InlineData("Unpack", "op_Explicit", true)]
+    public void BindTheDeclaredConversion(string owner, string name, bool passNull = false)
+    {
+        var ops = Decode(passNull ? "31C9E900010000" : "E900010000");
+        var target = Method(name);
+        var call = new CallSite(ops[^1].IP, [name])
+        {
+            Arguments = [new(0, "value", DeclarationJoin.NativeName(target.Parameters[0].Type), null)],
+            Result = new(DeclarationJoin.NativeName(target.ReturnType), Register.RAX, false, null)
+        };
+        var body = StraightCalls.Prove(Contract(ops, calls: [call]), Method(owner), Method);
+        Assert.NotNull(body);
+        var edited = Compile(owner, body);
+        var syntax = edited.SyntaxTrees.Single();
+        var cast = syntax.GetRoot().DescendantNodes().OfType<CastExpressionSyntax>().First();
+        Assert.Equal(name, edited.GetSemanticModel(syntax).GetSymbolInfo(cast).Symbol?.Name);
+    }
+
+    [Theory]
+    [InlineData(3, "488B15", "Synthetic.dll!SampleBase`1<System.Int32>::.ctor()->System.Void", true)]
+    [InlineData(6, "488B15", "Synthetic.dll!SampleBase`1<System.Int32>::.ctor()->System.Void", true)]
+    [InlineData(6, "4C8B05", "Synthetic.dll!SampleBase`1<System.Int32>::.ctor(System.Int32)->System.Void", true)]
+    [InlineData(6, "4C8B05", "Synthetic.dll!SampleBase`1<System.Int32>::.ctor(System.Byte)->System.Void", false)]
+    [InlineData(6, "488B1D", "Synthetic.dll!SampleBase`1<System.Int32>::.ctor()->System.Void", false)]
+    [InlineData(6, "488B15", "Synthetic.dll!SampleBase`1<System.Byte>::.ctor()->System.Void", false)]
+    public void ResolveOnlyTheConstructedBaseConstructor(int kind, string load, string signature, bool accepted)
+    {
+        bool parameter = load == "4C8B05";
+        var ops = Decode((parameter ? "BA07000000" : "") + load + "00010000E900010000");
+        BoundArgument receiver = new(0, "receiver", "Derived", new("receiver", "Derived", Origin: "this"));
+        var call = new CallSite(ops[^1].IP, [signature])
+        {
+            Arguments = parameter ? [receiver, new(1, "value", "System.Int32", new("integer", "7", 7))] : [receiver]
+        };
+        var contract = Contract(ops, calls: [call]) with { Usages = [new(ops[^2].IP, new(kind, 0, signature))] };
+        var ctor = Compilation.GetTypeByMetadataName("Derived")!.InstanceConstructors.Single();
+        new BinarySample().Read((pe, metadata) =>
+        {
+            var runtime = new RuntimeTypes(pe, metadata, Registrations.Find(pe, metadata));
+            var result = ConstructorBody.Prove(contract, ctor, metadata, runtime);
+            Assert.Equal(!accepted ? null : parameter ? " : base(7)" : " : base()", result?.Initializer);
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void CarryTheBoundedCdqeThroughNativeExtraction()
+    {
+        var (sample, _) = RepairFixture.Create(31, 36, table: true);
+        Array.Copy(sample.Image, 526, sample.Image, 528, 12);
+        Convert.FromHexString("4898").CopyTo(sample.Image, 526);
+        sample.Read((image, metadata) =>
+        {
+            var registration = Registrations.Find(image, metadata);
+            var contract = Slice.Extract(image, metadata, registration, new(image, metadata, registration), Small.Key)[0];
+            Assert.Contains("switch", Check(contract, "Pick", "T1e"));
+            return 0;
+        });
     }
 
     [Fact]

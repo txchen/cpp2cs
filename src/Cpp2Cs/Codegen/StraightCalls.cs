@@ -34,6 +34,15 @@ static class StraightCalls
             case MethodKind.Conversion when callee.ContainingType.ToDisplayString() == "UnityEngine.Object" &&
                 callee.Name == "op_Implicit" && callee.ReturnType.SpecialType == SpecialType.System_Boolean && args.Count == 1:
                 return "(bool)" + args[0];
+            case MethodKind.Conversion when callee.Name is "op_Implicit" or "op_Explicit" && args.Count == 1 && callee.Parameters.Length == 1 &&
+                callee.ReturnType is INamedTypeSymbol target && TypedReturn.IsTypeAccessible(target, from):
+                var source = callee.Parameters[0].Type;
+                var other = SymbolEqualityComparer.Default.Equals(target, callee.ContainingType) ? source : target;
+                if (other.GetMembers().OfType<IMethodSymbol>().Any(m => m.MethodKind == MethodKind.Conversion &&
+                    m.Name is "op_Implicit" or "op_Explicit" && m.Parameters.Length == 1 &&
+                    SymbolEqualityComparer.Default.Equals(m.Parameters[0].Type, source) &&
+                    SymbolEqualityComparer.Default.Equals(m.ReturnType, target))) return null;
+                return "(" + Declarations.Type(target) + ")(" + args[0] + ")";
             case MethodKind.Ordinary:
                 if (!SyntaxFacts.IsValidIdentifier(callee.Name) && !SymbolEqualityComparer.Default.Equals(callee.ContainingAssembly, from.ContainingAssembly)) return null;
                 string generic = !callee.IsGenericMethod ? "" : "<" + string.Join(", ", callee.TypeArguments.Select(t => Declarations.Type(t))) + ">";

@@ -5,7 +5,11 @@ using Microsoft.CodeAnalysis.CSharp;
 namespace Cpp2Cs;
 
 record EvalContext(MethodContract Contract, IMethodSymbol Owner, Func<string, IMethodSymbol?> Resolve,
-    Func<string, INamedTypeSymbol?>? Type, ulong? StaticOffset, Func<INamedTypeSymbol, ulong, IFieldSymbol?>? StaticField, bool Structured);
+    Func<string, INamedTypeSymbol?>? Type, ulong? StaticOffset, Func<INamedTypeSymbol, ulong, IFieldSymbol?>? StaticField, bool Structured)
+{
+    int reads;
+    public int NextRead() => reads++;
+}
 
 enum EvalKind { Expression, Immediate, Scalar, Class, StaticFields, Address }
 record EvalValue(string Expr, ITypeSymbol? Type, int Width, EvalKind Kind = EvalKind.Expression, ulong Bits = 0, string? Field = null, bool Snapshot = false);
@@ -107,6 +111,8 @@ static class BlockEvaluator
         {
             if (op.MemoryBase != Register.RSP || op.MemoryIndex != Register.None || op.MemoryDisplacement64 > 8192) return false;
             slot += (long)op.MemoryDisplacement64;
+            if (op.Code == Code.Mov_rm64_imm32 && op.MemoryDisplacement64 == 32 && op.Immediate32 == 0)
+                return state.Depth >= 40 && !state.Saves.Any(s => s.Key < slot + 8 && slot < s.Key + s.Value.GetSize());
             if (op.Mnemonic == Mnemonic.Movaps)
             {
                 if (reg is < Register.XMM6 or > Register.XMM15 || slot > -16 || (slot & 15) != 8) return false;
@@ -180,8 +186,9 @@ static class BlockEvaluator
                 var reg = Abi.Argument(shift + p.Ordinal, FieldBody.FieldLayout(p.Type).IsFloat).Register.GetFullRegister();
                 var value = state.Values.GetValueOrDefault(reg);
                 if (Format(value, p.Type) is not string arg) return false;
-                if (cast || target.MethodKind is MethodKind.UserDefinedOperator or MethodKind.Conversion && arg != "null" &&
-                    !SymbolEqualityComparer.Default.Equals(value?.Type, p.Type)) arg = "(" + Declarations.Type(p.Type) + ")(" + arg + ")";
+                bool typedOperand = target.MethodKind == MethodKind.Conversion || target.MethodKind == MethodKind.UserDefinedOperator && arg != "null";
+                if (cast || typedOperand && !SymbolEqualityComparer.Default.Equals(value?.Type, p.Type))
+                    arg = "(" + Declarations.Type(p.Type) + ")(" + arg + ")";
                 args.Add(arg);
             }
             string? testedField = target.Name is "op_Equality" or "op_Inequality" or "op_Implicit" &&
@@ -189,8 +196,10 @@ static class BlockEvaluator
             if (StraightCalls.FormatInvocation(receiver, target, args, owner.ContainingType, receiver == "this") is not string invocation) return false;
             if (tail)
             {
-                if (target.ReturnsVoid != owner.ReturnsVoid || !target.ReturnsVoid && !TypedReturn.IsAssignableReference(target.ReturnType, owner.ReturnType)) return false;
-                lines.Add((owner.ReturnsVoid ? "" : "return ") + invocation + ";");
+                if (!owner.ReturnsVoid && (target.ReturnsVoid || !TypedReturn.IsAssignableReference(target.ReturnType, owner.ReturnType))) return false;
+                if (!owner.ReturnsVoid) lines.Add("return " + invocation + ";");
+                else if (target.ReturnsVoid || target.MethodKind == MethodKind.Ordinary) lines.Add(invocation + ";");
+                else lines.Add("var _call" + op.IP.ToString("X") + " = " + invocation + ";");
                 if (owner.ReturnsVoid && context.Structured) lines.Add("return;");
                 return true;
             }
@@ -274,9 +283,18 @@ static class BlockEvaluator
             if (n + 1 < ops.Length && traps?.Contains(ops[n + 1].IP) == true)
             {
                 if (!RuntimeGuards.IsNullTest(op, out _) || left?.Type?.IsReferenceType != true) return false;
+                state.Flags = null;
                 state.NullChecks.Add(left.Expr);
                 n++;
                 continue;
+            }
+            if (context.Structured && state.NullChecks.Count != 0 &&
+                (op.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch ||
+                 op.MemoryBase != Register.RSP && op.Mnemonic != Mnemonic.Lea && (op.Op0Kind == OpKind.Memory || op.Op1Kind == OpKind.Memory)))
+            {
+                var basis = op.FlowControl == FlowControl.Next ? op.MemoryBase : Register.RCX;
+                if (state.NullChecks.Count != 1 || !state.NullChecks.Contains(values.GetValueOrDefault(basis)?.Expr ?? "")) return false;
+                if (op.FlowControl != FlowControl.Next && !context.Contract.Calls.Any(c => c.Site == op.IP && c.Arguments is [{ Role: "receiver" }, ..])) return false;
             }
             if (op.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch)
             {
@@ -334,7 +352,7 @@ static class BlockEvaluator
                 }
                 if (context.Structured || values[op.MemoryBase].Expr != "this")
                 {
-                    string local = "_read" + op.IP.ToString("X");
+                    string local = "_read" + op.IP.ToString("X") + "_" + context.NextRead();
                     lines.Add("var " + local + " = " + field.Expr + ";");
                     field = field with { Expr = local, Snapshot = true };
                 }

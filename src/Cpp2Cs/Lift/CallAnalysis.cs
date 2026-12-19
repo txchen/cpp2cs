@@ -6,6 +6,18 @@ record NativeTarget(int Method, int ClassInstance = -1, int MethodInstance = -1,
 
 static class CallAnalysis
 {
+    internal static bool? NeedsBuffer(Metadata metadata, RuntimeTypes types, IReadOnlyDictionary<string, int> typeNames, int id, MethodSignature sig)
+    {
+        bool? normal = types.NeedsBuffer(metadata.Methods[id].Result);
+        if (normal.HasValue) return normal;
+        return sig.Result switch
+        {
+            "System.Single" or "System.Double" or "System.Int32" or "System.Int64" or "System.Boolean" or "System.Byte" or "System.Object" or "System.String" => false,
+            _ when typeNames.TryGetValue(sig.Result, out int t) => types.NeedsBuffer(metadata.Types[t].Self),
+            _ => null
+        };
+    }
+
     internal static bool IsDelegateType(Metadata metadata, RuntimeTypes types, IReadOnlyDictionary<string, int> typeNames, string typeName)
     {
         int lt = typeName.IndexOf('<');
@@ -69,24 +81,7 @@ static class CallAnalysis
             return sig;
         }
         string? MethodAt(ulong ip) => targets[ip].ToArray() is [var target] ? types.Method(target.Method) : null;
-        bool? Buffer(int id, MethodSignature sig)
-        {
-            bool? normal = types.NeedsBuffer(metadata.Methods[id].Result);
-            if (normal.HasValue) return normal;
-            return sig.Result switch
-            {
-                "System.Single" or "System.Double" or "System.Int32" or "System.Int64" or "System.Boolean" or "System.Byte" or "System.Object" or "System.String" => false,
-                _ when typeNames.TryGetValue(sig.Result, out int t) => types.NeedsBuffer(metadata.Types[t].Self),
-                _ => null
-            };
-        }
-        static int Width(string type) => type switch
-        {
-            "System.Boolean" or "System.Byte" or "System.SByte" => 1,
-            "System.Int16" or "System.UInt16" or "System.Char" => 2,
-            "System.Single" or "System.Int32" or "System.UInt32" => 4,
-            _ => 8
-        };
+        bool? Buffer(int id, MethodSignature sig) => NeedsBuffer(metadata, types, typeNames, id, sig);
         static bool IsPrimitiveScalar(string typeName) => typeName is
             "System.Boolean" or "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16" or
             "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.Char" or
@@ -169,7 +164,7 @@ static class CallAnalysis
                 }
                 bool reference = types.IsReference(metadata.Parameters[methodRow.Parameters.Start + n].Type);
                 var value = reference ? new FrameValue("receiver", type, Origin: $"arg{n}") : new FrameValue("parameter", $"arg{n}");
-                seed.EntryLocation(slot.Location, value, slot.StackBytes > 8 ? slot.StackBytes : Width(type));
+                seed.EntryLocation(slot.Location, value, slot.StackBytes > 8 ? slot.StackBytes : RuntimeGuards.ValueWidth(type));
             }
         }
         FrameValue? TrailingEvidence(CallFrame frame, int methodId, MethodSignature sig, bool hidden)
@@ -589,7 +584,7 @@ static class CallAnalysis
                         {
                             string type = selected.Sig.Parameters[n];
                             var (kind, sb) = Classify(type);
-                            Bind(metadata.Parameters[row.Parameters.Start + n].Name, type, kind, sb > 8 ? sb : Width(type), sb);
+                            Bind(metadata.Parameters[row.Parameters.Start + n].Name, type, kind, sb > 8 ? sb : RuntimeGuards.ValueWidth(type), sb);
                         }
                     }
                 }
@@ -623,7 +618,7 @@ static class CallAnalysis
                         string type = signature.Parameters[n];
                         var (kind, sb) = Classify(type);
                         var argSlot = ifaceCursor.Next(kind, sb);
-                        arguments.Add(new(shift + 3 + n, metadata.Parameters[row.Parameters.Start + n].Name, type, frame.LocationValue(argSlot.Location, sb > 8 ? sb : Width(type))));
+                        arguments.Add(new(shift + 3 + n, metadata.Parameters[row.Parameters.Start + n].Name, type, frame.LocationValue(argSlot.Location, sb > 8 ? sb : RuntimeGuards.ValueWidth(type))));
                     }
                     break;
                 }
@@ -656,7 +651,7 @@ static class CallAnalysis
                             string type = types.Type(parameter.Type);
                             var (kind, sb) = Classify(type);
                             var argSlot = vCursor.Next(kind, sb);
-                            arguments.Add(new(pos, parameter.Name, type, frame.LocationValue(argSlot.Location, sb > 8 ? sb : Width(type))));
+                            arguments.Add(new(pos, parameter.Name, type, frame.LocationValue(argSlot.Location, sb > 8 ? sb : RuntimeGuards.ValueWidth(type))));
                         }
                     }
                     candidates = [$"{types.Method(id)} slot {slot}"];

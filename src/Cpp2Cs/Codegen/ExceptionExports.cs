@@ -168,6 +168,7 @@ sealed class ExceptionExports(IBinaryImage pe, ulong[] entries)
             var setup = ops.AsSpan(1, ops.Length - 5);
             return Creates(setup, bounds)
                 || setup is [var arg, { Code: Code.Call_rel32_64 } factory] && Zero(arg, Register.ECX) && Factory(factory.NearBranchTarget, bounds)
+                || setup is [{ Code: Code.Call_rel32_64 } zeroArgFactory] && Factory(zeroArgFactory.NearBranchTarget, bounds)
                 || emptyView && setup is [{ Code: Code.Call_rel32_64 } viewFactory] && Factory(viewFactory.NearBranchTarget, bounds, allowStringView: true);
         }
         return checkedTargets[(entry, bounds)] = Check(entry, 3, false);
