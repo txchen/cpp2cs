@@ -11,7 +11,7 @@ static class CliHelp
     public static int Overview()
     {
         Console.WriteLine(
-            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | check-reachability | inspect-shaders | repair-assets | audit-assets\nUse VERB --help for options."
+            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | check-reachability | inspect-shaders | verify-shaders | repair-assets | audit-assets\nUse VERB --help for options."
         );
         return 0;
     }
@@ -21,6 +21,11 @@ static class CliHelp
         if (verb == "check-reachability")
         {
             Console.WriteLine("cpp2cs check-reachability --dll-dir DIR [--game-assemblies NAME[,NAME]...]... [--binary FILE --metadata FILE] [--strict-third-party] [--json FILE] [--tsv FILE]\nTrace NotImplementedException sites from all game methods (default Assembly-CSharp). Exit 2 for reachable stubs.");
+            return 0;
+        }
+        if (verb == "verify-shaders")
+        {
+            Console.WriteLine("cpp2cs verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--strict]\nCheck shader passes and material keywords. Supply inspect-shaders --disasm JSON for DXBC evidence. Exit 2 for HIGH findings or any finding with --strict.");
             return 0;
         }
         if (verb == "inspect-shaders")

@@ -8,13 +8,13 @@ namespace Cpp2Cs.Assets;
 static class ShaderPrograms
 {
     static readonly Regex StringsAndComments = new(""" "(?:\\.|[^"\r\n])*"|'(?:\\.|[^'\r\n])*'|//[^\r\n]*|/\*[\s\S]*?(?:\*/|$) """, RegexOptions.IgnorePatternWhitespace);
-    static readonly Regex Blocks = new(@"\b(CG|HLSL)(PROGRAM|INCLUDE)\b([\s\S]*?)\bEND\1\b");
+    internal static readonly Regex Blocks = new(@"\b(CG|HLSL)(PROGRAM|INCLUDE)\b([\s\S]*?)\bEND\1\b");
     static readonly Regex Include = new("""(?m)^[ \t]*#[ \t]*include(_with_pragmas)?[ \t]*["<]([^">\r\n]+)[">]""");
     static readonly Regex IncludeDirective = new(@"(?m)^[ \t]*#[ \t]*include(?:_with_pragmas)?\b");
     static readonly Regex FunctionBody = new(@"\b\w+\s+\w+\s*\([^;{}]*\)\s*(?::\s*\w+)?\s*\{");
     internal const string SpriteTag = """(?:"LightMode"\s*=\s*"Universal2D"|\bName\s+"Sprite\s+(?:Lit|Unlit)")""";
 
-    sealed record Block(string Text, string Language, bool Shared, int[] Scope, bool SpritePass, int Start);
+    internal sealed record Block(string Text, string Language, bool Shared, int[] Scope, bool SpritePass, int Start);
     internal sealed record Program(string Code, string Pragmas, bool Complete, bool SpritePass, int Start)
     {
         public bool HasIdentifier(string name) =>
@@ -26,10 +26,10 @@ static class ShaderPrograms
     internal static string MaskStrings(string text) => StringsAndComments.Replace(text, match => Blank(match.Value));
     internal static bool HasGuiZTest(string shader) =>
         Regex.IsMatch(Blocks.Replace(MaskStrings(shader), match => Blank(match.Value)), @"\bZTest\s*\[\s*unity_GUIZTestMode\s*\]");
-    static string MaskComments(string text) => StringsAndComments.Replace(text,
+    internal static string MaskComments(string text) => StringsAndComments.Replace(text,
         match => match.Value.StartsWith('/') ? Blank(match.Value) : match.Value);
 
-    internal static Program[] Read(string path, string shader, Func<string, string, string?> resolve)
+    internal static IEnumerable<(Block Program, IEnumerable<Block> Parts)> Split(string shader)
     {
         string masked = MaskStrings(shader);
         Stack<int> scope = new();
@@ -49,10 +49,13 @@ static class ShaderPrograms
                 Regex.IsMatch(shader[start..match.Index], SpriteTag), match.Index));
             index = match.Index + match.Length;
         }
-        return blocks.Where(block => !block.Shared).Select(program => Expand(program,
-            blocks.Where(shared => shared.Shared && shared.Language == program.Language && program.Scope.AsSpan().StartsWith(shared.Scope))
-                .Append(program), path, resolve)).ToArray();
+        foreach (var program in blocks.Where(block => !block.Shared))
+            yield return (program, blocks.Where(shared => shared.Shared && shared.Language == program.Language &&
+                program.Scope.AsSpan().StartsWith(shared.Scope)).Append(program));
     }
+
+    internal static Program[] Read(string path, string shader, Func<string, string, string?> resolve) =>
+        Split(shader).Select(pair => Expand(pair.Program, pair.Parts, path, resolve)).ToArray();
 
     static Program Expand(Block program, IEnumerable<Block> blocks, string path, Func<string, string, string?> resolve)
     {
@@ -287,7 +290,7 @@ static class ShaderPrograms
         return fallbackUncertain ? null : false;
     }
 
-    static int BodyEnd(string code, int start)
+    internal static int BodyEnd(string code, int start)
     {
         int depth = 1;
         for (int i = start; i < code.Length; i++)

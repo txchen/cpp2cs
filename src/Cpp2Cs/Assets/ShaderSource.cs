@@ -1,0 +1,245 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace Cpp2Cs.Assets;
+
+sealed record ShaderSourcePass(string Name, string LightMode, string Queue, string RenderType, string Blend, string ZWrite, string Cull,
+    HashSet<string> Keywords, bool ClusterVariant, string Fragment, string VertexGeometry, string Code, bool Complete)
+{
+    public bool Forward => LightMode.ToUpperInvariant() switch
+    {
+        "UNIVERSALFORWARD" or "UNIVERSALFORWARDONLY" or "FORWARDBASE" or "SRPDEFAULTUNLIT" => true,
+        "" => !Regex.IsMatch(Name, @"(?i)depth|shadow|meta|motionvectors|gbuffer"),
+        _ => false
+    };
+}
+
+sealed class ShaderSource(string root)
+{
+    static readonly Regex State = new("""
+        \bTags\s*\{(?<tags>[^{}]*)\} | \bName\s*"(?<name>[^"]*)" |
+        \b(?<key>Blend)\s+(?:0\s+)?(?<value>One\s+\w+|\w+|\[\w+\]) |
+        \b(?<key>ZWrite|Cull)\s+(?<value>\w+|\[\w+\]) | "[^"]*" | [{}]
+        """, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.IgnorePatternWhitespace);
+    static readonly Regex Tag = new(""" "(\w+)"\s*=\s*"([^"]*)" """, RegexOptions.IgnorePatternWhitespace);
+    static readonly Regex Directive = new(@"^\s*#\s*(\w+)\s*(.*)");
+    static readonly Regex VariantPragma = new(@"(?m)^[ \t]*#[ \t]*pragma[ \t]+(?:multi_compile|shader_feature)\w*[ \t]+([^\r\n]*)");
+    static readonly Regex Function = new(@"\b\w+\s+(\w+)\s*\([^;{}]*\)\s*(?::\s*\w+)?\s*\{");
+    static readonly Regex Identifier = new(@"\b[A-Za-z_]\w*\b");
+    readonly Dictionary<string, string> includes = new(StringComparer.Ordinal);
+
+    static string JoinLines(string text) => text.Replace("\\\r\n", " ").Replace("\\\n", " ");
+
+    public IEnumerable<ShaderSourcePass> Read(ShaderAudit.Shader shader)
+    {
+        var states = States(shader.BodyText);
+        foreach (var (program, parts) in ShaderPrograms.Split(shader.BodyText))
+        {
+            string Get(string key) => program.Scope.Reverse().Select(index => states.GetValueOrDefault(index)?.GetValueOrDefault(key))
+                .OfType<string>().FirstOrDefault() ?? "";
+            var sources = parts.Select(part => JoinLines(part.Text)).ToArray();
+            var hintKeywords = sources.SelectMany(text => VariantPragma.Matches(text))
+                .SelectMany(match => Identifier.Matches(match.Groups[1].Value)).Select(token => token.Value).ToHashSet(StringComparer.Ordinal);
+            PassSource Expand(string stage)
+            {
+                var source = new PassSource(this, stage, hintKeywords);
+                foreach (string text in sources) source.Process(text, shader.Path, 0);
+                source.IndexFunctions();
+                return source;
+            }
+            var pixel = Expand("FRAGMENT");
+            var vertex = pixel.StageGuard ? Expand("VERTEX") : pixel;
+            var geometry = pixel.StageGuard ? Expand("GEOMETRY") : pixel;
+            var keywords = pixel.Keywords;
+            keywords.UnionWith(vertex.Keywords);
+            keywords.UnionWith(geometry.Keywords);
+            string fragment = pixel.Reachable("fragment", "frag", "Frag", "Fragment", "PS");
+            string inputs = vertex.Reachable("vertex", "vert", "Vert", "VS") + geometry.Reachable("geometry", "geom", "Geom", "GS");
+            string all = fragment + inputs + vertex.Reachable("hull", "hull") + vertex.Reachable("domain", "domain");
+            yield return new(Get("Name"), Get("LightMode"), Get("Queue"), Get("RenderType"), Get("Blend"), Get("ZWrite"), Get("Cull"),
+                keywords, pixel.ClusterVariant, fragment, inputs, all, all.Length > 0 && pixel.Complete && vertex.Complete && geometry.Complete);
+        }
+    }
+
+    static Dictionary<int, Dictionary<string, string>> States(string body)
+    {
+        var lab = body.ToCharArray();
+        foreach (Match program in ShaderPrograms.Blocks.Matches(ShaderPrograms.MaskStrings(body)))
+            lab.AsSpan(program.Index, program.Length).Fill(' ');
+        Dictionary<int, Dictionary<string, string>> states = [];
+        Stack<Dictionary<string, string>> stack = new();
+        foreach (Match token in State.Matches(new string(lab)))
+        {
+            if (token.Value == "{") stack.Push(states[token.Index] = new(StringComparer.OrdinalIgnoreCase));
+            else if (token.Value == "}") stack.TryPop(out _);
+            else if (stack.TryPeek(out var scope))
+            {
+                if (token.Groups["tags"].Success)
+                    foreach (Match pair in Tag.Matches(token.Groups["tags"].Value)) scope[pair.Groups[1].Value] = pair.Groups[2].Value;
+                else if (token.Groups["name"].Success) scope["Name"] = token.Groups["name"].Value;
+                else if (token.Groups["key"].Success) scope[token.Groups["key"].Value] = Regex.Replace(token.Groups["value"].Value, @"\s+", " ");
+            }
+        }
+        return states;
+    }
+
+    string? Resolve(string source, string name)
+    {
+        name = name.Replace('\\', '/');
+        if (Path.IsPathRooted(name) || Path.GetExtension(name).ToLowerInvariant() is not (".hlsl" or ".cginc")) return null;
+        foreach (string parent in new[] { Path.GetDirectoryName(source)!, root })
+        {
+            string path = Path.GetFullPath(name, parent);
+            if (!path.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, StringComparison.Ordinal)) continue;
+            if (includes.ContainsKey(path)) return path;
+            if (AssetPaths.Resolve(path) != path || !File.Exists(path)) continue;
+            includes[path] = JoinLines(ShaderPrograms.MaskComments(File.ReadAllText(path)));
+            return path;
+        }
+        return null;
+    }
+
+    sealed class PassSource(ShaderSource project, string stage, HashSet<string> hintKeywords)
+    {
+        readonly Dictionary<string, string> defines = [];
+        readonly HashSet<string> undefined = [], visiting = [];
+        readonly Dictionary<string, List<string>> bodies = [];
+        readonly Dictionary<string, HashSet<string>> entries = [];
+        readonly StringBuilder code = new();
+        public bool Complete { get; private set; } = true;
+        public bool StageGuard { get; private set; }
+        public bool ClusterVariant { get; private set; }
+        public HashSet<string> Keywords { get; } = [];
+        int remaining = 512;
+
+        bool? Condition(string op, string expression)
+        {
+            StageGuard |= expression.Contains("SHADER_STAGE_", StringComparison.Ordinal);
+            if (op is "ifdef" or "ifndef") expression = (op == "ifndef" ? "!" : "") + "defined(" + expression + ")";
+            var test = Regex.Match(expression, @"^(!?)\s*(?:(defined)\s*)?\(?\s*(\w+)\s*\)?$");
+            if (!test.Success) return null;
+            string name = test.Groups[3].Value;
+            bool? result;
+            if (name is "0" or "1") result = name == "1";
+            else if (defines.TryGetValue(name, out var value)) result = test.Groups[2].Success || value.Trim('(', ')', ' ') != "0";
+            else if (name.StartsWith("SHADER_STAGE_", StringComparison.Ordinal)) result = name == "SHADER_STAGE_" + stage;
+            else if (undefined.Contains(name) || Regex.IsMatch(name, @"(?i)depth_?only|shadow_?caster|depth_?normals")) result = false;
+            else if (Keywords.Contains(name) || hintKeywords.Contains(name) || Regex.IsMatch(name, @"^(?:_|UNITY_|SHADER_|USE_)")) result = null;
+            else result = false;
+            return test.Groups[1].Length > 0 ? !result : result;
+        }
+
+        public void Process(string text, string path, int depth)
+        {
+            if (depth > 32 || --remaining < 0 || code.Length > 16 * 1024 * 1024) { Complete = false; return; }
+            Stack<(bool Parent, bool Taken)> branches = new();
+            bool active = true;
+            foreach (var line in text.AsSpan().EnumerateLines())
+            {
+                if (!line.TrimStart().StartsWith('#'))
+                {
+                    if (active) code.Append(line).AppendLine();
+                    continue;
+                }
+                var directive = Directive.Match(line.ToString());
+                string op = directive.Groups[1].Value, argument = directive.Groups[2].Value.Trim();
+                if (op is "if" or "ifdef" or "ifndef")
+                {
+                    var condition = Condition(op, argument);
+                    branches.Push((active, condition == true));
+                    active &= condition != false;
+                }
+                else if (op is "elif" or "else" or "endif")
+                {
+                    if (!branches.TryPop(out var prior)) { Complete = false; continue; }
+                    active = prior.Parent;
+                    if (op == "endif") continue;
+                    var condition = op == "else" ? true : Condition(op, argument);
+                    branches.Push((active, prior.Taken || condition == true));
+                    active &= !prior.Taken && condition != false;
+                }
+                else if (active) Apply(op, argument, path, depth);
+            }
+            if (branches.Count != 0) Complete = false;
+        }
+
+        void Apply(string op, string argument, string path, int depth)
+        {
+            if (op is "include" or "include_with_pragmas")
+            {
+                string name = argument.Trim('"', '<', '>');
+                string? target = project.Resolve(path, name);
+                if (target == null)
+                {
+                    if (!name.StartsWith("Packages/com.unity.", StringComparison.Ordinal) && !name.StartsWith("Unity", StringComparison.Ordinal) &&
+                        name is not ("Lighting.cginc" or "AutoLight.cginc" or "HLSLSupport.cginc")) Complete = false;
+                }
+                else if (visiting.Add(target))
+                {
+                    Process(project.includes[target], target, depth + 1);
+                    visiting.Remove(target);
+                }
+            }
+            else if (op is "define" or "undef")
+            {
+                var define = Regex.Match(argument, @"^(\w+)(?:\([^)]*\))?\s*(.*)");
+                string name = define.Groups[1].Value;
+                if (op == "undef") { defines.Remove(name); undefined.Add(name); }
+                else defines[name] = define.Groups[2].Value;
+            }
+            else if (op == "pragma")
+            {
+                var words = Identifier.Matches(argument).Select(m => m.Value).ToArray();
+                if (words is ["surface", ..]) Complete = false;
+                if (words.Length < 2) return;
+                bool multi = words[0].StartsWith("multi_compile", StringComparison.Ordinal);
+                if (multi || words[0].StartsWith("shader_feature", StringComparison.Ordinal))
+                {
+                    Keywords.UnionWith(words.Skip(1));
+                    ClusterVariant |= multi && words.Contains("_CLUSTER_LIGHT_LOOP");
+                }
+                else if (words[0] is "fragment" or "vertex" or "geometry" or "hull" or "domain")
+                {
+                    if (!entries.TryGetValue(words[0], out var names)) entries[words[0]] = names = [];
+                    names.Add(words[1]);
+                }
+            }
+        }
+
+        public void IndexFunctions()
+        {
+            string text = ShaderPrograms.MaskStrings(code.ToString());
+            foreach (Match match in Function.Matches(text))
+            {
+                string function = match.Groups[1].Value;
+                if (function is "if" or "for" or "while" or "switch") continue;
+                int start = match.Index + match.Length;
+                int end = ShaderPrograms.BodyEnd(text, start);
+                if (end < 0) { Complete = false; continue; }
+                if (!bodies.TryGetValue(function, out var list)) bodies[function] = list = [];
+                list.Add(text[start..end]);
+            }
+        }
+
+        public string Reachable(string entry, params string[] fallback)
+        {
+            Queue<string> pending = new(entries.TryGetValue(entry, out var names) ? names : fallback);
+            HashSet<string> seen = [];
+            StringBuilder result = new();
+            void Add(string body)
+            {
+                result.AppendLine(body);
+                foreach (Match token in Identifier.Matches(body))
+                    if (defines.ContainsKey(token.Value) || bodies.ContainsKey(token.Value)) pending.Enqueue(token.Value);
+            }
+            while (pending.TryDequeue(out string? id))
+            {
+                if (!seen.Add(id)) continue;
+                if (defines.TryGetValue(id, out var macro)) Add(macro);
+                if (bodies.TryGetValue(id, out var functions)) foreach (string body in functions) Add(body);
+            }
+            if (names != null && result.Length == 0) Complete = false;
+            return result.ToString();
+        }
+    }
+}

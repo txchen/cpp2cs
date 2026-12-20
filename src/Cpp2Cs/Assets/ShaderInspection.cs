@@ -4,7 +4,7 @@ namespace Cpp2Cs.Assets;
 
 static class ShaderInspection
 {
-    sealed record Shader(string Path, string Name, string Guid, List<SubShader> SubShaders, ShaderTexture[] NonModifiableTextures,
+    internal sealed record Shader(string Path, string Name, string Guid, List<SubShader> SubShaders, ShaderTexture[] NonModifiableTextures,
         List<ShaderBlock> Blocks, List<ShaderProgram> Programs, List<string> Warnings);
 
     static bool ShaderFile(string path)

@@ -1,9 +1,9 @@
 ---
 name: cpp2cs
-description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity assets and portability, restore texture compression, or inspect serialized shader DXBC for Mono, IL2CPP and standalone projects.
+description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity assets and portability, restore texture compression, inspect serialized shader DXBC, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Check for `0.17.1` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
+Run `cpp2cs --version`. Check for `0.18.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
 ## Choose the starting point
 
@@ -44,9 +44,17 @@ Require zero `game_reachable_unrecovered`. Follow each shortest game path to the
 
 ## Assets and shaders
 
+Start with the [Non-Code Visual/Audio/Engine Parity Checklist](REFERENCE.md#non-code-visualaudioengine-parity-checklist). After reconstructing shaders, run the [required shader gate](#shader-recovery-verification-gate).
+
 - **Inspect shaders:** Run `inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. See [DXBC and shader classes](REFERENCE.md#shader-inspection).
 - **Repair exports:** Follow [asset repair and audit](REFERENCE.md#asset-repair-and-audit). Preview changes with `--dry-run`. If one DLL GUID covers several scripts, remap exact `(fromGuid, fromFileId)` pairs with `--guid-remap`. Never remap that DLL by GUID alone.
 - **Audit:** Follow [before opening scenes](REFERENCE.md#before-opening-scenes-in-unity-editor). Run `audit-assets --project DIR --report -`. Add `--portability` before WebGL or mobile ports. Check shader property types and texture block alignment. Preview `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json` before staging.
+
+## Shader Recovery Verification Gate
+
+**Required after shader recovery.** Zero Metal or Vulkan compile errors do not prove visual fidelity. Run `cpp2cs inspect-shaders --in raw-project/Assets --disasm --out shaders.json`, then `cpp2cs verify-shaders --project repaired-project --dxbc shaders.json`. Add `--json FILE` or `--tsv FILE` outside the project. Without `--dxbc`, report source-only coverage.
+
+Require zero HIGH findings: `SHADER_MISSING_DISCARD`, `SHADER_VFX_BUFFER_MISSING`, `SHADER_UNUSED_DXBC_TEXTURE`, `SHADER_MISSING_FORWARD_PLUS`. Review MEDIUM findings: `SHADER_PREMULTIPLY_ALPHA_MISSING`, `SHADER_UNDECLARED_MATERIAL_KEYWORD`. Exit 2 blocks on HIGH or, with `--strict`, any finding. Otherwise the check exits 0. [Triage each code](REFERENCE.md#shader-recovery-verification-gate), check DXBC matches and incomplete passes, then compare output on the target GPU.
 
 ## Runtime and release
 

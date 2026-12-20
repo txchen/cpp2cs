@@ -1,0 +1,441 @@
+using System.Text.Json;
+using Cpp2Cs.Assets;
+using Xunit;
+using static Cpp2Cs.Tests.BinarySample;
+
+namespace Cpp2Cs.Tests;
+
+public sealed class ShaderVerificationTests : IDisposable
+{
+    const string Guid = "abcdef1234567890abcdef1234567890";
+    const string Cutout = "Tags { \"QUEUE\"=\"AlphaTest+10\" \"RenderType\"=\"TransparentCutout\" }";
+    const string Premult = "Blend One OneMinusSrcAlpha";
+    const string Discard = "SHADER_MISSING_DISCARD";
+    const string Forward = "SHADER_MISSING_FORWARD_PLUS";
+    const string Alpha = "SHADER_PREMULTIPLY_ALPHA_MISSING";
+    readonly string root = AssetPaths.Resolve(Directory.CreateTempSubdirectory().FullName);
+    string Project => Path.Combine(root, "Project");
+    string Dxbc => Path.Combine(root, "shaders.json");
+    public void Dispose() => Directory.Delete(root, true);
+
+    void Asset(string path, string text)
+    {
+        string file = Path.Combine(Project, "Assets", path);
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllText(file, text);
+    }
+
+    void Shader(string fragment, string state = "", string header = "", string mode = "UniversalForward", string vertex = "return 0;")
+    {
+        Asset("Example.shader", $$"""
+            Shader "ExampleCutout" {
+                Properties { _Foo ("Texture", 2D) = "white" {} }
+                SubShader {
+                    {{state}}
+                    Pass {
+                        Tags { "LIGHTMODE"="{{mode}}" }
+                        HLSLPROGRAM
+                        #pragma vertex VS
+                        #pragma fragment PS
+                        {{header}}
+                        float4 VS() : SV_Position { {{vertex}} }
+                        half4 PS() : SV_Target { {{fragment}} }
+                        ENDHLSL
+                    }
+                }
+            }
+            """);
+        Asset("Example.shader.meta", "guid: " + Guid);
+    }
+
+    void Evidence(string model, ShaderBinding[] bindings, string[]? instructions = null, string name = "ExampleCutout", string guid = "")
+    {
+        ShaderProgram program = new(0, 0, model, [], [.. bindings], [], [], instructions?.ToList());
+        ShaderInspection.Shader[] shaders = [new("Example.shader", name, guid, [], [], [], [program], [])];
+        File.WriteAllText(Dxbc, JsonSerializer.Serialize(new { shaders }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+    }
+
+    ShaderVerification.Report Check() => ShaderVerification.Check(Project, File.Exists(Dxbc) ? Dxbc : null);
+    void Codes(params string[] expected) => Assert.Equal(expected, Check().Items.Select(i => i.Code));
+
+    [Theory]
+    [InlineData("DEPTH_ONLY")]
+    [InlineData("SP_DepthOnly")]
+    public void IsolatePassDefinesAcrossRecursiveIncludes(string macro)
+    {
+        Asset("Example.shader", $$"""
+            Shader "ExampleCutout" {
+                HLSLINCLUDE
+                float4 Unused() { discard; return 0; }
+                ENDHLSL
+                SubShader { {{Cutout}} Blend One Zero ZWrite On Cull Back
+                    Pass { Tags { "LightMode"="DepthOnly" }
+                        HLSLPROGRAM
+                        #define {{macro}} 1
+                        #include "Shared/A.hlsl"
+                        ENDHLSL
+                    }
+                    Pass { Tags { "LightMode"="UniversalForward" }
+                        HLSLPROGRAM
+                        #define FORWARD 1
+                        #include "Assets/Shared/A.hlsl"
+                        ENDHLSL
+                    }
+                }
+            }
+            """);
+        Asset("Shared/A.hlsl", "#pragma fragment Main\n#include \"../B.cginc\"");
+        Asset("B.cginc", $$"""
+            #include "Shared/A.hlsl"
+            half4 Main() : SV_Target {
+                #if {{macro}}
+                    clip(-1);
+                #else
+                    /* discard; */ return c;
+                #endif
+            }
+            """);
+        var item = Assert.Single(Check().Items);
+        Assert.Equal(Discard, item.Code);
+        Assert.Contains("UniversalForward", item.Detail);
+        Asset("B.cginc", "#ifdef FORWARD\nvoid Mask() { clip(-1); }\n#endif\nhalf4 Main() { Mask(); return c; }");
+        Codes();
+    }
+
+    [Fact]
+    public void DoNotReachAnUnusedElseIfThroughAnEntryPointCondition()
+    {
+        Shader("if (c.a < 0) { return 0; } return c;", Cutout,
+            "void Unused(bool cond) { if (cond) { return; } else if (!cond) { clip(-1); } }");
+        Codes(Discard);
+    }
+
+    [Theory]
+    [InlineData("#pragma surface surf Standard vertex:vert\nvoid surf() {}\nvoid vert() {}")]
+    [InlineData("#include \"Packages/com.unity.render-pipelines.universal/ShaderLibrary/Example.hlsl\"")]
+    public void DoNotInferMissingResourcesFromGeneratedOrUnavailableEntryPoints(string program)
+    {
+        Asset("Example.shader", $$"""
+            Shader "ExampleCutout" {
+                SubShader {
+                    CGPROGRAM
+                    {{program}}
+                    ENDCG
+                }
+            }
+            """);
+        Evidence("vs_5_0", [new("_Foo", "texture", 0, 1, 4), new("attributeBuffer", "structured", 1, 1, 1)]);
+        var report = Check();
+        Assert.Equal(1, report.IncompletePasses);
+        Assert.Empty(report.Items);
+    }
+
+    [Theory]
+    [InlineData("_CLOUDS", "shader_feature")]
+    [InlineData("CLOUDS", "multi_compile_local_fragment")]
+    public void KeepLaterPassVariantsInSharedCodeWithoutDeclaringInactiveKeywords(string keyword, string pragma)
+    {
+        Asset("Example.shader", $$"""
+            Shader "ExampleCutout" {
+                HLSLINCLUDE
+                half4 frag() : SV_Target {
+                    #ifdef {{keyword}}
+                        clip(c.a);
+                    #endif
+                    return c;
+                }
+                ENDHLSL
+                SubShader { {{Cutout}}
+                    Pass {
+                        HLSLPROGRAM
+                        #pragma fragment frag
+                        #pragma {{pragma}} _ {{keyword}}
+                        #if 0
+                            #pragma shader_feature FILL_DISABLED
+                        #endif
+                        ENDHLSL
+                    }
+                }
+            }
+            """);
+        Asset("Example.shader.meta", "guid: " + Guid);
+        Asset("Example.mat", $"Material:\n  m_Shader: {{fileID: 4800000, guid: {Guid}}}\n  m_ValidKeywords: [{keyword}, FILL_DISABLED]");
+        var item = Assert.Single(Check().Items);
+        Assert.Equal("SHADER_UNDECLARED_MATERIAL_KEYWORD", item.Code);
+        Assert.Contains("FILL_DISABLED", item.Detail);
+    }
+
+    [Theory]
+    [InlineData("TEXTURE2D_ARGS(_BaseMap, sampler_BaseMap)")]
+    [InlineData("UNITY_PASS_TEX2D(_BaseMap)")]
+    public void RecognizeForwardedTextureAndUrpAlphaDiscard(string texture)
+    {
+        Evidence("ps_5_0", [new("_BaseMap", "texture", 0, 1, 4)]);
+        Shader($"half4 c = SampleAlbedoAlpha(uv, {texture}); half alpha = c.a; AlphaDiscard(alpha, _Cutoff); return c;", Cutout);
+        var report = Check();
+        Assert.Equal(0, report.IncompletePasses);
+        Assert.Empty(report.Items);
+    }
+
+    [Fact]
+    public void IgnoreInactiveAndUncalledCodeAndRespectPassOverrides()
+    {
+        Shader("return 0;", Cutout, "#if 0\nvoid Clear() { discard; }\n#endif", vertex: "clip(-1); return 0;");
+        Codes(Discard);
+        Shader("discard; return 0;", Cutout);
+        Codes();
+        Shader("return 0;", Cutout + " Blend SrcAlpha OneMinusSrcAlpha");
+        Codes();
+        Shader("return 0;", Cutout, mode: "ShadowCaster");
+        Codes();
+    }
+
+    [Theory]
+    [InlineData(0x0304000d)]
+    [InlineData(0x0300000d)]
+    public void ConsumeActualInspectionDisassemblyAndWriteReports(int opcode)
+    {
+        byte[] code = Words(0x50, 6, opcode, 0x10000a, 0, 0x0100003e);
+        byte[] data = [.. "DXBC"u8, .. new byte[16], .. Words(1, 44 + code.Length, 1, 36), .. "SHEX"u8, .. Words(code.Length), .. code];
+        byte[] block = [0xf0, (byte)(data.Length - 15), .. data];
+        string yaml = Path.Combine(root, "Example.shader");
+        File.WriteAllText(yaml, $$"""
+            Shader:
+              m_Name: ExampleCutout
+              platforms: [4]
+              offsets: [0]
+              compressedLengths: [{{block.Length}}]
+              decompressedLengths: [{{data.Length}}]
+              compressedBlob: {{Convert.ToHexString(block)}}
+            """);
+        Assert.Equal(0, Program.Main(["inspect-shaders", "--in", yaml, "--disasm", "--out", Dxbc]));
+        Shader("return 0;");
+        string json = Path.Combine(root, "result.json"), tsv = Path.Combine(root, "result.tsv");
+        string[] args = ["verify-shaders", "--project", Project, "--dxbc", Dxbc, "--json", json, "--tsv", tsv];
+        Assert.Equal(2, Program.Main(args));
+        using var report = JsonDocument.Parse(File.ReadAllBytes(json));
+        var item = Assert.Single(report.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal(Discard, item.GetProperty("code").GetString());
+        Assert.Equal("HIGH", item.GetProperty("severity").GetString());
+        Assert.StartsWith(Discard + "\tHIGH\tAssets/Example.shader\tExampleCutout\t", File.ReadAllLines(tsv)[1]);
+        Shader("clip(c.a); return c;");
+        Assert.Equal(0, Program.Main(args));
+    }
+
+    [Theory]
+    [InlineData("vs_5_0", "structured", "attributeBuffer", "attributeBuffer[0]")]
+    [InlineData("gs_5_0", "byte_address", "indirectBuffer", "indirectBuffer.Load4(0)")]
+    [InlineData("vs_5_0", "structured", "points", "points[0]")]
+    public void RequireVfxReadsRatherThanDeclarations(string model, string kind, string name, string read)
+    {
+        Evidence(model, [new(name, kind, 0, 1, 1)], name: "ExampleVfxQuad", guid: Guid.ToUpperInvariant());
+        string header = $"StructuredBuffer<float4> {name};\nfloat4 Unused() {{ return {read}; }}";
+        Shader("return 0;", header: header);
+        Codes("SHADER_VFX_BUFFER_MISSING");
+        Shader("return 0;", header: header, vertex: $"return {read};");
+        Codes();
+    }
+
+    [Theory]
+    [InlineData("tex2D(_Foo, uv)")]
+    [InlineData("SAMPLE_TEXTURE2D(_Foo, sampler_Foo, uv)")]
+    [InlineData("_Foo.SampleLevel(s, uv, 0)")]
+    [InlineData("_Foo.Load(pos)")]
+    public void RequireSampledTextureByExactNameAndBoundSlot(string sample)
+    {
+        Evidence("ps_5_0", [new("_Foo", "texture", 3, 1, 4), new("_CameraDepthTexture", "texture", 0, 1, 4), new("_Unused", "texture", 1, 1, 4)],
+            ["sample r0.xyzw, v0.xyzw, t3.xyzw, s0", "ld r1.xyzw, r2.xyzw, t0.xyzw", "dcl_resource_texture2d t1"]);
+        Shader("return tex2D(_FooExtra, uv);", header: "TEXTURE2D(_Foo); // tex2D(_Foo, uv)");
+        Assert.Contains("_Foo", Assert.Single(Check().Items).Detail);
+        Shader("return Fetch();", header: $"half4 Fetch() {{ return {sample}; }}");
+        Codes();
+    }
+
+    [Fact]
+    public void ReflectionWithoutDisassemblyAndUnmatchedShader()
+    {
+        Shader("return 0;");
+        Evidence("ps_4_0", [new("_Foo", "texture", 0, 1, 4)], name: "ExampleWater");
+        Codes();
+        Evidence("ps_4_0", [new("_Foo", "texture", 0, 1, 4), new("unity_Lightmap", "texture", 1, 1, 4)]);
+        Codes("SHADER_UNUSED_DXBC_TEXTURE");
+    }
+
+    [Theory]
+    [InlineData("tex.rgb *= tex.a; return tex;")]
+    [InlineData("return half4(tex.xyz * alpha, alpha);")]
+    [InlineData("return PremultiplyAlpha(tex);")]
+    public void CheckPremultipliedOutput(string fixedBody)
+    {
+        Shader("return half4(tex.rgb, tex.a);", Premult);
+        Codes(Alpha);
+        Shader(fixedBody, Premult);
+        Codes();
+    }
+
+    [Fact]
+    public void DistinguishOutputAlphaFromUnrelatedDxbcMultiply()
+    {
+        Shader("return tex;", Premult);
+        Evidence("ps_5_0", [], ["mul o0.xyz, r0.xyzw, r1.wwww", "mov o0.w, r1.w"]);
+        Assert.Contains("RGB multiplied by output alpha", Assert.Single(Check().Items).Detail);
+        Evidence("ps_5_0", [], ["mul r1.xyz, r0.xyzw, r1.wwww", "sample o0.xyzw, v0.xyzw, t0.xyzw, s0"]);
+        Assert.Contains("direct sample", Assert.Single(Check().Items).Detail);
+    }
+
+    [Fact]
+    public void RequireBothClusterVariantAndLoopInForwardPlusRenderer()
+    {
+        const string light = "return GetAdditionalLight(0, pos).color;";
+        const string loop = "LIGHT_LOOP_BEGIN(GetAdditionalLightsCount()) " + light + " LIGHT_LOOP_END";
+        const string variant = "#pragma multi_compile _ _CLUSTER_LIGHT_LOOP";
+        Shader(light);
+        Asset("Unrelated.asset", "MonoBehaviour:\n  m_RenderingMode: 2");
+        Asset("Renderer.asset", "MonoBehaviour:\n  m_RendererFeatures: []\n  m_RenderingMode: 1");
+        Codes();
+        Asset("Renderer.asset", "UniversalRendererData:\n  m_RenderingMode: 2");
+        Codes(Forward);
+        Shader(light, header: variant);
+        Codes(Forward);
+        Shader(loop);
+        Codes(Forward);
+        Shader(loop, header: variant);
+        Codes();
+        Shader("return c;", header: "float Count() { return GetAdditionalLightsCount(); }");
+        Codes();
+    }
+
+    [Fact]
+    public void RecoverMissingAdditionalLightVariantFromDxbc()
+    {
+        Asset("Renderer.asset", "MonoBehaviour:\n  m_RendererFeatures: []\n  m_RenderingMode: 2");
+        Evidence("ps_5_0", [new("_AdditionalLightsBuffer", "structured", 1, 1, 1)]);
+        Shader("return c;");
+        Codes(Forward);
+        Shader("return c;", header: "#pragma multi_compile _ _ADDITIONAL_LIGHTS_VERTEX _ADDITIONAL_LIGHTS");
+        Codes();
+    }
+
+    [Theory]
+    [InlineData("[_EMISSION, SIMPLE_ELLIPSE, _ALPHATEST_ON, FOG_EXP2, _MAIN_LIGHT_SHADOWS_CASCADE]")]
+    [InlineData("\n  - _EMISSION\n  - SIMPLE_ELLIPSE\n  - _ALPHATEST_ON\n  - INSTANCING_ON\n  - _ADDITIONAL_LIGHTS_VERTEX\n  - DIRLIGHTMAP_COMBINED")]
+    public void CheckOnlyValidMaterialKeywordsAgainstAssignedShader(string words)
+    {
+        Asset("Example.mat", $"Material:\n  m_Shader: {{fileID: 4800000, guid: {Guid}}}\n  m_ValidKeywords: {words}\n  m_InvalidKeywords:\n  - FILL_TEST\n");
+        Asset("Other.mat", "Material:\n  m_Shader: {fileID: 0}\n  m_ValidKeywords: [FILL_TEST]");
+        Shader("return 0;", header: "#pragma shader_feature_local_fragment _ _EMISSION\n#include \"Keywords.hlsl\"");
+        Asset("Keywords.hlsl", "#pragma multi_compile_fragment _ SIMPLE_ELLIPSE\n#if 0\n#pragma shader_feature _ALPHATEST_ON\n#endif");
+        var item = Assert.Single(Check().Items);
+        Assert.Equal("SHADER_UNDECLARED_MATERIAL_KEYWORD", item.Code);
+        Assert.Contains("_ALPHATEST_ON", item.Detail);
+        Assert.Equal("Assets/Example.mat", item.Path);
+        Asset("Keywords.hlsl", "#pragma shader_feature_local SIMPLE_ELLIPSE _ALPHATEST_ON");
+        Codes();
+    }
+
+    [Fact]
+    public void IsolateStageGuardsAndExpandOnlyCalledMacros()
+    {
+        const string header = """
+            #define MASK(x) clip(x)
+            #if defined(SHADER_STAGE_VERTEX)
+              void ApplyMask() { MASK(-1); }
+            #elif defined(SHADER_STAGE_FRAGMENT)
+              void ApplyMask() { }
+            #endif
+            """;
+        Shader("ApplyMask(); return c;", Cutout, header);
+        Codes(Discard);
+        Shader("MASK(c.a); return c;", Cutout, header);
+        Codes();
+    }
+
+    [Fact]
+    public void PreserveKeywordBranchesWithoutEnablingDepthCode()
+    {
+        const string header = """
+            #pragma shader_feature_local _ALPHATEST_ON
+            #define SP_DepthOnly 0
+            void Mask() {
+            #if SP_DepthOnly
+                return;
+            #elif defined(_ALPHATEST_ON)
+                clip(c.a);
+            #endif
+            }
+            """;
+        Shader("Mask(); return c;", Cutout, header);
+        Codes();
+    }
+
+    [Fact]
+    public void SkipUnresolvedProjectIncludesAndDoNotReadOutsideProject()
+    {
+        File.WriteAllText(Path.Combine(root, "Other.hlsl"), "void Other() {}");
+        Shader("return c;", Cutout, "#include \"../../Other.hlsl\"");
+        var report = Check();
+        Assert.Equal(1, report.IncompletePasses);
+        Assert.Empty(report.Items);
+        Shader("return c;", Cutout, "#if 0\n#include \"Absent.hlsl\"\n#endif");
+        Codes(Discard);
+    }
+
+    [Fact]
+    public void DoNotAssignShadowDiscardToForwardPass()
+    {
+        Shader("return c;");
+        File.WriteAllText(Dxbc, """
+            {"shaders":[{"name":"ExampleCutout","subShaders":[{"passes":[
+              {"name":"Base","tags":{"LIGHTMODE":"UniversalForward"}},
+              {"name":"Shadow","tags":{"LIGHTMODE":"ShadowCaster"}}]}],
+              "programs":[{"model":"ps_5_0","instructions":["ret"]},
+                          {"model":"ps_5_0","instructions":["discard_z r0.x","ret"]}]}]}
+            """);
+        Codes();
+    }
+
+    [Fact]
+    public void DuplicateNamesDoNotShareEvidence()
+    {
+        Shader("return 0;");
+        Asset("Second.shader", "Shader \"ExampleCutout\" { SubShader { Pass { CGPROGRAM half4 frag(){return c;} ENDCG } } }");
+        Evidence("ps_5_0", [], ["discard_nz r0.x"]);
+        Codes();
+        Evidence("ps_5_0", [], ["discard_nz r0.x"], guid: Guid);
+        Assert.Equal("Assets/Example.shader", Assert.Single(Check().Items).Path);
+    }
+
+    [Fact]
+    public void ApplyPassBlendOverrideAndKeepSubshaderStateSeparate()
+    {
+        Asset("Example.shader", """
+            Shader "ExampleFog" {
+                SubShader { Tags { "Queue"="AlphaTest" } Blend One Zero
+                    Pass { Blend SrcAlpha OneMinusSrcAlpha
+                        CGPROGRAM half4 frag() { return c; } ENDCG
+                    }
+                    Pass { CGPROGRAM half4 frag() { return c; } ENDCG }
+                }
+                SubShader { Pass { CGPROGRAM half4 frag() { return c; } ENDCG } }
+            }
+            """);
+        var item = Assert.Single(Check().Items);
+        Assert.Equal(Discard, item.Code);
+        Assert.StartsWith("Pass 2:", item.Detail);
+    }
+
+    [Fact]
+    public void StrictExitAndInputValidation()
+    {
+        Shader("return c;", Premult);
+        string[] args = ["verify-shaders", "--project", Project];
+        Assert.Equal(0, Program.Main(args));
+        Assert.Equal(2, Program.Main([.. args, "--strict"]));
+        Assert.Equal(1, Program.Main(["verify-shaders"]));
+        Assert.Equal(1, Program.Main([.. args, "--json", "--strict"]));
+        Assert.Equal(1, Program.Main([.. args, "--tsv", Dxbc, "--json", Dxbc]));
+        Assert.Equal(1, Program.Main([.. args, "--json", Path.Combine(Project, "Assets", "Example.shader")]));
+        File.WriteAllText(Dxbc, "{}");
+        Assert.Equal(1, Program.Main([.. args, "--dxbc", Dxbc]));
+    }
+}

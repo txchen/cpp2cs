@@ -10,7 +10,7 @@ namespace Cpp2Cs.Assets;
 
 public static class ShaderAudit
 {
-    sealed record Shader(string Path, string? Name, string Guid, bool Dummy, HashSet<string> Properties, string Text, string PropertyBlock, string BodyText);
+    internal sealed record Shader(string Path, string? Name, string Guid, bool Dummy, HashSet<string> Properties, string Text, string PropertyBlock, string BodyText);
     sealed record ShaderUsage(Shader Shader, bool CompleteBody, HashSet<string> Identifiers)
     {
         public bool References(string property) => !CompleteBody ||
@@ -33,7 +33,7 @@ public static class ShaderAudit
         "Skybox/6 Sided", "Skybox/Cubemap", "Skybox/Panoramic", "Skybox/Procedural"
     };
 
-    static readonly HashSet<string> BuiltInKeywords = new(StringComparer.Ordinal)
+    internal static readonly HashSet<string> BuiltInKeywords = new(StringComparer.Ordinal)
     {
         "FOG_LINEAR", "FOG_EXP", "FOG_EXP2", "INSTANCING_ON", "PROCEDURAL_INSTANCING_ON", "DOTS_INSTANCING_ON",
         "STEREO_INSTANCING_ON", "STEREO_MULTIVIEW_ON", "LIGHTMAP_ON", "DYNAMICLIGHTMAP_ON", "DIRLIGHTMAP_COMBINED",
@@ -314,7 +314,7 @@ public static class ShaderAudit
         }
     }
 
-    static Shader ReadShader(string path, HashSet<string> paths)
+    internal static Shader ReadShader(string path, HashSet<string> paths)
     {
         string? name = null;
         var guid = paths.Contains(path + ".meta") ? ShaderYaml.Guid(File.ReadAllText(path + ".meta")) : "";

@@ -8,6 +8,38 @@ Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. 
 - **Duplicate names or GUIDs:** Compare subshader tags, pass states and non-modifiable texture bindings. Compare compiled programs and YAML keyword sets before merging. Two shaders with the same name can differ by an `INSTANCING_ON` variant.
 - **DXBC:** Block offsets refer to the compressed blob. Program offsets refer to the decoded block. Check each program's buffer names, byte offsets, sizes, types, resource slots and semantic masks. If `RDEF` is absent, empty reflection does not mean zero uniforms. Read CBuffer byte offsets, texture slots and pass states from the YAML `m_ParsedForm`. Match the bindings to SM4/SM5 instructions from `--disasm`. Hex words preserve unsupported instructions. No DXBC does not imply an empty shader.
 
+## Shader Recovery Verification Gate
+
+After each reconstruction, run `cpp2cs verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--strict]`. **Zero Metal or Vulkan compile errors do not prove visual fidelity.**
+
+```sh
+cpp2cs inspect-shaders --in raw-project/Assets --disasm --out shaders.json
+cpp2cs verify-shaders --project repaired-project --dxbc shaders.json --json findings.json --tsv findings.tsv
+```
+
+Use the root containing `Assets/`. Keep the two optional reports outside it. Without `--dxbc`, label the run source-only. Check `matchedDxbc` against the intended scope and resolve `incompletePasses` before signing off. The checker matches unique GUIDs or exact names. Inspection lists programs separately from passes. Review mixed variants manually. Check unresolved includes, external helpers and `UsePass` in the target project.
+
+| Code | Action |
+|---|---|
+| `SHADER_MISSING_DISCARD` | HIGH. Compare pixel `discard_nz` and `discard_z` with the forward fragment. Follow local includes and the active pass defines. A depth-only `clip()` cannot fix an opaque AlphaTest quad. |
+| `SHADER_VFX_BUFFER_MISSING` | HIGH. Restore structured and byte-address buffer reads before computing vertex positions. Check the live effect. |
+| `SHADER_UNUSED_DXBC_TEXTURE` | HIGH. Trace each RDEF texture slot to a sample, gather or load. A ShaderLab property or sampler declaration is insufficient. |
+| `SHADER_PREMULTIPLY_ALPHA_MISSING` | MEDIUM. For `Blend One OneMinusSrcAlpha`, compare output RGB and alpha. Check for an already premultiplied texture before adding a multiply. Unknown DXBC does not establish either convention. |
+| `SHADER_MISSING_FORWARD_PLUS` | HIGH. For `m_RenderingMode: 2`, check `#pragma multi_compile _ _CLUSTER_LIGHT_LOOP`, `LIGHT_LOOP_BEGIN` and the original `_ADDITIONAL_LIGHTS` variants. Confirm the active renderer. |
+| `SHADER_UNDECLARED_MATERIAL_KEYWORD` | MEDIUM. Follow `m_Shader` to the matching GUID. Compare `m_ValidKeywords` with `shader_feature*` and `multi_compile*` pragmas including local includes. Engine globals do not need per-material declarations. |
+
+Exit **0** means no HIGH finding. Exit **2** means at least one HIGH finding or, with `--strict`, any finding. Read JSON `items` or TSV columns `code`, `severity`, `path`, `shader` and `detail`. Correct inputs on exit 1. Investigate tool or I/O failures on exit 3. Rerun after repairs and compare target GPU output.
+
+## Non-Code Visual/Audio/Engine Parity Checklist
+
+Check these before broad scene testing:
+
+- Compare texture `WrapMode` on each axis, `sRGB` and `NormalMap` import settings. Test tiled UVs and lighting.
+- Trace SpriteAtlas requests through `SpriteAtlasManager.atlasRequested`. Confirm that requested sprites load in the player.
+- Exercise audio shim looping, bus volume, 3D attenuation and parameter changes during playback.
+- Compare `TagManager` Sorting Layer IDs and order. Check the `Physics2DSettings` collision matrix for each interacting layer pair.
+- Render localized text with TMP. Check missing glyphs and fallback fonts.
+
 ## Asset repair and audit
 
 `repair-assets` and `audit-assets` work on IL2CPP recoveries, Mono games and standalone Unity projects. They do not require native IL2CPP binaries or Unity Editor.

@@ -1,0 +1,175 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Cpp2Cs.Assets;
+
+static class ShaderVerification
+{
+    internal sealed record Finding(string Code, string Severity, string Path, string Shader, string Detail);
+    internal sealed record Report(int SchemaVersion, int Shaders, int MatchedDxbc, int IncompletePasses, bool ForwardPlus, Finding[] Items);
+    delegate void AddFinding(string code, string detail, string severity = "HIGH");
+
+    static readonly Regex GlobalKeyword = new("""
+        ^(?:UNITY_|SHADER_API_|_MAIN_LIGHT_SHADOWS|_ADDITIONAL_LIGHTS|_ADDITIONAL_LIGHT_SHADOWS|FOG_|DIRLIGHTMAP_|
+            _SHADOWS_SOFT|_REFLECTION_PROBE_|_DBUFFER_MRT|_?PROBE_VOLUMES_|_LIGHT_COOKIES$|_LIGHT_LAYERS$|
+            _CLUSTER_LIGHT_LOOP$|_FORWARD_PLUS$|_SCREEN_SPACE_OCCLUSION$|_WRITE_RENDERING_LAYERS$|
+            _RENDER_PASS_ENABLED$|_MIXED_LIGHTING_SUBTRACTIVE$)
+        """, RegexOptions.IgnorePatternWhitespace);
+    static readonly Regex Sample = new("""
+        \b(?:(?:UNITY_)?(?:SAMPLE|LOAD|GATHER)_\w+|tex(?:1D|2D|3D|CUBE)\w*|
+            TEXTURE(?:2D|2D_ARRAY|3D|CUBE)_ARGS|UNITY_PASS_TEX\w*)\s*\(\s*(\w+)\b |
+        \b(\w+)\s*\.\s*(?:Sample\w*|Gather\w*|Load)\s*\(
+        """, RegexOptions.IgnorePatternWhitespace);
+    static readonly Regex BufferRead = new(@"\b(\w+)\s*(?:\[|\.\s*Load\d?\s*\()");
+    static readonly Regex Premultiply = new("""
+        \b\w*premult\w*\s*\( |
+        (?:\.(?:rgb|xyz)|\brgb)\s*\*=?\s*(?:\w+\.[aw]|alpha|a)\b |
+        (?:\.[aw]|\balpha|\ba)\s*\*\s*(?:\w+\.(?:rgb|xyz)|rgb)\b
+        """, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.IgnorePatternWhitespace);
+
+    public static int Run(string project, string? dxbc, string? json, string? tsv, bool strict)
+    {
+        project = AssetPaths.DirectoryInput(project);
+        if (dxbc != null) dxbc = AssetPaths.Resolve(dxbc);
+        HashSet<string> outputs = new(StringComparer.OrdinalIgnoreCase);
+        string? Output(string? path)
+        {
+            if (path == null) return null;
+            string full = AssetPaths.Resolve(path);
+            if (!outputs.Add(full.Normalize()) || AssetPaths.Contains(project, full) || dxbc != null && AssetPaths.Contains(dxbc, full))
+                throw new InvalidDataException("Write distinct reports outside the project and DXBC input.");
+            return full;
+        }
+        json = Output(json);
+        tsv = Output(tsv);
+        var report = Check(project, dxbc);
+        if (json != null)
+        {
+            using var file = File.Create(json);
+            JsonSerializer.Serialize(file, report, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true });
+        }
+        if (tsv != null)
+        {
+            using var writer = File.CreateText(tsv);
+            writer.WriteLine("code\tseverity\tpath\tshader\tdetail");
+            static string Cell(string value) => value.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+            foreach (var item in report.Items)
+                writer.WriteLine($"{item.Code}\t{item.Severity}\t{Cell(item.Path)}\t{Cell(item.Shader)}\t{Cell(item.Detail)}");
+        }
+        Console.WriteLine($"Shaders: {report.Shaders}. DXBC matches: {report.MatchedDxbc}. Incomplete passes: {report.IncompletePasses}. Findings: {report.Items.Length}.");
+        foreach (var item in report.Items) Console.WriteLine($"{item.Severity} {item.Code} {item.Path} ({item.Shader}): {item.Detail}");
+        return report.Items.Any(item => strict || item.Severity == "HIGH") ? 2 : 0;
+    }
+
+    internal static Report Check(string project, string? dxbc)
+    {
+        string assets = Path.Combine(project, "Assets");
+        if (!Directory.Exists(assets) || new DirectoryInfo(assets).LinkTarget != null)
+            throw new InvalidDataException("Supply a project with an Assets directory without links.");
+        var files = AssetPaths.Entries(assets).Where(p => Path.GetExtension(p).ToLowerInvariant() is ".shader" or ".mat" or ".asset" ||
+            p.EndsWith(".shader.meta", StringComparison.OrdinalIgnoreCase))
+            .Where(File.Exists).ToHashSet(StringComparer.Ordinal);
+        IEnumerable<string> Files(string suffix) => files.Where(p => p.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+        bool forwardPlus = Files(".asset").Any(ForwardPlus);
+        var originals = dxbc == null ? [] : ShaderEvidence.Read(dxbc);
+        var byGuid = originals.ToLookup(s => s.Guid, StringComparer.OrdinalIgnoreCase);
+        var byName = originals.ToLookup(s => s.Name, StringComparer.Ordinal);
+        var shaders = Files(".shader").Select(path => ShaderAudit.ReadShader(path, files)).Where(s => s.Name != null && s.BodyText.Length > 0).ToArray();
+        var names = shaders.ToLookup(s => s.Name);
+        var guids = shaders.ToLookup(s => s.Guid, StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, HashSet<string>> keywords = new(StringComparer.OrdinalIgnoreCase);
+        List<Finding> findings = [];
+        int matched = 0, incomplete = 0;
+        ShaderSource reader = new(project);
+        string Relative(string path) => Path.GetRelativePath(project, path).Replace(Path.DirectorySeparatorChar, '/');
+        foreach (var shader in shaders)
+        {
+            string name = shader.Name!;
+            ShaderEvidence? evidence = null;
+            bool uniqueGuid = shader.Guid.Length > 0 && guids[shader.Guid].Count() == 1;
+            var candidates = uniqueGuid && byGuid.Contains(shader.Guid) ? byGuid[shader.Guid] : names[name].Count() == 1 ? byName[name] : [];
+            if (candidates.ToArray() is [var original] && original.Programs.Any(p => p.Model.Split('_')[0] is "ps" or "vs" or "gs" or "hs" or "ds"))
+            {
+                evidence = ShaderEvidence.Collect(original);
+                matched++;
+            }
+            var passes = reader.Read(shader).ToArray();
+            incomplete += passes.Count(p => !p.Complete);
+            void Add(string code, string detail, string severity) => findings.Add(new(code, severity, Relative(shader.Path), name, detail));
+            foreach (var (index, pass) in passes.Index()) CheckPass(pass, index, evidence, forwardPlus, Add);
+            if (passes.Any(p => !p.Complete) || Regex.IsMatch(shader.BodyText, @"\bUsePass\s+")) continue;
+            if (uniqueGuid) keywords[shader.Guid] = passes.SelectMany(p => p.Keywords).ToHashSet();
+            if (evidence == null || passes.Length == 0) continue;
+            CheckResources(passes, evidence, Add);
+        }
+        foreach (string path in Files(".mat"))
+        {
+            string text = UnityAssetAudit.WithoutComments(File.ReadAllText(path));
+            foreach (string doc in Regex.Split(text, @"(?m)(?=^--- !u!)"))
+            {
+                string reference = Regex.Match(doc, @"(?m)^[ \t]*m_Shader:\s*\{([^}]*)\}").Groups[1].Value;
+                if (Regex.IsMatch(reference, @"\bfileID:\s*0+\b")) continue;
+                string guid = Regex.Match(reference, @"\bguid:\s*([0-9a-fA-F]{32})\b").Groups[1].Value;
+                if (!keywords.TryGetValue(guid, out var declared)) continue;
+                foreach (string word in ValidKeywords(doc).Except(declared))
+                    if (!ShaderAudit.BuiltInKeywords.Contains(word) && !GlobalKeyword.IsMatch(word))
+                        findings.Add(new("SHADER_UNDECLARED_MATERIAL_KEYWORD", "MEDIUM", Relative(path), guids[guid].Single().Name!, $"No shader variant declares {word}."));
+            }
+        }
+        return new(1, shaders.Length, matched, incomplete, forwardPlus, [.. findings.Distinct().OrderBy(f => f.Code, StringComparer.Ordinal)
+            .ThenBy(f => f.Path, StringComparer.Ordinal).ThenBy(f => f.Shader, StringComparer.Ordinal).ThenBy(f => f.Detail, StringComparer.Ordinal)]);
+    }
+
+    static void CheckPass(ShaderSourcePass pass, int index, ShaderEvidence? evidence, bool forwardPlus, AddFinding add)
+    {
+        if (!pass.Complete || pass.Fragment.Length == 0) return;
+        string label = $"Pass {index + 1} {pass.Name} {pass.LightMode}".TrimEnd();
+        bool cutout = Regex.IsMatch(pass.Queue, @"(?i)^AlphaTest(?:[+-]\d+)?$") && pass.Blend.ToUpperInvariant() is "" or "ONE ZERO" or "OFF";
+        if (pass.Forward && (cutout || evidence?.Discard == true) && !Regex.IsMatch(pass.Fragment, @"\b(?:(?:clip|AlphaDiscard)\s*\(|discard\b)"))
+            add("SHADER_MISSING_DISCARD", $"{label}: no clip or discard for {(cutout ? "opaque AlphaTest" : "DXBC pixel discard")}.");
+        if (pass.Blend.Equals("One OneMinusSrcAlpha", StringComparison.OrdinalIgnoreCase) && !Premultiply.IsMatch(pass.Fragment) &&
+            !Regex.IsMatch(pass.Fragment, @"\breturn\s+(?:half|fixed|float)4\([^;]*,\s*1(?:\.0*)?[fh]?\s*\)\s*;"))
+            add("SHADER_PREMULTIPLY_ALPHA_MISSING", $"{label}: no RGB by alpha multiply. DXBC: {evidence?.Alpha ?? "unknown"}.", "MEDIUM");
+        if (!forwardPlus || !Regex.IsMatch(pass.LightMode, @"(?i)^UniversalForward(?:Only)?$")) return;
+        bool lights = Regex.IsMatch(pass.Fragment, @"\bGetAdditionalLight(?:sCount)?\s*\(");
+        bool missingLoop = lights && (!pass.ClusterVariant || !Regex.IsMatch(pass.Fragment, @"\bLIGHT_LOOP_BEGIN\s*\("));
+        bool missingVariant = evidence?.AdditionalLights == true && !pass.Keywords.Any(k => k is "_ADDITIONAL_LIGHTS" or "_ADDITIONAL_LIGHTS_VERTEX");
+        if (missingLoop || missingVariant)
+            add("SHADER_MISSING_FORWARD_PLUS", $"{label}: check {(missingLoop ? "_CLUSTER_LIGHT_LOOP and LIGHT_LOOP_BEGIN" : "_ADDITIONAL_LIGHTS variants")}.");
+    }
+
+    static void CheckResources(ShaderSourcePass[] passes, ShaderEvidence evidence, AddFinding add)
+    {
+        var sampled = passes.SelectMany(p => Sample.Matches(p.Code)).Select(m => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value).ToHashSet();
+        var read = passes.SelectMany(p => BufferRead.Matches(p.VertexGeometry)).Select(m => m.Groups[1].Value).ToHashSet();
+        foreach (string texture in evidence.Textures.Except(sampled))
+            add("SHADER_UNUSED_DXBC_TEXTURE", $"No sample or load of {texture}.");
+        foreach (string buffer in evidence.Buffers.Except(read))
+            add("SHADER_VFX_BUFFER_MISSING", $"No vertex or geometry read of {buffer}.");
+    }
+
+    static bool ForwardPlus(string path)
+    {
+        using var reader = File.OpenText(path);
+        if (reader.Peek() is not ('%' or '-' or 'M' or 'U' or ' ' or 'm')) return false;
+        bool renderer = false, clustered = false;
+        while (reader.ReadLine() is { } line)
+        {
+            if (line.StartsWith("--- !u!", StringComparison.Ordinal)) renderer = clustered = false;
+            if (!line.Contains(':') || line.Length > 1024) continue;
+            string field = line.Split('#', 2)[0].Trim();
+            renderer |= field.Contains("UniversalRendererData", StringComparison.Ordinal) ||
+                field.StartsWith("m_RendererFeatures:", StringComparison.Ordinal) || field.StartsWith("m_RendererFeatureMap:", StringComparison.Ordinal) ||
+                field.Contains("de640fe3d0db1804a85f9fc8f5cadab6", StringComparison.Ordinal);
+            clustered |= field.StartsWith("m_RenderingMode:", StringComparison.Ordinal) && field["m_RenderingMode:".Length..].Trim() == "2";
+            if (renderer && clustered) return true;
+        }
+        return false;
+    }
+
+    static IEnumerable<string> ValidKeywords(string doc)
+    {
+        var field = Regex.Match(doc, @"(?m)^[ \t]*m_ValidKeywords:[ \t]*(\[[^\]]*\]|(?:\r?\n[ \t]*-[ \t]+[^\r\n]*)*)");
+        return Regex.Matches(field.Groups[1].Value, @"\b[A-Za-z_]\w*\b").Select(m => m.Value);
+    }
+}
