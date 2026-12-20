@@ -60,12 +60,12 @@ static class TypeParity
     static Dictionary<string, string> CacheAliases(INamedTypeSymbol expected, INamedTypeSymbol actual, Func<IMethodSymbol, string?>? pair)
     {
         if (pair == null || expected.Name != "<>c" || actual.Name != "<>c") return [];
-        var remaining = actual.GetMembers().OfType<IMethodSymbol>().Where(m => AssemblyRecovery.TryParseLambdaMethodName(m.MetadataName, out _)).Select(m => m.MetadataName).ToList();
+        var remaining = actual.GetMembers().OfType<IMethodSymbol>().Where(m => GeneratedAliases.TryParseLambdaMethodName(m.MetadataName, out _)).Select(m => m.MetadataName).ToList();
         Dictionary<string, string> aliases = [];
         foreach (var method in expected.GetMembers().OfType<IMethodSymbol>())
         {
-            if (!AssemblyRecovery.TryParseLambdaMethodName(method.MetadataName, out string prefix)) continue;
-            if (pair(method) is not string name || !AssemblyRecovery.TryParseLambdaMethodName(name, out string after) ||
+            if (!GeneratedAliases.TryParseLambdaMethodName(method.MetadataName, out string prefix)) continue;
+            if (pair(method) is not string name || !GeneratedAliases.TryParseLambdaMethodName(name, out string after) ||
                 prefix != after || remaining.RemoveAll(m => m == name) != 1) return [];
             if (!aliases.TryAdd("<>9__" + method.MetadataName[prefix.Length..], "<>9__" + name[after.Length..])) return [];
         }

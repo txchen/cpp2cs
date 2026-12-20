@@ -20,6 +20,17 @@ sealed class Amd64 : INativeDisassembler
         return null;
     }
 
+    public static bool TryGetImmediate(Instruction ins, int operand, out ulong value)
+    {
+        value = 0;
+        var kind = ins.GetOpKind(operand);
+        if (kind is not (OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate64
+            or OpKind.Immediate8to16 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32to64))
+            return false;
+        value = ins.GetImmediate(operand);
+        return true;
+    }
+
     public Instruction Decode(ReadOnlySpan<byte> code, ulong address) =>
         Iced.Intel.Decoder.Create(64, code.ToArray(), address).Decode();
 }

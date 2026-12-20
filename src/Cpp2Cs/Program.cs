@@ -76,61 +76,13 @@ public static class Program
 
     static int Run(string[] args, Func<string, ChatProvider> loadProvider, CancellationToken cancellation)
     {
-        if (args is ["--version"])
-        {
-            Console.WriteLine(typeof(Program).Assembly.GetName().Version!.ToString(3));
-            return 0;
-        }
-        if (args is ["--help"])
-        {
-            Console.WriteLine(
-                "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | check-reachability | inspect-shaders | repair-assets | audit-assets\nUse VERB --help for options."
-            );
-            return 0;
-        }
+        if (args is ["--version"]) return CliHelp.Version();
+        if (args is ["--help"]) return CliHelp.Overview();
         if (args.Length == 0 || !Options.TryGetValue(args[0], out var options))
             throw new InvalidDataException("Select a supported verb. Use --help.");
         string verb = args[0],
             grammar = verb is "repair-assets" or "audit-assets" or "inspect-shaders" or "check-reachability" ? options : (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
-        if (args is [_, "--help"])
-        {
-            if (verb == "check-reachability")
-            {
-                Console.WriteLine("cpp2cs check-reachability --dll-dir DIR [--game-assemblies NAME[,NAME]...]... [--binary FILE --metadata FILE] [--strict-third-party] [--json FILE] [--tsv FILE]\nTrace NotImplementedException sites from all game methods (default Assembly-CSharp). Exit 2 for reachable stubs.");
-                return 0;
-            }
-            if (verb == "inspect-shaders")
-            {
-                Console.WriteLine("cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]\nRead serialized Shader or ComputeShader YAML. Scan .shader, .compute and shader .asset files. Filter by name substring. Use --disasm for DXBC instructions and .json for JSON output.");
-                return 0;
-            }
-            if (verb is "repair-assets" or "audit-assets")
-            {
-                Console.WriteLine(verb == "repair-assets"
-                    ? "cpp2cs repair-assets --raw DIR (--out DIR | --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--restore-compression] [--report FILE]\nUse --restore-compression with --original to restore proven block compression. Preview with --dry-run."
-                    : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--portability] [--report FILE | --report - | --json]\nUse --report - or --json for read-only JSON on stdout. Add --portability for WebGL and mobile scripts.\nCheck texture expansion and block alignment, Unity object construction, finalizer APIs, localization GUIDs, WAV sample loops and shader textures (--original).");
-                return 0;
-            }
-            string usage = verb switch
-            {
-                "inspect" => "[--project DIR [--out DIR]] [--coupling PREFIX]...",
-                "dummy" => "--out DIR",
-                "scaffold" => "--out DIR [--script-identity-map]",
-                "slice" => "[--method KEY]... [--methods-file FILE] [--out DIR]",
-                "apply" => "--out DIR (--method KEY [--candidate FILE] | --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
-                "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--fill-stubs] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
-                _ =>
-                    "--out DIR [--method KEY | --type NAME... | --type-prefix PREFIX...] [--assemblies DIR] [--assembly-alias OldName=NewName]... [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
-            };
-            Console.WriteLine(
-                $"cpp2cs {verb} --binary FILE --metadata FILE {(verb == "dummy" ? "" : "[--reference DIR] [--dummy DIR] ")}{(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
-            );
-            if (verb == "lift")
-                Console.WriteLine("Use --tier 0 for offline leaves or --tier 1 for offline structured bodies. Use --tier 0 --fill-stubs or --tier 1 --fill-stubs to replace only existing placeholders. Chat repair requires --tier 1 or 2 and --chat-client.");
-            if (verb == "verify")
-                Console.WriteLine("Compare integer offsets at calls. Check up to two levels of small same-assembly helpers for missing calls and optional extra game calls.");
-            return 0;
-        }
+        if (args is [_, "--help"]) return CliHelp.Usage(verb);
         Dictionary<string, string> values = [];
         SortedSet<string> assemblies = new(StringComparer.Ordinal);
         List<string> gameAssemblies = [], assemblyAliases = [];
@@ -270,60 +222,7 @@ public static class Program
         var registration = Registrations.Find(imageFile, catalog);
         var runtime = new RuntimeTypes(imageFile, catalog, registration);
         if (verb == "dummy")
-        {
-            string directory = Need("--out");
-            var images = catalog.Images.Where(i => assemblies.Count == 0 || assemblies.Contains(i.Name)).ToArray();
-            static string FileName(ImageRow i) => Path.HasExtension(i.Name) ? i.Name : i.Name + ".dll";
-            if (images.Select(FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count() != images.Length || images.Any(i => SourcePaths.Escape(i.Name) != i.Name))
-                throw new InvalidDataException("Unsafe or conflicting image file names.");
-            if (images.Any(i => File.Exists(Path.Combine(directory, FileName(i))))) throw new InvalidDataException("Select an output directory without matching assembly files.");
-            List<(string Path, byte[] Bytes)> outputs = new(images.Length);
-            List<string> unresolvedImports = [];
-            foreach (var i in images)
-            {
-                byte[] emitted = NativeAssembly.Emit(i, catalog, runtime, out string[] unresolved);
-                outputs.Add((Path.Combine(directory, FileName(i)), emitted));
-                unresolvedImports.AddRange(unresolved);
-            }
-            string unresolvedReportPath = Path.Combine(directory, "unresolved-pinvokes.json");
-            if (unresolvedImports.Count != 0 && File.Exists(unresolvedReportPath))
-                throw new InvalidDataException("Select an output directory without matching assembly files.");
-            Directory.CreateDirectory(directory);
-            List<string> created = [];
-            try
-            {
-                foreach (var (path, bytes) in outputs)
-                {
-                    using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
-                    created.Add(path);
-                    file.Write(bytes);
-                }
-                if (unresolvedImports.Count != 0)
-                {
-                    string[] sortedUnresolved = [.. unresolvedImports.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
-                    byte[] reportBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
-                        new { schemaVersion = 1, status = "unresolved-pinvoke", count = sortedUnresolved.Length, methods = sortedUnresolved },
-                        new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
-                    using var reportFile = new FileStream(unresolvedReportPath, FileMode.CreateNew, FileAccess.Write);
-                    created.Add(unresolvedReportPath);
-                    reportFile.Write(reportBytes);
-                }
-            }
-            catch
-            {
-                foreach (string path in created) File.Delete(path);
-                throw;
-            }
-            Console.WriteLine($"Emitted {images.Length} declaration assemblies.");
-            if (unresolvedImports.Count != 0)
-            {
-                string[] sortedUnresolved = [.. unresolvedImports.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
-                Console.WriteLine($"Unresolved P/Invoke imports ({sortedUnresolved.Length}; emitted as declaration stubs, recorded in unresolved-pinvokes.json):");
-                foreach (string methodKey in sortedUnresolved)
-                    Console.WriteLine($"  {methodKey}");
-            }
-            return 0;
-        }
+            return DummyCommand.Run(Need("--out"), assemblies, catalog, runtime);
         var g = verb is "inspect" or "slice" || assemblyAliases.Count != 0 ? null : Native.ProvenScalar(imageFile, catalog, registration, runtime);
         bool batch = verb is not ("inspect" or "slice") && g == null;
         if (
@@ -360,43 +259,7 @@ public static class Program
             dependencies.AddRange(identities.Select(p => new[] { role, p.Key, p.Value }));
         }
         if (verb == "slice")
-        {
-            var slicer = new Slice(imageFile, catalog, registration, runtime);
-            string[] missing = sliceMethods.Where(k => !slicer.Contains(k)).ToArray();
-            if (missing.Length == 1) throw new InvalidDataException($"Unknown method key: {missing[0]}.");
-            if (missing.Length > 1) throw new InvalidDataException($"Unknown method keys: {string.Join(", ", missing)}.");
-            var rendered = sliceMethods.Select(key => (Key: key, Text: Slice.Render(imageFile.Base, key, slicer.Extract(key, resolveGenericSpecialization: true)))).ToArray();
-            if (Arg("--out") is string sliceOut)
-            {
-                var outputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var (key, sliceText) in rendered)
-                {
-                    int split = key.LastIndexOf('!');
-                    string file = Path.Combine(sliceOut, SourcePaths.Escape(key[..split]), key[(split + 1)..] + ".txt");
-                    if (!outputs.TryAdd(file, sliceText))
-                        throw new InvalidDataException($"Conflicting output path: {file}.");
-                }
-                foreach (var (file, sliceText) in outputs)
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                    File.WriteAllText(file, sliceText);
-                }
-                Console.WriteLine(outputs.Count == 1 ? "Wrote 1 slice." : $"Wrote {outputs.Count} slices.");
-                return 0;
-            }
-            if (rendered.Length == 1)
-            {
-                Console.Write(rendered[0].Text);
-                return 0;
-            }
-            for (int i = 0; i < rendered.Length; i++)
-            {
-                if (i > 0) Console.WriteLine();
-                Console.WriteLine($"=== METHOD: {rendered[i].Key} ===");
-                Console.Write(rendered[i].Text);
-            }
-            return 0;
-        }
+            return SliceCommand.Run(new Slice(imageFile, catalog, registration, runtime), imageFile.Base, sliceMethods, Arg("--out"));
         var parityOptions = Reports.Policy(Arg("--config"), Arg("--include-debug") != null, Arg("--check-float-multiplicity") != null, Arg("--check-extra-game-calls") != null) with { AssemblyAliases = AssemblyAliases.Parse(assemblyAliases) };
         if (parityOptions.ShimAssemblies.Except(catalog.Images.Select(i => i.Name), StringComparer.Ordinal).Any())
             throw new InvalidDataException("Select an exact target image name in shimAssemblies.");

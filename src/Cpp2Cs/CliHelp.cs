@@ -1,0 +1,58 @@
+namespace Cpp2Cs;
+
+static class CliHelp
+{
+    public static int Version()
+    {
+        Console.WriteLine(typeof(Program).Assembly.GetName().Version!.ToString(3));
+        return 0;
+    }
+
+    public static int Overview()
+    {
+        Console.WriteLine(
+            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | check-reachability | inspect-shaders | repair-assets | audit-assets\nUse VERB --help for options."
+        );
+        return 0;
+    }
+
+    public static int Usage(string verb)
+    {
+        if (verb == "check-reachability")
+        {
+            Console.WriteLine("cpp2cs check-reachability --dll-dir DIR [--game-assemblies NAME[,NAME]...]... [--binary FILE --metadata FILE] [--strict-third-party] [--json FILE] [--tsv FILE]\nTrace NotImplementedException sites from all game methods (default Assembly-CSharp). Exit 2 for reachable stubs.");
+            return 0;
+        }
+        if (verb == "inspect-shaders")
+        {
+            Console.WriteLine("cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]\nRead serialized Shader or ComputeShader YAML. Scan .shader, .compute and shader .asset files. Filter by name substring. Use --disasm for DXBC instructions and .json for JSON output.");
+            return 0;
+        }
+        if (verb is "repair-assets" or "audit-assets")
+        {
+            Console.WriteLine(verb == "repair-assets"
+                ? "cpp2cs repair-assets --raw DIR (--out DIR | --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--restore-compression] [--report FILE]\nUse --restore-compression with --original to restore proven block compression. Preview with --dry-run."
+                : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--portability] [--report FILE | --report - | --json]\nUse --report - or --json for read-only JSON on stdout. Add --portability for WebGL and mobile scripts.\nCheck texture expansion and block alignment, Unity object construction, finalizer APIs, localization GUIDs, WAV sample loops and shader textures (--original).");
+            return 0;
+        }
+        string usage = verb switch
+        {
+            "inspect" => "[--project DIR [--out DIR]] [--coupling PREFIX]...",
+            "dummy" => "--out DIR",
+            "scaffold" => "--out DIR [--script-identity-map]",
+            "slice" => "[--method KEY]... [--methods-file FILE] [--out DIR]",
+            "apply" => "--out DIR (--method KEY [--candidate FILE] | --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
+            "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--fill-stubs] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
+            _ =>
+                "--out DIR [--method KEY | --type NAME... | --type-prefix PREFIX...] [--assemblies DIR] [--assembly-alias OldName=NewName]... [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
+        };
+        Console.WriteLine(
+            $"cpp2cs {verb} --binary FILE --metadata FILE {(verb == "dummy" ? "" : "[--reference DIR] [--dummy DIR] ")}{(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
+        );
+        if (verb == "lift")
+            Console.WriteLine("Use --tier 0 for offline leaves or --tier 1 for offline structured bodies. Use --tier 0 --fill-stubs or --tier 1 --fill-stubs to replace only existing placeholders. Chat repair requires --tier 1 or 2 and --chat-client.");
+        if (verb == "verify")
+            Console.WriteLine("Compare integer offsets at calls. Check up to two levels of small same-assembly helpers for missing calls and optional extra game calls.");
+        return 0;
+    }
+}

@@ -1,92 +1,19 @@
-using System.Collections.Immutable;
-using System.Reflection.Metadata;
-using System.Reflection.PortableExecutable;
 using Iced.Intel;
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Xunit;
+using static Cpp2Cs.Tests.AwaitPhaseFixture;
 using static Iced.Intel.AssemblerRegisters;
 
 namespace Cpp2Cs.Tests;
 
 public class AwaitPhaseOrderEdgeTests
 {
-    const ulong ImageBase = 0x180000000UL;
-    const ulong EntryRip = ImageBase + 0x1000UL;
-
-    static readonly MetadataReference[] References =
-    [
-        .. ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
-            .Split(Path.PathSeparator)
-            .Select(p => MetadataReference.CreateFromFile(p))
-    ];
-
-    static PEReader Compile(string source)
-    {
-        var tree = CSharpSyntaxTree.ParseText(source);
-        var compilation = CSharpCompilation.Create(
-            "Sample",
-            [tree],
-            References,
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
-        using var stream = new MemoryStream();
-        var emit = compilation.Emit(stream);
-        Assert.True(emit.Success, string.Join(Environment.NewLine, emit.Diagnostics));
-        return new PEReader(ImmutableArray.Create(stream.ToArray()));
-    }
-
-    static (MethodContract Contract, CilBody Decoded) ReadMoveNext(PEReader pe, string ownerMethodName)
-    {
-        var reader = pe.GetMetadataReader();
-        foreach (var h in reader.MethodDefinitions)
-        {
-            var m = reader.GetMethodDefinition(h);
-            if (reader.GetString(m.Name) != "MoveNext") continue;
-            string typeName = reader.GetString(reader.GetTypeDefinition(m.GetDeclaringType()).Name);
-            if (!typeName.StartsWith($"<{ownerMethodName}>d__", StringComparison.Ordinal)) continue;
-            var body = pe.GetMethodBody(m.RelativeVirtualAddress);
-            var decoded = CilBody.Read(body, reader);
-            return (CilContract.Read(pe, h, decoded: decoded), decoded);
-        }
-        throw new InvalidOperationException($"MoveNext for {ownerMethodName} not found.");
-    }
-
-    static BasicBlock DecodeBlock(ulong startRip, Action<Assembler> emit, FlowEdge[] edges)
-    {
-        var asm = new Assembler(64);
-        emit(asm);
-        using var ms = new MemoryStream();
-        asm.Assemble(new StreamCodeWriter(ms), startRip);
-        var decoder = Decoder.Create(64, ms.ToArray(), startRip);
-        List<Instruction> list = [];
-        while (decoder.IP < startRip + (ulong)ms.Length)
-            list.Add(decoder.Decode());
-        return new(startRip, [.. list], edges);
-    }
-
     static MethodContract NativeMoveNext(
         string declaringType,
         BasicBlock[] blocks,
         FieldAccess[] fields,
         CallSite[] calls,
-        SwitchMap[]? switches = null)
-    {
-        var flow = blocks.Select(b => new ContractBlock(b.Start, [.. b.Instructions.Select(i => i.IP)], b.Edges)).ToArray();
-        return new MethodContract(
-            "Sample.dll!0x06000020",
-            $"Sample.dll!{declaringType}::MoveNext()->System.Void",
-            blocks[0].Start,
-            new("Sample.dll", declaringType, 0x06000020, 0, null))
-        {
-            Flow = flow,
-            Blocks = blocks,
-            Fields = fields,
-            Calls = calls,
-            Switches = switches ?? [],
-            CompleteExtent = true,
-            OpaqueHandler = true
-        };
-    }
+        SwitchMap[]? switches = null) =>
+        AwaitPhaseFixture.NativeMoveNext(declaringType, "System.Void", blocks, fields, calls, switches, token: 0x06000020);
 
     static MethodContract OneAwaitNative(string phase0Call, string phase1Call, string? extraPhase0Call = null)
     {
@@ -245,7 +172,7 @@ public class AwaitPhaseOrderEdgeTests
     public void FollowsCilLeaveEdgesAndDoesNotTaintNormalBlocksFromCatch()
     {
         using var pe = Compile(EdgeSource);
-        var (cand, decoded) = ReadMoveNext(pe, "AfterTryCatchLeaveInverted");
+        var (cand, decoded) = ReadStateMachineMoveNext(pe, "AfterTryCatchLeaveInverted");
         var native = OneAwaitNative(
             "Sample.dll!EdgeWorker::BeforeCall()->System.Void",
             "Sample.dll!EdgeWorker::AfterCall()->System.Void");
@@ -297,20 +224,20 @@ public class AwaitPhaseOrderEdgeTests
                 new(end.Instructions[0].IP, ["Sample.dll!EdgeWorker::AfterCall()->System.Void"]),
             ]);
 
-        var (matchCand, matchDecoded) = ReadMoveNext(pe, "NestedTryTwoAwaitsMatch");
+        var (matchCand, matchDecoded) = ReadStateMachineMoveNext(pe, "NestedTryTwoAwaitsMatch");
         Assert.Empty(AwaitPhaseOrderParity.Compare(native, matchCand, matchDecoded, ImageBase));
 
-        var (swapCand, swapDecoded) = ReadMoveNext(pe, "NestedTryTwoAwaitsSwapped");
+        var (swapCand, swapDecoded) = ReadStateMachineMoveNext(pe, "NestedTryTwoAwaitsSwapped");
         var findings = AwaitPhaseOrderParity.Compare(native, swapCand, swapDecoded, ImageBase);
         Assert.Equal(2, findings.Length);
         Assert.Contains(findings, f => f.Expected == "phase 1: Sample.dll!EdgeWorker::MidCall()->System.Void" && f.Actual == "phase 2: Sample.dll!EdgeWorker::MidCall()->System.Void");
         Assert.Contains(findings, f => f.Expected == "phase 2: Sample.dll!EdgeWorker::AfterCall()->System.Void" && f.Actual == "phase 1: Sample.dll!EdgeWorker::AfterCall()->System.Void");
 
         // Two-stage dispatch: outer work before try, both states 0 & 1 enter inner try then re-dispatch
-        var (twoStageMatch, twoStageMatchDec) = ReadMoveNext(pe, "OuterWorkThenNestedTryMatch");
+        var (twoStageMatch, twoStageMatchDec) = ReadStateMachineMoveNext(pe, "OuterWorkThenNestedTryMatch");
         Assert.Empty(AwaitPhaseOrderParity.Compare(native, twoStageMatch, twoStageMatchDec, ImageBase));
 
-        var (twoStageSwap, twoStageSwapDec) = ReadMoveNext(pe, "OuterWorkThenNestedTrySwapped");
+        var (twoStageSwap, twoStageSwapDec) = ReadStateMachineMoveNext(pe, "OuterWorkThenNestedTrySwapped");
         var twoStageFindings = AwaitPhaseOrderParity.Compare(native, twoStageSwap, twoStageSwapDec, ImageBase);
         Assert.Equal(2, twoStageFindings.Length);
         Assert.Contains(twoStageFindings, f => f.Expected == "phase 1: Sample.dll!EdgeWorker::MidCall()->System.Void" && f.Actual == "phase 2: Sample.dll!EdgeWorker::MidCall()->System.Void");
@@ -397,13 +324,13 @@ public class AwaitPhaseOrderEdgeTests
             (a == baseRun && b == derivedRun) || (a == derivedRun && b == baseRun);
 
         // Unique virtual-slot family detects phase inversion (native devirtualized to DerivedRunner, CIL calls BaseRunner)
-        var (invCand, invDecoded) = ReadMoveNext(pe, "VirtualSlotInverted");
+        var (invCand, invDecoded) = ReadStateMachineMoveNext(pe, "VirtualSlotInverted");
         var uniqueNative = OneAwaitNative(derivedRun, "Sample.dll!EdgeWorker::AfterCall()->System.Void");
         var findings = AwaitPhaseOrderParity.Compare(uniqueNative, invCand, invDecoded, ImageBase, SameSlot);
         Assert.Contains(findings, f => f.Expected == $"phase 0: {derivedRun}" && f.Actual == $"phase 1: {derivedRun}");
 
         // Non-unique virtual-slot family in candidate (two calls in the same virtual-slot family across phases) must NOT mismatch
-        var (nonUniqueCand, nonUniqueDecoded) = ReadMoveNext(pe, "VirtualSlotNonUnique");
+        var (nonUniqueCand, nonUniqueDecoded) = ReadStateMachineMoveNext(pe, "VirtualSlotNonUnique");
         var nonUniqueNative = OneAwaitNative(derivedRun, "Sample.dll!EdgeWorker::AfterCall()->System.Void");
         Assert.Empty(AwaitPhaseOrderParity.Compare(nonUniqueNative, nonUniqueCand, nonUniqueDecoded, ImageBase, SameSlot));
 

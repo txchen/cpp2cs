@@ -126,7 +126,7 @@ public class GeneratedOutcomeTests
             var readerCompilation = CSharpCompilation.Create("Reader", references: [.. metadataRefs, candidateRef]);
             var candidateAssembly = (IAssemblySymbol)readerCompilation.GetAssemblyOrModuleSymbol(candidateRef)!;
             Dictionary<string, string> aliases = new(StringComparer.Ordinal);
-            var resolved = AssemblyRecovery.ResolveStateMachineAliases(
+            var resolved = GeneratedAliases.ResolveStateMachineAliases(
                 ["Runner", "Runner+<Run>d__0", "Runner+<Step>d__1", "Runner+<Step>d__2", "Runner+<RunGeneric>d__0`1", "GenericRunner`1", "GenericRunner`1+<Run>d__0"],
                 candidateAssembly,
                 aliases);
@@ -301,7 +301,7 @@ public class GeneratedOutcomeTests
                 .Select((m, idx) => (idx, "Runner+<>c", m, boolSig))
                 .ToArray();
 
-            var lambdaAliases = AssemblyRecovery.ResolveLambdaMethodAliases(nativeMethods, candAsm, new Dictionary<string, string>(StringComparer.Ordinal));
+            var lambdaAliases = GeneratedAliases.ResolveLambdaMethodAliases(nativeMethods, candAsm, new Dictionary<string, string>(StringComparer.Ordinal));
             var matchedEntry = Assert.Single(lambdaAliases);
             Assert.Equal("<Run>b__12_0", nativeMethods[matchedEntry.Key].m.Name);
             Assert.Equal("<Run>b__19_0", matchedEntry.Value.MetadataName);
@@ -316,7 +316,7 @@ public class GeneratedOutcomeTests
             var multiDcComp = CSharpCompilation.Create("MultiDcReader", references: [.. metadataRefs, multiDcRef]);
             var multiDcAsm = (IAssemblySymbol)multiDcComp.GetAssemblyOrModuleSymbol(multiDcRef)!;
             Dictionary<string, string> multiDcAliases = new(StringComparer.Ordinal);
-            var resolvedMultiDc = AssemblyRecovery.ResolveDisplayClassAliases(
+            var resolvedMultiDc = GeneratedAliases.ResolveDisplayClassAliases(
                 [("Runner", Array.Empty<string>()), ("Runner+<>c__DisplayClass12_0", new[] { "<Run>b__0", "<Run>b__1" })],
                 multiDcAsm,
                 multiDcAliases);
