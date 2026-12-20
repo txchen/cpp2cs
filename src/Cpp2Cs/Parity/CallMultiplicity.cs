@@ -11,7 +11,7 @@ static class CallMultiplicity
             native.TryBlocks.All(t => t.Handlers is [{ IsFinallyLowering: true }]) && body.Regions.All(r => r.Kind == ExceptionRegionKind.Finally);
         if (!cleanup && (native.OpaqueHandler || !cil.CompleteExtent || cil.OpaqueHandler ||
             native.Calls.Any(c => !c.IsRuntimeHelper && (c.Candidates.Length != 1 || c.Result == null)))) return [];
-        static string? Target(CallSite c) => c.Candidates is [var name] && c.Result != null ? name.Split(" slot ", 2)[0] : c.RepeatedInterfaceTarget;
+        static string? Target(CallSite c) => c.Candidates is [var name] && c.Result != null ? CallSite.Signature(name) : c.RepeatedInterfaceTarget;
         var groups = native.Calls.Where(c => !c.IsRuntimeHelper && (c.Result?.Type == "System.Void" || c.RepeatedInterfaceTarget != null))
             .GroupBy(Target).Where(g => g.Key != null && g.Count() >= 2 && g.Select(c => c.Site).Distinct().Count() == g.Count()).ToArray();
         if (groups.Length == 0 || ControlFlow.HasCycle(native.Flow) || body.Instructions.Any(i => i.Op.Name is "calli" or "jmp" || i.Targets.Any(t => t <= i.Offset))) return [];

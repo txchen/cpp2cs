@@ -6,7 +6,7 @@ static class GeneratedDispatch
 {
     public static DispatchPair[] Match(MethodContract original, MethodContract candidate)
     {
-        static string? Target(CallSite call) => call.Candidates is [var callee] ? callee.Split(" slot ")[0] : null;
+        static string? Target(CallSite call) => call.Candidates is [var callee] ? CallSite.Signature(callee) : null;
         List<DispatchPair> matches = [];
         foreach (var group in original.Calls.Where(c => c.Dispatch != null).GroupBy(Target))
         {

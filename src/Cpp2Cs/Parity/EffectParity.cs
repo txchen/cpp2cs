@@ -8,7 +8,7 @@ static class EffectParity
     {
         if (!original.CompleteExtent || !candidate.CompleteExtent || original.OpaqueHandler || candidate.OpaqueHandler) yield break;
         Finding Difference(string code, ulong site, string expected, string actual) => new(code, "HIGH", $"0x{site - imageBase:X8}", expected, actual, Reports.Fingerprint(new[] { original.Key, code, expected, actual }), false);
-        if (original.Vectors is [var vector] && original.Calls.SingleOrDefault(c => c.Site == vector.Site) is { Candidates: [var getter] } && candidate.Calls.Where(c => c.Candidates is [var name] && name == getter.Split(" slot ", 2)[0]).ToArray() is [var call] && candidate.Returns is [{ Type: "System.Single", Value: { } returned }])
+        if (original.Vectors is [var vector] && original.Calls.SingleOrDefault(c => c.Site == vector.Site) is { Candidates: [var getter] } && candidate.Calls.Where(c => c.Candidates is [var name] && name == CallSite.Signature(getter)).ToArray() is [var call] && candidate.Returns is [{ Type: "System.Single", Value: { } returned }])
         {
             string receiver = $"call:{call.Site}";
             if (candidate.Fields.Where(f => f.DeclaringType == call.Result?.Type && f.Receiver == receiver && f.Access == OpAccess.Read && f.Type == "System.Single" && returned == receiver + "." + f.Field).ToArray() is [{ Field: "x" or "y" or "z" } lane] && vector.Axis != lane.Field) yield return Difference("VECTOR_COMPONENT_MISMATCH", vector.Site, vector.Axis, lane.Field);

@@ -48,7 +48,7 @@ static class CatchHandlerParity
         string image = reader.GetString(reader.GetModuleDefinition().Name);
         var nativeAllCalls = original.Calls
             .Where(c => c.Candidates.Length == 1)
-            .Select(c => ParentingCall.Normalize(c.Candidates[0].Split(" slot ", 2)[0]))
+            .Select(c => ParentingCall.Normalize(CallSite.Signature(c.Candidates[0])))
             .Concat(nativeClauses.Select(n => n.Handler).Distinct().SelectMany(h => h.Calls).Select(c => ParentingCall.Normalize(c.Target)))
             .ToHashSet(StringComparer.Ordinal);
         var nativeAllCallsBcl = nativeAllCalls.Select(CalleeEquivalence.NormalizeBcl).ToHashSet(StringComparer.Ordinal);

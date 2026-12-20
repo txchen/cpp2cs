@@ -75,7 +75,7 @@ static class DiscardedQueryParity
             foreach (var call in original.Calls)
             {
                 if (call.Candidates is not [var raw] || !ControlsBranch(original, call)) continue;
-                string callee = raw.Split(" slot ", 2)[0];
+                string callee = CallSite.Signature(raw);
                 if (NativeCallCount(callee) != 1 || CandidateCallCount(callee) != 1 ||
                     !candidate.Calls.Any(c => pops.Contains(c.Site) && c.Candidates is [var target] && MatchesCallee(callee, target))) continue;
                 branched.Add(callee);
@@ -91,10 +91,10 @@ static class DiscardedQueryParity
             nativeCallee == candidateCallee || sameVirtualSlot?.Invoke(nativeCallee, candidateCallee) == true;
 
         int NativeCallCount(string callee) =>
-            original.Calls.Count(c => c.Candidates is [var raw] && raw.Split(" slot ", 2)[0] == callee);
+            original.Calls.Count(c => c.Candidates is [var raw] && CallSite.Signature(raw) == callee);
 
         int CandidateCallCount(string nativeCallee) =>
-            candidate.Calls.Count(c => c.Candidates is [var raw] && MatchesCallee(nativeCallee, raw.Split(" slot ", 2)[0]));
+            candidate.Calls.Count(c => c.Candidates is [var raw] && MatchesCallee(nativeCallee, CallSite.Signature(raw)));
 
         foreach (var nativeCall in original.ConsumedQueryCalls)
         {

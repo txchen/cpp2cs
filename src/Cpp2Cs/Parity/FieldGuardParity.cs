@@ -12,7 +12,7 @@ static class FieldGuardParity
         if (block is not { Edges.Length: 0, Sites.Length: > 0 }) return null;
         var result = body.Returns.FirstOrDefault(r => r.Site == block.Sites[^1]);
         if (result == null) return null;
-        var effects = body.Calls.Where(c => block.Sites.Contains(c.Site) && c.Candidates.Length == 1 && c.Result?.Type == "System.Void").Select(c => c.Candidates[0].Split(" slot ", 2)[0]).ToArray();
+        var effects = body.Calls.Where(c => block.Sites.Contains(c.Site) && c.Candidates.Length == 1 && c.Result?.Type == "System.Void").Select(c => CallSite.Signature(c.Candidates[0])).ToArray();
         if (effects.Length != 0) return string.Join(';', effects);
         if (body.ScalarOperations.Any(op => block.Sites.Contains(op.Site))) return "computed " + result.Type;
         return result.Value;

@@ -15,10 +15,10 @@ static class GuardReturnParity
             nativeCallee == candidateCallee || sameVirtualSlot?.Invoke(nativeCallee, candidateCallee) == true;
 
         int NativeCallCount(string callee) =>
-            original.Calls.Count(c => c.Candidates is [var raw] && raw.Split(" slot ", 2)[0] == callee);
+            original.Calls.Count(c => c.Candidates is [var raw] && CallSite.Signature(raw) == callee);
 
         int CandidateCallCount(string nativeCallee) =>
-            candidate.Calls.Count(c => c.Candidates is [var raw] && MatchesCallee(nativeCallee, raw.Split(" slot ", 2)[0]));
+            candidate.Calls.Count(c => c.Candidates is [var raw] && MatchesCallee(nativeCallee, CallSite.Signature(raw)));
 
         List<Finding> findings = [];
         foreach (var nativeChoice in original.GuardReturnChoices)

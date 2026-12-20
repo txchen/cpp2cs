@@ -48,7 +48,7 @@ static partial class DelegateInvokeParity
 
         var nativeCalls = original.Calls
             .SelectMany(c => c.Candidates)
-            .Select(s => ParentingCall.Normalize(s.Split(" slot ", 2)[0]))
+            .Select(s => ParentingCall.Normalize(CallSite.Signature(s)))
             .ToHashSet(StringComparer.Ordinal);
 
         HashSet<(string DeclaringType, string Field)> candidateInvokes = [];
@@ -89,7 +89,7 @@ static partial class DelegateInvokeParity
                 bool anyNonNative = false;
                 foreach (var raw in c.Candidates)
                 {
-                    string target = ParentingCall.Normalize(raw.Split(" slot ", 2)[0]);
+                    string target = ParentingCall.Normalize(CallSite.Signature(raw));
                     if (nativeCalls.Contains(target) || IlCalls.IsArrayIntrinsic(target))
                         continue;
                     anyNonNative = true;

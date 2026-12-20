@@ -5,8 +5,6 @@ using System.Reflection.PortableExecutable;
 
 namespace Cpp2Cs;
 
-record IlTokens(OpCode Op, EntityHandle Member, string? Text, int Integer);
-
 static class IlCalls
 {
     internal static bool IsArrayIntrinsic(string name)
@@ -45,17 +43,15 @@ static class IlCalls
         name.StartsWith("mscorlib.dll!System.Threading.Monitor::", StringComparison.Ordinal) ||
         name.Contains("+<>", StringComparison.Ordinal);
 
-    static List<IlTokens>? StraightLine(CilBody decoded)
+    static CilInstruction[]? StraightLine(CilBody decoded)
     {
         if (decoded.Regions.Length != 0) return null;
-        List<IlTokens> result = [];
         foreach (var i in decoded.Instructions)
         {
             if (i.Targets.Length != 0 || i.Op == OpCodes.Switch || i.Op == OpCodes.Jmp || i.Op == OpCodes.Calli) return null;
             if (i.Op.FlowControl is FlowControl.Throw or FlowControl.Return && i != decoded.Instructions[^1]) return null;
-            result.Add(new(i.Op, i.Member, i.Text, unchecked((int)i.Bits)));
         }
-        return result;
+        return decoded.Instructions;
     }
 
     public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, RegistrationTable? table = null, ParityOptions? options = null, CilBody? decoded = null, MethodContract? direct = null, Func<string, int, bool>? diagnosticSlot = null, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null, Func<MethodContract, FieldAccess[]>? staticRootedFields = null)
@@ -72,7 +68,7 @@ static class IlCalls
             contract = ReconcileForwarders(contract, direct, resolveOriginal);
         var repeated = CallMultiplicity.Compare(contract, imageBase, direct, decoded, new CallNames(reader), options);
         bool Owned(CallSite c) => contract.CompleteExtent || c.Site >= imageBase && contract.Fragments.Any(f => c.Site - imageBase >= f.Begin && c.Site - imageBase < f.End);
-        var required = contract.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null && Owned(c)).GroupBy(c => ParentingCall.Normalize(c.Candidates[0].Split(" slot ", StringSplitOptions.None)[0])).ToArray();
+        var required = contract.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null && Owned(c)).GroupBy(c => ParentingCall.Normalize(CallSite.Signature(c.Candidates[0]))).ToArray();
         if (direct.Fields.Length != 0)
             required = required.Where(g => !direct.Fields.Any(f => FieldParity.UnityValueGetter(f, g.Key))).ToArray();
         if (contract.CompleteExtent && direct.Calls.Any(c => c.Candidates is [var target] && CalleeEquivalence.IsAwaitableStart(target)))
@@ -343,7 +339,7 @@ static class IlCalls
         foreach (var call in helper.Calls)
         {
             if (call.Candidates.Length != 1 || call.Result == null) continue;
-            string target = ParentingCall.Normalize(call.Candidates[0].Split(" slot ", 2)[0]);
+            string target = ParentingCall.Normalize(CallSite.Signature(call.Candidates[0]));
             if (callerCalls.Contains(target) || callerBclCalls.Contains(NormalizeBcl(target))) return true;
         }
         if (helper.Fields.Length != 0 && caller.Fields.Length != 0)
@@ -390,7 +386,7 @@ static class IlCalls
                 }
                 foreach (var hc in helper.Calls)
                     if (!hc.IsRuntimeHelper && hc.Candidates is [var hTarget])
-                        calls.Add(ParentingCall.Normalize(hTarget.Split(" slot ", 2)[0]));
+                        calls.Add(ParentingCall.Normalize(CallSite.Signature(hTarget)));
             }
             else if (!IsKnownOpaqueFrameworkCall(normalized))
             {

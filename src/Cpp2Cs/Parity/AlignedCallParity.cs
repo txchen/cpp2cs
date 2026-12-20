@@ -3,7 +3,7 @@ namespace Cpp2Cs;
 static class AlignedCallParity
 {
     const string UnityObjectImplicitBool = "!UnityEngine.Object::op_Implicit(UnityEngine.Object)->System.Boolean";
-    static string? Name(CallSite site) => site.Candidates is [var name] ? ParentingCall.Normalize(name.Split(" slot ", 2)[0]) : null;
+    static string? Name(CallSite site) => site.Candidates is [var name] ? ParentingCall.Normalize(CallSite.Signature(name)) : null;
     static bool IsUnityObjectImplicitBool(FrameValue value) =>
         value.Kind == "result" && value.Text.EndsWith(UnityObjectImplicitBool, StringComparison.Ordinal);
     static bool IsEligibleRefArgType(BoundArgument arg) =>
@@ -35,7 +35,7 @@ static class AlignedCallParity
 
     static string MethodPrefix(string signature)
     {
-        string head = signature.Split(" slot ", 2)[0];
+        string head = CallSite.Signature(signature);
         int paren = head.IndexOf('(');
         if (paren > 0) head = head[..paren];
         int sep = head.IndexOf("::", StringComparison.Ordinal);
@@ -52,7 +52,7 @@ static class AlignedCallParity
         if (unresolved.Candidates.Length == 0) return true;
         foreach (string raw in unresolved.Candidates)
         {
-            string normalized = ParentingCall.Normalize(raw.Split(" slot ", 2)[0]);
+            string normalized = ParentingCall.Normalize(CallSite.Signature(raw));
             if (normalized == key || MethodPrefix(normalized) == keyPrefix)
                 return true;
         }

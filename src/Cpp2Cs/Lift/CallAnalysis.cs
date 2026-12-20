@@ -668,7 +668,7 @@ static class CallAnalysis
         // A spilled receiver can lose its type. Reuse only the target identity, not the argument bindings.
         var invokers = calls.Where(c => c is { Dispatch.TableBase: null, Result.Type: "System.Void", Candidates.Length: 1 })
             .GroupBy(c => (sites[c.Site].Op.NearBranchTarget, c.Dispatch!.Owner, c.Dispatch.Slot))
-            .ToDictionary(g => g.Key, g => g.Select(c => c.Candidates[0].Split(" slot ", 2)[0]).Distinct().ToArray());
+            .ToDictionary(g => g.Key, g => g.Select(c => CallSite.Signature(c.Candidates[0])).Distinct().ToArray());
         if (invokers.Count != 0)
         {
             var writes = new InstructionInfoFactory();

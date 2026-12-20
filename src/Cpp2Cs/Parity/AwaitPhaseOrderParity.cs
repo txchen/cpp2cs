@@ -51,7 +51,7 @@ static class AwaitPhaseOrderParity
         var cilCalls = cilAnchors.Values.Where(a => a.IsCall).ToArray();
         bool MatchesSlot(string a, string b) => a == b || sameVirtualSlot?.Invoke(a, b) == true;
         int CallFamilyCount(MethodContract contract, string callee) =>
-            contract.Calls.Count(c => !c.IsRuntimeHelper && c.Candidates is [var raw] && MatchesSlot(callee, ParentingCall.Normalize(raw.Split(" slot ", 2)[0])));
+            contract.Calls.Count(c => !c.IsRuntimeHelper && c.Candidates is [var raw] && MatchesSlot(callee, ParentingCall.Normalize(CallSite.Signature(raw))));
         int natContinuations = natDispatch.OrderedStates.Length - 1;
         int cilContinuations = cilDispatch.OrderedStates.Length - 1;
 
@@ -284,7 +284,7 @@ static class AwaitPhaseOrderParity
         {
             if (call.IsRuntimeHelper || call.Candidates.Length != 1)
                 continue;
-            string callee = ParentingCall.Normalize(call.Candidates[0].Split(" slot ", 2)[0]);
+            string callee = ParentingCall.Normalize(CallSite.Signature(call.Candidates[0]));
             if (IsInfrastructureCall(callee))
                 continue;
             Record("call:" + callee, callee, true, call.Site);

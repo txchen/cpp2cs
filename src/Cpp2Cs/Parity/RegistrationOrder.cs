@@ -41,7 +41,7 @@ static class RegistrationOrder
         return entries.Count == 0 ? null : entries.ToArray();
     }
 
-    public static RegistrationEntry[]? Managed(List<IlTokens> body, CallNames names, RegistrationEntry[] expected)
+    public static RegistrationEntry[]? Managed(CilInstruction[] body, CallNames names, RegistrationEntry[] expected)
     {
         List<RegistrationEntry> entries = [];
         var stack = new Stack<(string Kind, string Text,int Value)>();
@@ -56,11 +56,7 @@ static class RegistrationOrder
             if (op == OpCodes.Ret) { if (stack.Count != 0) return null; continue; }
             if (op == OpCodes.Dup && stack.TryPeek(out var copy)) { stack.Push(copy); continue; }
             if (op == OpCodes.Ldnull || op == OpCodes.Ldsfld) { stack.Push(("value", "",0)); continue; }
-            if (op.Value >= OpCodes.Ldc_I4_M1.Value && op.Value <= OpCodes.Ldc_I4.Value)
-            {
-                int value = op == OpCodes.Ldc_I4 ? instruction.Integer : op == OpCodes.Ldc_I4_S ? (sbyte)instruction.Integer : op.Value - OpCodes.Ldc_I4_0.Value;
-                stack.Push(("integer","",value)); continue;
-            }
+            if (instruction.Int32Constant is int literal) { stack.Push(("integer", "", literal)); continue; }
             if (op == OpCodes.Ldstr) { stack.Push(("key", instruction.Text!,0)); continue; }
             if (op == OpCodes.Stfld && stack.TryPop(out var stored) && stack.TryPop(out var owner))
             {
@@ -75,15 +71,17 @@ static class RegistrationOrder
                 if (names.Method(instruction.Member) is not string function) return null;
                 stack.Push(("function", function,0)); continue;
             }
-            if (op == OpCodes.Stloc || op == OpCodes.Stloc_S || op.Value >= OpCodes.Stloc_0.Value && op.Value <= OpCodes.Stloc_3.Value)
+            if (instruction.StoredLocal is int storeIndex)
             {
                 if (!stack.TryPop(out var value)) return null;
-                locals[op == OpCodes.Stloc || op == OpCodes.Stloc_S ? instruction.Integer : op.Value - OpCodes.Stloc_0.Value] = value; continue;
+                locals[storeIndex] = value;
+                continue;
             }
-            if (op == OpCodes.Ldloc || op == OpCodes.Ldloc_S || op.Value >= OpCodes.Ldloc_0.Value && op.Value <= OpCodes.Ldloc_3.Value)
+            if (instruction.LoadedLocal is int loadIndex)
             {
-                if (!locals.TryGetValue(op == OpCodes.Ldloc || op == OpCodes.Ldloc_S ? instruction.Integer : op.Value - OpCodes.Ldloc_0.Value, out var value)) return null;
-                stack.Push(value); continue;
+                if (!locals.TryGetValue(loadIndex, out var value)) return null;
+                stack.Push(value);
+                continue;
             }
             if (op != OpCodes.Call && op != OpCodes.Newobj && op != OpCodes.Callvirt) return null;
             if (names.Shape(instruction.Member) is not { } shape || shape.Parameters < 0 || shape.Parameters > stack.Count || names.Method(instruction.Member) is not string callee) return null;

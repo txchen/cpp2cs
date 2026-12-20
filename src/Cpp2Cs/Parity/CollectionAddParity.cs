@@ -10,7 +10,7 @@ static class CollectionAddParity
     public static bool TryGetCollectionAddElementType(string candidate, out string? elementType)
     {
         elementType = null;
-        string callee = candidate.Split(" slot ", 2)[0];
+        string callee = CallSite.Signature(candidate);
         int bang = callee.IndexOf('!');
         if (bang < 0) return false;
         ReadOnlySpan<char> body = callee.AsSpan(bang + 1);
@@ -43,8 +43,8 @@ static class CollectionAddParity
         if (original.Calls.Any(c => c.Candidates.Length != 1) || candidate.Calls.Any(c => c.Candidates.Length != 1))
             return [];
 
-        var nativeCalls = original.Calls.Select(c => c.Candidates[0].Split(" slot ", 2)[0]).ToHashSet(StringComparer.Ordinal);
-        var managedCalls = candidate.Calls.Select(c => c.Candidates[0].Split(" slot ", 2)[0]).ToHashSet(StringComparer.Ordinal);
+        var nativeCalls = original.Calls.Select(c => CallSite.Signature(c.Candidates[0])).ToHashSet(StringComparer.Ordinal);
+        var managedCalls = candidate.Calls.Select(c => CallSite.Signature(c.Candidates[0])).ToHashSet(StringComparer.Ordinal);
         string originalPrefix = original.Identity.Image + "!";
         string candidatePrefix = candidate.Identity.Image + "!";
         static bool IsAsymmetricLocalCall(string callee, string prefix, HashSet<string> otherCalls) =>

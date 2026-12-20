@@ -153,9 +153,6 @@ sealed class CallFrame
         else stack[location.StackOffset + 8L] = (value, width);
     }
 
-    public void EntryArgument(IAbiLowering abi, int position, bool scalar, FrameValue value, int width) =>
-        EntryLocation(abi.Argument(position, scalar), value, width);
-
     public FrameValue? Argument(IAbiLowering abi, int position, bool scalar, int width = 8) =>
         LocationValue(abi.Argument(position, scalar), width);
 

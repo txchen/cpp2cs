@@ -21,7 +21,7 @@ static class ComponentParity
         Finding Difference(string code, CallSite call, string expected, string actual) => new(code, "HIGH", $"0x{call.Site - imageBase:X8}", expected, actual, Reports.Fingerprint(new[] { original.Key, code, expected, actual }), false);
         foreach (var call in original.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null))
         {
-            string target = call.Candidates[0].Split(" slot ", 2)[0];
+            string target = CallSite.Signature(call.Candidates[0]);
             if (closure.Contains(target)) continue;
             if (call.GenericArguments is [var type] && Lookup(target) is { } lookup && original.Calls.Count(c => c.Candidates is [var t] && Lookup(t) == lookup) == 1 && candidate.Calls.Where(c => c.Candidates is [var t] && Lookup(t) == lookup).ToArray() is [{ GenericArguments: [var other] }] && type != other)
                 yield return Difference("GENERIC_COMP_MISMATCH", call, type, other);

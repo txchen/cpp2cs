@@ -2008,7 +2008,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             {
                 if (call.Result is not { Type: var result, Indirect: true, Buffer.Kind: "buffer" } || !owners.TryGetValue(result, out int vector) || types.ValueSize(vector) != 12) return false;
                 if (result == "UnityEngine.Vector3") return true;
-                if (call.Candidates is not [var signature] || vectorConsumers?.Contains(signature.Split(" slot ", 2)[0]) != true) return false;
+                if (call.Candidates is not [var signature] || vectorConsumers?.Contains(CallSite.Signature(signature)) != true) return false;
                 var members = metadata.Types[vector].Fields;
                 return new[] { "x", "y", "z" }.Index().All(p => Enumerable.Range(0, members.Count).Any(n => metadata.Fields[members.Start + n] is var field && field.Name == p.Item && types.Type(field.Type) == "System.Single" && !types.IsStaticField(field.Type) && types.FieldOffset(vector, n) == p.Index * 4));
             }
@@ -2056,7 +2056,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 if (block.Instructions is not [.., var call, var test, var branch] || test.Code != Code.Test_rm8_r8 || test.Op0Kind != OpKind.Register || test.Op0Register != Register.AL || test.Op1Register != Register.AL || branch.Mnemonic is not (Mnemonic.Je or Mnemonic.Jne)) continue;
                 if (calls.FirstOrDefault(c => c.Site == call.IP) is not { Candidates: [var target], Result.Type: "System.Boolean" }) continue;
                 int index = predicates.FindIndex(p => p.Site == branch.IP);
-                if (index >= 0) predicates[index] = predicates[index] with { BoolCall = target.Split(" slot ", 2)[0] };
+                if (index >= 0) predicates[index] = predicates[index] with { BoolCall = CallSite.Signature(target) };
             }
             usages.RemoveAll(u => !live.Contains(u.Site));
             slotAddresses.RemoveAll(u => !live.Contains(u.Site));
@@ -2097,7 +2097,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             foreach (var call in calls)
             {
                 if (call.Candidates is not [var target] || !ControlsBranch(call.Site)) continue;
-                string callee = target.Split(" slot ", 2)[0];
+                string callee = CallSite.Signature(target);
                 string? checkedOrigin = null;
                 if (callee.EndsWith("!UnityEngine.Object::op_Implicit(UnityEngine.Object)->System.Boolean", StringComparison.Ordinal))
                 {
@@ -2134,7 +2134,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                         return false;
                     if (c.Candidates is [var target])
                     {
-                        string callee = target.Split(" slot ", 2)[0];
+                        string callee = CallSite.Signature(target);
                         if (callee.Contains("!UnityEngine.Object::op_", StringComparison.Ordinal)) return false;
                     }
                     return true;
@@ -2574,7 +2574,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
 
             if (!isWin64 || call.Result == null)
                 continue;
-            string callee = call.Candidates[0].Split(" slot ", 2)[0];
+            string callee = CallSite.Signature(call.Candidates[0]);
             if (TailMergeCallArgParity.IsExcludedCallee(callee))
                 continue;
             if (!blockBySite.TryGetValue(call.Site, out var callBlock))
@@ -3149,7 +3149,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 continue;
             if (call.Result?.Type != "System.Boolean")
                 continue;
-            string callee = rawCallee.Split(" slot ", 2)[0];
+            string callee = CallSite.Signature(rawCallee);
             if (!blockBySite.TryGetValue(call.Site, out var callBlock))
                 continue;
             int callIndex = Array.FindIndex(callBlock.Instructions, i => i.IP == call.Site);
@@ -3350,7 +3350,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 continue;
             if (call.Result is not { Register: Register.RAX, Indirect: false })
                 continue;
-            string callee = rawCallee.Split(" slot ", 2)[0];
+            string callee = CallSite.Signature(rawCallee);
             if (!DiscardedQueryParity.IsQueryCallee(callee))
                 continue;
             if (call.Arguments.Any(a => !a.IsImplicit && a.Type.EndsWith('&')))

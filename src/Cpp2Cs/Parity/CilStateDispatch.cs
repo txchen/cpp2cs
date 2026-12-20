@@ -263,7 +263,7 @@ static class CilStateDispatch
         if (name == "nop") return true;
         if (name == "dup") { stack.Push(stack.Count > 0 ? stack.Peek() : default); return true; }
         if (name == "pop") { Pop(); return true; }
-        if (TryReadCilConst(ins, out long cval)) { stack.Push(new(false, 0, true, cval, false, 0)); return true; }
+        if (ins.Int32Constant is int cval) { stack.Push(new(false, 0, true, cval, false, 0)); return true; }
         if (ins.LoadedLocal is int loadIdx) { stack.Push((uint)loadIdx < locals.Length ? locals[loadIdx] : default); return true; }
         if (ins.StoredLocal is int storeIdx) { var v = Pop(); if ((uint)storeIdx < locals.Length) locals[storeIdx] = v; return true; }
         if (name == "ldfld")
@@ -292,18 +292,5 @@ static class CilStateDispatch
             return true;
         }
         return false;
-    }
-
-    static bool TryReadCilConst(CilInstruction ins, out long value)
-    {
-        long? v = ins.Op.Name switch
-        {
-            "ldc.i4.m1" => -1, "ldc.i4.0" => 0, "ldc.i4.1" => 1, "ldc.i4.2" => 2, "ldc.i4.3" => 3,
-            "ldc.i4.4" => 4, "ldc.i4.5" => 5, "ldc.i4.6" => 6, "ldc.i4.7" => 7, "ldc.i4.8" => 8,
-            "ldc.i4.s" or "ldc.i4" => unchecked((int)ins.Bits),
-            _ => null
-        };
-        value = v ?? 0;
-        return v.HasValue;
     }
 }

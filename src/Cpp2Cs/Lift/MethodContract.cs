@@ -13,6 +13,12 @@ record DispatchWitness(string Owner, int Slot, FrameValue Receiver, ulong? Table
 record ResultBinding(string Type, Register Register, bool Indirect, FrameValue? Buffer);
 record CallSite(ulong Site, string[] Candidates)
 {
+    internal static string Signature(string candidate)
+    {
+        int slot = candidate.IndexOf(" slot ", StringComparison.Ordinal);
+        return slot < 0 ? candidate : candidate[..slot];
+    }
+
     public BoundArgument[] Arguments { get; init; } = [];
     public int? Slot { get; init; }
     public string? RepeatedInterfaceTarget { get; init; }

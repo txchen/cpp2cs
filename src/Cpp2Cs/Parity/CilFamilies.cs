@@ -79,7 +79,7 @@ static class CilFamilies
     public static GeneratedBody Describe(MethodContract contract, string owner, string kind, string name, int parameterCount)
     {
         HashSet<string> callees = [], witnesses = [];
-        foreach (string callee in contract.Calls.Where(c => c.Candidates.Length == 1).Select(c => c.Candidates[0].Split(" slot ")[0]))
+        foreach (string callee in contract.Calls.Where(c => c.Candidates.Length == 1).Select(c => CallSite.Signature(c.Candidates[0])))
         {
             if (!callee.Contains("::") || !callee.Contains('(')) continue;
             int pos = callee.IndexOf("::", StringComparison.Ordinal) + 2;
@@ -121,7 +121,7 @@ static class CilFamilies
         var before = originals.SelectMany(b => b.Calls).ToArray();
         var after = candidates.SelectMany(b => b.Calls).ToArray();
         if (before.Concat(after).Any(c => c.Candidates.Length != 1)) yield break;
-        static ILookup<string, CallSite> Calls(CallSite[] sites) => sites.ToLookup(c => c.Candidates[0].Split(" slot ")[0]);
+        static ILookup<string, CallSite> Calls(CallSite[] sites) => sites.ToLookup(c => CallSite.Signature(c.Candidates[0]));
         var right = Calls(after);
         foreach (var group in Calls(before))
         {

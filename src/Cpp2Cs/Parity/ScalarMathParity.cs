@@ -19,7 +19,7 @@ static class ScalarMathParity
     public static IEnumerable<Finding> Compare(MethodContract original, MethodContract candidate, ulong imageBase)
     {
         if (!original.CompleteExtent || !candidate.CompleteExtent || original.OpaqueHandler || candidate.OpaqueHandler || original.Flow.Sum(b => b.Sites.Length) > 120 || candidate.Flow.Sum(b => b.Sites.Length) > 80 || candidate.Operations.Any(op => op.Operator is "neg" or "rem" or "rem.un")) yield break;
-        var nativeCalls = original.Calls.SelectMany(c => c.Candidates).Select(n => n.Split(" slot ", 2)[0]).ToHashSet();
+        var nativeCalls = original.Calls.SelectMany(c => c.Candidates).Select(CallSite.Signature).ToHashSet();
         if (candidate.Calls.Any(c => c.Candidates is not [var target] || !nativeCalls.Contains(target) || target.Contains("::op_Division(", StringComparison.Ordinal))) yield break;
         if (candidate.Operations.Any(op => op.Operator is "add" or "sub" or "mul" or "div" && !candidate.ScalarOperations.Any(s => s.Site == op.Site))) yield break;
         static string? Path(MethodContract body, ulong site) => body.Flow.Any(b => b.Start == body.Entry && b.Sites.Contains(site)) ? "entry" : TruthArms.At(body, site) is { } arm ? $"{arm.Predicate}:{arm.Value}" : null;

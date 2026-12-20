@@ -10,7 +10,7 @@ static class BoolTailParity
         if (body.Returns.Where(r => r.Value is "0" or "1").ToArray() is not [var early] || body.Returns.Where(r => r.SourceCall.HasValue).ToArray() is not [var computed]) return null;
         if (TruthArms.At(body, early.Site) is not { } guard || TruthArms.At(body, computed.Site) != (guard with { Value = !guard.Value })) return null;
         var call = body.Calls.FirstOrDefault(c => c.Site == computed.SourceCall);
-        return call is { Result.Type: "System.Boolean", Candidates: [var target] } && TruthArms.At(body, call.Site) == (guard with { Value = !guard.Value }) ? new(guard, early.Value == "1", target.Split(" slot ", 2)[0]) : null;
+        return call is { Result.Type: "System.Boolean", Candidates: [var target] } && TruthArms.At(body, call.Site) == (guard with { Value = !guard.Value }) ? new(guard, early.Value == "1", CallSite.Signature(target)) : null;
     }
 
     public static Finding[] Compare(MethodContract original, MethodContract candidate)

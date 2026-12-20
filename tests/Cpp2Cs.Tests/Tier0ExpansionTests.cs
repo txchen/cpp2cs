@@ -862,7 +862,7 @@ public class Tier0ExpansionTests
 
             // Validation: --fill-stubs without existing src fails with exit 1
             Assert.Equal(1, Program.Main(["lift", "--tier", "0", "--fill-stubs", "--binary", pe, "--metadata", metadata, "--reference", refs, "--out", workspace]));
-            // Validation: --fill-stubs with --tier 1 fails with exit 1
+            // --fill-stubs requires offline lifting.
             Assert.Equal(1, Program.Main(["lift", "--tier", "1", "--fill-stubs", "--chat-client", "ollama", "--model", "m", "--binary", pe, "--metadata", metadata, "--reference", refs, "--out", workspace]));
 
             // Scaffold first

@@ -19,7 +19,7 @@ static class ShimParity
             if (!visited.Add(item.Body.Key)) continue;
             foreach (var call in item.Body.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null))
             {
-                string name = call.Candidates[0].Split(" slot ", 2)[0];
+                string name = CallSite.Signature(call.Candidates[0]);
                 string target = ParentingCall.Normalize(name);
                 if (IsSetter(name) && item.Depth == 0) { setters.Add(target); continue; }
                 if (Observable(target)) effects.Add(target);

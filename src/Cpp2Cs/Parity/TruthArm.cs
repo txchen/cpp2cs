@@ -77,7 +77,7 @@ static class TruthArms
         foreach (var predicate in body.Predicates)
         {
             if (predicate.BoolCall is not { } name || predicate.Condition is not (Mnemonic.Je or Mnemonic.Jne)) continue;
-            if (body.Calls.Count(c => c.Candidates is [var target] && target.Split(" slot ", 2)[0] == name) != 1) continue;
+            if (body.Calls.Count(c => c.Candidates is [var target] && CallSite.Signature(target) == name) != 1) continue;
             var guard = body.Flow.FirstOrDefault(b => b.Sites.Contains(predicate.Site));
             if (guard == null || guard.Edges.Length != 2 || !guard.Edges.Any(e => e.Target == predicate.Taken) || !guard.Edges.Any(e => e.Target == predicate.Fallthrough)) continue;
             bool? Reach(ulong start, bool stopAtGuard)

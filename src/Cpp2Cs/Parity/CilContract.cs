@@ -104,7 +104,7 @@ static class CilContract
             queue.Enqueue(n);
         }
         Dictionary<int, List<FrameValue>> arrayUses = [];
-        var addressed = body.Instructions.Where(i => i.Op == OpCodes.Ldloca || i.Op == OpCodes.Ldloca_S).Select(i => (int)i.Bits).ToHashSet();
+        var addressed = body.Instructions.Select(i => i.AddressedLocal).OfType<int>().ToHashSet();
         var changedArgs = body.Instructions.Where(i => i.Op.Name is "ldarga" or "ldarga.s" or "starg" or "starg.s").Select(i => (int)i.Bits).ToHashSet();
         Merge(0, new([], new FrameValue?[body.Locals.Length]));
         foreach (var region in body.Regions)
@@ -148,8 +148,7 @@ static class CilContract
                 if (field.Text is "System.Single" or "System.Double" && other is { Kind: "scalar" })
                     RecordFloatThresholdCompare(floatThresholdCompares, at, site, field, other);
             }
-            int Index() => char.IsAsciiDigit(name[^1]) ? name[^1] - '0' : (int)i.Bits;
-            if (name.Contains("loc", StringComparison.Ordinal) && (name.StartsWith("ldloc", StringComparison.Ordinal) || name.StartsWith("stloc", StringComparison.Ordinal)) && (uint)Index() >= (uint)locals.Length) throw new BadImageFormatException("Invalid CIL local index.");
+            int CheckedLocal(int index) => (uint)index < (uint)locals.Length ? index : throw new BadImageFormatException("Invalid CIL local index.");
             void Literal(string kind, string text, long bits, int width)
             {
                 literals[at] = new(site, width, unchecked((ulong)bits), text);
@@ -256,11 +255,10 @@ static class CilContract
                         nullBranches[at] = nb;
                 }
             }
-            if (name.StartsWith("ldc.i4", StringComparison.Ordinal) || op == OpCodes.Ldc_I8)
-            {
-                long value = op.Value >= OpCodes.Ldc_I4_M1.Value && op.Value <= OpCodes.Ldc_I4_8.Value ? op.Value - OpCodes.Ldc_I4_0.Value : i.Bits;
-                Literal("integer", value.ToString(CultureInfo.InvariantCulture), value, op == OpCodes.Ldc_I8 ? 8 : 4);
-            }
+            if (i.Int32Constant is int int32)
+                Literal("integer", int32.ToString(CultureInfo.InvariantCulture), int32, 4);
+            else if (op == OpCodes.Ldc_I8)
+                Literal("integer", i.Bits.ToString(CultureInfo.InvariantCulture), i.Bits, 8);
             else if (op == OpCodes.Ldc_R4 || op == OpCodes.Ldc_R8)
                 Literal("scalar", Slice.Immediate(op == OpCodes.Ldc_R4 ? "System.Single" : "System.Double", unchecked((ulong)i.Bits), op == OpCodes.Ldc_R4 ? 4 : 8)!, op == OpCodes.Ldc_R4 ? (uint)i.Bits : i.Bits, op == OpCodes.Ldc_R4 ? 4 : 8);
             else if (op == OpCodes.Ldstr)
@@ -270,7 +268,7 @@ static class CilContract
             }
             else if (name.StartsWith("ldarg", StringComparison.Ordinal))
             {
-                int arg = Index();
+                int arg = char.IsAsciiDigit(name[^1]) ? name[^1] - '0' : (int)i.Bits;
                 int position = arg - (signature.Header.IsInstance ? 1 : 0);
                 if (position >= signature.ParameterTypes.Length) throw new BadImageFormatException("Invalid CIL argument index.");
                 string argumentType = position < 0 ? type : signature.ParameterTypes[position];
@@ -299,9 +297,9 @@ static class CilContract
             }
             else if (op == OpCodes.Newarr && names.Owner(i.Member) == "System.Object") { Pop(); stack.Add(new("object array", "System.Object[]", site)); }
             else if (op == OpCodes.Ldnull) stack.Add(new("null", "null"));
-            else if (name.StartsWith("ldloca", StringComparison.Ordinal))
+            else if (i.AddressedLocal is int addressIndex)
             {
-                int localIdx = Index();
+                int localIdx = CheckedLocal(addressIndex);
                 var local = locals[localIdx];
                 locals[localIdx] = null;
                 stack.Add(new("buffer", body.Locals[localIdx], Origin: $"local{localIdx}")
@@ -310,8 +308,8 @@ static class CilContract
                         n + 1 < body.Instructions.Length && body.Instructions[n + 1].Op == OpCodes.Call ? local : null
                 });
             }
-            else if (name.StartsWith("ldloc", StringComparison.Ordinal)) stack.Add(locals[Index()]);
-            else if (name.StartsWith("stloc", StringComparison.Ordinal)) locals[Index()] = Pop();
+            else if (i.LoadedLocal is int loadIndex) stack.Add(locals[CheckedLocal(loadIndex)]);
+            else if (i.StoredLocal is int storeIndex) locals[CheckedLocal(storeIndex)] = Pop();
             else if (op == OpCodes.Dup) stack.Add(stack[^1]);
             else if (op == OpCodes.Calli)
             {
@@ -790,23 +788,6 @@ static class CilContract
             return cilPreds;
         }
 
-        static bool TryReadLdcI4(CilInstruction ins, out int value)
-        {
-            var op = ins.Op;
-            if (op.Value >= OpCodes.Ldc_I4_M1.Value && op.Value <= OpCodes.Ldc_I4_8.Value)
-            {
-                value = op.Value - OpCodes.Ldc_I4_0.Value;
-                return true;
-            }
-            if (op == OpCodes.Ldc_I4 || op == OpCodes.Ldc_I4_S)
-            {
-                value = unchecked((int)ins.Bits);
-                return true;
-            }
-            value = 0;
-            return false;
-        }
-
         bool TryResolveMergedImmediates(ulong site, out List<int> immediates)
         {
             immediates = [];
@@ -821,34 +802,10 @@ static class CilContract
                     if (src == 0 || preds[src].Count != 1 || preds[src][0] != src - 1) return false;
                     src--;
                 }
-                if (!TryReadLdcI4(body.Instructions[src], out int imm)) return false;
+                if (body.Instructions[src].Int32Constant is not int imm) return false;
                 immediates.Add(imm);
             }
             return immediates.Count >= 2;
-        }
-
-        static bool TryReadLdloc(CilInstruction ins, out int index)
-        {
-            var op = ins.Op;
-            if (op == OpCodes.Ldloc_0) { index = 0; return true; }
-            if (op == OpCodes.Ldloc_1) { index = 1; return true; }
-            if (op == OpCodes.Ldloc_2) { index = 2; return true; }
-            if (op == OpCodes.Ldloc_3) { index = 3; return true; }
-            if (op == OpCodes.Ldloc || op == OpCodes.Ldloc_S) { index = (int)ins.Bits; return true; }
-            index = -1;
-            return false;
-        }
-
-        static bool TryReadStloc(CilInstruction ins, out int index)
-        {
-            var op = ins.Op;
-            if (op == OpCodes.Stloc_0) { index = 0; return true; }
-            if (op == OpCodes.Stloc_1) { index = 1; return true; }
-            if (op == OpCodes.Stloc_2) { index = 2; return true; }
-            if (op == OpCodes.Stloc_3) { index = 3; return true; }
-            if (op == OpCodes.Stloc || op == OpCodes.Stloc_S) { index = (int)ins.Bits; return true; }
-            index = -1;
-            return false;
         }
 
         bool TryResolveLocalMergedReturn(ulong retSite, out List<int> immediates)
@@ -857,7 +814,7 @@ static class CilContract
             if (!indices.TryGetValue((int)retSite, out int retIdx) || retIdx == 0) return false;
             var preds = GetPreds();
             if (preds[retIdx].Count != 1 || preds[retIdx][0] != retIdx - 1) return false;
-            if (!TryReadLdloc(body.Instructions[retIdx - 1], out int localIdx)) return false;
+            if (body.Instructions[retIdx - 1].LoadedLocal is not int localIdx) return false;
             var ldlocPreds = preds[retIdx - 1];
             if (ldlocPreds.Count == 0) return false;
             foreach (int pred in ldlocPreds)
@@ -868,9 +825,9 @@ static class CilContract
                     if (src == 0 || preds[src].Count != 1 || preds[src][0] != src - 1) return false;
                     src--;
                 }
-                if (!TryReadStloc(body.Instructions[src], out int storeLocal) || storeLocal != localIdx) return false;
+                if (body.Instructions[src].StoredLocal != localIdx) return false;
                 if (src == 0 || preds[src].Count != 1 || preds[src][0] != src - 1) return false;
-                if (!TryReadLdcI4(body.Instructions[src - 1], out int imm)) return false;
+                if (body.Instructions[src - 1].Int32Constant is not int imm) return false;
                 immediates.Add(imm);
             }
             return immediates.Count != 0;
@@ -944,17 +901,17 @@ static class CilContract
             {
                 value = 0;
                 if (!TryAdvancePastNopAndBr(startIdx, out int idx)) return false;
-                if (!TryReadLdcI4(body.Instructions[idx], out int imm)) return false;
+                if (body.Instructions[idx].Int32Constant is not int imm) return false;
                 if (!TryAdvancePastNopAndBr(idx + 1, out int afterConst)) return false;
                 if (body.Instructions[afterConst].Op == OpCodes.Ret)
                 {
                     value = imm;
                     return true;
                 }
-                if (TryReadStloc(body.Instructions[afterConst], out int storeLoc))
+                if (body.Instructions[afterConst].StoredLocal is int storeLoc)
                 {
                     if (!TryAdvancePastNopAndBr(afterConst + 1, out int loadIdx)) return false;
-                    if (!TryReadLdloc(body.Instructions[loadIdx], out int loadLoc) || loadLoc != storeLoc) return false;
+                    if (body.Instructions[loadIdx].LoadedLocal != storeLoc) return false;
                     if (!TryAdvancePastNopAndBr(loadIdx + 1, out int retIdx)) return false;
                     if (body.Instructions[retIdx].Op == OpCodes.Ret)
                     {
@@ -1001,7 +958,7 @@ static class CilContract
                     TryResolveCilConstReturnArm(falseIdx, out int falseVal) &&
                     trueVal != falseVal)
                 {
-                    guardReturnChoices.Add(new((ulong)callAt, rawGuardCallee.Split(" slot ", 2)[0], trueVal, falseVal));
+                    guardReturnChoices.Add(new((ulong)callAt, CallSite.Signature(rawGuardCallee), trueVal, falseVal));
                 }
             }
         }
@@ -1021,7 +978,7 @@ static class CilContract
                 var callOp = body.Instructions[callIdx].Op;
                 if (callOp != OpCodes.Call && callOp != OpCodes.Callvirt)
                     continue;
-                string callee = rawCallee.Split(" slot ", 2)[0];
+                string callee = CallSite.Signature(rawCallee);
                 if (!DiscardedQueryParity.IsQueryCallee(callee))
                     continue;
                 if (call.Arguments.Any(a => !a.IsImplicit && a.Type.EndsWith('&')))
@@ -1087,7 +1044,7 @@ static class CilContract
                 continue;
             }
 
-            string callee = rawCallee.Split(" slot ", 2)[0];
+            string callee = CallSite.Signature(rawCallee);
             if (TailMergeCallArgParity.IsExcludedCallee(callee))
                 continue;
 

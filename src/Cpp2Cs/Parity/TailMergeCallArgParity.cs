@@ -6,7 +6,7 @@ static class TailMergeCallArgParity
 {
     public static bool IsExcludedCallee(string callee)
     {
-        string normalized = callee.Split(" slot ", 2)[0];
+        string normalized = CallSite.Signature(callee);
         if (CollectionAddParity.TryGetCollectionAddElementType(normalized, out _))
             return true;
         int bang = normalized.IndexOf('!');
@@ -34,17 +34,11 @@ static class TailMergeCallArgParity
         if (original.TailMergeCallArgs.Length == 0)
             return [];
 
-        if (candidate.Calls.Any(c => c.Candidates.Length != 1))
+        if (!CalleeEquivalence.CanCompareTailMergeCalls(original, candidate, sameVirtualSlot))
             return [];
 
         bool MatchesCallee(string nativeCallee, string candidateCallee) =>
             nativeCallee == candidateCallee || sameVirtualSlot?.Invoke(nativeCallee, candidateCallee) == true;
-
-        var nativeCalls = original.Calls.Where(c => c.Candidates.Length == 1).Select(c => c.Candidates[0].Split(" slot ", 2)[0]).ToHashSet(StringComparer.Ordinal);
-        var managedCalls = candidate.Calls.Select(c => c.Candidates[0].Split(" slot ", 2)[0]).ToHashSet(StringComparer.Ordinal);
-        string candidatePrefix = candidate.Identity.Image + "!";
-        if (managedCalls.Any(callee => callee.StartsWith(candidatePrefix, StringComparison.Ordinal) && !nativeCalls.Any(n => MatchesCallee(n, callee))))
-            return [];
 
         List<Finding> findings = [];
         foreach (var group in original.TailMergeCallArgs

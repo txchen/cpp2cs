@@ -123,7 +123,7 @@ For Unity value inlining, compare the exact getter. Vector2 and Vector3 support 
 
 Follow `MoveNext` state dispatch instead of RVA order. A continuation can precede its setup. Preserve virtual calls, exception landing pads and writes before a trap. A speculative guard can route a null into an unrelated else arm. Compare an old float value before mutating its field if the native code does so.
 
-During iterative recovery, pass repeatable `--type NAME` (exact metadata type name, automatically including nested `+` types) or `--type-prefix PREFIX` on `verify`. Type filters are mutually exclusive with `--method` and `--write-baseline`, and disable `DIR/verified/` publication.
+During iterative recovery, repeat or combine `--type NAME` and `--type-prefix PREFIX` on `verify`. An exact metadata type name also selects its nested `+` types. Type filters are mutually exclusive with `--method` and `--write-baseline`, and disable `DIR/verified/` publication.
 
 `slice` folds common IL2CPP v31 idioms before rendering: MSVC write-barrier field writes (`add`/`lea` + store + mark), aliased direct `BaseType::.ctor()` calls, runtime helper labels (`il2cpp_metadata_init`, `il2cpp_object_new`, `il2cpp_array_new`, `il2cpp_raise_exception`), and a `state_dispatch` header for `MoveNext()` state machines.
 

@@ -6,6 +6,16 @@ namespace Cpp2Cs;
 
 record CilInstruction(int Offset, OpCode Op, EntityHandle Member, string? Text, long Bits, int[] Targets)
 {
+    internal int? Int32Constant => Op.Name switch
+    {
+        "ldc.i4.m1" => -1, "ldc.i4.0" => 0, "ldc.i4.1" => 1, "ldc.i4.2" => 2, "ldc.i4.3" => 3,
+        "ldc.i4.4" => 4, "ldc.i4.5" => 5, "ldc.i4.6" => 6, "ldc.i4.7" => 7, "ldc.i4.8" => 8,
+        "ldc.i4.s" or "ldc.i4" => unchecked((int)Bits),
+        _ => null
+    };
+
+    internal int? AddressedLocal => Op.Name is "ldloca" or "ldloca.s" ? (int)Bits : null;
+
     public int? LoadedLocal => Op.Name switch
     {
         "ldloc.0" => 0, "ldloc.1" => 1, "ldloc.2" => 2, "ldloc.3" => 3,

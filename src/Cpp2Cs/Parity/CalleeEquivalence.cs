@@ -15,6 +15,17 @@ static class CalleeEquivalence
         return name;
     }
 
+    internal static bool CanCompareTailMergeCalls(MethodContract original, MethodContract candidate, Func<string, string, bool>? sameVirtualSlot)
+    {
+        if (candidate.Calls.Any(c => c.Candidates.Length != 1)) return false;
+
+        var nativeCalls = original.Calls.Where(c => c.Candidates.Length == 1).Select(c => CallSite.Signature(c.Candidates[0])).ToHashSet(StringComparer.Ordinal);
+        var managedCalls = candidate.Calls.Select(c => CallSite.Signature(c.Candidates[0])).ToHashSet(StringComparer.Ordinal);
+        string candidatePrefix = candidate.Identity.Image + "!";
+        return managedCalls.All(callee => !callee.StartsWith(candidatePrefix, StringComparison.Ordinal) ||
+            nativeCalls.Any(n => n == callee || sameVirtualSlot?.Invoke(n, callee) == true));
+    }
+
     public static void AddConstrainedCalls(CilBody decoded, MetadataReader reader, CallNames names, HashSet<string> calls)
     {
         var instructions = decoded.Instructions;

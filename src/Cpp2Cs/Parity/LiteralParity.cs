@@ -421,14 +421,14 @@ static class LiteralParity
         {
             var originalCounts = original.Calls
                 .Where(c => c.Candidates.Length == 1)
-                .GroupBy(c => CalleeEquivalence.NormalizeBcl(c.Candidates[0].Split(" slot ", 2)[0]), StringComparer.Ordinal)
+                .GroupBy(c => CalleeEquivalence.NormalizeBcl(CallSite.Signature(c.Candidates[0])), StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
             Dictionary<string, int> candidateCounts = new(StringComparer.Ordinal);
             foreach (var c in candidate.Calls)
             {
                 if (IsPureFloatStructCtor(c)) continue;
                 if (c.Candidates is not [var name]) yield break;
-                string key = CalleeEquivalence.NormalizeBcl(name.Split(" slot ", 2)[0]);
+                string key = CalleeEquivalence.NormalizeBcl(CallSite.Signature(name));
                 if (opaque && IsOpaqueCollectionPlumbing(key)) continue;
                 int count = candidateCounts.GetValueOrDefault(key) + 1;
                 candidateCounts[key] = count;
@@ -660,7 +660,7 @@ static class LiteralParity
             if (call.Candidates is not [var signature]) continue;
             if (originalValue != null && (call.Result == null || !body.CompleteExtent &&
                 !(call.Site >= imageBase && body.Fragments.Any(f => call.Site - imageBase >= f.Begin && call.Site - imageBase < f.End)))) continue;
-            string name = signature.Split(" slot ", 2)[0];
+            string name = CallSite.Signature(signature);
             var args = Parameters(call);
             var child = callee(call);
             foreach (var receiver in call.Arguments.Where(a => a.Role == "receiver")) Record(Resolve(receiver.Value), Use.Functional, call.Site);
@@ -764,12 +764,12 @@ static class LiteralParity
     public static IEnumerable<Finding> Strings(MethodContract original, PEReader pe, MethodDefinitionHandle root, ExpandedBody[] expanded, ulong imageBase,
         ParityOptions? options, Func<string, int, bool>? diagnosticSlot, PEReader? originalPe)
     {
-        var nativeTargets = original.Calls.SelectMany(c => c.Candidates).Select(n => ParentingCall.Normalize(n.Split(" slot ", 2)[0])).ToHashSet();
+        var nativeTargets = original.Calls.SelectMany(c => c.Candidates).Select(n => ParentingCall.Normalize(CallSite.Signature(n))).ToHashSet();
         var sources = new Sources();
         bool Log(string target, int i) => Diagnostic(target, options) || diagnosticSlot?.Invoke(target, i) == true;
         var (actual, candidates) = Analyze(pe, expanded, root, true, sources, nativeTargets, options, Log);
         Dictionary<string, Dictionary<MethodDefinitionHandle, Summary?>> originals = [];
-        var referenceTargets = original.Calls.Where(CarriesStrings).SelectMany(c => c.Candidates).Concat(original.StringSinks.Select(s => s.Target)).Select(n => ParentingCall.Normalize(n.Split(" slot ", 2)[0])).ToHashSet();
+        var referenceTargets = original.Calls.Where(CarriesStrings).SelectMany(c => c.Candidates).Concat(original.StringSinks.Select(s => s.Target)).Select(n => ParentingCall.Normalize(CallSite.Signature(n))).ToHashSet();
         if (originalPe != null && referenceTargets.Any(n => n.StartsWith(original.Identity.Image + "!", StringComparison.Ordinal)))
         {
             var metadata = originalPe.GetMetadataReader();
@@ -799,7 +799,7 @@ static class LiteralParity
         }
         Summary? OriginalCallee(CallSite c)
         {
-            if (c.Candidates is not [var name] || !originals.TryGetValue(name.Split(" slot ", 2)[0], out var definitions)) return null;
+            if (c.Candidates is not [var name] || !originals.TryGetValue(CallSite.Signature(name), out var definitions)) return null;
             var first = definitions.Values.First();
             if (first == null || definitions.Count == 1) return first;
             bool Agree(Dictionary<FrameValue, ulong> left, Dictionary<FrameValue, ulong> right) =>
@@ -808,7 +808,7 @@ static class LiteralParity
             return definitions.Values.All(s => s != null && s.Complete == first.Complete && s.ReturnComplete == first.ReturnComplete && s.Return == first.Return &&
                 first.Unaccounted.SetEquals(s.Unaccounted) && Agree(first.Functional, s.Functional) && Agree(first.Diagnostic, s.Diagnostic)) ? first : null;
         }
-        static string Target(CallSite call) => NormalizeSinkTarget(call.Candidates[0].Split(" slot ", 2)[0]);
+        static string Target(CallSite call) => NormalizeSinkTarget(CallSite.Signature(call.Candidates[0]));
         FrameValue? Result(CallSite call, BoundArgument[] args, Summary? child, bool symbolic)
         {
             if (call.Candidates.Length != 1 || call.Result?.Type is null or "System.Void") return null;

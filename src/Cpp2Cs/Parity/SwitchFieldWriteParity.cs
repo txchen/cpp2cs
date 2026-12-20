@@ -93,7 +93,7 @@ static class SwitchFieldWriteParity
     static bool IsBlockingHelperCall(CallSite call, string declaringType)
     {
         if (call.Candidates.Length != 1) return true;
-        string callee = call.Candidates[0].Split(" slot ", 2)[0];
+        string callee = CallSite.Signature(call.Candidates[0]);
         if (callee.Contains("::.ctor(", StringComparison.Ordinal)) return false;
         if (call.Result?.Type == "System.Void") return true;
         int bang = callee.IndexOf('!');

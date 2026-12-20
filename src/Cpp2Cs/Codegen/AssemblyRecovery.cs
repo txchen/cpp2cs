@@ -146,7 +146,7 @@ static class AssemblyRecovery
             if (!contracts.TryGetValue(key, out var group)) contracts.Add(key, group = slices.Extract(key));
             return group;
         }
-        var nativeTargets = new Lazy<HashSet<string>>(() => indices.Where(p => reg.Entries[p.Value] != 0).SelectMany(p => Group(p.Key)).SelectMany(b => b.Calls).Where(c => c.Candidates.Length == 1 && c.Result != null).Select(c => c.Candidates[0].Split(" slot ", 2)[0]).ToHashSet(StringComparer.Ordinal));
+        var nativeTargets = new Lazy<HashSet<string>>(() => indices.Where(p => reg.Entries[p.Value] != 0).SelectMany(p => Group(p.Key)).SelectMany(b => b.Calls).Where(c => c.Candidates.Length == 1 && c.Result != null).Select(c => CallSite.Signature(c.Candidates[0])).ToHashSet(StringComparer.Ordinal));
         HashSet<string>? Family(string? key)
         {
             if (key == null) return null;
@@ -850,7 +850,7 @@ static class AssemblyRecovery
                     Review? CompareScope(byte[] candidate)
                     {
                         var familyMethods = Family(key)!;
-                        var comparison = CheckImage(candidate, MetadataReference.CreateFromImage(candidate), key, familyMethods, DeclaringTypes(familyMethods), [], baselineCompilation, probe: true);
+                        var comparison = CheckImage(candidate, MetadataReference.CreateFromImage(candidate), familyMethods, DeclaringTypes(familyMethods), [], baselineCompilation, probe: true);
                         var reviews = comparison.Items;
                         if (comparison.Checked != familyMethods.Count)
                             reviews.Add(new(key, "unpaired", 0, null, [], [], ["Check every method in the selected family."]));
@@ -895,7 +895,7 @@ static class AssemblyRecovery
             var candidateRef = MetadataReference.CreateFromImage(bytes);
             HashSet<(string Method, string Code)> imageChecks = [];
 
-            var imageCheck = CheckImage(bytes, candidateRef, scope, selectedMethods, selectedTypes, imageChecks, compilation, probe: false, stageDrafts: !offlineLift);
+            var imageCheck = CheckImage(bytes, candidateRef, selectedMethods, selectedTypes, imageChecks, compilation, probe: false, stageDrafts: !offlineLift);
 
             if (offlineLift)
             {
@@ -952,7 +952,7 @@ static class AssemblyRecovery
                     bytes = edits.Bytes;
                     candidateRef = MetadataReference.CreateFromImage(bytes);
                     imageChecks.Clear();
-                    imageCheck = CheckImage(bytes, candidateRef, scope, selectedMethods, selectedTypes, imageChecks, compilation, probe: false, stageDrafts: false);
+                    imageCheck = CheckImage(bytes, candidateRef, selectedMethods, selectedTypes, imageChecks, compilation, probe: false, stageDrafts: false);
                 }
                 if (activeStubEdits != null)
                     acceptedBodyCount += activeStubEdits.Sum(e => e.Keys.Length);
@@ -996,7 +996,7 @@ static class AssemblyRecovery
             passed += imageCheck.Passed.Count;
             items.AddRange(imageCheck.Items);
 
-            (int Checked, HashSet<string> Passed, HashSet<string> ProvenBodies, List<Review> Items) CheckImage(byte[] bytes, MetadataReference candidateRef, string? scope, HashSet<string>? selectedMethods, HashSet<string>? selectedTypes, HashSet<(string Method, string Code)> completedChecks, CSharpCompilation compilation, bool probe, bool stageDrafts = true)
+            (int Checked, HashSet<string> Passed, HashSet<string> ProvenBodies, List<Review> Items) CheckImage(byte[] bytes, MetadataReference candidateRef, HashSet<string>? selectedMethods, HashSet<string>? selectedTypes, HashSet<(string Method, string Code)> completedChecks, CSharpCompilation compilation, bool probe, bool stageDrafts = true)
             {
                 bool Selected(string key) => selectedMethods == null || selectedMethods.Contains(key);
                 int count = 0;

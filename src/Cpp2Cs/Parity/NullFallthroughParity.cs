@@ -126,7 +126,7 @@ static class NullFallthroughParity
                 if (!callsBySite.TryGetValue(site, out var c)) return false;
                 if (c.Candidates is [var callee] && !c.Arguments.Any(a => a.Value?.Origin is string o && properPrefixes!.Contains(o)))
                 {
-                    if (IsProvedNonMutatingExternalCall(c, callee)) return false;
+                    if (IsProvedNonMutatingExternalCall(callee)) return false;
                     if (pe != null && instructionIndex.TryGetValue((int)site, out int callIdx) &&
                         decoded.Instructions[callIdx].Member is { Kind: HandleKind.MethodDefinition } mh &&
                         IsNonOverridable(pe.GetMetadataReader(), (MethodDefinitionHandle)mh, c.Callvirt) &&
@@ -277,7 +277,7 @@ static class NullFallthroughParity
 
     static bool IsCallbackFreePureCall(string callee)
     {
-        string name = callee.Split(" slot ", 2)[0];
+        string name = CallSite.Signature(callee);
         return name.EndsWith("!UnityEngine.Object::op_Implicit(UnityEngine.Object)->System.Boolean", StringComparison.Ordinal) ||
                name.EndsWith("!UnityEngine.Object::op_Equality(UnityEngine.Object,UnityEngine.Object)->System.Boolean", StringComparison.Ordinal) ||
                name.EndsWith("!UnityEngine.Object::op_Inequality(UnityEngine.Object,UnityEngine.Object)->System.Boolean", StringComparison.Ordinal) ||
@@ -303,13 +303,13 @@ static class NullFallthroughParity
                callee.Unknowns.Length == 0 &&
                callee.ElementWrites.Length == 0 &&
                callee.Fields.All(f => f.Access != OpAccess.Write) &&
-               callee.Calls.All(c => c.Candidates is [var target] && IsProvedNonMutatingExternalCall(c, target));
+               callee.Calls.All(c => c.Candidates is [var target] && IsProvedNonMutatingExternalCall(target));
     }
 
-    static bool IsProvedNonMutatingExternalCall(CallSite call, string callee)
+    static bool IsProvedNonMutatingExternalCall(string callee)
     {
         if (IsCallbackFreePureCall(callee)) return true;
-        string name = callee.Split(" slot ", 2)[0];
+        string name = CallSite.Signature(callee);
         int bang = name.IndexOf('!');
         int sep = name.IndexOf("::", StringComparison.Ordinal);
         if (bang < 0 || sep <= bang) return false;

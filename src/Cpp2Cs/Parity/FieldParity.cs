@@ -87,7 +87,7 @@ static class FieldParity
         List<Finding> findings = [];
         if ((defaults.Length != 0 || reads.Length != 0 || writes.Length != 0 || rmwWrites.Length != 0) && method.RelativeVirtualAddress != 0)
         {
-            var nativeCalls = contract.Calls.SelectMany(c => c.Candidates).Select(s => ParentingCall.Normalize(s.Split(" slot ")[0])).ToHashSet(StringComparer.Ordinal);
+            var nativeCalls = contract.Calls.SelectMany(c => c.Candidates).Select(s => ParentingCall.Normalize(CallSite.Signature(s))).ToHashSet(StringComparer.Ordinal);
             var expanded = CilClosure.Read(pe, handle, nativeCalls).ToArray();
             if (expanded.All(b => b.Contract.CompleteExtent))
             {
@@ -112,7 +112,7 @@ static class FieldParity
                         .SelectMany(b => b.Contract.Calls
                             .Where(c => !expandedCalls.Contains((b.Contract.Key, (int)c.Site)))
                             .SelectMany(c => c.Candidates)
-                            .Select(s => ParentingCall.Normalize(s.Split(" slot ")[0])))
+                            .Select(s => ParentingCall.Normalize(CallSite.Signature(s))))
                         .Where(t => !nativeCalls.Contains(t))
                         .Distinct(StringComparer.Ordinal)
                         .ToArray();
@@ -215,7 +215,7 @@ static class FieldParity
         string image = reader.GetString(reader.GetModuleDefinition().Name);
         var nativeCalls = contract.Calls
             .SelectMany(c => c.Candidates)
-            .Select(s => ParentingCall.Normalize(s.Split(" slot ", 2)[0]))
+            .Select(s => ParentingCall.Normalize(CallSite.Signature(s)))
             .ToHashSet(StringComparer.Ordinal);
 
         HashSet<(string DeclaringType, string Field)> candidateReads = [];
@@ -364,7 +364,7 @@ static class FieldParity
             foreach (var c in b.Contract.Calls)
             {
                 if (c.Candidates is not [var raw]) continue;
-                string norm = CalleeEquivalence.NormalizeBcl(raw.Split(" slot ", 2)[0]);
+                string norm = CalleeEquivalence.NormalizeBcl(CallSite.Signature(raw));
                 if (!IsStringLengthCallee(norm)) continue;
                 string role = norm.Contains("::get_Length(", StringComparison.Ordinal) ? "receiver" : "arg0";
                 var arg = c.Arguments.FirstOrDefault(a => a.Role == role)?.Value;

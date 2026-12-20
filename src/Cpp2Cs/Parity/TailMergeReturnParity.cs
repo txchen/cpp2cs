@@ -13,16 +13,7 @@ static class TailMergeReturnParity
         if (candidate.ReturnConstantsPartial || candidate.ReturnConstants.Length == 0)
             return [];
 
-        if (candidate.Calls.Any(c => c.Candidates.Length != 1))
-            return [];
-
-        bool MatchesCallee(string nativeCallee, string candidateCallee) =>
-            nativeCallee == candidateCallee || sameVirtualSlot?.Invoke(nativeCallee, candidateCallee) == true;
-
-        var nativeCalls = original.Calls.Where(c => c.Candidates.Length == 1).Select(c => c.Candidates[0].Split(" slot ", 2)[0]).ToHashSet(StringComparer.Ordinal);
-        var managedCalls = candidate.Calls.Select(c => c.Candidates[0].Split(" slot ", 2)[0]).ToHashSet(StringComparer.Ordinal);
-        string candidatePrefix = candidate.Identity.Image + "!";
-        if (managedCalls.Any(callee => callee.StartsWith(candidatePrefix, StringComparison.Ordinal) && !nativeCalls.Any(n => MatchesCallee(n, callee))))
+        if (!CalleeEquivalence.CanCompareTailMergeCalls(original, candidate, sameVirtualSlot))
             return [];
 
         int[] nativeValues = [.. original.TailMergeReturnValues.Distinct().Order()];

@@ -20,10 +20,7 @@ static class IntegerPredicate
                 if ((uint)arg >= (uint)args.Length) return null;
                 stack.Push(args[arg]); continue;
             }
-            if (op.Value >= OpCodes.Ldc_I4_M1.Value && op.Value <= OpCodes.Ldc_I4.Value)
-            {
-                stack.Push(op.Value <= OpCodes.Ldc_I4_8.Value ? op.Value - OpCodes.Ldc_I4_0.Value : (int)i.Bits); continue;
-            }
+            if (i.Int32Constant is int literal) { stack.Push(literal); continue; }
             if (name == "ret") return stack.Count == 1 ? (stack.Pop(), equal) : null;
             bool branch;
             if (name == "br") branch = true;

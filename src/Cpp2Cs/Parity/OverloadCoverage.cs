@@ -27,7 +27,7 @@ static class OverloadCoverage
         if (!original.CompleteExtent || original.OpaqueHandler) return [];
         var metadata = pe.GetMetadataReader();
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
-        var expected = original.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null).Select(c => ParentingCall.Normalize(c.Candidates[0].Split(" slot ")[0])).ToHashSet();
+        var expected = original.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null).Select(c => ParentingCall.Normalize(CallSite.Signature(c.Candidates[0]))).ToHashSet();
         var reads = original.Fields.Where(f => f.Access == Iced.Intel.OpAccess.Read && f.Receiver == "this").Select(f => f.Field).ToHashSet();
         if (expected.Count == 0 && reads.Count == 0) return [];
         var closure = CilClosure.Read(pe, handle, expected).ToArray();
