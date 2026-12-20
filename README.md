@@ -7,7 +7,8 @@
 [![Release](https://img.shields.io/github/v/release/txchen/cpp2cs)](https://github.com/txchen/cpp2cs/releases)
 [![.NET 11](https://img.shields.io/badge/.NET-11-512BD4)](https://dotnet.microsoft.com/download)
 [![Hosts: macOS and Linux](https://img.shields.io/badge/hosts-macOS%20%7C%20Linux-blue)](#install)
-[![MIT license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
 ## Highlights
 
@@ -181,3 +182,7 @@ With `--chat-client`, Tier 1 runs Tier 0 and model repair for acyclic methods. U
 | 3 | A tool, I/O or provider failure stopped the command. |
 
 [Architecture and CLI contract](docs/architecture.md) · [Agent workflow](skills/cpp2cs/SKILL.md) · [Report schemas and triage reference](skills/cpp2cs/REFERENCE.md)
+
+## License
+
+This project is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).
