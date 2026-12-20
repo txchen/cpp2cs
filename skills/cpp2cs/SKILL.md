@@ -3,7 +3,7 @@ name: cpp2cs
 description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity assets and portability, restore texture compression, or inspect serialized shader DXBC for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Check for `0.17.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
+Run `cpp2cs --version`. Check for `0.17.1` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
 ## Choose the starting point
 
