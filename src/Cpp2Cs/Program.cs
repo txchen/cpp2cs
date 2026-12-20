@@ -24,7 +24,8 @@ public static class Program
         ["slice"] = "--method --methods-file --out",
         ["lift"] = "--assembly --out --method --tier --fill-stubs --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity --check-extra-game-calls",
         ["apply"] = "--assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity --check-extra-game-calls",
-        ["verify"] = "--assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
+        ["check-reachability"] = "--dll-dir --game-assemblies --binary --metadata --json --tsv --strict-third-party",
+        ["verify"] = "--assembly-alias --assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
     };
 
     public static int Main(string[] args)
@@ -83,16 +84,21 @@ public static class Program
         if (args is ["--help"])
         {
             Console.WriteLine(
-                "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | inspect-shaders | repair-assets | audit-assets\nUse VERB --help for options."
+                "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | check-reachability | inspect-shaders | repair-assets | audit-assets\nUse VERB --help for options."
             );
             return 0;
         }
         if (args.Length == 0 || !Options.TryGetValue(args[0], out var options))
             throw new InvalidDataException("Select a supported verb. Use --help.");
         string verb = args[0],
-            grammar = verb is "repair-assets" or "audit-assets" or "inspect-shaders" ? options : (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
+            grammar = verb is "repair-assets" or "audit-assets" or "inspect-shaders" or "check-reachability" ? options : (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
         if (args is [_, "--help"])
         {
+            if (verb == "check-reachability")
+            {
+                Console.WriteLine("cpp2cs check-reachability --dll-dir DIR [--game-assemblies NAME[,NAME]...]... [--binary FILE --metadata FILE] [--strict-third-party] [--json FILE] [--tsv FILE]\nTrace NotImplementedException sites from all game methods (default Assembly-CSharp). Exit 2 for reachable stubs.");
+                return 0;
+            }
             if (verb == "inspect-shaders")
             {
                 Console.WriteLine("cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]\nRead serialized Shader or ComputeShader YAML. Scan .shader, .compute and shader .asset files. Filter by name substring. Use --disasm for DXBC instructions and .json for JSON output.");
@@ -114,7 +120,7 @@ public static class Program
                 "apply" => "--out DIR (--method KEY [--candidate FILE] | --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
                 "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--fill-stubs] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
                 _ =>
-                    "--out DIR [--method KEY | --type NAME... | --type-prefix PREFIX...] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
+                    "--out DIR [--method KEY | --type NAME... | --type-prefix PREFIX...] [--assemblies DIR] [--assembly-alias OldName=NewName]... [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
             };
             Console.WriteLine(
                 $"cpp2cs {verb} --binary FILE --metadata FILE {(verb == "dummy" ? "" : "[--reference DIR] [--dummy DIR] ")}{(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
@@ -127,6 +133,7 @@ public static class Program
         }
         Dictionary<string, string> values = [];
         SortedSet<string> assemblies = new(StringComparer.Ordinal);
+        List<string> gameAssemblies = [], assemblyAliases = [];
         List<string> couplings = [], shimDirs = [], sliceMethods = [], verifyTypes = [], verifyTypePrefixes = [];
         List<string> references = [],
             dummies = [];
@@ -136,7 +143,7 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key is not ("--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--json" or "--portability" or "--restore-compression"))
+            if (key == "--json" && verb == "check-reachability" || key is not ("--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--json" or "--portability" or "--restore-compression"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -148,6 +155,8 @@ public static class Program
                 );
             else if (key == "--shim-dir") shimDirs.Add(value);
             else if (key == "--assembly") assemblies.Add(value);
+            else if (key == "--assembly-alias") assemblyAliases.Add(value);
+            else if (key == "--game-assemblies") gameAssemblies.AddRange(value.Split(',', StringSplitOptions.TrimEntries));
             else if (verb == "slice" && key == "--method")
             {
                 if (string.IsNullOrWhiteSpace(value)) throw new InvalidDataException("Supply a non-empty --method key.");
@@ -173,6 +182,8 @@ public static class Program
         }
         string? Arg(string key) => values.GetValueOrDefault(key);
         string Need(string key) => Arg(key) ?? throw new InvalidDataException($"Missing {key}.");
+        if (verb == "check-reachability")
+            return Reachability.Run(Need("--dll-dir"), gameAssemblies, Arg("--binary"), Arg("--metadata"), Arg("--strict-third-party") != null, Arg("--json"), Arg("--tsv"));
         if (verb == "inspect-shaders")
             return Assets.ShaderInspection.Run(Need("--in"), Arg("--shader"), values.ContainsKey("--disasm"), Arg("--out"));
         if (verb == "repair-assets")
@@ -313,7 +324,7 @@ public static class Program
             }
             return 0;
         }
-        var g = verb is "inspect" or "slice" ? null : Native.ProvenScalar(imageFile, catalog, registration, runtime);
+        var g = verb is "inspect" or "slice" || assemblyAliases.Count != 0 ? null : Native.ProvenScalar(imageFile, catalog, registration, runtime);
         bool batch = verb is not ("inspect" or "slice") && g == null;
         if (
             !batch && verb is not ("slice" or "apply") && Arg("--method") is string method && method != g?.Key
@@ -386,7 +397,7 @@ public static class Program
             }
             return 0;
         }
-        var parityOptions = Reports.Policy(Arg("--config"), Arg("--include-debug") != null, Arg("--check-float-multiplicity") != null, Arg("--check-extra-game-calls") != null);
+        var parityOptions = Reports.Policy(Arg("--config"), Arg("--include-debug") != null, Arg("--check-float-multiplicity") != null, Arg("--check-extra-game-calls") != null) with { AssemblyAliases = AssemblyAliases.Parse(assemblyAliases) };
         if (parityOptions.ShimAssemblies.Except(catalog.Images.Select(i => i.Name), StringComparer.Ordinal).Any())
             throw new InvalidDataException("Select an exact target image name in shimAssemblies.");
         bool hasTypeFilter = verifyTypes.Count != 0 || verifyTypePrefixes.Count != 0;

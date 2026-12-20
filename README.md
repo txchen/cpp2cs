@@ -13,7 +13,7 @@
 ## Highlights
 
 - Read Windows PE64 and Linux ELF64 SysV images with IL2CPP metadata (v27–v31, v39 and v108), native EH landing pads (including PE64 MSVC FH4 try/catch metadata) and P/Invoke evidence directly. Emit declaration DLLs with `dummy` without Cpp2IL or Unity Editor.
-- Compare CIL against native evidence with 74 parity rules. Scope iterative checks with `verify --type` or `--type-prefix`. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
+- Compare CIL against native evidence with 77 reporting codes. Scope iterative checks with `verify --type` or `--type-prefix`. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
 - Run `lift --tier 1` offline to recover Tier-0 bodies and small Win64 branches and switches. Add `--fill-stubs` to change only exact placeholders. Each new body must compile, match its CIL proof and pass the parity and evidence checks.
 - Reuse a logged-in `codex`, `claude` or `pi` CLI, select one with `auto`, or use local `ollama`. No additional API key is needed. Submit your own edits with `apply`.
 - Stage and repair an AssetRipper export with `repair-assets` (including BC6H/HDR OpenEXR decoding, TMP atlas PNG reconstruction, ResourceManager path restoration, MonoBehaviour field restoration and `--guid-remap`). Audit scripts, shaders, sprites, audio, shims and snapshot manifests with `audit-assets`.
@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.16.0-$rid.tar.gz"
+archive="cpp2cs-v0.17.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.16.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.17.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.16.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.17.0 --source ./packages
 ```
 
 ### Agent skill
@@ -124,11 +124,30 @@ Check each result separately. Omit `--original` here too if unavailable. During 
 
 `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
 
-`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. Policy `cpp2cs.m4.13` invalidates earlier baselines. Review the findings before you write a new baseline.
+`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. Policy `cpp2cs.m4.14` invalidates earlier baselines. Review the findings before you write a new baseline.
 
 For integer calls, `verify` compares a direct value with the same value plus or minus one. It checks aligned `int` arguments and `Int32.ToString` receivers. It skips loops and unknown sources.
 
 `audit-assets` flags direct construction of MonoBehaviour and ScriptableObject subclasses, engine access in finalizers and dangling Localization shared data. It checks PCM and float WAV frames and sample loops. Supply original shader YAML or importer metadata under `--original` to check for lost non-modifiable textures.
+
+Recover middleware decoders and shims before large gameplay batches. Run whole-assembly `verify` after upgrades and major milestones. For a rename or merge, repeat `--assembly-alias ExampleMiddleware=Game.Middleware` with each original name and its final name. Supply final dependencies through `--reference` for source or `--assemblies` for DLLs. Select the original image with `--assembly`.
+
+Review raw Unity object null tests (`UNITY_OBJECT_NULL_COALESCING`), discarded status checks (`RETURN_VALUE_IGNORED`), lost constructor defaults (`CTOR_MISSING_INIT`) and writes through other objects (`FIELD_MISSING`). The verifier matches known Unity static values to their getters, not to arbitrary values of the same type.
+
+### Cross-assembly zero-stub gate
+
+```sh
+cpp2cs check-reachability --dll-dir Managed --game-assemblies GameCore \
+  --binary GameAssembly.dll --metadata global-metadata.dat --json gate.json --tsv gate.tsv
+```
+
+Use compiled implementations, not dummy DLLs. Omit both native files for an IL-only scan. Repeat `--game-assemblies` or separate names with commas. The default is `Assembly-CSharp`. The gate searches from **all** game methods, not just scene bindings. Follow shortest paths across direct calls, delegates, virtual methods and interfaces.
+
+- `game_reachable_unrecovered`: exit 2. Recover these bodies first.
+- `native_intentional`: the paired native method also constructs or raises `System.NotImplementedException`. Informational even in strict mode.
+- `third_party_uncalled_roots`: no game path. Check the secondary root path, if any. Add `--strict-third-party` to fail on these sites too.
+
+A clean gate does not certify reflection, missing dependencies or runtime behavior. Start [scene and progression tests](skills/cpp2cs/REFERENCE.md#post-parity-verification) early. Audit Release assemblies separately for test code.
 
 ### Inspect serialized shaders
 
@@ -152,6 +171,7 @@ If DXBC lacks `RDEF`, empty reflection does not mean zero uniforms. Read CBuffer
 | `lift` | Recover method bodies and record open items. |
 | `slice` | Print the native evidence and draft for one or more methods (`--method` or `--methods-file`, optional `--out`). |
 | `apply` | Check a candidate body or batch before accepting edits. |
+| `check-reachability` | Trace compiled game methods to throwing stubs across managed DLLs. |
 | `verify` | Check source or supplied assemblies against native evidence. |
 | `repair-assets` | Repair a separate copy of an exported project. |
 | `inspect-shaders` | Inspect serialized shader state and embedded DXBC. |
@@ -178,7 +198,7 @@ With `--chat-client`, Tier 1 runs Tier 0 and model repair for acyclic methods. U
 |---:|---|
 | 0 | The command produced its artifact or the selected checks passed. |
 | 1 | Correct the invocation, inputs or setup. |
-| 2 | Recovery or verification is incomplete, or the asset audit found defects. Keep the report. |
+| 2 | Recovery is incomplete or a verification, reachability or asset check found defects. Keep the report. |
 | 3 | A tool, I/O or provider failure stopped the command. |
 
 [Architecture and CLI contract](docs/architecture.md) · [Agent workflow](skills/cpp2cs/SKILL.md) · [Report schemas and triage reference](skills/cpp2cs/REFERENCE.md)

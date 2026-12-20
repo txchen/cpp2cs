@@ -6,7 +6,7 @@ static class TypeParity
 {
     const string OdinSerializeAttribute = "Sirenix.Serialization.OdinSerializeAttribute";
 
-    public static Finding[] Compare(string key, INamedTypeSymbol expected, INamedTypeSymbol actual, Action<string>? compared = null, IReadOnlyDictionary<string, string>? aliases = null, Func<IMethodSymbol, string?>? pairedLambda = null)
+    public static Finding[] Compare(string key, INamedTypeSymbol expected, INamedTypeSymbol actual, Action<string>? compared = null, IReadOnlyDictionary<string, string>? aliases = null, Func<IMethodSymbol, string?>? pairedLambda = null, IReadOnlyDictionary<string, string>? assemblyAliases = null)
     {
         List<Finding> findings = [];
         void Check(string code, string subject, string before, string after)
@@ -16,6 +16,11 @@ static class TypeParity
         }
         if (expected.TypeKind != TypeKind.Enum && expected.IsSerializable)
             Check("META_SERIALIZABLE", expected.MetadataName, "True", actual.IsSerializable.ToString());
+        string ActualIdentity(AssemblyIdentity id) =>
+            assemblyAliases is { Count: > 0 } && assemblyAliases.Values.Contains(id.Name, StringComparer.Ordinal) ? id.Name : id.ToString();
+        string ExpectedIdentity(AssemblyIdentity id) =>
+            assemblyAliases?.TryGetValue(id.Name, out var alias) == true ? alias : ActualIdentity(id);
+
         var caches = CacheAliases(expected, actual, pairedLambda);
         var fields = actual.GetMembers().OfType<IFieldSymbol>().ToDictionary(f => f.MetadataName);
         foreach (var field in expected.GetMembers().OfType<IFieldSymbol>())
@@ -24,7 +29,7 @@ static class TypeParity
                 ? caches.GetValueOrDefault(field.MetadataName, field.MetadataName) : field.MetadataName;
             fields.TryGetValue(name, out var found);
             if (name != field.MetadataName && found is not { IsStatic: true, Type.TypeKind: TypeKind.Delegate }) found = null;
-            Check("META_FIELD_TYPE", field.Name, Signature(field, aliases), found == null ? "absent" : Signature(found));
+            Check("META_FIELD_TYPE", field.Name, Signature(field, aliases, ExpectedIdentity), found == null ? "absent" : Signature(found, null, ActualIdentity));
             if (expected.TypeKind == TypeKind.Enum && field.HasConstantValue)
                 Check("META_ENUM_VALUE", field.Name, Constant(field), found == null ? "absent" : Constant(found));
             foreach (var (attribute, code) in new[] { ("UnityEngine.SerializeField", "META_SERIALIZE_FIELD"), ("UnityEngine.SerializeReference", "META_SERIALIZE_FIELD"), (OdinSerializeAttribute, "META_ODIN_SERIALIZE"), ("UnityEngine.Serialization.FormerlySerializedAsAttribute", "META_FORMERLY_SERIALIZED") })
@@ -37,12 +42,12 @@ static class TypeParity
                     Check(code, field.Name, includeAssembly ? $"{field.Name}: {string.Join(";", before)}" : string.Join(";", before), string.Join(";", after));
             }
         }
-        var properties = actual.GetMembers().OfType<IPropertySymbol>().ToLookup(p => PropertyKey(p));
+        var properties = actual.GetMembers().OfType<IPropertySymbol>().ToLookup(p => PropertyKey(p, null, ActualIdentity));
         foreach (var property in expected.GetMembers().OfType<IPropertySymbol>())
         {
             var before = AttributeValues(property, OdinSerializeAttribute, includeAssembly: true);
             if (before.Length == 0) continue;
-            string propertyKey = PropertyKey(property, aliases);
+            string propertyKey = PropertyKey(property, aliases, ExpectedIdentity);
             var found = properties[propertyKey].FirstOrDefault();
             var after = AttributeValues(found, OdinSerializeAttribute, includeAssembly: true);
             compared?.Invoke("META_ODIN_SERIALIZE");
@@ -87,7 +92,7 @@ static class TypeParity
         return "!" + (offset + p.Ordinal);
     }
 
-    static string TypeSignature(ITypeSymbol type, IAssemblySymbol containingAssembly, IReadOnlyDictionary<string, string>? aliases = null)
+    static string TypeSignature(ITypeSymbol type, IAssemblySymbol containingAssembly, IReadOnlyDictionary<string, string>? aliases, Func<AssemblyIdentity, string> identity)
     {
         string Name(INamedTypeSymbol n)
         {
@@ -101,22 +106,22 @@ static class TypeParity
         {
             IArrayTypeSymbol a => Type(a.ElementType) + (a.IsSZArray ? "[]" : "[" + (a.Rank == 1 ? "*" : new string(',', a.Rank - 1)) + "]"),
             IPointerTypeSymbol p => Type(p.PointedAtType) + "*",
-            INamedTypeSymbol n => (n.ContainingType == null ? n.ContainingAssembly.Identity + "!" + n.ContainingNamespace.ToDisplayString() : Type(n.ContainingType)) + "." + Name(n) + (n.TypeArguments.Length == 0 ? "" : "<" + string.Join(',', n.TypeArguments.Select(Type)) + ">"),
+            INamedTypeSymbol n => (n.ContainingType == null ? identity(n.ContainingAssembly.Identity) + "!" + n.ContainingNamespace.ToDisplayString() : Type(n.ContainingType)) + "." + Name(n) + (n.TypeArguments.Length == 0 ? "" : "<" + string.Join(',', n.TypeArguments.Select(Type)) + ">"),
             ITypeParameterSymbol p => TypeParameter(p),
             _ => t.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
         };
         return Type(type);
     }
 
-    static string Signature(IFieldSymbol field, IReadOnlyDictionary<string, string>? aliases = null)
+    static string Signature(IFieldSymbol field, IReadOnlyDictionary<string, string>? aliases, Func<AssemblyIdentity, string> identity)
     {
-        string Type(ITypeSymbol type) => TypeSignature(type, field.ContainingAssembly, aliases);
+        string Type(ITypeSymbol type) => TypeSignature(type, field.ContainingAssembly, aliases, identity);
         string Modifiers(IEnumerable<CustomModifier> modifiers) => string.Concat(modifiers.Select(m => (m.IsOptional ? " modopt(" : " modreq(") + Type(m.Modifier) + ")"));
         return Type(field.Type) + Modifiers(field.CustomModifiers) + (field.RefKind == RefKind.None ? "" : " &" + Modifiers(field.RefCustomModifiers));
     }
 
-    static string PropertyKey(IPropertySymbol property, IReadOnlyDictionary<string, string>? aliases = null) =>
-        property.MetadataName + "(" + string.Join(',', property.Parameters.Select(p => TypeSignature(p.Type, property.ContainingAssembly, aliases) + (p.RefKind == RefKind.None ? "" : "&"))) + ")";
+    static string PropertyKey(IPropertySymbol property, IReadOnlyDictionary<string, string>? aliases, Func<AssemblyIdentity, string> identity) =>
+        property.MetadataName + "(" + string.Join(',', property.Parameters.Select(p => TypeSignature(p.Type, property.ContainingAssembly, aliases, identity) + (p.RefKind == RefKind.None ? "" : "&"))) + ")";
 
     static string Constant(IFieldSymbol field) => Convert.ToString(field.ConstantValue, System.Globalization.CultureInfo.InvariantCulture) ?? "absent";
 }

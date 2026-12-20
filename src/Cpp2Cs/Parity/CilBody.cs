@@ -4,7 +4,23 @@ using System.Reflection.Metadata.Ecma335;
 
 namespace Cpp2Cs;
 
-record CilInstruction(int Offset, OpCode Op, EntityHandle Member, string? Text, long Bits, int[] Targets);
+record CilInstruction(int Offset, OpCode Op, EntityHandle Member, string? Text, long Bits, int[] Targets)
+{
+    public int? LoadedLocal => Op.Name switch
+    {
+        "ldloc.0" => 0, "ldloc.1" => 1, "ldloc.2" => 2, "ldloc.3" => 3,
+        "ldloc.s" or "ldloc" => (int)Bits,
+        _ => null
+    };
+
+    public int? StoredLocal => Op.Name switch
+    {
+        "stloc.0" => 0, "stloc.1" => 1, "stloc.2" => 2, "stloc.3" => 3,
+        "stloc.s" or "stloc" => (int)Bits,
+        _ => null
+    };
+}
+
 record CilBody(CilInstruction[] Instructions, string[] Locals, ExceptionRegion[] Regions)
 {
     static readonly Dictionary<short, OpCode> Codes = typeof(OpCodes).GetFields().Select(f => (OpCode)f.GetValue(null)!).ToDictionary(op => op.Value);
@@ -39,6 +55,29 @@ record CilBody(CilInstruction[] Instructions, string[] Locals, ExceptionRegion[]
             start = end + 1;
         }
         return [.. blocks];
+    }
+
+    public string? LoadedType(CilInstruction op, MetadataReader reader, CallNames names, MethodDefinitionHandle method)
+    {
+        if (op.LoadedLocal is int local) return (uint)local < Locals.Length ? Locals[local] : null;
+        switch (op.Op.Name)
+        {
+            case "ldarg": case "ldarg.s": case "ldarg.0": case "ldarg.1": case "ldarg.2": case "ldarg.3":
+                int index = op.Op.Name switch
+                {
+                    "ldarg.0" => 0, "ldarg.1" => 1, "ldarg.2" => 2, "ldarg.3" => 3, _ => (int)op.Bits
+                };
+                var signature = reader.GetMethodDefinition(method).DecodeSignature(names, default);
+                if (signature.Header.IsInstance) index--;
+                return (uint)index < signature.ParameterTypes.Length ? signature.ParameterTypes[index] : null;
+            case "ldfld": case "ldsfld":
+                if (op.Member.Kind == HandleKind.FieldDefinition) return reader.GetFieldDefinition((FieldDefinitionHandle)op.Member).DecodeSignature(names, default);
+                var field = reader.GetMemberReference((MemberReferenceHandle)op.Member);
+                return field.DecodeFieldSignature(names, (names.TypeInstance(field.Parent).Arguments, []));
+            case "call": case "callvirt": return names.Signature(op.Member)?.ReturnType;
+            case "castclass": case "isinst": return names.Owner(op.Member);
+            default: return null;
+        }
     }
 
     public bool IsNotImplementedStub(MetadataReader metadata)

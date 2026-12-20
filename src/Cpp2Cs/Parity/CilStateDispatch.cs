@@ -264,8 +264,8 @@ static class CilStateDispatch
         if (name == "dup") { stack.Push(stack.Count > 0 ? stack.Peek() : default); return true; }
         if (name == "pop") { Pop(); return true; }
         if (TryReadCilConst(ins, out long cval)) { stack.Push(new(false, 0, true, cval, false, 0)); return true; }
-        if (TryReadCilLocalLoad(ins, out int loadIdx)) { stack.Push((uint)loadIdx < locals.Length ? locals[loadIdx] : default); return true; }
-        if (TryReadCilLocalStore(ins, out int storeIdx)) { var v = Pop(); if ((uint)storeIdx < locals.Length) locals[storeIdx] = v; return true; }
+        if (ins.LoadedLocal is int loadIdx) { stack.Push((uint)loadIdx < locals.Length ? locals[loadIdx] : default); return true; }
+        if (ins.StoredLocal is int storeIdx) { var v = Pop(); if ((uint)storeIdx < locals.Length) locals[storeIdx] = v; return true; }
         if (name == "ldfld")
         {
             Pop();
@@ -305,29 +305,5 @@ static class CilStateDispatch
         };
         value = v ?? 0;
         return v.HasValue;
-    }
-
-    static bool TryReadCilLocalLoad(CilInstruction ins, out int index)
-    {
-        int? i = ins.Op.Name switch
-        {
-            "ldloc.0" => 0, "ldloc.1" => 1, "ldloc.2" => 2, "ldloc.3" => 3,
-            "ldloc.s" or "ldloc" => (int)ins.Bits,
-            _ => null
-        };
-        index = i ?? -1;
-        return i.HasValue;
-    }
-
-    static bool TryReadCilLocalStore(CilInstruction ins, out int index)
-    {
-        int? i = ins.Op.Name switch
-        {
-            "stloc.0" => 0, "stloc.1" => 1, "stloc.2" => 2, "stloc.3" => 3,
-            "stloc.s" or "stloc" => (int)ins.Bits,
-            _ => null
-        };
-        index = i ?? -1;
-        return i.HasValue;
     }
 }

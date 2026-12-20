@@ -266,7 +266,7 @@ static class AssemblyRecovery
             var cacheFiles = cache != null && File.Exists(cache) ? new[] { cache, cache + "-journal", cache + "-wal", cache + "-shm" } : [];
             if (Directory.EnumerateFileSystemEntries(dir).Any(p => !cacheFiles.Contains(Path.GetFullPath(p), StringComparer.Ordinal))) throw new InvalidDataException("Select an empty recovery directory.");
         }
-        var suppliedBytes = supplied == null ? null : targets.Values.ToDictionary(i => SourcePaths.Escape(i.Name), i => File.ReadAllBytes(Path.Combine(supplied, SourcePaths.Escape(i.Name))));
+        var suppliedBytes = supplied == null ? null : targets.Values.ToDictionary(i => SourcePaths.Escape(i.Name), i => File.ReadAllBytes(Path.Combine(supplied, SourcePaths.Escape(parityOptions.CandidateImage(i.Name)))));
         if (Directory.Exists(verified)) Directory.Delete(verified, true);
         if (candidateMethods is { Count: 0 })
         {
@@ -318,6 +318,20 @@ static class AssemblyRecovery
                     }
                     else { Build(dependency); if (compileErrors != null) return; deps.Add(builtReferences[dependency]); }
                 }
+            var assemblyAliases = parityOptions.AssemblyAliases;
+            string candidateName = assemblyAliases.GetValueOrDefault(name, name);
+            if (assemblyAliases.Count != 0)
+            {
+                deps.RemoveAll(r => context.GetAssemblyOrModuleSymbol(r) is IAssemblySymbol a &&
+                    (assemblyAliases.ContainsKey(a.Name) || a.Name == candidateName));
+                if (supplied != null)
+                    foreach (string alias in assemblyAliases.Values.Distinct(StringComparer.Ordinal))
+                    {
+                        string path = Path.Combine(supplied, alias + ".dll");
+                        if (alias != candidateName && !compilerReferences.ContainsKey(alias) && !targets.ContainsKey(alias) && File.Exists(path))
+                            deps.Add(MetadataReference.CreateFromFile(path));
+                    }
+            }
             string folder = SourcePaths.Escape(image.Name);
             HashSet<string> used = new(StringComparer.OrdinalIgnoreCase);
             List<SyntaxTree> trees = [], originals = [], generatedTrees = [];
@@ -526,7 +540,7 @@ static class AssemblyRecovery
             Dictionary<string, BodyScope> bodyScopes = [];
             var markers = (scope == null && submission == null) || !editSource ? null : methods.Where(m => candidateMethods?.Contains($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}") ?? Selected($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).ToDictionary(m => m.Method.MetadataToken, _ => BodyEdits.ScopeMarker);
             var replacement = submission == null ? null : methods.Where(m => submission.ContainsKey($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")).ToDictionary(m => m.Method.MetadataToken, _ => BodyEdits.ScopeMarker);
-            var compilerContext = CSharpCompilation.Create(name, references: deps.Select(r => compilerContracts.GetValueOrDefault(r, r)), options: options);
+            var compilerContext = CSharpCompilation.Create(candidateName, references: deps.Select(r => compilerContracts.GetValueOrDefault(r, r)), options: options);
             if ((verb == "verify" || (verb == "lift" && fillStubs)) && supplied == null)
             {
                 RejectSymlinkChain(dir, Path.Combine(dir, "src"), isFile: false);
@@ -991,7 +1005,7 @@ static class AssemblyRecovery
                 List<Review> items = [];
                 var reader = candidateReader.AddReferences(candidateRef);
                 var candidate = (IAssemblySymbol)reader.GetAssemblyOrModuleSymbol(candidateRef)!;
-                if (candidate.Identity.Name != original.Identity.Name) throw new InvalidDataException("Candidate assembly identity changed.");
+                if (candidate.Identity.Name != candidateName) throw new InvalidDataException("Candidate assembly identity changed.");
                 using var managedPe = new System.Reflection.PortableExecutable.PEReader(new MemoryStream(bytes));
                 var shimReader = managedPe.GetMetadataReader();
                 var shimNames = new CallNames(shimReader);
@@ -1001,6 +1015,7 @@ static class AssemblyRecovery
                 {
                     if (storageDefinitions.TryGetValue(index, out var known)) return known;
                     string dependency = catalog.Assemblies[catalog.Images[catalog.TypeImages[index]].Assembly].Name;
+                    dependency = parityOptions.AssemblyAliases.GetValueOrDefault(dependency, dependency);
                     var assemblies = reader.SourceModule.ReferencedAssemblySymbols.Where(a => a.Name == dependency).Take(2).ToArray();
                     var type = assemblies is [var assembly] ? assembly.GetTypeByMetadataName(runtime.Name(index)) : null;
                     var module = type?.ContainingModule.GetMetadata();
@@ -1094,7 +1109,7 @@ static class AssemblyRecovery
                                 return alias.MetadataName;
                             return !generatedMatches.ContainsKey(methodKey) && actualType.GetMembers(method.MetadataName).Length == 1 ? method.MetadataName : null;
                         }
-                        var findings = TypeParity.Compare(key, originalType, actualType, code => completedChecks.Add((key, code)), aliases, PairedLambda);
+                        var findings = TypeParity.Compare(key, originalType, actualType, code => completedChecks.Add((key, code)), aliases, PairedLambda, parityOptions.AssemblyAliases);
                         List<string> issues = [.. propertyIssues.GetValueOrDefault(i) ?? []];
                         if (verb == "verify" || shimMethods != null)
                         {
@@ -1197,6 +1212,8 @@ static class AssemblyRecovery
                         if (comparison != null) contract = comparison.AlignCalls(contract);
                         if (lambdaMemberMap != null) contract = FamilyComparison.AlignMembers(contract, lambdaMemberMap);
                         if (resolvedTypeMap != null) contract = FamilyComparison.AlignTypes(contract, resolvedTypeMap, resolvedTypeRegex);
+                        if (actual == null && owner != null && method.Name is ".ctor" or ".cctor")
+                            findings = [.. findings, .. FieldParity.MissingConstructor(contract, pe.Base, method.IsStatic)];
                         if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper, slices.StaticRootedFields)];
                     }
                     if ((probe || !failures.ContainsKey(key)) && declarations && actual != null && findings.Length == 0 && (method.IsAbstract || method.IsExtern)) { passed.Add(key); continue; }

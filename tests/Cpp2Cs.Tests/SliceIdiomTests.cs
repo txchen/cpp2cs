@@ -10,7 +10,7 @@ public class SliceIdiomTests
     static void PutRel32(byte[] image, int fileOffset, int fromRva, int targetRva) =>
         BinaryPrimitives.WriteInt32LittleEndian(image.AsSpan(fileOffset), targetRva - (fromRva + 4));
 
-    static void WriteExports(BinarySample sample, params (string Name, int Rva)[] exports)
+    internal static void WriteExports(BinarySample sample, params (string Name, int Rva)[] exports)
     {
         var sorted = exports.OrderBy(e => e.Name, StringComparer.Ordinal).ToArray();
         const int dirDataOff = 1024;

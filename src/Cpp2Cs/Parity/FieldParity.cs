@@ -53,10 +53,26 @@ static class FieldParity
         if (contract.OpaqueHandler)
             return method.RelativeVirtualAddress == 0 ? [] : CompareOpaqueReads(contract, imageBase, pe, handle, reader, names, lifecycle, CandidateFields(), resolveOriginal);
         var reads = CandidateFields().Where(f => f.Access == Iced.Intel.OpAccess.Read && f.DeclaringType != null && (f.Receiver is "this" or "static" || f.Receiver.StartsWith("arg", StringComparison.Ordinal))).DistinctBy(f => (f.Field, f.DeclaringType, f.Receiver)).ToArray();
+        bool ForeignWrite(FieldAccess field)
+        {
+            if (field.DeclaringType == null || field.DeclaringType.StartsWith("System.", StringComparison.Ordinal) ||
+                field.DeclaringType.StartsWith("UnityEngine.", StringComparison.Ordinal)) return false;
+            bool SameBlock(ulong site) => site < field.Site && contract.Blocks.Any(b =>
+                b.Instructions.Any(i => i.IP == site) && b.Instructions.Any(i => i.IP == field.Site));
+            return contract.Calls.Any(c => field.Receiver == $"result:{c.Site:X}" && c.Candidates.Length == 1 &&
+                c.Result?.Type == field.DeclaringType && SameBlock(c.Site)) ||
+                contract.Fields.Any(f => !f.IsWrite && f.Type == field.DeclaringType &&
+                    field.Receiver == f.Receiver + "." + f.Field && SameBlock(f.Site));
+        }
+        var declaredFields = constructor ? reader.GetTypeDefinition(method.GetDeclaringType()).GetFields()
+            .Select(h => reader.GetString(reader.GetFieldDefinition(h).Name)).ToHashSet(StringComparer.Ordinal) : [];
+        var defaults = constructor ? CandidateFields().Where(f => f.DeclaringType == owner && declaredFields.Contains(f.Field) &&
+            f.Receiver == (reader.StringComparer.Equals(method.Name, ".cctor") ? "static" : "this") &&
+            f.Access == Iced.Intel.OpAccess.Write && NonDefault(f)).DistinctBy(f => f.Field).ToArray() : [];
         var writes = constructor ? [] : CandidateFields()
             .Where(f => f.IsWrite && f.DeclaringType != null &&
-                (f.Receiver is "this" or "static" || f.Receiver.StartsWith("this.", StringComparison.Ordinal) || f.Receiver.StartsWith("arg", StringComparison.Ordinal)) &&
-                !IsCompilerGeneratedField(f.DeclaringType, f.Field))
+                (f.Receiver is "this" or "static" || f.Receiver.StartsWith("this.", StringComparison.Ordinal) || f.Receiver.StartsWith("arg", StringComparison.Ordinal) || ForeignWrite(f)) &&
+                (!IsCompilerGeneratedField(f.DeclaringType, f.Field) || ForeignWrite(f) && f.Field.EndsWith(">k__BackingField", StringComparison.Ordinal)))
             .GroupBy(f => (f.Field, f.DeclaringType, IsStatic: f.Receiver == "static"))
             .Select(g => g.OrderByDescending(f => f.Access == Iced.Intel.OpAccess.ReadWrite || f.Coalesced).ThenBy(f => f.Site).First())
             .ToArray();
@@ -69,7 +85,7 @@ static class FieldParity
             .Where(g => g.Directions.Length == 1)
             .ToArray();
         List<Finding> findings = [];
-        if ((reads.Length != 0 || writes.Length != 0 || rmwWrites.Length != 0) && method.RelativeVirtualAddress != 0)
+        if ((defaults.Length != 0 || reads.Length != 0 || writes.Length != 0 || rmwWrites.Length != 0) && method.RelativeVirtualAddress != 0)
         {
             var nativeCalls = contract.Calls.SelectMany(c => c.Candidates).Select(s => ParentingCall.Normalize(s.Split(" slot ")[0])).ToHashSet(StringComparer.Ordinal);
             var expanded = CilClosure.Read(pe, handle, nativeCalls).ToArray();
@@ -79,6 +95,15 @@ static class FieldParity
                 {
                     string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
                     findings.Add(new("FIELD_MISSING", reads.Length > 1 || lifecycle || pe.GetMethodBody(method.RelativeVirtualAddress).GetILReader().Length <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM", $"0x{read.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }), false));
+                }
+                foreach (var field in defaults)
+                {
+                    if (expanded.Any(b => b.Contract.Fields.Any(f => f.IsWrite && f.Field == field.Field && f.DeclaringType == owner &&
+                        f.Receiver == field.Receiver && f.Value != "null")) || Setter(expanded, field)) continue;
+                    if (expanded.Any(b => b.Contract.Calls.Any(c => c.Candidates is [var target] &&
+                        target.Contains($"!{owner}::.ctor(", StringComparison.Ordinal) && c.Arguments.Any(a => a.Value?.Origin == "this") &&
+                        !expanded.Any(child => child.Path.Length > 0 && child.Path[^1].Caller == b.Contract && child.Path[^1].Offset == (int)c.Site)))) continue;
+                    findings.Add(MissingInitializer(contract, field, imageBase));
                 }
                 if (writes.Length != 0)
                 {
@@ -93,10 +118,15 @@ static class FieldParity
                         .ToArray();
                     foreach (var write in writes)
                     {
-                        if (CilClosure.ExplainsWrite(expanded, write)) continue;
-                        if (ExplainedByInlinedHelper(write, unexpandedNonNative, resolveOriginal)) continue;
+                        bool foreign = ForeignWrite(write);
+                        if (foreign ? expanded.Any(b => b.Contract.Fields.Any(f => f.IsWrite && f.Receiver is not ("static" or "this") &&
+                                f.DeclaringType == write.DeclaringType && f.Field == write.Field))
+                            : CilClosure.ExplainsWrite(expanded, write)) continue;
+                        if (foreign && Setter(expanded, write)) continue;
+                        if (ExplainedByInlinedHelper(write, foreign ? [.. unexpandedNonNative.Where(t => !t.Contains("::get_", StringComparison.Ordinal))] : unexpandedNonNative, resolveOriginal)) continue;
                         string expected = $"{write.Receiver}: {write.DeclaringType}::{write.Field}";
-                        findings.Add(new("FIELD_WRITE_MISSING", "HIGH", $"0x{write.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_WRITE_MISSING", expected }), false));
+                        string code = foreign ? "FIELD_MISSING" : "FIELD_WRITE_MISSING";
+                        findings.Add(new(code, "HIGH", $"0x{write.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, code, expected }), false));
                     }
                 }
                 if (rmwWrites.Length != 0)
@@ -122,8 +152,42 @@ static class FieldParity
         }
         if (contract.Predicates.Any(p => p.BoolCall != null) && contract.Fields.Any(f => f.Access == Iced.Intel.OpAccess.Write) && method.RelativeVirtualAddress != 0)
             findings.AddRange(BranchWrites.Compare(contract, CilContract.Read(pe, handle), imageBase));
-        if (contract.Blocks.Length == 1) findings.AddRange(CompareStores(contract, imageBase, pe, token));
+        if (contract.Blocks.Length == 1) findings.AddRange(CompareStores(contract, imageBase, pe, token, defaults));
         return [.. findings];
+    }
+
+    public static IEnumerable<Finding> MissingConstructor(MethodContract contract, ulong imageBase, bool isStatic)
+    {
+        if (!contract.CompleteExtent || contract.OpaqueHandler) yield break;
+        foreach (var field in contract.Fields.Where(f => f.DeclaringType == contract.Identity.DeclaringType &&
+            f.Receiver == (isStatic ? "static" : "this") && f.Access == Iced.Intel.OpAccess.Write && NonDefault(f)).DistinctBy(f => f.Field))
+            yield return MissingInitializer(contract, field, imageBase);
+    }
+
+    static Finding MissingInitializer(MethodContract contract, FieldAccess field, ulong imageBase)
+    {
+        string value = field.Value!.StartsWith("new:", StringComparison.Ordinal) ? "allocation" : field.Value;
+        return new("CTOR_MISSING_INIT", "HIGH", $"0x{field.Site - imageBase:X8}", $"{field.DeclaringType}::{field.Field} = {value}", "absent",
+            Reports.Fingerprint(new[] { contract.Key, "CTOR_MISSING_INIT", field.Field, value }), false);
+    }
+
+    static bool NonDefault(FieldAccess field) => field.Value is string value &&
+        (value.StartsWith("new:", StringComparison.Ordinal) || value == "true" ||
+         IntegralValue.Read(field.StorageType ?? field.Type, value) is decimal integer && integer != 0 ||
+         field.Type is "System.Single" or "System.Double" && double.TryParse(value.TrimEnd('f', 'd'), NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && number != 0);
+
+    static bool Setter(IEnumerable<ExpandedBody> bodies, FieldAccess field)
+    {
+        const string suffix = ">k__BackingField";
+        string name = field.Field;
+        if (name.StartsWith('<') && name.EndsWith(suffix, StringComparison.Ordinal)) name = name[1..^suffix.Length];
+        else if (name.StartsWith("m_", StringComparison.Ordinal)) name = name[2..];
+        else name = name.TrimStart('_');
+        if (name.Length == 0) return false;
+        string SetterName(string property) => $"!{field.DeclaringType}::set_{property}({field.Type})->System.Void";
+        string capitalized = SetterName(char.ToUpperInvariant(name[0]) + name[1..]);
+        return bodies.SelectMany(b => b.Contract.Calls).Any(c => c.Candidates is [var target] &&
+            (target.EndsWith(capitalized, StringComparison.Ordinal) || target.EndsWith(SetterName(name), StringComparison.Ordinal)));
     }
 
     static Finding[] CompareOpaqueReads(
@@ -225,10 +289,30 @@ static class FieldParity
         return [.. findings];
     }
 
+    internal static bool UnityValueGetter(FieldAccess field, string call)
+    {
+        if (field.Receiver != "static" || field.IsWrite || field.DeclaringType != field.Type ||
+            !(call.StartsWith("UnityEngine.", StringComparison.Ordinal) || call.StartsWith("UnityEngine.dll!", StringComparison.Ordinal))) return false;
+        string? property = (field.Type, field.Field) switch
+        {
+            ("UnityEngine.Vector2" or "UnityEngine.Vector3", "zeroVector") => "zero",
+            ("UnityEngine.Vector2" or "UnityEngine.Vector3", "oneVector") => "one",
+            ("UnityEngine.Vector3", "upVector") => "up",
+            ("UnityEngine.Vector3", "rightVector") => "right",
+            ("UnityEngine.Vector3", "forwardVector") => "forward",
+            ("UnityEngine.Quaternion", "identityQuaternion") or ("UnityEngine.Matrix4x4", "identityMatrix") => "identity",
+            ("UnityEngine.Color", "white" or "black" or "clear") => field.Field,
+            _ => null
+        };
+        return property != null && call.EndsWith($"!{field.Type}::get_{property}()->{field.Type}", StringComparison.Ordinal);
+    }
+
     internal static bool ExplainedByEngineGetter(IEnumerable<ExpandedBody> bodies, FieldAccess field)
     {
         if (field.Access != Iced.Intel.OpAccess.Read || field.DeclaringType?.StartsWith("UnityEngine.", StringComparison.Ordinal) != true ||
-            field.Receiver is "?" or "static") return false;
+            field.Receiver == "?") return false;
+        if (field.Receiver == "static")
+            return bodies.SelectMany(b => b.Contract.Calls).Any(c => c.Candidates is [var target] && UnityValueGetter(field, target));
         const string suffix = ">k__BackingField";
         string name = field.Field;
         if (name.StartsWith('<') && name.EndsWith(suffix, StringComparison.Ordinal) && name.Length > suffix.Length + 1)
@@ -319,7 +403,7 @@ static class FieldParity
         return false;
     }
 
-    static Finding[] CompareStores(MethodContract contract, ulong imageBase, PEReader pe, int token)
+    static Finding[] CompareStores(MethodContract contract, ulong imageBase, PEReader pe, int token, FieldAccess[] defaults)
     {
         var reader = pe.GetMetadataReader();
         var method = reader.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(token & 0xffffff));
@@ -366,7 +450,7 @@ static class FieldParity
             for (int n = 0; n < expected.Length; n++)
             {
                 var field = expected[n];
-                if (field.Value == null) continue;
+                if (field.Value == null || constructor && actual.Count == 0 && defaults.Any(f => f.Field == field.Field)) continue;
                 string? value = actual.Count == 0 ? null : actual[n];
                 string code;
                 if (field.Type == "System.Boolean" && bool.TryParse(field.Value, out bool flag))

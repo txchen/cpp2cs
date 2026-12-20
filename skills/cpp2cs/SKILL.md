@@ -1,35 +1,55 @@
 ---
 name: cpp2cs
-description: Inspect serialized shader DXBC, repair AssetRipper exports, audit assets and shader references, restore texture compression or check WebGL and mobile portability for Mono, IL2CPP and standalone Unity projects. Recover C# source and assemblies from IL2CPP GameAssembly.dll and global-metadata.dat. Generate scaffolds and script-identity-map.json, slice native methods, lift offline with --tier 0 or 1, repair with --chat-client at tier 1 or 2, or verify CIL-vs-native parity.
+description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity assets and portability, restore texture compression, or inspect serialized shader DXBC for Mono, IL2CPP and standalone projects.
 ---
 
-Read [REFERENCE.md](REFERENCE.md) to triage an asset repair, asset audit or parity code, read or write a v1 JSON record, select a CLI or local server, or load a trusted IChatClient adapter.
+Run `cpp2cs --version`. Check for `0.17.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
-After the version check, choose the workflow:
+## Choose the starting point
 
-**Mono, standalone Unity projects or assets only:** Use `inspect-shaders`, `repair-assets` or `audit-assets` without IL2CPP inputs. Skip `inspect`, `dummy`, `scaffold`, `lift`, `slice`, `apply` and `verify`.
+- **Compiled DLLs, zero-stub gate:** Go to [Check reachability](#check-reachability). No scene export required.
+- **Existing source or assemblies:** Preserve the candidate. Start at [Verify early](#verify-early). Skip scaffold and lift.
+- **IL2CPP recovery:** Follow [Recover code](#recover-code). Stop at the requested artifact. For a complete project, also generate dummy DLLs and follow [Assets and shaders](#assets-and-shaders).
+- **Mono, standalone project or assets only:** Use [Assets and shaders](#assets-and-shaders) without native inputs.
 
-- **Inspect shaders:** Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. See [Shader inspection](REFERENCE.md#shader-inspection) for class-48 Shader and class-72 ComputeShader disassembly.
-- **Repair assets:** Follow [Asset repair and audit](REFERENCE.md#asset-repair-and-audit). If one DLL GUID covers multiple script file IDs, use `--guid-remap` with exact `(fromGuid, fromFileId)` pairs. Never remap that DLL by GUID alone. Preview Timeline script and shader reference changes with `--dry-run`.
-- **Audit assets:** Check [atlases, lifecycle placeholders and UnityEvent bindings before opening scenes](REFERENCE.md#before-opening-scenes-in-unity-editor). Run `cpp2cs audit-assets --project DIR --report -` or use `--json`. Add `--portability` before WebGL or mobile ports. Check `SHADER_PROPERTY_TYPE_MISMATCH` against the shader and its includes. Check RGB24/RGBA32 expansion and block alignment. Preview compression changes with `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json` before staging.
+## Recover code
 
-**IL2CPP code recovery:**
+For native commands, pass `--binary GameAssembly.dll --metadata global-metadata.dat` from the same build. Repeat `--assembly NAME` with exact image names from `inspect`. Keep the selection fixed in a workspace. Use `--reference DIR` for compiler references and `--dummy DIR` for original declarations. Supply dummy evidence for pre-v29 custom attributes.
 
-- **Complete project recovery:** Generate dummy DLLs. Export a raw project with AssetRipper outside the checkout. Follow steps 2–6. Add `--script-identity-map` to scaffold. Then follow [Asset repair and audit](REFERENCE.md#asset-repair-and-audit).
-- **Verify existing source or DLLs:** Go directly to step 6. Preserve the candidate. Skip scaffold and lift.
-- **Inspect only:** Stop after step 2.
-- **Slice only:** Go to step 5. Use step 2 first if you need the method key. Stop after printing the draft.
-- **Recover:** Follow steps 2–6. For a scaffold-only request, stop after step 3.
+1. **Inspect.** Run `cpp2cs inspect` with the pair. Check for `PE32+ AMD64` or `ELF64 AMD64 SysV`, metadata 27–31, 39 or 108, unique registration and the requested images. Copy exact method keys. For a dependency inventory, repeat `--coupling PREFIX`. Use `--project DIR` for a scene frontier, not a release gate.
+2. **Prepare.** For project export, run `dummy --out declarations` and use those DLLs with AssetRipper outside the checkout. Run `scaffold --out work --script-identity-map`. Check `work/src` and `script-identity-map.json`. Use separate workspaces for different builds.
+3. **Recover middleware first.** Trace runtime decoders, data loaders and shims. Exercise representative inputs and error paths before bulk gameplay batches. A compiling shim with an empty body is not evidence of behavior.
+4. **Lift offline.** Run `lift --tier 1 --out work` without chat options. Use `--tier 0` for the smaller pass. On edited source, use `--fill-stubs` to replace only exact placeholders. Check lifted and reverted counts and `needs-review.json`. See [offline limits](REFERENCE.md#offline-recovery-and-incremental-stub-filling).
+5. **Inspect open bodies.** Run `slice --method KEY`. Repeat `--method`, or use `--methods-file FILE` with optional `--out DIR`. Check unknowns, generated children, virtual slots, exception paths and runtime helpers against [slice idioms](REFERENCE.md#scoped-verification-and-slice-idioms). Submit a block or matching declaration with `apply --method KEY --out work --candidate FILE`. Use `--candidates FILE` for batches. For authorized model repair, see [chat clients and tier selection](REFERENCE.md#model-repair).
 
-For each native recovery verb, pass `--binary GameAssembly.dll --metadata global-metadata.dat`. Select `--assembly NAME` for each recovery target. Use `dummy --out DIR` for declaration DLLs only. Supply `--reference DIR` or `--dummy DIR` to override native reference or declaration synthesis. Supply dummy evidence for pre-v29 custom attributes.
+## Verify early
 
-1. Run `cpp2cs --version`. Use the v0.16.0 binary or .NET tool. Check for `0.16.0` and exit 0.
-2. Run `cpp2cs inspect` with the input options. Check for a supported Windows AMD64 PE (`PE32+ AMD64`) or Linux AMD64 ELF (`ELF64 AMD64 SysV`), matching metadata (27–31, 39 or 108) and the requested image. For Unity 6.6, check for `v108` and `registration unique`. If a table width fails validation, confirm that both files came from the same build. Copy exact method keys from stdout. Add `--project DIR [--out DIR]` to compute a scene-rooted stub `Frontier:`, or repeat `--coupling PREFIX` to query SDK coupling and transitive caller closure.
-3. Run `scaffold` with those inputs and `--out DIR` outside the checkout. Add `--script-identity-map` for script identities. Check for source in `DIR/src` and the requested map. Reuse DIR only for the same binary and metadata. Keep edits: if lift reports a conflict, verify the edited source or lift into a fresh directory.
-4. Run `lift --tier 1 --out DIR` without chat options for offline recovery. Tier 1 includes Tier 0 and adds small Win64 guards, conditional returns, diamonds, caches and switches. Use `--tier 0` for the smaller offline pass. On an edited workspace, run `lift --tier 1 --fill-stubs --out DIR` to replace only exact placeholders, including those in split partial classes. Check the lifted and reverted counts and `needs-review.json`. A throwing placeholder can compile. It is not a recovered body. See [offline recovery](REFERENCE.md#offline-recovery-and-incremental-stub-filling) for the checks and limits.
-5. For each requested open body, run `slice --method KEY` with the inputs. For multi-method audits, repeat `--method KEY` or pass `--methods-file FILE` (one key per line; blank lines and `#` comments are ignored) to load the binary and metadata once, with optional `--out DIR` to write per-method `.txt` files. Check the annotated draft for unknowns, `[null-trap]` branches, folded runtime helpers (`il2cpp_gc_wbarrier_mark`, `il2cpp_metadata_init`, `il2cpp_object_new`, `il2cpp_array_new`, `il2cpp_raise_exception`), aliased direct `BaseType::.ctor()` calls, `MoveNext()` `state_dispatch` headers, EH call-site landing pads (`eh [...]`), P/Invoke evidence and generated children. Match native null handling faithfully: do not invent speculative `!= null &&` guards inside `if (...) ... else ...` conditions (which route `null` into the `else` branch when native code traps to `RaiseNullReferenceException`), and do not add silent `?.` or default fallbacks in setters or constructors that allow partial collection mutation. Preserve what happens on null, including any writes before the return or throw. Never drop resolved virtual vtable calls (`call ... slot N`) in async state-machine or `try`/`finally` methods. In `MoveNext()` state machines, follow the `state_dispatch` header and `<>1__state` dispatch rather than linear RVA order because IL2CPP routinely emits post-`await` and post-`yield` continuation blocks at lower RVAs than the initial setup block. Preserve pre-write `oldValue` float or double threshold comparisons before writing the mutated field. To submit your own block or matching method declaration, run `apply --method KEY --out DIR --candidate FILE` with the inputs. Omit `--candidate` to read standard input. For multiple edits, pass `--candidates FILE` instead of `--method` and `--candidate`. For authorized model repair, run `lift --method KEY --out DIR --tier 1 --chat-client auto`. Select `codex`, `claude` or `pi` for a specific CLI. Use `ollama --model ID` for local inference. Use `--tier 2 --chat-client SPEC` for loops or generated families. Check the report for remaining obligations.
-6. Run `verify --out DIR` with the input options and policy. Use `DIR/src` for source or add `--assemblies DLL_DIR` to check supplied DLLs. For fast iterative checks on edited classes, pass repeatable `--type NAME` or `--type-prefix PREFIX` (mutually exclusive with `--method` and `--write-baseline`; includes nested types and disables `verified/` publication). Pass `--check-extra-game-calls` (or set `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with bounded two-level inline checks. Report the checked scope, passed count and all open items. Repeat `--assembly NAME` to select exact image names from `inspect`. Keep this selection for all workspace commands. Only whole-selected-set source success can publish matching source and DLLs in `DIR/verified`. A method check, type-scoped check, supplied DLLs or known baseline findings cannot certify the source tree. After code parity passes, follow [Post-parity verification](REFERENCE.md#post-parity-verification) before release, including the runtime mechanism and asset sweeps (prefab instantiation, config-database mechanism/effect coverage, built-player binary serialization round-trips, strict `Player.log` zero-exception checks, targeted 4-pattern static review, checkpoint-injected parallel coverage with live-effect GPU audits, and modular test/driver files).
+Run whole-assembly `verify --out work` after tool upgrades, middleware recovery and each major milestone. Use `work/src` or add `--assemblies DLL_DIR` for compiled candidates. Repeat `--assembly-alias ExampleMiddleware=Game.Middleware` for renamed or merged dependencies. Review findings under policy `cpp2cs.m4.14`; do not carry over an older baseline.
 
-For integer offsets, float branches, signed masks and repeated calls, follow [Scoped verification and slice idioms](REFERENCE.md#scoped-verification-and-slice-idioms). Review findings again when you switch to policy `cpp2cs.m4.13`. Do not reuse a baseline from an earlier policy.
+Use `--type NAME` or `--type-prefix PREFIX` for fast iterations. Add `--check-extra-game-calls` to investigate fabricated calls. Report the exact scope, passed count and open items. Only a clean, whole-selection source run publishes `work/verified`. For baselines and report fields see [data contracts](REFERENCE.md#version-1-data-contracts).
 
-Handle each exit before the next step: **0** means the command met its contract; **1** means correct the invocation, inputs or setup; **2** means keep the working files and triage the report; **3** means stop and report the tool, I/O or provider failure.
+**Silent-bug checklist** — compare each suspect body to its native slice:
+
+- `UNITY_OBJECT_NULL_COALESCING`: never use `??`, `??=` or `?.` on a `UnityEngine.Object` subclass. Use Unity equality or its bool conversion where native code tests object lifetime. Preserve a native null trap rather than adding a fallback.
+- `CTOR_MISSING_INIT`: check `.ctor` and `.cctor`, including non-serialized collections, arrays and nonzero defaults. Check the owning instance, not a new child.
+- `RETURN_VALUE_IGNORED`: follow both arms of each bool or integer status check. Restore the branch, not just the call.
+- `FIELD_MISSING`: follow non-`this` writes through field loads and getters. A read is not a write. Check the receiver and setter.
+- For `Cull Front`, compare triangle winding, axis signs and negative scales. Render both sides on the target GPU.
+
+## Check reachability
+
+Run `cpp2cs check-reachability --dll-dir Managed --game-assemblies GameCore --json gate.json --tsv gate.tsv`. Include compiled game and middleware implementations, not declaration DLLs. Supply the original native pair for automatic `[native-intentional]` classification.
+
+Require zero `game_reachable_unrecovered`. Follow each shortest game path to the first broken body. Review `native_intentional` separately. Inspect `third_party_uncalled_roots` for engine, reflection and asset entry points. Use `--strict-third-party` to block on those stubs too. See [gate scope and reports](REFERENCE.md#zero-stub-gate). A scene-only ledger cannot replace this gate.
+
+## Assets and shaders
+
+- **Inspect shaders:** Run `inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. See [DXBC and shader classes](REFERENCE.md#shader-inspection).
+- **Repair exports:** Follow [asset repair and audit](REFERENCE.md#asset-repair-and-audit). Preview changes with `--dry-run`. If one DLL GUID covers several scripts, remap exact `(fromGuid, fromFileId)` pairs with `--guid-remap`. Never remap that DLL by GUID alone.
+- **Audit:** Follow [before opening scenes](REFERENCE.md#before-opening-scenes-in-unity-editor). Run `audit-assets --project DIR --report -`. Add `--portability` before WebGL or mobile ports. Check shader property types and texture block alignment. Preview `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json` before staging.
+
+## Runtime and release
+
+Start a headless Unity PlayMode sweep of every scene as soon as the project loads. Audit the progression graph for blocked transitions and unreachable objectives. Repeat after major repairs. Keep editor drivers in `Assets/Editor/`. Before shipping, inspect Release `Managed/` with an IL reader or Cecil and require zero test code. Follow [runtime checks and packaging boundary](REFERENCE.md#post-parity-verification).
+
+Handle each exit: **0** contract met; **1** fix inputs or setup; **2** keep the files and triage findings; **3** stop and report the tool, I/O or provider failure.

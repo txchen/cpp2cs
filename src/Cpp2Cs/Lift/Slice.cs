@@ -1762,7 +1762,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                             break;
                         }
                     }
-                    fields.Add(new(i.IP, wbObj.Origin, wbField.Text, wbFieldType, OpAccess.Write, null) { DeclaringType = types.Name(wbType), StorageType = wbStorageType });
+                    string? allocation = frame.Argument(abi, 2, false) is { Kind: "receiver" } source && source.Origin.StartsWith("new:", StringComparison.Ordinal) ? source.Origin : null;
+                    fields.Add(new(i.IP, wbObj.Origin, wbField.Text, wbFieldType, OpAccess.Write, allocation) { DeclaringType = types.Name(wbType), StorageType = wbStorageType });
                 }
                 if (info.GetInfo(i).GetUsedMemory().Any(m => m.Access is not (OpAccess.Read or OpAccess.CondRead)) &&
                     frame.TryGetStackAddress(i, out long writtenStackAddr))
@@ -1908,6 +1909,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     value = Immediate(fieldStorageType, i.GetImmediate(1), memWidth);
                 else if (i.Op0Kind == OpKind.Memory && i.Op1Kind == OpKind.Register && frame.Value(i.Op1Register) is { Kind: "integer" or "scalar" } stored && i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd)
                     value = Immediate(fieldStorageType, stored.Bits, memWidth);
+                else if (i.Code == Code.Mov_rm64_r64 && i.Op0Kind == OpKind.Memory && frame.Value(i.Op1Register) is { Kind: "receiver" } allocated && allocated.Origin.StartsWith("new:", StringComparison.Ordinal))
+                    value = allocated.Origin;
                 string? rmwOp = null;
                 if (i.Op0Kind == OpKind.Memory && IsNumericRmwType(fieldStorageType))
                 {

@@ -1,0 +1,245 @@
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
+
+namespace Cpp2Cs;
+
+static class Reachability
+{
+    const string Game = "game_reachable_unrecovered", Intentional = "native_intentional", Other = "third_party_uncalled_roots";
+    record Item(string Bucket, string Method, string[] Path);
+    readonly record struct Method(string Owner, string Name, int Arity, bool Instance, int ParameterCount, string Parameters, string Result)
+    {
+        public string Signature => $"{Owner}::{Name}({Parameters})->{Result}";
+        public override string ToString() => Arity == 0 ? Signature : $"{Owner}::{Name}``{Arity}({Parameters})->{Result}";
+    }
+    record Node(MethodAttributes Flags, bool Root, bool Stub, (Method Target, bool Dispatch)[] Edges);
+    record TypeInfo(string? Base, string[] Interfaces, Method[] Methods);
+
+    sealed class Graph
+    {
+        public readonly HashSet<string> Images = new(StringComparer.Ordinal);
+        public readonly Dictionary<Method, Node> Methods = [];
+        readonly Dictionary<string, TypeInfo> types = [];
+        readonly Dictionary<Method, HashSet<Method>> overrides = [];
+
+        void Bind(Method slot, Method body)
+        {
+            if (!overrides.TryGetValue(slot, out var targets)) overrides[slot] = targets = [];
+            targets.Add(body);
+        }
+
+        public void Load(string file)
+        {
+            using var pe = new PEReader(File.OpenRead(file));
+            if (!pe.HasMetadata) return;
+            var reader = pe.GetMetadataReader();
+            var names = new CallNames(reader);
+            string image = reader.GetString(reader.GetAssemblyDefinition().Name) + ".dll";
+            if (!Images.Add(image)) throw new InvalidDataException($"Duplicate assembly: {image}.");
+            Dictionary<EntityHandle, string> owners = [];
+            string Owner(EntityHandle h)
+            {
+                var type = names.TypeInstance(h).Type;
+                if (owners.TryGetValue(type, out string? id)) return id;
+                return owners[type] = (type.Kind == HandleKind.TypeReference ? names.TypeImage(type) : image) + "!" + names.Owner(type);
+            }
+            Dictionary<EntityHandle, Method> cache = [];
+            Method Resolve(EntityHandle h)
+            {
+                if (h.Kind == HandleKind.MethodSpecification) h = reader.GetMethodSpecification((MethodSpecificationHandle)h).Method;
+                if (cache.TryGetValue(h, out var key)) return key;
+                EntityHandle owner;
+                StringHandle name;
+                System.Reflection.Metadata.MethodSignature<string> sig;
+                if (h.Kind == HandleKind.MethodDefinition)
+                {
+                    var m = reader.GetMethodDefinition((MethodDefinitionHandle)h);
+                    owner = m.GetDeclaringType(); name = m.Name; sig = m.DecodeSignature(names, default);
+                }
+                else
+                {
+                    var m = reader.GetMemberReference((MemberReferenceHandle)h);
+                    owner = m.Parent; name = m.Name; sig = m.DecodeMethodSignature(names, default);
+                }
+                return cache[h] = new(Owner(owner), reader.GetString(name), sig.GenericParameterCount, sig.Header.IsInstance, sig.ParameterTypes.Length, string.Join(',', sig.ParameterTypes), sig.ReturnType);
+            }
+            foreach (var handle in reader.TypeDefinitions)
+            {
+                var type = reader.GetTypeDefinition(handle);
+                string owner = Owner(handle);
+                types.Add(owner, new(type.BaseType.IsNil ? null : Owner(type.BaseType),
+                    [.. type.GetInterfaceImplementations().Select(i => Owner(reader.GetInterfaceImplementation(i).Interface))],
+                    [.. type.GetMethods().Select(h => Resolve(h))]));
+                foreach (var impl in type.GetMethodImplementations())
+                {
+                    var binding = reader.GetMethodImplementation(impl);
+                    Bind(Resolve(binding.MethodDeclaration), Resolve(binding.MethodBody));
+                }
+                foreach (var h in type.GetMethods())
+                {
+                    var def = reader.GetMethodDefinition(h);
+                    var key = Resolve(h);
+                    bool root = def.Attributes.HasFlag(MethodAttributes.Virtual) || Callback(key.Name) ||
+                        def.GetCustomAttributes().Any(a => Resolve(reader.GetCustomAttribute(a).Constructor).Owner.EndsWith("!UnityEngine.RuntimeInitializeOnLoadMethodAttribute", StringComparison.Ordinal));
+                    bool stub = false;
+                    List<(Method, bool)> edges = [];
+                    if (def.RelativeVirtualAddress != 0 && (def.ImplAttributes & MethodImplAttributes.CodeTypeMask) == MethodImplAttributes.IL)
+                    {
+                        var body = CilBody.Read(pe.GetMethodBody(def.RelativeVirtualAddress), reader);
+                        for (int n = 0; n < body.Instructions.Length; n++)
+                        {
+                            var op = body.Instructions[n];
+                            if (op.Op.Name == "throw" && n > 0 && body.LoadedType(body.Instructions[n - 1], reader, names, h) == "System.NotImplementedException")
+                                stub = true;
+                            if (op.Op.Name is "ldsfld" or "stsfld" or "ldsflda")
+                            {
+                                var parent = op.Member.Kind == HandleKind.FieldDefinition ? reader.GetFieldDefinition((FieldDefinitionHandle)op.Member).GetDeclaringType() : reader.GetMemberReference((MemberReferenceHandle)op.Member).Parent;
+                                edges.Add((Initializer(Owner(parent)), false));
+                            }
+                            if (op.Op.Name is not ("call" or "callvirt" or "jmp" or "newobj" or "ldftn" or "ldvirtftn")) continue;
+                            var target = Resolve(op.Member);
+                            if (op.Op.Name is "newobj" or "call" && target.Name == ".ctor" && target.Owner.EndsWith("!System.NotImplementedException", StringComparison.Ordinal)) stub = true;
+                            edges.Add((target, op.Op.Name is "callvirt" or "ldvirtftn"));
+                        }
+                    }
+                    Methods.Add(key, new(def.Attributes, root, stub, [.. edges.Distinct()]));
+                }
+            }
+        }
+
+        static Method Initializer(string owner) => new(owner, ".cctor", 0, false, 0, "", "System.Void");
+
+        static readonly string[] CallbackPrefixes = ["OnTrigger", "OnCollision", "OnPointer", "OnAnimator", "OnApplication", "OnMouse", "OnTransform", "OnParticle", "OnAudio", "OnController"];
+        static bool Callback(string name) => name is ".ctor" or ".cctor" or "Awake" or "Start" or "Update" or "FixedUpdate" or "LateUpdate" or
+            "Reset" or "OnEnable" or "OnDisable" or "OnDestroy" or "OnGUI" or "OnValidate" or "OnBecameVisible" or "OnBecameInvisible" or
+            "OnRenderObject" or "OnRenderImage" or "OnWillRenderObject" or "OnPreCull" or "OnPreRender" or "OnPostRender" or
+            "OnDrawGizmos" or "OnDrawGizmosSelected" or "OnBeginDrag" or "OnDrag" or "OnEndDrag" or "OnDrop" or "OnScroll" or
+            "OnSubmit" or "OnCancel" or "OnSelect" or "OnDeselect" or "OnMove" or "OnBeforeSerialize" or "OnAfterDeserialize" ||
+            CallbackPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.Ordinal));
+
+        public void IndexDispatch()
+        {
+            foreach (var (owner, type) in types)
+            {
+                List<TypeInfo> chain = [type];
+                HashSet<string> seen = [owner];
+                while (chain[^1].Base is string parent && seen.Add(parent) && types.TryGetValue(parent, out var inherited)) chain.Add(inherited);
+                foreach (var body in type.Methods)
+                {
+                    if ((Methods[body].Flags & (MethodAttributes.Virtual | MethodAttributes.NewSlot)) != MethodAttributes.Virtual) continue;
+                    foreach (var ancestor in chain.Skip(1))
+                    {
+                        var slots = ancestor.Methods.Where(m => Compatible(m, body) && Methods[m].Flags.HasFlag(MethodAttributes.Virtual)).ToArray();
+                        foreach (var slot in slots) Bind(slot, body);
+                        if (slots.Any(m => Methods[m].Flags.HasFlag(MethodAttributes.NewSlot))) break;
+                    }
+                }
+                Queue<string> pending = new(chain.SelectMany(t => t.Interfaces));
+                while (pending.TryDequeue(out var name))
+                {
+                    if (!seen.Add(name) || !types.TryGetValue(name, out var contract)) continue;
+                    foreach (var parent in contract.Interfaces) pending.Enqueue(parent);
+                    foreach (var slot in contract.Methods)
+                        foreach (var body in chain.SelectMany(t => t.Methods))
+                            if (Compatible(slot, body) && (Methods[body].Flags & MethodAttributes.MemberAccessMask) == MethodAttributes.Public) Bind(slot, body);
+                }
+            }
+        }
+
+        static bool Compatible(Method slot, Method body) => slot.Name == body.Name && slot.Instance == body.Instance && slot.Arity == body.Arity && slot.ParameterCount == body.ParameterCount &&
+            (slot.Parameters == body.Parameters || slot.Parameters.Contains('!') || body.Parameters.Contains('!'));
+
+        public Dictionary<Method, Method?> Walk(IEnumerable<Method> roots)
+        {
+            Dictionary<Method, Method?> parents = [];
+            Queue<Method> queue = [];
+            void Visit(Method target, Method? from)
+            {
+                if (Methods.ContainsKey(target) && parents.TryAdd(target, from)) queue.Enqueue(target);
+            }
+            foreach (var root in roots) Visit(root, null);
+            HashSet<Method> dispatched = [];
+            while (queue.TryDequeue(out var current))
+            {
+                if (!current.Instance || current.Name == ".ctor") Visit(Initializer(current.Owner), current);
+                foreach (var (target, dispatch) in Methods[current].Edges)
+                {
+                    Visit(target, current);
+                    if (dispatch && dispatched.Add(target) && overrides.TryGetValue(target, out var implementations))
+                        foreach (var body in implementations) Visit(body, current);
+                }
+            }
+            return parents;
+        }
+    }
+
+    static HashSet<Method> NativeIntent(IEnumerable<Method> stubs, string binary, string metadata)
+    {
+        using var native = new MappedFile(binary);
+        using var data = new MappedFile(metadata);
+        var image = BinaryImages.Open(native);
+        var catalog = new Metadata(data);
+        var registration = Registrations.Find(image, catalog);
+        var runtime = new RuntimeTypes(image, catalog, registration);
+        var wanted = stubs.ToLookup(m => m.Signature);
+        var names = stubs.Select(m => m.Name).ToHashSet();
+        var slices = new Lazy<Slice>(() => new(image, catalog, registration, runtime));
+        HashSet<Method> matches = [];
+        foreach (int i in Enumerable.Range(0, catalog.Methods.Length))
+        {
+            var row = catalog.Methods[i];
+            if (!names.Contains(row.Name) || registration.Entries[i] == 0) continue;
+            foreach (var stub in wanted[runtime.Method(i)])
+            {
+                if (stub.Instance == ((row.Flags & 16) != 0) || stub.Arity != (row.Container < 0 ? 0 : catalog.Containers[row.Container].Parameters.Count)) continue;
+                string key = $"{catalog.Images[catalog.TypeImages[row.Owner]].Name}!0x{row.Token:X8}";
+                var contract = slices.Value.Extract(key)[0];
+                if (contract.Calls.Any(c => c.RuntimeHelper == "helper il2cpp_raise_exception(System.NotImplementedException)" ||
+                    c.Candidates is [var target] && target.Contains("!System.NotImplementedException::.ctor(", StringComparison.Ordinal))) matches.Add(stub);
+            }
+        }
+        return matches;
+    }
+
+    public static int Run(string directory, List<string> games, string? binary, string? metadata, bool strict, string? json, string? tsv)
+    {
+        if ((binary == null) != (metadata == null)) throw new InvalidDataException("Supply --binary and --metadata together.");
+        if (games.Count == 0) games = ["Assembly-CSharp"];
+        var images = games.Select(n => n.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? n : n + ".dll").ToHashSet(StringComparer.Ordinal);
+        var graph = new Graph();
+        var files = Directory.GetFiles(directory, "*.dll").Order(StringComparer.Ordinal).ToArray();
+        var paths = files.Append(binary).Append(metadata).Where(p => p != null).Select(p => Path.GetFullPath(p!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in new[] { json, tsv })
+            if (path != null && !paths.Add(Path.GetFullPath(path))) throw new InvalidDataException("Use separate input and report files.");
+        foreach (string file in files) graph.Load(file);
+        foreach (string name in images)
+            if (!graph.Images.Contains(name)) throw new InvalidDataException($"Missing game assembly: {name}. Use --game-assemblies.");
+        graph.IndexDispatch();
+        var game = graph.Walk(graph.Methods.Keys.Where(k => images.Contains(k.Owner[..k.Owner.IndexOf('!')])));
+        var other = graph.Walk(graph.Methods.Where(p => p.Value.Root).Select(p => p.Key));
+        var stubs = graph.Methods.Where(p => p.Value.Stub).Select(p => p.Key).OrderBy(m => m.ToString(), StringComparer.Ordinal).ToArray();
+        HashSet<Method> intentional = binary == null ? [] : NativeIntent(stubs, binary, metadata!);
+        List<Item> items = [];
+        foreach (var stub in stubs)
+        {
+            bool reachable = game.ContainsKey(stub);
+            var parents = reachable ? game : other;
+            Stack<string> path = [];
+            for (Method? node = stub; node.HasValue && parents.TryGetValue(node.Value, out var parent); node = parent) path.Push(node.Value.ToString());
+            string bucket = intentional.Contains(stub) ? Intentional : reachable ? Game : Other;
+            items.Add(new(bucket, stub.ToString(), [.. path]));
+            Console.WriteLine($"[{(bucket == Intentional ? "native-intentional" : bucket)}] {(path.Count == 0 ? stub + " (no root path)" : string.Join(" => ", path))}");
+        }
+        var counts = new[] { Game, Intentional, Other }.ToDictionary(b => b, b => items.Count(i => i.Bucket == b));
+        foreach (var (bucket, count) in counts) Console.WriteLine($"{bucket}: {count}");
+        if (json != null) Reports.Save(json, new { schemaVersion = 1, counts, items });
+        if (tsv != null)
+        {
+            static string Cell(string text) => text.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+            var rows = items.Select(i => $"{i.Bucket}\t{Cell(i.Method)}\t{Cell(string.Join(" => ", i.Path))}");
+            Workspace.WriteFile(tsv, System.Text.Encoding.UTF8.GetBytes(string.Join('\n', rows.Prepend("bucket\tmethod\tpath")) + "\n"));
+        }
+        return counts[Game] != 0 || strict && counts[Other] != 0 ? 2 : 0;
+    }
+}

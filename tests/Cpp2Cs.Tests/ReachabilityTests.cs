@@ -1,0 +1,123 @@
+using System.Text.Json;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Xunit;
+
+namespace Cpp2Cs.Tests;
+
+public sealed class ReachabilityTests : IDisposable
+{
+    readonly string dir = Directory.CreateTempSubdirectory().FullName;
+    public void Dispose() => Directory.Delete(dir, true);
+    string Json => Path.Combine(dir, "gate.json");
+    string Tsv => Path.Combine(dir, "gate.tsv");
+
+    void Build(string name, string source)
+    {
+        var references = Directory.GetFiles(dir, "*.dll").Append(typeof(object).Assembly.Location).Select(p => MetadataReference.CreateFromFile(p));
+        var compilation = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(source)], references,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+        var result = compilation.Emit(Path.Combine(dir, name + ".dll"));
+        Assert.True(result.Success, string.Join('\n', result.Diagnostics));
+    }
+
+    int Run(params string[] options) => Program.Main(["check-reachability", "--dll-dir", dir, "--json", Json, "--tsv", Tsv, .. options]);
+    JsonElement Report() => JsonSerializer.Deserialize<JsonElement>(File.ReadAllBytes(Json));
+
+    [Fact]
+    public void TraverseCrossAssemblyCallsAndDispatchWithoutMergingOverloads()
+    {
+        Build("ExampleRuntime", """
+            using System;
+            public interface IAction { void Run(); }
+            public abstract class BaseAction { public abstract void Apply(); }
+            public class Decoder<T> {
+                public static void Read(T value) => throw new NotImplementedException("missing");
+                public static void Read() => throw new NotImplementedException();
+            }
+            """);
+        Build("ExampleMiddleware", """
+            using System;
+            public class ExampleFsmAction : BaseAction, IAction {
+                void IAction.Run() => throw new NotImplementedException();
+                public override void Apply() => throw new NotImplementedException();
+                public static void Dispatch() { Slow(); Decoder<int>.Read(42); }
+                static void Slow() { Dispatch(); Decoder<int>.Read(0); }
+                public static void Callback() => throw new NotImplementedException();
+                public static void Ignored() => throw new NotSupportedException();
+            }
+            """);
+        Build("GameCore", """
+            public class Entry {
+                void Start(IAction action, BaseAction other) { action.Run(); other.Apply(); ExampleFsmAction.Dispatch(); }
+                System.Action Bind() => ExampleFsmAction.Callback;
+            }
+            """);
+        Assert.Equal(2, Run("--game-assemblies", "GameCore.dll"));
+        var report = Report();
+        Assert.Equal(4, report.GetProperty("counts").GetProperty("game_reachable_unrecovered").GetInt32());
+        var items = report.GetProperty("items").EnumerateArray().ToArray();
+        var path = items.Single(i => i.GetProperty("method").GetString()!.Contains("::Read(!0)")).GetProperty("path");
+        Assert.Equal(3, path.GetArrayLength());
+        Assert.StartsWith("GameCore.dll!Entry::Start", path[0].GetString());
+        Assert.Contains("::Dispatch", path[1].GetString());
+        Assert.Contains("third_party_uncalled_roots\tExampleRuntime.dll!Decoder`1::Read()", File.ReadAllText(Tsv));
+        Assert.Equal(2, Run("--game-assemblies", "GameCore,ExampleMiddleware", "--game-assemblies", "ExampleRuntime"));
+        Assert.Equal(5, Report().GetProperty("counts").GetProperty("game_reachable_unrecovered").GetInt32());
+    }
+
+    [Fact]
+    public void KeepSecondaryRootsSeparateAndReportDisconnectedStubs()
+    {
+        Build("Assembly-CSharp", "public class GameCore { }");
+        Build("ExampleRuntime", """
+            using System;
+            namespace UnityEngine { class RuntimeInitializeOnLoadMethodAttribute : Attribute {} }
+            public class Hooks {
+                public Hooks() => throw new NotImplementedException();
+                static Hooks() => throw new NotImplementedException();
+                public virtual void OnEvent() => throw new NotImplementedException();
+                void OnTriggerEnter() => Handler();
+                void Handler() => throw new NotImplementedException();
+                [UnityEngine.RuntimeInitializeOnLoadMethod] static void Boot() => throw new NotImplementedException();
+                void Disconnected() => throw new NotImplementedException();
+                void OnPointerEnter(NotImplementedException error) => throw error;
+            }
+            """);
+        Assert.Equal(0, Run());
+        var items = Report().GetProperty("items").EnumerateArray().ToArray();
+        Assert.Equal(7, items.Length);
+        Assert.All(items, i => Assert.Equal("third_party_uncalled_roots", i.GetProperty("bucket").GetString()));
+        Assert.Single(items, i => i.GetProperty("path").GetArrayLength() == 0);
+        Assert.Contains("OnTriggerEnter", items.Single(i => i.GetProperty("path").GetArrayLength() == 2).GetProperty("path")[0].GetString());
+        Assert.Equal(2, Run("--strict-third-party"));
+        Assert.Equal(1, Run("--game-assemblies", "Missing"));
+        Assert.Equal(1, Run("--binary", "image"));
+        Assert.Equal(1, Program.Main(["check-reachability", "--dll-dir", dir, "--json", "--tsv", Tsv]));
+    }
+
+    [Theory]
+    [InlineData("NotImplementedException", 0)]
+    [InlineData("NotSupportedException", 2)]
+    public void RequireNativeConstructorForThePairedSignature(string exception, int status)
+    {
+        Build("Sample", "public static class DoubleConstReturnSample { public static double Read() => throw new System.NotImplementedException(); }");
+        Assert.Equal(2, Run("--game-assemblies", "Sample"));
+        var s = new BinarySample();
+        s.Tables[19].AddRange(BinarySample.Words(s.Name(exception), s.Name("System"), 4, -1, 2, -1, -1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x02000002));
+        s.Set(20, 12, 2);
+        s.Tables[5].AddRange(BinarySample.Words(s.Name(".ctor"), 1, 3, 0, -1, 0x06000002, 0x1886, 65535));
+        s.Word(208, 2); s.Pointer(216, 2300); s.Pointer(2300, 2320); s.Pointer(2308, 2324);
+        s.Word(224, 2); s.Pointer(232, 2360); s.Pointer(2360, 2376); s.Pointer(2368, 2392);
+        s.Data(2376, 16, 0, 0, 0); s.Data(2392, 32, 0, 0, 0);
+        s.Word(176, 5); s.Pointer(184, 1840);
+        foreach (var (n, offset) in new[] { 264, 368, 384, 1904, 1920 }.Index()) s.Pointer(1840 + 8 * n, offset);
+        s.Data(1904, 0, 0, 1 << 16); s.Data(1920, 1, 0, 0x12 << 16);
+        s.Word(48, 2); s.Pointer(56, 2100);
+        s.Word(2100, BinarySample.Base + 0x1000); s.Word(2108, BinarySample.Base + 0x1020);
+        Convert.FromHexString("4883EC28E817000000CC").CopyTo(s.Image, 512);
+        s.Image[544] = 0xc3;
+        Assert.Equal(status, s.Files((binary, metadata) => Run("--game-assemblies", "Sample", "--binary", binary, "--metadata", metadata, "--strict-third-party")));
+        Assert.Equal(status == 0 ? 1 : 0, Report().GetProperty("counts").GetProperty("native_intentional").GetInt32());
+    }
+}

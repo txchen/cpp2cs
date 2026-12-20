@@ -10,7 +10,7 @@ cpp2cs maps a Windows AMD64 PE or Linux AMD64 ELF IL2CPP image and its matching 
 
 | Directory | Responsibility and reason |
 |---|---|
-| `Cli` | Parse the ten verbs, resolve inputs, scope and result codes. One invocation owns one workspace operation. |
+| `Cli` | Parse the CLI verbs, resolve inputs, scope and result codes. One invocation owns one workspace operation. |
 | `Assets` | Stage an exported Unity project, repair supported export defects and audit asset references. This module does not require the native pair or Unity Editor. |
 | `Binary` | Read mapped image sections, registrations, metadata and physical method extents. An RVA alone cannot name a managed overload. |
 | `Lift` | Decode instructions, construct the control-flow graph (CFG), bind ABI arguments and derive typed evidence. Retain evidence for drafts and verification. |
@@ -44,10 +44,19 @@ Target `net11.0` and RyuJIT. Publish each supported host RID with `dotnet publis
 | `dummy B [--assembly NAME]... --out DIR` | Emit every selected image in memory before writing the first DLL. Add `.dll` to an extensionless image name. Do not overwrite existing files. Convert unresolved external P/Invokes to declaration stubs (matching `scaffold`) and record them in `unresolved-pinvokes.json` and stdout. |
 | `apply B R [--assembly NAME]... --out DIR (--method KEY [--candidate FILE] or --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]` | Read one replacement from a file or standard input, or read the version 1 candidate list. Check each method family on the current assembly snapshot. Retain passing edits and record rejected edits in the review report. Run full source verification to publish. |
 | `lift B R [--assembly NAME]... --out DIR [--method KEY] [--tier 0\|1\|2] [--fill-stubs] [--config FILE] [--chat-client SPEC] [--model ID] [--cache FILE] [--attempts 2\|3] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]` | Scaffold on first use, run deterministic emitters with compile and parity self-verification, then optionally attempt harder methods. With `--tier 0 --fill-stubs` or `--tier 1 --fill-stubs` on an existing workspace, rewrite only exact `NotImplementedException` placeholders across all `.cs` files (preserving manual edits, formatting and multi-file `partial class` splits) and revert any newly filled method that causes a compile error or parity finding. Emit compilable source, drafts, working assemblies and `needs-review.json`. A method selection includes its generated children. |
-| `verify B R [--assembly NAME]... --out DIR [--method KEY \| --type NAME... \| --type-prefix PREFIX...] [--assemblies DIR] [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]` | Compile `DIR/src` or read candidate DLLs from `--assemblies`, then compare emitted metadata and CIL to B and original declarations. Repeat `--type NAME` or `--type-prefix PREFIX` to verify selected types and their nested types without publishing `verified/`. Write `needs-review.json` and print coverage/finding counts. Baseline creation is explicit. |
+| `verify B R [--assembly NAME]... --out DIR [--method KEY \| --type NAME... \| --type-prefix PREFIX...] [--assemblies DIR] [--assembly-alias OLD=NEW]... [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]` | Compile `DIR/src` or read candidate DLLs from `--assemblies`, then compare emitted metadata and CIL to B and original declarations. Repeat `--type NAME` or `--type-prefix PREFIX` to verify selected types and their nested types without publishing `verified/`. Write `needs-review.json` and print coverage/finding counts. Baseline creation is explicit. |
+| `check-reachability --dll-dir DIR [--game-assemblies NAME[,NAME]...]... [B] [--strict-third-party] [--json FILE] [--tsv FILE]` | Scan compiled implementations without executing them. Report shortest paths to NotImplementedException sites. Exit 2 for game-reachable stubs or, in strict mode, any unexplained stub. |
 | `inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]` | Read serialized Shader (class 48) or ComputeShader (class 72) YAML. Scan directories for `.shader`, `.compute` and shader `.asset` files. Report state, texture references, LZ4 block ranges and DXBC programs. Each inline compute block identifies its kernel and variant. Select JSON by output suffix. |
 | `repair-assets --raw DIR (--out DIR \| --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--restore-compression] [--report FILE]` | Copy the export to a separate, new or empty directory, or simulate all repairs in place without writing project files when `--dry-run` is set. Use APFS clones when available. Read the optional original player data for Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager paths and MonoBehaviour fields. Use recovered source and its identity map for script references, and `--guid-remap FILE` for config-driven YAML GUID migration. |
 | `audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE \| --verify-manifest FILE] [--portability] [--report FILE \| --report - \| --json]` | Check Assets and ProjectSettings without changing them. Supply `--package-cache DIR` to index external UPM packages when `Library/PackageCache` is absent. Exit 2 for findings, 0 for none, 1 for invalid input and 3 for I/O failure. |
+
+### Managed reachability
+
+Index top-level managed DLLs by assembly name. Reject duplicate identities and absent game assemblies. Default to `Assembly-CSharp`. Resolve methods by open signature. Follow calls, jumps, construction, function pointers and static initialization. Expand virtual calls and virtual function pointers across loaded overrides and interface implementations. Dispatch is conservative. Reflection, dynamic loading, missing DLLs and scene bindings remain outside this graph.
+
+Search breadth-first from all game methods. Search separately from constructors, virtual methods, Unity callbacks and runtime initialization hooks. Prefer a game witness even if a secondary root is closer. Record a construction or a statically identified throw once per method. With B, match the original image, declaring type, name, instance flag, generic arity and signature. Require a resolved exception constructor or a typed runtime raise in that body. Do not infer intent from an untyped throw helper or a sibling method.
+
+JSON v1 has `schemaVersion`, `counts` and `items`. Each item has a `bucket`, a `method` and a `path` array from root through method. Use an empty path for a disconnected site. TSV uses the same columns and separates path elements with ` => `. Count `game_reachable_unrecovered`, `native_intentional` and `third_party_uncalled_roots` separately. The last bucket includes disconnected sites. Strict mode never fails on native intent alone.
 
 ### Asset reports
 
@@ -320,7 +329,13 @@ For `MoveNext`, lambdas and local functions, group by enclosing type and origina
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.13
+### Comparison evidence in policy cpp2cs.m4.14
+
+- Map each configured original assembly name to its final candidate name for calls and declared field types. Compare aliased types by simple assembly name on both sides. Keep full assembly identities for other types. Include the sorted map in the policy hash. Keep native keys and selectors unchanged.
+- Match Unity static value fields only to their corresponding parameterless getter on the same value type.
+- Resolve a direct CIL producer and its base chain for Unity object lifetime checks. Exclude branches on bool results of overloaded operators. Treat `isinst` followed by a store and reload of the same local as a type test only if no branch enters that sequence after `isinst`.
+- Match a unique status call, register test and conditional branch to the corresponding CIL call followed by `pop`. Prefer the status finding to a duplicate query finding.
+- Check constructor defaults against bounded CIL constructor chains. Check foreign writes resolved in the same native block against stores and setters.
 
 - Match each native field ID against all constants compared with that receiver, field and type in CIL. Include branch and value comparisons. Require unique sites for order checks.
 - Exclude exact `NotImplementedException` placeholders from overload comparisons. Keep their body obligations open.
@@ -335,7 +350,7 @@ Parse the primary source file before its partial files. Sort paths by the stem w
 
 ### Parity catalog
 
-The inventory describes 73 invariants and enumerates **74 distinct reporting codes**. Keep all 74 IDs. This design groups 73 as semantic or metadata checks and keeps `ISIL_TRUNCATED_SIZE_GAP` as a separate completeness diagnostic. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
+The catalog contains **77 distinct reporting codes**, including the separate completeness diagnostic `ISIL_TRUNCATED_SIZE_GAP`. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -349,7 +364,8 @@ The inventory describes 73 invariants and enumerates **74 distinct reporting cod
 
 | Fields and writes | Severity | Report when |
 |---|---|---|
-| `FIELD_MISSING` | H/M | A proven user field access vanishes. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field. |
+| `CTOR_MISSING_INIT` | H | A constructor omits a nonzero default or allocation on the entry receiver or its own static field. |
+| `FIELD_MISSING` | H/M | A proven user field access vanishes. This includes a missing write through a resolved getter result or field load. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field. |
 | `FIELD_WRITE_MISSING` | H | A non-constructor bounded native method writes a user field (direct, RMW, coalesced or write-barrier store) and candidate CIL never writes it. |
 | `FIELD_RMW_SIGN_MISMATCH` | H | A bounded non-opaque method applies a unique numeric read-modify-write direction (+= vs -=) to a field on native and the strictly opposite unique direction in candidate CIL. |
 | `FIELD_MULTIPLICITY_MISMATCH` | H | Repeated foreign component/object dereferences collapse to one with no explained local reuse. |
@@ -406,6 +422,8 @@ The inventory describes 73 invariants and enumerates **74 distinct reporting cod
 | `BRANCH_INT_RETURN_MISMATCH` | H | Reachable integer/enum literal returns differ in an acyclic multi-exit method. |
 | `TAIL_MERGE_RETURN_MISMATCH` | H | Native integer/enum constant returns across single or tail-merged ret epilogues differ from the candidate CIL constant return set. |
 | `GUARD_RETURN_CONSTANT_SWAP` | H | A single-site boolean guard call selects the same two distinct integer/enum constants on native and candidate CIL with inverted branch polarity. |
+| `UNITY_OBJECT_NULL_COALESCING` | H | A raw branch or null comparison on a Unity object bypasses Unity equality. |
+| `RETURN_VALUE_IGNORED` | H | Native code branches on a bool or integer status. CIL pops the result of the same unique call. |
 | `DISCARDED_QUERY_RETURN` | H | A single-site non-void query call (`Is*`/`Has*`/`Can*`/`Get*`, or `System.Boolean`-returning `Try*`) is immediately popped in candidate CIL while native consumes `AL`/`EAX`/`RAX`. |
 | `SWITCH_INT_RETURN_MISSING` | H | A proven jump-table return immediate of at least 2 is absent from CIL return values. |
 | `BITMASK_SWITCH_MISMATCH` | H | A decoded bitmask case of at least 2 disappears from the equivalent CIL dispatch. |

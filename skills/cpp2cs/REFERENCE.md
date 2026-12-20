@@ -81,7 +81,7 @@ For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `
 
 ## Offline recovery and incremental stub filling
 
-`lift --tier 0 --out DIR` and `lift --tier 1 --out DIR` run offline without a model. Every lifted body must compile cleanly with Roslyn and pass all 74 parity rules with zero findings on that method; any body that fails either check is automatically reverted to its throwing placeholder.
+`lift --tier 0 --out DIR` and `lift --tier 1 --out DIR` run offline without a model. Every lifted body must compile cleanly with Roslyn and pass all enabled parity checks with zero findings on that method; any body that fails either check is automatically reverted to its throwing placeholder.
 
 For a Unity 6 build without an exported metadata initializer, check the draft before treating a cold call as application code. On Win64, cpp2cs can identify the internal tagged-slot resolver. It keeps the guard open if it cannot prove the helper, the slots or the register widths on every continuation path. Keep any unresolved initialization call in review.
 
@@ -98,7 +98,30 @@ Tier 1 first runs Tier 0. On Win64 it can also recover longer call chains and bo
 
 On an existing partially recovered workspace, run `lift --tier 1 --fill-stubs --out DIR` or `lift --tier 0 --fill-stubs --out DIR` (optionally with `--assembly` and parity switches such as `--check-extra-game-calls`). `--fill-stubs` loads all `.cs` files in each target assembly's source directory (including split `partial class` files), replaces only exact `throw new NotImplementedException();` placeholders (and auto-property `{ _ = field; throw new NotImplementedException(); }` stubs) via Roslyn syntax-tree rewriting, preserves all recovered bodies, comments, `using` directives and formatting, and automatically reverts any newly filled method that causes a compile error or parity finding.
 
+## Zero-stub gate
+
+```sh
+cpp2cs check-reachability --dll-dir Managed --game-assemblies GameCore,GameUI \
+  --binary GameAssembly.dll --metadata global-metadata.dat --json gate.json --tsv gate.tsv
+```
+
+Scan one directory of managed implementations. Repeat `--game-assemblies` or separate names with commas. The default is `Assembly-CSharp`. Supply both native files or neither. Without them, no site is exempt. JSON v1 contains `schemaVersion`, `counts` and `items`. Each item and TSV row contains `bucket`, `method` and `path`.
+
+| Bucket | Action |
+|---|---|
+| `game_reachable_unrecovered` | Exit 2. Repair the stub and recompile. The shortest witness starts at a game method and can cross DLLs, delegate targets and virtual or interface calls. |
+| `native_intentional` | Informational, including in strict mode. The matching native method constructs or raises the same exception. An untyped throw is insufficient. |
+| `third_party_uncalled_roots` | No path from the selected game DLLs. Review the shortest path from a constructor, callback, runtime initializer or virtual root. An empty path means no known root. Add `--strict-third-party` for exit 2 on this bucket. |
+
+The gate replaces a scene-only count. It cannot see all reflection, dynamically loaded code or serialized callbacks. Include all dependencies and test those paths at runtime. The native exemption applies only to this gate, not to `verify` publication.
+
 ## Scoped verification and slice idioms
+
+Start with a whole-assembly run. Select the original image with `--assembly GameCore.dll`. Use `--assembly-alias ExampleMiddleware=Game.Middleware --assembly-alias ExampleTools=Game.Middleware` for a merge. Supply the final DLLs in `--assemblies DIR` or add their directory as `--reference DIR` for source. Use direct original-to-final mappings, not chains. Recheck baselines when the map or policy changes.
+
+For Unity value inlining, compare the exact getter. Vector2 and Vector3 support zero and one. Vector3 also supports up, right and forward. Check Quaternion and Matrix4x4 identity and Color white, black and clear. A different value is not interchangeable.
+
+Follow `MoveNext` state dispatch instead of RVA order. A continuation can precede its setup. Preserve virtual calls, exception landing pads and writes before a trap. A speculative guard can route a null into an unrelated else arm. Compare an old float value before mutating its field if the native code does so.
 
 During iterative recovery, pass repeatable `--type NAME` (exact metadata type name, automatically including nested `+` types) or `--type-prefix PREFIX` on `verify`. Type filters are mutually exclusive with `--method` and `--write-baseline`, and disable `DIR/verified/` publication.
 
@@ -161,7 +184,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 74 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 77 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -175,7 +198,8 @@ The tables list 74 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 
 | Fields and writes | Severity | Report when |
 |---|---|---|
-| `FIELD_MISSING` | H/M | A proven user field access vanishes. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field. |
+| `CTOR_MISSING_INIT` | H | A constructor omits a nonzero default or allocation on the entry receiver or its own static field. |
+| `FIELD_MISSING` | H/M | A proven user field access vanishes. This includes a missing write through a resolved getter result or field load. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field. |
 | `FIELD_WRITE_MISSING` | H | A non-constructor bounded native method writes a user field (direct, RMW, coalesced or write-barrier store) and candidate CIL never writes it. |
 | `FIELD_RMW_SIGN_MISMATCH` | H | A bounded non-opaque method applies a unique numeric read-modify-write direction (+= vs -=) to a field on native and the strictly opposite unique direction in candidate CIL. |
 | `FIELD_MULTIPLICITY_MISMATCH` | H | Repeated foreign component/object dereferences collapse to one with no explained local reuse. |
@@ -232,6 +256,8 @@ The tables list 74 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `BRANCH_INT_RETURN_MISMATCH` | H | Reachable integer/enum literal returns differ in an acyclic multi-exit method. |
 | `TAIL_MERGE_RETURN_MISMATCH` | H | Native integer/enum constant returns across single or tail-merged ret epilogues differ from the candidate CIL constant return set. |
 | `GUARD_RETURN_CONSTANT_SWAP` | H | A single-site boolean guard call selects the same two distinct integer/enum constants on native and candidate CIL with inverted branch polarity. |
+| `UNITY_OBJECT_NULL_COALESCING` | H | A raw branch or null comparison on a Unity object bypasses Unity equality. |
+| `RETURN_VALUE_IGNORED` | H | Native code branches on a bool or integer status. CIL pops the result of the same unique call. |
 | `DISCARDED_QUERY_RETURN` | H | A single-site non-void query call (`Is*`/`Has*`/`Can*`/`Get*`, or `System.Boolean`-returning `Try*`) is immediately popped in candidate CIL while native consumes `AL`/`EAX`/`RAX`. |
 | `SWITCH_INT_RETURN_MISSING` | H | A proven jump-table return immediate of at least 2 is absent from CIL return values. |
 | `BITMASK_SWITCH_MISMATCH` | H | A decoded bitmask case of at least 2 disappears from the equivalent CIL dispatch. |
@@ -259,7 +285,15 @@ Shim checks compare selected original image identities to managed candidates sup
 
 ## Post-parity verification
 
-Static code parity and static asset audits do not prove runtime equivalence. Run these checks before release:
+Static code parity and static asset audits do not prove runtime equivalence.
+
+**Early scene sweep.** Use the external Unity Test Framework in batch mode with PlayMode tests. Load every enabled scene and every other authored entry scene. Wait for initialization and activate normally inactive paths. Record load outcomes, exceptions and timeouts. Require the executed set to match the inventory. Run GPU checks separately on a rendering host.
+
+**Progression graph.** Enumerate starts, unlock conditions, transitions, saves and endings from authored data. Walk from each legal start. Exercise each edge with its prerequisites. Verify that the expected next state persists after reload. Explain every unreachable node and unintended dead end.
+
+**Zero-test-code release boundary.** Put editor-only drivers under `Assets/Editor/`. Keep PlayMode tests in test-only assemblies. Use a separate test build for player probes. Build Release from clean inputs without test defines. Inspect each shipped `Managed/` DLL with Cecil or another IL reader. For IL2CPP inspect the managed inputs before conversion too. Reject test assemblies, references, probe types, embedded test strings and test startup hooks. A passing reachability check does not perform this audit.
+
+Run these additional checks before release:
 
 1. **Clean-context pre-release review**: Review each critical subsystem in a fresh context from the original binary evidence and player data only. Do not assume earlier recovery notes are complete.
 2. **Multi-run state and event leaks**: Start, reset and reload gameplay sessions multiple times. Check static caches, singleton state and event subscriptions (`+=` without matching `-=`) for cross-run accumulation.
