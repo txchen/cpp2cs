@@ -34,6 +34,161 @@ public sealed class ShaderInspectionTests
     }
 
     [Fact]
+    public void MatchBlobDirectoryAcrossSegmentsAndKeepReflectionAuthoritative()
+    {
+        var parameters = ShaderParameters.Parse("""
+            Shader:
+              m_ParsedForm:
+                m_NameIndices:
+                - first: UnityPerMaterial
+                  second: 0
+                - first: _ExampleWind
+                  second: 1
+                progFragment:
+                  m_SubPrograms:
+                  - m_BlobIndex: 1
+                    m_Parameters:
+                      m_ConstantBuffers:
+                      - m_NameIndex: 0
+                        m_MatrixParams:
+                        - {m_NameIndex: 1, m_Index: 16, m_RowCount: 3}
+                      m_ConstantBufferBindings:
+                      - {m_NameIndex: 0, m_Index: 2}
+                  - m_BlobIndex: 0
+                    m_TextureBindings:
+                    - {m_Name: _ExampleWater, m_BindIndex: 3}
+            """);
+        Assert.NotNull(parameters);
+        var reflected = Assert.Single(Dxbc.Read(Container(flags: 0), 1, false)) with { Offset = 100, Instructions = ["mov r0, cb2[1]"] };
+        var first = new ShaderProgram(1, 100, "ps_5_0", [], [], [], [], ["mov r0, cb2[3].xyzw"]);
+        var second = new ShaderProgram(1, 200, "ps_5_0", [], [], [], [], ["sample r0, v0, t3, s0"]);
+        parameters.Apply(4, Words(2, 200, 40, 1, 100, 100, 1), []);
+        parameters.Apply(4, new byte[240], [reflected, first, second]);
+        Assert.False(Assert.Single(Assert.Single(reflected.Buffers).Variables).Used);
+        Assert.Equal("Surface", Assert.Single(reflected.Bindings).Name);
+        Assert.Equal(new ShaderVariable("_ExampleWind", 16, 48, "float3x4", true),
+            Assert.Single(Assert.Single(first.Buffers).Variables));
+        Assert.Empty(second.Buffers);
+        Assert.True(Assert.Single(second.Bindings).Used);
+    }
+
+    [Fact]
+    public void DistinguishPackedLanesAndRejectIndirectRegistersAndAmbiguousVariants()
+    {
+        var parameters = ShaderParameters.Parse("""
+            Shader:
+              m_ParsedForm:
+                progVertex:
+                  m_SubPrograms:
+                  - m_BlobIndex: 0
+                  - m_BlobIndex: 0
+                  - m_BlobIndex: 1
+                    m_TextureParams:
+                    - {m_Name: _ExampleOther, m_Index: 2}
+                  - m_BlobIndex: 1
+                  m_CommonParameters:
+                    m_ConstantBuffers:
+                    - m_Name: UnityPerMaterial
+                      m_VectorParams:
+                      - {m_Name: _ExampleX, m_Index: 16, m_Dim: 1}
+                      - {m_Name: _ExampleY, m_Index: 20, m_Dim: 1}
+                      - {m_Name: _ExampleZ, m_Index: 32, m_Dim: 1}
+                    m_ConstantBufferBindings:
+                    - {m_Name: UnityPerMaterial, m_Index: 2}
+            """);
+        Assert.NotNull(parameters);
+        ShaderProgram first = new(0, 0, "vs_5_0", [], [], [], [],
+            ["mov r0.x, cb2[1].xyzw", "mov r1, cb2[2 + r0.y]", "mov r2, cb12[2]"]);
+        ShaderProgram second = new(0, 4, "vs_5_0", [], [], [], [], ["sample r1, v0, t2, s0"]);
+        parameters.Apply(4, "DXBCDXBC"u8, [first, second]);
+        Assert.Equal([true, false, false], Assert.Single(first.Buffers).Variables.Select(v => v.Used));
+        Assert.Empty(second.Bindings);
+    }
+
+    static void ApplyParameters(string yaml, ShaderProgram program)
+    {
+        var parameters = ShaderParameters.Parse(yaml);
+        Assert.NotNull(parameters);
+        parameters.Apply(4, "DXBC"u8, [program]);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void DoNotSupplementPartialReflection(bool buffer, bool binding)
+    {
+        ShaderProgram program = new(0, 0, "vs_5_0", [], [], [], [], ["mov r0, cb2[0]"]);
+        if (buffer) program.Buffers.Add(new("ExampleConstants", 16, []));
+        if (binding) program.Bindings.Add(new("ExampleConstants", "cbuffer", 2, 1, 0));
+        ApplyParameters("""
+            Shader:
+              m_ParsedForm:
+                progVertex:
+                  m_SubPrograms:
+                  - m_BlobIndex: 0
+                    m_ConstantBuffers:
+                    - m_Name: UnityPerMaterial
+                    m_ConstantBufferBindings:
+                    - {m_Name: UnityPerMaterial, m_Index: 2}
+                    m_TextureParams:
+                    - {m_Name: _ExampleWater, m_Index: 0}
+            """, program);
+        Assert.Equal(buffer ? 1 : 0, program.Buffers.Count);
+        Assert.Equal(binding ? 1 : 0, program.Bindings.Count);
+    }
+
+    [Fact]
+    public void RejectReadsOfCollidingConstantBufferSlots()
+    {
+        ShaderProgram program = new(0, 0, "vs_5_0", [], [], [], [], ["mov r0, cb2[0]"]);
+        ApplyParameters("""
+            Shader:
+              m_ParsedForm:
+                progVertex:
+                  m_SubPrograms:
+                  - m_BlobIndex: 0
+                    m_ConstantBufferBindings:
+                    - {m_Name: AdditionalLights, m_Index: 2}
+                  m_CommonParameters:
+                    m_ConstantBuffers:
+                    - m_Name: UnityPerMaterial
+                      m_VectorParams:
+                      - {m_Name: _ExampleWind, m_Index: 0, m_Dim: 4}
+                    m_ConstantBufferBindings:
+                    - {m_Name: UnityPerMaterial, m_Index: 2}
+            """, program);
+        Assert.False(Assert.Single(Assert.Single(program.Buffers).Variables).Used);
+        Assert.Equal(2, program.Bindings.Count);
+        Assert.All(program.Bindings, b => Assert.False(b.Used));
+    }
+
+    [Theory]
+    [InlineData("dp2_sat r0.x, cb2[0].xyzw, r1.xyzw", false)]
+    [InlineData("dp3_sat r0.x, cb2[0].xyzw, r1.xyzw", true)]
+    [InlineData("frc r0.xy, cb2[0].xyzw", false)]
+    [InlineData("deriv_rtx_coarse_sat r0.y, cb2[0].xzwy", true)]
+    public void RespectPackedScalarReadMasks(string instruction, bool readsZ)
+    {
+        ShaderProgram program = new(0, 0, "vs_5_0", [], [], [], [], [instruction]);
+        ApplyParameters("""
+            Shader:
+              m_ParsedForm:
+                progVertex:
+                  m_SubPrograms:
+                  - m_BlobIndex: 0
+                    m_ConstantBuffers:
+                    - m_Name: UnityPerMaterial
+                      m_VectorParams:
+                      - {m_Name: _ExampleZ, m_Index: 8, m_Dim: 1}
+                      - {m_Name: _ExampleW, m_Index: 12, m_Dim: 1}
+                    m_ConstantBufferBindings:
+                    - {m_Name: UnityPerMaterial, m_Index: 2}
+            """, program);
+        Assert.Equal([readsZ, false], Assert.Single(program.Buffers).Variables.Select(v => v.Used));
+    }
+
+    [Fact]
     public void InspectPackedTablesAndProgramsInsideUnityHeaders()
     {
         byte[] data = [.. Words(42), .. Container()];

@@ -1,11 +1,16 @@
 using System.Buffers.Binary;
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace Cpp2Cs.Assets;
 
 sealed record ShaderVariable(string Name, int Offset, int Size, string Type, bool Used = false);
 sealed record ShaderBuffer(string Name, int Size, List<ShaderVariable> Variables);
-sealed record ShaderBinding(string Name, string Kind, int BindPoint, int Count, int Dimension);
+sealed record ShaderBinding(string Name, string Kind, int BindPoint, int Count, int Dimension)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? Used { get; init; }
+}
 sealed record ShaderSemantic(string Name, int Index, uint Register, int Mask, int? UsedMask);
 sealed record ShaderProgram(int Block, int Offset, string Model, List<ShaderBuffer> Buffers, List<ShaderBinding> Bindings,
     List<ShaderSemantic> Inputs, List<ShaderSemantic> Outputs, List<string>? Instructions);

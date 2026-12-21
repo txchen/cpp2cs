@@ -252,6 +252,89 @@ public sealed class ShaderVerificationTests : IDisposable
         Codes();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RecoverOnlyReadUnityShaderParametersWithoutReflection(bool disasm)
+    {
+        byte[] code = Words(0x10050, 34,
+            0x04000059, 0x208000, 2, 5,
+            0x06000036, 0x1000f2, 0, 0x208e46, 2, 1,
+            0x09000045, 0x1000f2, 1, 0x101e46, 0, 0x107e46, 3, 0x106000, 0,
+            0x090000a7, 0x1000f2, 2, 0x10000a, 1, 0x4001, 0, 0x107e46, 4,
+            0x030000a1, 0x107000, 6, 0x0100003e);
+        byte[] data = [.. "DXBC"u8, .. new byte[16], .. Words(1, 44 + code.Length, 1, 36), .. "SHEX"u8, .. Words(code.Length), .. code];
+        byte[] block = [0xf0, (byte)(data.Length - 15), .. data];
+        string yaml = Path.Combine(root, "ExampleWind.shader");
+        File.WriteAllText(yaml, $$"""
+            Shader:
+              m_ParsedForm:
+                m_SubShaders:
+                - m_Passes:
+                  - m_NameIndices:
+                      UnityPerMaterial: 0
+                      _ExampleWind: 1
+                      _Padding: 2
+                      _ExampleWater: 3
+                      _ExamplePoints: 4
+                      _UnusedBuffer: 5
+                      _UnusedMap: 6
+                    progVertex:
+                      m_SubPrograms:
+                      - m_BlobIndex: 0
+                        m_GpuProgramType: 16
+                        m_Parameters:
+                          m_ConstantBufferBindings:
+                          - m_NameIndex: 0
+                            m_BindIndex: 2
+                          m_TextureParams:
+                          - m_NameIndex: 3
+                            m_Index: 3
+                            m_Dim: 2
+                          - m_NameIndex: 6
+                            m_Index: 13
+                          m_BufferParams:
+                          - m_NameIndex: 4
+                            m_Index: 4
+                          - m_NameIndex: 5
+                            m_Index: 6
+                      m_CommonParameters:
+                        m_ConstantBuffers:
+                        - serializedVersion: 2
+                          m_NameIndex: 0
+                          m_VectorParams:
+                          - m_NameIndex: 1
+                            m_Index: 16
+                            m_Dim: 4
+                          - m_NameIndex: 2
+                            m_Index: 80
+                            m_Dim: 4
+                          m_Size: 96
+                m_Name: ExampleCutout
+              platforms: [4]
+              offsets: [0]
+              compressedLengths: [{{block.Length}}]
+              decompressedLengths: [{{data.Length}}]
+              compressedBlob: {{Convert.ToHexString(block)}}
+            """);
+        ShaderInspection.Run(yaml, null, disasm, Dxbc);
+        var program = Assert.Single(Assert.Single(ShaderEvidence.Read(Dxbc)).Programs);
+        var buffer = Assert.Single(program.Buffers);
+        Assert.Equal("UnityPerMaterial", buffer.Name);
+        Assert.Equal([new ShaderVariable("_ExampleWind", 16, 16, "float4", disasm),
+            new ShaderVariable("_Padding", 80, 16, "float4", false)], buffer.Variables);
+        Assert.Equal(5, program.Bindings.Count);
+        Shader("return 0;");
+        if (disasm)
+        {
+            var items = Check().Items;
+            Assert.Equal(["SHADER_UNUSED_DXBC_TEXTURE", "SHADER_UNUSED_DXBC_UNIFORM", "SHADER_VFX_BUFFER_MISSING"], items.Select(i => i.Code));
+            Assert.Contains("_ExampleWind", items[1].Detail);
+            Shader("return tex2D(_ExampleWater, uv);", vertex: "return _ExampleWind * _ExamplePoints[0];");
+        }
+        Codes();
+    }
+
     [Fact]
     public void RequireUsedUniformsInReachableBodiesAcrossStages()
     {
@@ -300,6 +383,7 @@ public sealed class ShaderVerificationTests : IDisposable
             "_CascadeShadowSplitSpheres0", "_CascadeShadowSplitSpheres1", "_CascadeShadowSplitSpheres2", "_CascadeShadowSplitSpheres3",
             "_CascadeShadowSplitSphereRadii", "_ShadowPancaking", "_AmbientOcclusionParam", "_SubtractiveShadowColor",
             "_LightShadowData", "_LightSplitsNear", "_LightSplitsFar",
+            "_TimeParameters", "_ShaderGraphTime", "_VFX_State", "_TMP_Settings", "_Shapes_Params", "_SSU_Time",
             "_AdditionalLightsCount", "_GlossyEnvironmentColor", "_CameraDepthTexture", "_BlitScaleBias", "_Surface", "_Blend", "_Cull",
             "_ZWrite", "_SrcBlend", "_DstBlend", "_QueueOffset", "_ReceiveShadows", "_MainTex_ST", "_MainTex_TexelSize", "_Sky_HDR",
             "hlslcc_mtx4x4unity_ObjectToWorld", "CBUFFER_TEST", "nbMax", "seed", "deltaTime", "systemSeed", "_GlobalWindScale"];
@@ -317,7 +401,8 @@ public sealed class ShaderVerificationTests : IDisposable
 
     void Programs(params object[] programs)
     {
-        File.WriteAllText(Dxbc, JsonSerializer.Serialize(new { shaders = new[] { new { name = "ExampleCutout", programs } } }));
+        File.WriteAllText(Dxbc, JsonSerializer.Serialize(new { shaders = new[] { new { name = "ExampleCutout", programs } } },
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
     }
 
     static object VertexProgram(int colorMask) => new
@@ -498,6 +583,34 @@ public sealed class ShaderVerificationTests : IDisposable
         Codes();
         Shader("return c;", header: "float Count() { return GetAdditionalLightsCount(); }");
         Codes();
+    }
+
+    [Fact]
+    public void IgnoreUnboundAdditionalLightsInCommonParameters()
+    {
+        Asset("Renderer.asset", "UniversalRendererData:\n  m_RenderingMode: 2");
+        Shader("return c;");
+        var parameters = ShaderParameters.Parse("""
+            Shader:
+              m_ParsedForm:
+                progFragment:
+                  m_SubPrograms:
+                  - m_BlobIndex: 0
+                  m_CommonParameters:
+                    m_ConstantBuffers:
+                    - m_Name: AdditionalLights
+                      m_VectorParams:
+                      - {m_Name: _AdditionalLightsCount, m_Index: 0, m_Dim: 1}
+            """);
+        Assert.NotNull(parameters);
+        ShaderProgram program = new(0, 0, "ps_5_0", [], [], [], [], ["mov r0, cb2[0]"]);
+        parameters.Apply(4, "DXBC"u8, [program]);
+        Assert.Equal("AdditionalLights", Assert.Single(program.Buffers).Name);
+        Programs(program);
+        var report = Check();
+        Assert.True(report.ForwardPlus);
+        Assert.Equal(1, report.MatchedDxbc);
+        Assert.Empty(report.Items);
     }
 
     [Fact]

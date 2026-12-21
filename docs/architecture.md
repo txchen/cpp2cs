@@ -67,16 +67,20 @@ Read ShaderLab sources and material and renderer YAML under `Assets/`. Reuse the
 
 Read the `shaders` array from `inspect-shaders --disasm --out shaders.json`. Match a unique GUID first, then a unique exact name. Use `programs[].model`, `bindings`, `buffers`, `inputs` and `instructions`. Ignore compute programs. Resource checks cover the shader as a whole. The report has no program-to-pass index. Do not infer a forward discard from mixed multipass evidence. Missing reflection is not evidence that the original had no bindings.
 
-Inspection sets `buffers[].variables[].used` from RDEF `uFlags & D3D_SVF_USED` (bit value 2). Skip variables without this flag in older JSON. Do not infer a read from a shared constant register. Check exact identifiers in reachable code, not ShaderLab properties or global declarations.
+Inspection sets `buffers[].variables[].used` from RDEF `uFlags & D3D_SVF_USED` (bit value 2). Use Unity 6 YAML only when both reflected buffers and bindings are empty. Resolve `m_NameIndex` through the pass's `m_NameIndices`. Match `m_BlobIndex` to the platform directory entry (offset, length, segment) and shader stage. Combine `m_CommonParameters` with the matching subprogram's parameters. Do not merge unrelated variants.
+
+Join `m_ConstantBuffers` to `m_ConstantBufferBindings` by name. Use the binding's `m_Index` or `m_BindIndex` as the slot. Vector and matrix `m_Index` values are byte offsets. With `--disasm`, check literal `cbN[register]` reads in SHEX or SHDR against the 16-byte registers covered by the variable. Exclude declarations and dynamic indices. Check component selection for packed values. Do not attribute a read to a slot shared by different constant buffers. Recover texture and buffer slots from YAML in the same fallback. Set the optional `bindings[].used` flag from sample, gather or load operands on `tN`. Without disassembly, report the YAML declarations but do not claim reads.
+
+Skip variables without `used` in older JSON. Bindings without the optional flag retain the RDEF rules. Check exact identifiers in reachable code, not ShaderLab properties or global declarations.
 
 Use ISGN `inputs[].usedMask`, not the declared `mask`. Skip missing signatures and unknown color masks. For this positive read check, omit branches with unresolved guards. Bind the vertex entry parameter or its struct field by semantic. Follow simple assignments and helper arguments to position, clip or returned values. For other vertex output fields, require a consumer in the fragment stage. An unread copy into a shared struct is not evidence.
 
 | Code | Severity | Evidence |
 |---|---|---|
 | `SHADER_MISSING_DISCARD` | HIGH | Forward fragment lacks `clip` or `discard` despite pixel `discard_z` or `discard_nz` evidence or an opaque AlphaTest queue. |
-| `SHADER_VFX_BUFFER_MISSING` | HIGH | Vertex or geometry RDEF buffer lacks an indexed read or load. Exclude engine resources. |
+| `SHADER_VFX_BUFFER_MISSING` | HIGH | Vertex or geometry buffer from RDEF or a matching YAML load lacks an indexed read or load. Exclude engine resources. |
 | `SHADER_UNUSED_DXBC_TEXTURE` | HIGH | A non-engine texture slot used by sample, gather or load has no source sample or load. With no instructions use the RDEF texture binding. |
-| `SHADER_UNUSED_DXBC_UNIFORM` | HIGH | RDEF marks a custom scalar or vector as used, but no reachable pass body references its exact name. Ignore engine uniforms, generated texture fields and VFX state. |
+| `SHADER_UNUSED_DXBC_UNIFORM` | HIGH | RDEF or a matched YAML register read identifies a used custom uniform, but no reachable pass body references its exact name. Ignore engine uniforms, generated texture fields and VFX state. |
 | `SHADER_VERTEX_INPUT_MISMATCH` | HIGH | A complete pass consumes a `COLOR` or `COLOR0` vertex input. Every matched `vs_5_0` has a nonempty input signature and none reads any color channel. |
 | `SHADER_PREMULTIPLY_ALPHA_MISSING` | MEDIUM | `Blend One OneMinusSrcAlpha` lacks a recognizable RGB by alpha multiply or premultiply helper. Distinguish direct DXBC samples and simple output multiplies. Report unknown for other shapes. |
 | `SHADER_MISSING_FORWARD_PLUS` | HIGH | A Universal Renderer asset has `m_RenderingMode: 2`. A UniversalForward pass queries additional lights without both the clustered multi-compile variant and light loop, or lacks additional light variants despite original light bindings. |
@@ -93,6 +97,7 @@ Exit 0 without HIGH findings. Exit 2 for HIGH findings, or any finding with `--s
 | SCRIPT_REMAP | UNRESOLVED_SCRIPT_GUID |
 | SHADER_REFERENCE_TYPE | No separate audit code |
 | No automatic repair | SHADER_PROPERTY_TYPE_MISMATCH |
+| No automatic repair | LUT_INVALID_IMPORT_SETTINGS, TEXTURE_LINEAR_MARKED_SRGB, RENDERING_LAYER_MASK_ZERO |
 | SPRITE_PADDING | SPRITE_ATLAS_PADDING_LOST |
 | OGG_HEADER_CRC | AUDIO_OGG_CHANNEL_OR_CRC |
 | AUDIO_QUALITY_META | AUDIO_META_QUALITY_ZERO |
@@ -110,6 +115,12 @@ Exit 0 without HIGH findings. Exit 2 for HIGH findings, or any finding with `--s
 | No automatic repair | DUMMY_SHADER_PRESENT, MATERIAL_SHADER_PROP_MISSING, TILE_EMPTY_SPRITE, SHADER_FIND_MISSING, SHADER_RUNTIME_KEYWORD_STRIPPED, MATERIAL_ALPHATEST_CUTOFF_ONE, SHADER_DOUBLE_VERTEX_COLOR, SHADER_SPRITE_MISSING_RENDERER_COLOR, SHADER_UI_MISSING_PER_RENDERER_DATA |
 | No automatic repair | ANIM_EVENT_MISSING_RECEIVER, UNITY_EVENT_BROKEN_BINDING, UNITY_EVENT_MISSING_ASSEMBLY, CONTROLLER_BROKEN_REF, ADDRESSABLE_GUID_MISSING, QUALITY_STANDALONE_MISMATCH, RUNTIME_INIT_ON_LOAD_MISSING |
 | No automatic repair | SPINE_PMA_ALPHA_IS_TRANSPARENCY, TEXTURE3D_ZERO_FLIPBOOK, WAV_INVALID_HEADER, SHIM_SCRIPT_AMBIGUOUS, SHIM_FIELD_UNREAD, CLIP_TRANSITION_EARLY_END, MANIFEST_FILE_MISSING, MANIFEST_HASH_MISMATCH, MANIFEST_UNEXPECTED_FILE |
+
+Report metadata drift at the binding site. Include priority in `detail`, not a new schema field. Require one live Texture2D importer per GUID. Ignore missing settings and disabled platform overrides.
+
+- `LUT_INVALID_IMPORT_SETTINGS` (HIGH): A ColorLookup volume component binds a texture with nonzero `sRGBTexture`, `enableMipMap`, `textureCompression` or `textureType`. Keep component references within one YAML document.
+- `TEXTURE_LINEAR_MARKED_SRGB` (MEDIUM): Require `m_ActiveColorSpace: 1` in `ProjectSettings/ProjectSettings.asset` and `sRGBTexture: 1` on a known data slot in `m_TexEnvs`. Check only importers with `textureType` absent or set to 0, 2 or 8. Unity imports NormalMap and other linear-only types as linear regardless of this flag. Do not infer texture use from its filename.
+- `RENDERING_LAYER_MASK_ZERO` (MEDIUM): Require explicit `m_RenderingLayerMask: 0` on a scene or prefab Light. Ignore disabled components and inactive GameObjects, including their children.
 
 Use PNG and TGA dimensions. Limit the point-filter heuristic to 512 pixels per side. Check active platform settings for DXT, BC or Crunch dimensions not divisible by four. Flag uncompressed color art when the original used block compression or when no source matches and the image has at least 1,048,576 pixels. Exclude known UI and font textures, sprites, normal maps, readable textures and data lookups from the expansion rule. Follow scene and prefab UI bindings through material GUIDs to shader GUIDs for the PerRendererData check.
 

@@ -1,9 +1,9 @@
 ---
 name: cpp2cs
-description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity assets and portability, restore texture compression, inspect serialized shader DXBC, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
+description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity metadata drift, silent degradation and portability, restore texture compression, inspect serialized shader DXBC, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Check for `0.19.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
+Run `cpp2cs --version`. Check for `0.20.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
 ## Choose the starting point
 
@@ -18,7 +18,7 @@ For native commands, pass `--binary GameAssembly.dll --metadata global-metadata.
 
 1. **Inspect.** Run `cpp2cs inspect` with the pair. Check for `PE32+ AMD64` or `ELF64 AMD64 SysV`, metadata 27–31, 39 or 108, unique registration and the requested images. Copy exact method keys. For a dependency inventory, repeat `--coupling PREFIX`. Use `--project DIR` for a scene frontier, not a release gate.
 2. **Prepare.** For project export, run `dummy --out declarations` and use those DLLs with AssetRipper outside the checkout. Run `scaffold --out work --script-identity-map`. Check `work/src` and `script-identity-map.json`. Use separate workspaces for different builds.
-3. **Recover middleware first.** Trace runtime decoders, data loaders and shims. Exercise representative inputs and error paths before bulk gameplay batches. A compiling shim with an empty body is not evidence of behavior.
+3. **Recover middleware first.** Trace runtime decoders, data loaders and shims. Apply the [silent-degradation recovery playbook](#silent-degradation-recovery-playbook) before bulk gameplay batches. A compiling shim with an empty body is not evidence of behavior.
 4. **Lift offline.** Run `lift --tier 1 --out work` without chat options. Use `--tier 0` for the smaller pass. On edited source, use `--fill-stubs` to replace only exact placeholders. Check lifted and reverted counts and `needs-review.json`. See [offline limits](REFERENCE.md#offline-recovery-and-incremental-stub-filling).
 5. **Inspect open bodies.** Run `slice --method KEY`. Repeat `--method`, or use `--methods-file FILE` with optional `--out DIR`. Check unknowns, generated children, virtual slots, exception paths and runtime helpers against [slice idioms](REFERENCE.md#scoped-verification-and-slice-idioms). Submit a block or matching declaration with `apply --method KEY --out work --candidate FILE`. Use `--candidates FILE` for batches. For authorized model repair, see [chat clients and tier selection](REFERENCE.md#model-repair).
 
@@ -42,12 +42,19 @@ Run `cpp2cs check-reachability --dll-dir Managed --game-assemblies GameCore --js
 
 Require zero `game_reachable_unrecovered`. Follow each shortest game path to the first broken body. Review `native_intentional` separately. Inspect `third_party_uncalled_roots` for engine, reflection and asset entry points. Use `--strict-third-party` to block on those stubs too. See [gate scope and reports](REFERENCE.md#zero-stub-gate). A scene-only ledger cannot replace this gate.
 
+## Silent-Degradation Recovery Playbook
+
+1. **Shader fidelity.** Run the [shader gate](#shader-recovery-verification-gate) even after a clean Metal or Vulkan build. Check Unity 6 YAML reads when RDEF is stripped, ISGN vertex color, pixel discard and `.mat` keyword coverage.
+2. **Middleware decoders.** Inventory every serialized discriminant and enum value present in FSM, dialogue and save data. Map each value to its recovered decoder `switch` case. Exercise the branch. Require 100% coverage of observed values and zero silent defaults.
+3. **Audio shims.** Verify event loops beyond the sample boundary, Timeline audio playback, explicit non-spatial 2D routing and dedicated `AudioListener` ownership. Change parameters during playback. Confirm attenuation and filtering respond.
+4. **AssetRipper metadata drift.** Run `audit-assets`. Check Linear LUT, normal and mask importers for `sRGBTexture: 0`. Compare AnimationClip `m_LoopTime`, Light `m_RenderingLayerMask`, TagManager SortingLayers and the Physics2DSettings CollisionMatrix with the original settings. [Triage the three automated checks](REFERENCE.md#metadata-drift).
+
 ## Assets and shaders
 
 Start with the [Non-Code Visual/Audio/Engine Parity Checklist](REFERENCE.md#non-code-visualaudioengine-parity-checklist). After reconstructing shaders, run the [required shader gate](#shader-recovery-verification-gate).
 
 - **Inspect shaders:** Run `inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. See [DXBC and shader classes](REFERENCE.md#shader-inspection).
-- **Vertex displacement and custom surfaces:** Trace RDEF `used` uniforms, especially `_Global*` weather and time inputs. Check ISGN `usedMask` before choosing `uv.y` or `v.color` as a mask.
+- **Vertex displacement and custom surfaces:** Trace `used` uniforms from RDEF or YAML plus disassembly, especially `_Global*` weather and time inputs. Check ISGN `usedMask` before choosing `uv.y` or `v.color` as a mask.
 - **Repair exports:** Follow [asset repair and audit](REFERENCE.md#asset-repair-and-audit). Preview changes with `--dry-run`. If one DLL GUID covers several scripts, remap exact `(fromGuid, fromFileId)` pairs with `--guid-remap`. Never remap that DLL by GUID alone.
 - **Audit:** Follow [before opening scenes](REFERENCE.md#before-opening-scenes-in-unity-editor). Run `audit-assets --project DIR --report -`. Add `--portability` before WebGL or mobile ports. Check shader property types and texture block alignment. Preview `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json` before staging.
 

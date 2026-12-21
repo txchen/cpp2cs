@@ -37,9 +37,12 @@ static class ShaderInspection
             string meta = File.Exists(path + ".meta") ? File.ReadAllText(path + ".meta") : "";
             List<ShaderBlock> blocks = [];
             List<ShaderProgram> programs = [];
+            var parameters = compute ? null : ShaderParameters.Parse(text);
             foreach (var (block, code) in ShaderYaml.DecodedBlocks(text, compute))
             {
-                programs.AddRange(Dxbc.Read(code.Span, blocks.Count, disasm));
+                var decoded = Dxbc.Read(code.Span, blocks.Count, disasm);
+                parameters?.Apply(block.Platform, code.Span, decoded);
+                programs.AddRange(decoded);
                 blocks.Add(block);
             }
             shaders.Add(new(Path.GetRelativePath(root, path), name, ShaderYaml.Guid(meta), compute ? [] : ShaderYaml.SubShaders(text),
@@ -99,7 +102,7 @@ static class ShaderInspection
                     writer.WriteLine($"      cbuffer {buffer.Name} ({buffer.Size} bytes)");
                     foreach (var variable in buffer.Variables) writer.WriteLine($"        +{variable.Offset}: {variable.Type} {variable.Name} ({variable.Size} bytes, used={variable.Used})");
                 }
-                foreach (var binding in program.Bindings) writer.WriteLine($"      {binding.Kind} {binding.Name} slot {binding.BindPoint} count {binding.Count} dimension {binding.Dimension}");
+                foreach (var binding in program.Bindings) writer.WriteLine($"      {binding.Kind} {binding.Name} slot {binding.BindPoint} count {binding.Count} dimension {binding.Dimension}{(binding.Used is bool used ? $" used={used}" : "")}");
                 void Signature(string label, List<ShaderSemantic> values)
                 {
                     foreach (var v in values) writer.WriteLine($"      {label} {v.Name}{v.Index} register {v.Register} mask 0x{v.Mask:X} usedMask 0x{v.UsedMask:X}");

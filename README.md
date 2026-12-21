@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.19.0-$rid.tar.gz"
+archive="cpp2cs-v0.20.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.19.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.20.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.19.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.20.0 --source ./packages
 ```
 
 ### Agent skill
@@ -120,6 +120,16 @@ Use `--report -` or `--json` for one JSON report on stdout without file writes. 
 
 Check each result separately. Omit `--original` here too if unavailable. During iterative recovery, add repeatable `--type NAME` or `--type-prefix PREFIX` on `verify` to check only selected types and their nested children without publishing `verified/`. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with bounded two-level inline checks. For `DUMMY_SHADER_PRESENT`, reconstruct the shader from authorized source or material requirements, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
 
+Check these import and lighting findings before testing scenes:
+
+| Audit code | What to check |
+|---|---|
+| `LUT_INVALID_IMPORT_SETTINGS` | HIGH: A URP ColorLookup texture needs `sRGBTexture`, `enableMipMap`, `textureCompression` and `textureType` set to zero. |
+| `TEXTURE_LINEAR_MARKED_SRGB` | MEDIUM: In a Linear project, disable sRGB for data textures bound to normal, mask, noise and other non-color slots. Check shared color uses first. |
+| `RENDERING_LAYER_MASK_ZERO` | MEDIUM: An active scene or prefab Light has an explicit zero mask. Restore the intended rendering layers. |
+
+See the [silent-degradation recovery playbook](skills/cpp2cs/SKILL.md#silent-degradation-recovery-playbook) for decoder, audio and project settings checks.
+
 `SHADER_PROPERTY_TYPE_MISMATCH` means a ShaderLab property and a program declaration disagree on texture, scalar or vector storage. Check local includes as well as the shader.
 
 `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
@@ -159,7 +169,9 @@ Pass serialized Shader (class 48) or ComputeShader (class 72) YAML, not ShaderLa
 
 `--shader` matches a case-insensitive name substring. Omit `--out` for stdout. A `.json` suffix selects JSON.
 
-Regenerate older inspection reports to include `buffers[].variables[].used`. The uniform check skips variables without this flag. If DXBC lacks `RDEF`, empty reflection does not mean zero uniforms. Read CBuffer byte offsets, texture slots and pass states from the YAML `m_ParsedForm`. Use them with the SM4/SM5 instructions from `--disasm`. Before merging shaders with the same name, compare compiled programs and keyword sets. One shader can have an extra `INSTANCING_ON` variant.
+Unity 6 can strip DXBC `RDEF`. With `--disasm`, inspection matches serialized YAML parameters to each program's constant register and resource reads. For example, byte offset 16 in buffer 2 maps to `cb2[1]`. A shared `UnityPerMaterial` declaration alone does not count. Reflection takes precedence when present. `verify-shaders` reads both forms automatically. Older reports still load. Regenerate them for missing `used` flags and stripped programs.
+
+Before merging shaders with the same name, compare compiled programs and keyword sets. One shader can have an extra `INSTANCING_ON` variant.
 
 ### Shader Recovery Verification Gate
 
@@ -177,7 +189,7 @@ Only `--project DIR` is required. Without `--dxbc FILE`, the check has no origin
 | `SHADER_MISSING_DISCARD` | HIGH: Restore forward fragment clipping. A depth-only clip does not remove solid squares. |
 | `SHADER_VFX_BUFFER_MISSING` | HIGH: Restore vertex or geometry reads of structured or byte-address buffers. |
 | `SHADER_UNUSED_DXBC_TEXTURE` | HIGH: Sample the bound texture. A property is not a sample. |
-| `SHADER_UNUSED_DXBC_UNIFORM` | HIGH: Read each custom scalar or vector that RDEF marks as used. A property or constant buffer declaration is not a read. |
+| `SHADER_UNUSED_DXBC_UNIFORM` | HIGH: Read each custom uniform marked as used by RDEF or by a matching YAML binding and DXBC read. A property or constant buffer declaration is not a read. |
 | `SHADER_VERTEX_INPUT_MISMATCH` | HIGH: Check the displacement or tint mask. The pass consumes vertex color but no original `vs_5_0` signature reads it. |
 | `SHADER_PREMULTIPLY_ALPHA_MISSING` | MEDIUM: Check RGB against output alpha for premultiplied blending. |
 | `SHADER_MISSING_FORWARD_PLUS` | HIGH: Restore clustered light variants and the URP light loop. |

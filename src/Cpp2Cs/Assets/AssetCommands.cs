@@ -121,7 +121,7 @@ static class AssetCommands
                 }
                 if (!repair && ext == ".wav" && AudioAudit.Wav(path) is { } waveIssue) Add(path, "WAV_INVALID_HEADER", waveIssue);
                 if (ext is not (".meta" or ".unity" or ".prefab" or ".controller" or ".asset" or ".anim" or ".mat" or ".vfx" or ".playable")) return;
-                if (!repair && ext is ".mat" or ".vfx") return;
+                if (!repair && (ext == ".vfx" || ext == ".mat" && !audit!.LinearColorSpace)) return;
                 using var reader = new StreamReader(path, new UTF8Encoding(false), true);
                 if (reader.Peek() is < 0 or 0) return;
                 string before = reader.ReadToEnd();
@@ -132,6 +132,7 @@ static class AssetCommands
                 {
                     if (ext == ".meta") ImporterRules.Audit(path, before, pmaTextures!, Add);
                     else audit.Check(path, ext, before, Add);
+                    if (ext == ".mat") return;
                 }
                 string after = importers.Process(path, before, (fix, audit, detail) => Add(path, repair ? fix : audit, detail),
                     repair ? null : (code, detail) => Add(path, code, detail), restoreCompression);

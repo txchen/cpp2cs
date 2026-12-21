@@ -6,8 +6,10 @@ Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. 
 
 - **Inputs:** Run `cpp2cs inspect-shaders --in PATH --disasm` on both class-48 Shader and class-72 ComputeShader YAML. Pass one file with any suffix or scan a directory for `.shader`, `.compute` and shader `.asset` files. Match each compute program to its kernel and variant by block number.
 - **Duplicate names or GUIDs:** Compare subshader tags, pass states and non-modifiable texture bindings. Compare compiled programs and YAML keyword sets before merging. Two shaders with the same name can differ by an `INSTANCING_ON` variant.
-- **DXBC:** Block offsets refer to the compressed blob. Program offsets refer to the decoded block. Check each program's buffer names, byte offsets, sizes, types, resource slots and semantic masks. If `RDEF` is absent, empty reflection does not mean zero uniforms. Read CBuffer byte offsets, texture slots and pass states from the YAML `m_ParsedForm`. Match the bindings to SM4/SM5 instructions from `--disasm`. Hex words preserve unsupported instructions. No DXBC does not imply an empty shader.
-- **Vertex displacement and custom surfaces:** Compare `buffers[].variables[].used` (RDEF) with the active code. Regenerate older reports that lack `used`. Check `inputs[].usedMask` (ISGN) for each vertex variant. A nonzero `mask` alone does not prove a read. Trace the instructions to distinguish `uv.y` from `v.color`.
+- **DXBC:** Block offsets refer to the compressed blob. Program offsets refer to the decoded block. Check each program's buffer names, byte offsets, sizes, types, resource slots and semantic masks. When Unity 6 strips `RDEF`, `--disasm` matches `m_ParsedForm` names and offsets to each program’s SHEX or SHDR reads. Check the pass name table, subprogram blob index and common parameters if a binding is missing. Hex words preserve unsupported instructions. No DXBC does not imply an empty shader.
+- **Vertex displacement and custom surfaces:** Compare `buffers[].variables[].used` (RDEF or a YAML register read) with the active code. Regenerate older reports that lack `used`. Check `inputs[].usedMask` (ISGN) for each vertex variant. A nonzero `mask` alone does not prove a read. Trace the instructions to distinguish `uv.y` from `v.color`.
+
+For example, `m_Index: 16` in a buffer bound at slot 2 maps to `cb2[1]`. A declaration of `cb2[5]` does not prove a read. Check the actual selected lanes. For YAML textures and buffers, trace `bindings[].used` to a sample, gather or load on the matching `tN`. Without disassembly, these declarations do not establish use. Treat unsupported instructions and dynamic indices as gaps, not proof of absence.
 
 ## Shader Recovery Verification Gate
 
@@ -24,7 +26,7 @@ Use the root containing `Assets/`. Keep the two optional reports outside it. Wit
 |---|---|
 | `SHADER_MISSING_DISCARD` | HIGH. Compare pixel `discard_nz` and `discard_z` with the forward fragment. Follow local includes and the active pass defines. A depth-only `clip()` cannot fix an opaque AlphaTest quad. |
 | `SHADER_VFX_BUFFER_MISSING` | HIGH. Restore structured and byte-address buffer reads before computing vertex positions. Check the live effect. |
-| `SHADER_UNUSED_DXBC_TEXTURE` | HIGH. Trace each RDEF texture slot to a sample, gather or load. A ShaderLab property or sampler declaration is insufficient. |
+| `SHADER_UNUSED_DXBC_TEXTURE` | HIGH. Trace each RDEF or YAML texture slot to a sample, gather or load. A ShaderLab property or sampler declaration is insufficient. |
 | `SHADER_UNUSED_DXBC_UNIFORM` | HIGH. Trace each custom `used: true` variable into a reachable expression. Restore missing factors such as `_GlobalWindScale` and `_MinWind`. Declarations do not count. |
 | `SHADER_VERTEX_INPUT_MISMATCH` | HIGH. Compare the mask source with every `vs_5_0` input signature. Check for a missing UV read before adding a vertex color stream. An unread copy into a shared varying does not count. |
 | `SHADER_PREMULTIPLY_ALPHA_MISSING` | MEDIUM. For `Blend One OneMinusSrcAlpha`, compare output RGB and alpha. Check for an already premultiplied texture before adding a multiply. Unknown DXBC does not establish either convention. |
@@ -35,12 +37,11 @@ Exit **0** means no HIGH finding. Exit **2** means at least one HIGH finding or,
 
 ## Non-Code Visual/Audio/Engine Parity Checklist
 
-Check these before broad scene testing:
+Run the [silent-degradation recovery playbook](SKILL.md#silent-degradation-recovery-playbook) before broad scene testing. Also check the following:
 
 - Compare texture `WrapMode` on each axis, `sRGB` and `NormalMap` import settings. Test tiled UVs and lighting.
 - Trace SpriteAtlas requests through `SpriteAtlasManager.atlasRequested`. Confirm that requested sprites load in the player.
-- Exercise audio shim looping, bus volume, 3D attenuation and parameter changes during playback.
-- Compare `TagManager` Sorting Layer IDs and order. Check the `Physics2DSettings` collision matrix for each interacting layer pair.
+- Change bus volume during playback. Compare sorting layer IDs and order. Test each interacting physics layer pair.
 - Render localized text with TMP. Check missing glyphs and fallback fonts.
 
 ## Asset repair and audit
@@ -95,6 +96,14 @@ For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `
 | Manual or agent triage | `ANIM_EVENT_MISSING_RECEIVER`, `UNITY_EVENT_BROKEN_BINDING`, `UNITY_EVENT_MISSING_ASSEMBLY`, `CONTROLLER_BROKEN_REF`, `ADDRESSABLE_GUID_MISSING`, `QUALITY_STANDALONE_MISMATCH`, `RUNTIME_INIT_ON_LOAD_MISSING` |
 | Manual or agent triage | `SPINE_PMA_ALPHA_IS_TRANSPARENCY`, `TEXTURE3D_ZERO_FLIPBOOK`, `WAV_INVALID_HEADER`, `SHIM_SCRIPT_AMBIGUOUS`, `SHIM_FIELD_UNREAD`, `CLIP_TRANSITION_EARLY_END`, `MANIFEST_FILE_MISSING`, `MANIFEST_HASH_MISMATCH`, `MANIFEST_UNEXPECTED_FILE` |
 | Manual or agent triage | `UNITY_OBJECT_NEW`, `UNITY_FINALIZER_API`, `SHADER_NON_MODIFIABLE_TEXTURE_MISSING`, `LOCALIZATION_SHARED_DATA_MISSING` |
+
+### Metadata drift
+
+- **HIGH `LUT_INVALID_IMPORT_SETTINGS`:** Follow the ColorLookup reference to its Texture2D. Set `textureType`, `sRGBTexture`, `enableMipMap` and `textureCompression` to zero. Check default and active platform settings.
+- **MEDIUM `TEXTURE_LINEAR_MARKED_SRGB`:** In Linear projects, inspect `_BumpMap`, `_NormalMap`, `_Mask`, `_AlphaMask`, `_BleedMask`, `_RoughTex`, `_MetallicGlossMap`, `_OcclusionMap`, `_Distortion_Map` and `_Noise*`. Disable sRGB for data. Check for shared color bindings before changing a texture.
+- **MEDIUM `RENDERING_LAYER_MASK_ZERO`:** Find the active Light in the scene or prefab. Restore the intended rendering layer bits. Confirm that the light reaches the expected renderers.
+
+Review clip loops, sorting layers and the collision matrix manually. A clean audit does not cover those settings.
 
 ### Triage notes
 

@@ -7,7 +7,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace Cpp2Cs.Assets;
 
-sealed class UnityAssetAudit
+sealed partial class UnityAssetAudit
 {
     const string GuidPattern = @"[0-9a-fA-F]{32}";
     static readonly Regex MetaGuid = new($@"(?m)^guid:[ \t]*({GuidPattern})[ \t]*\r?$");
@@ -55,6 +55,8 @@ sealed class UnityAssetAudit
             path.EndsWith(".asset", StringComparison.OrdinalIgnoreCase));
         if (spec != null) LoadSpec(spec, specGuids);
         qualityPath = Path.Combine(root, "ProjectSettings", "QualitySettings.asset");
+        string settings = Path.Combine(root, "ProjectSettings", "ProjectSettings.asset");
+        LinearColorSpace = files.Contains(settings) && Scalar(Field(File.ReadAllText(settings), "m_ActiveColorSpace")) == "1";
         var trees = files.Where(path => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
             .Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), path: path)).ToArray();
         Sources = CSharpCompilation.Create("ProjectScripts", trees,
@@ -227,6 +229,13 @@ sealed class UnityAssetAudit
     public void Check(string path, string extension, string text, Action<string, string, string> finding)
     {
         void Add(string code, string detail) => finding(path, code, detail);
+        if (extension == ".mat")
+        {
+            if (LinearColorSpace) CheckMaterialTextures(text, Add);
+            return;
+        }
+        if (extension == ".asset" && (text.Contains("m_Texture:") || text.Contains("texture:"))) CheckColorLookup(text, Add);
+        if (extension is ".unity" or ".prefab" && text.Contains("m_RenderingLayerMask:")) CheckLights(text, Add);
         if (extension == ".anim")
             foreach (string events in Blocks(text, "m_Events"))
                 foreach (Match match in Regex.Matches(events, @"(?m)^[ \t]*(?:- )?functionName:[ \t]*([^\r\n]*)"))

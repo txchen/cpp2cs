@@ -1,10 +1,13 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace Cpp2Cs.Assets;
 
 static class ShaderDisassembly
 {
+    internal static readonly Regex TextureRead = new(@"^(?:sample(?:_[cldb]\w*)?|gather4\w*|ld(?:_ms)?)(?:_offset\([^)]*\))?(?:_sat)?\s+.*?\bt(\d+)\b");
+
     static readonly string[] Opcodes = ("add and break breakc call callc case continue continuec cut default deriv_rtx deriv_rty discard div dp2 dp3 dp4 " +
         "else emit emitThenCut endif endloop endswitch eq exp frc ftoi ftou ge iadd if ieq ige ilt imad imax imin imul ine ineg ishl ishr itof " +
         "label ld ld_ms log loop lt mad min max customdata mov movc mul ne nop not or resinfo ret retc round_ne round_ni round_pi round_z rsq " +

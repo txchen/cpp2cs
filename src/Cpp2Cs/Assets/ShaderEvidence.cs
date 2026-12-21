@@ -7,9 +7,9 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
     HashSet<string> Uniforms, bool NoVertexColor)
 {
     sealed record Report(ShaderInspection.Shader[] Shaders);
-    static readonly Regex EngineResource = new(@"^(?:unity_|UnityPer|_Camera|MainLightShadows$|_MainLight|_AdditionalLight|_AdditionalShadow|hlslcc_|_ScreenParams|_ScreenSpace|_ReflectionProbe|_ShadowMap|_Lightmap|_ForwardPlus|_ZBin|_TileList|_DBuffer|_GBuffer|_Cluster|_ProbeVolume)");
+    static readonly Regex EngineResource = new(@"^(?:unity_|UnityPer|_Camera|_Blit|MainLightShadows$|_MainLight|_AdditionalLight|_AdditionalShadow|hlslcc_|_ScreenParams|_ScreenSpace|_ReflectionProbe|_ShadowMap|_Lightmap|_ForwardPlus|_ZBin|_TileList|_DBuffer|_GBuffer|_Cluster|_ProbeVolume)");
     static readonly Regex EngineUniform = new("""
-        ^(?:UNITY_|glstate_|CBUFFER_|_GlossyEnvironment|_Blit|_ShaderGraph|_VFX|_WorldSpaceLight|_LightColor|_ShadowBias|
+        ^(?:UNITY_|glstate_|CBUFFER_|_GlossyEnvironment|_ShaderGraph|_VFX|_TMP_|_Shapes_|_SSU_|_WorldSpaceLight|_LightColor|_ShadowBias|
             _CascadeShadowSplitSphere|_LightDirection|_LightPosition|_GlobalMipBias|_RTHandle|_ScreenSize|_ViewProjMatrix|_InvViewProjMatrix|VFX_|vfx_) |
         ^(?:_Time|_TimeParameters|_LastTimeParameters|_SinTime|_CosTime|_DeltaTime|_ProjectionParams|_ZBufferParams|
             _WorldSpaceCameraPos|_ScaledScreenParams|_OrthoParams|_FogColor|_FogParams|_AmbientColor|_AmbientSkyColor|
@@ -19,9 +19,8 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
             _AlphaToMask|_BlendModePreserveSpecular|nbMax|seed|deltaTime|systemSeed|totalTime|spawnCount|spawnIndex|
             particleIndex|deadCount|aliveCount|attributeBufferSize|maxParticleCount|systemBounds|systemTime|frameIndex)$ | _(?:ST|TexelSize|HDR)$
         """, RegexOptions.IgnorePatternWhitespace);
-    static readonly Regex UniformType = new(@"^(?:bool|u?int|uint8|float|half|double|min(?:8|10|12|16)(?:float|u?int))[1-4]?$");
+    static readonly Regex UniformType = new(@"^(?:bool|u?int|uint8|short|float|half|double|min(?:8|10|12|16)(?:float|u?int))(?:[1-4](?:x[1-4])?)?(?:\[\d+\])?$");
     static readonly Regex Light = new(@"^_?AdditionalLights?(?:$|Count|Buffer|Indices|Position|Color|Attenuation|SpotDir|Occlusion|LayerMasks|Shadow)");
-    static readonly Regex ReadSlot = new(@"^(?:sample(?:_[cldb]\w*)?|gather4\w*|ld(?:_ms)?)(?:_offset\([^)]*\))?\s+.*?\bt(\d+)\b");
 
     public static ShaderInspection.Shader[] Read(string path)
     {
@@ -59,12 +58,15 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
             }
             foreach (var buffer in program.Buffers ?? [])
             {
-                lights |= Light.IsMatch(buffer.Name);
+                if (Light.IsMatch(buffer.Name) && (buffer.Variables?.Any(v => v.Used) == true ||
+                    program.Bindings?.Any(b => b.Name == buffer.Name && b.Used != false) == true))
+                    lights = true;
                 foreach (var variable in buffer.Variables ?? [])
                 {
                     string name = variable.Name;
+                    if (!variable.Used) continue;
                     if (Light.IsMatch(name)) { lights = true; continue; }
-                    if (!variable.Used || EngineResource.IsMatch(name) || EngineUniform.IsMatch(name)) continue;
+                    if (EngineResource.IsMatch(name) || EngineUniform.IsMatch(name)) continue;
                     if (buffer.Name != "UnityPerMaterial" && EngineResource.IsMatch(buffer.Name)) continue;
                     if (variable.Type != null && !UniformType.IsMatch(variable.Type)) continue;
                     if (Regex.IsMatch(name, @"^[A-Za-z_]\w*$")) uniforms.Add(name);
@@ -73,9 +75,10 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
             HashSet<int> sampled = [];
             if (lines != null)
                 foreach (string line in lines)
-                    if (int.TryParse(ReadSlot.Match(line).Groups[1].Value, out int slot)) sampled.Add(slot);
+                    if (int.TryParse(ShaderDisassembly.TextureRead.Match(line).Groups[1].Value, out int slot)) sampled.Add(slot);
             foreach (var binding in program.Bindings ?? [])
             {
+                if (binding.Used == false) continue;
                 string name = binding.Name;
                 lights |= Light.IsMatch(name);
                 if (EngineResource.IsMatch(name) || Light.IsMatch(name)) continue;
