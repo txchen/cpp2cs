@@ -642,6 +642,150 @@ public sealed class ShaderVerificationTests : IDisposable
     }
 
     [Fact]
+    public void CheckLocalBlitFragmentWithoutInferringVertexReads()
+    {
+        Asset("Example.shader", """
+            Shader "ExampleCutout" { SubShader { Pass {
+                Blend One OneMinusSrcAlpha
+                HLSLPROGRAM
+                #include "Packages/com.unity.render-pipelines.core/Runtime/Utilities/Blit.hlsl"
+                #pragma vertex Vert
+                #pragma fragment Frag
+                #include "Local.hlsl"
+                ENDHLSL
+            } } }
+            """);
+        Asset("Local.hlsl", "half4 Frag(Varyings i) : SV_Target { return color; }");
+        File.WriteAllText(Dxbc, """
+            {"shaders":[{"name":"ExampleCutout","programs":[
+              {"model":"vs_5_0","buffers":[{"name":"$Globals","variables":[{"name":"_Offset","used":true}]}],
+               "bindings":[{"name":"_VertexMap","kind":"texture"},{"name":"points","kind":"structured"}]},
+              {"model":"ps_5_0","buffers":[{"name":"$Globals","variables":[{"name":"_Strength","used":true}]}],
+               "bindings":[{"name":"_Mask","kind":"texture","bindPoint":1}],
+               "instructions":["sample r0.xyzw, v0.xyzw, t1.xyzw, s0","discard_nz r0.x"]}
+            ]}]}
+            """);
+        var report = Check();
+        Assert.Equal(1, report.IncompletePasses);
+        Assert.Equal([Discard, Alpha, "SHADER_UNUSED_DXBC_TEXTURE", "SHADER_UNUSED_DXBC_UNIFORM"], report.Items.Select(i => i.Code));
+        Assert.Contains("_Mask", report.Items[2].Detail);
+        Assert.Contains("_Strength", report.Items[3].Detail);
+        Asset("Local.hlsl", "half4 Frag(Varyings i) : SV_Target { clip(_Strength); half4 c = tex2D(_Mask, i.uv); c.rgb *= c.a; return c; }");
+        Codes();
+    }
+
+    [Theory]
+    [InlineData("INSTANCING_ON")]
+    [InlineData("PROCEDURAL_INSTANCING_ON")]
+    public void FollowInstancedEntriesAcrossNestedIncludes(string variant)
+    {
+        Asset("Example.shader", """
+            Shader "ExampleCutout" { SubShader { Pass {
+                HLSLPROGRAM
+                #pragma multi_compile_instancing
+                #pragma instancing_options procedural:Setup
+                #include_with_pragmas "Shared/Pass.hlsl"
+                ENDHLSL
+            } } }
+            """);
+        Asset("Shared/Pass.hlsl", """
+            #define VFX_ENTRY VfxVertex
+            #pragma vertex VFX_ENTRY
+            #pragma fragment Frag
+            #include "Vfx.hlsl"
+            """);
+        const string source = """
+            struct Attributes { float4 position : POSITION; UNITY_VERTEX_INPUT_INSTANCE_ID };
+            UNITY_INSTANCING_BUFFER_START(Props)
+              UNITY_DEFINE_INSTANCED_PROP(float4, _Tint)
+            UNITY_INSTANCING_BUFFER_END(Props)
+            #if defined(SHADER_STAGE_VERTEX)
+            #ifdef VARIANT
+            void Setup() { float4 data = instanceData[0]; }
+            UNITY_VERTEX_ATTRIBUTE(0)
+            float4
+            VfxVertex(
+                Attributes v,
+                uint id : SV_InstanceID
+            ) : SV_POSITION
+            {
+                UNITY_SETUP_INSTANCE_ID(v);
+                UNITY_TRANSFER_INSTANCE_ID(v, output);
+                return v.position;
+            }
+            #endif
+            #endif
+            #if defined(SHADER_STAGE_FRAGMENT)
+            #define TARGET : SV_Target0
+            half4 Frag(
+                float4 p : SV_POSITION
+            ) TARGET
+            {
+                return UNITY_ACCESS_INSTANCED_PROP(Props, _Tint);
+            }
+            #endif
+            """;
+        string active = source.Replace("VARIANT", variant);
+        Asset("Shared/Vfx.hlsl", active);
+        File.WriteAllText(Dxbc, """
+            {"shaders":[{"name":"ExampleCutout","programs":[
+              {"model":"vs_5_0","bindings":[{"name":"attributeBuffer","kind":"structured"},{"name":"instanceData","kind":"structured"}]},
+              {"model":"ps_5_0","instructions":["discard_z r0.x"],
+               "buffers":[{"name":"UnityPerMaterial","variables":[{"name":"_Tint","used":true}]}]}
+            ]}]}
+            """);
+        var report = Check();
+        Assert.Equal(0, report.IncompletePasses);
+        Assert.Equal([Discard, "SHADER_VFX_BUFFER_MISSING"], report.Items.Select(i => i.Code));
+        Asset("Shared/Vfx.hlsl", active.Replace("return v.position", "return attributeBuffer[id]")
+            .Replace("return UNITY_ACCESS", "clip(p.x); return UNITY_ACCESS"));
+        Codes();
+    }
+
+    [Theory]
+    [InlineData("#pragma surface surf Standard", "return 1;")]
+    [InlineData("#include \"Missing.hlsl\"", "return 1;")]
+    [InlineData("", " /* no local code */ ")]
+    public void SkipMissingPixelEvidenceForIncompleteOrEmptyBodies(string header, string body)
+    {
+        Shader(body, Cutout, header);
+        Evidence("ps_5_0", [new("_Foo", "texture", 0, 1, 4)]);
+        var report = Check();
+        Assert.Equal(1, report.IncompletePasses);
+        Assert.Empty(report.Items);
+    }
+
+    [Fact]
+    public void DoNotInferMissingPixelResourcesAcrossAnUnresolvedFragment()
+    {
+        Asset("Example.shader", """
+            Shader "ExampleCutout" { SubShader {
+                Pass { HLSLPROGRAM
+                    #pragma fragment Frag
+                    float4 Frag() : SV_Target { return 1; }
+                ENDHLSL }
+                Pass { HLSLPROGRAM
+                    #pragma fragment External
+                    #pragma vertex Vert
+                    float4 Vert() : SV_Position { return 0; }
+                ENDHLSL }
+            } }
+            """);
+        Evidence("ps_5_0", [new("_ExampleMap", "texture", 0, 1, 4)]);
+        var report = Check();
+        Assert.Equal(1, report.IncompletePasses);
+        Assert.Empty(report.Items);
+    }
+
+    [Fact]
+    public void CheckVertexReadsWhenOnlyTheFragmentIsMissing()
+    {
+        Shader("return 0;", header: "#ifdef SHADER_STAGE_FRAGMENT\n#include \"Absent.hlsl\"\n#endif");
+        Evidence("vs_5_0", [new("points", "structured", 0, 1, 1)]);
+        Codes("SHADER_VFX_BUFFER_MISSING");
+    }
+
+    [Fact]
     public void IsolateStageGuardsAndExpandOnlyCalledMacros()
     {
         const string header = """

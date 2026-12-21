@@ -3,8 +3,14 @@ using System.Text.RegularExpressions;
 
 namespace Cpp2Cs.Assets;
 
-sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, HashSet<string> Textures, HashSet<string> Buffers,
-    HashSet<string> Uniforms, bool NoVertexColor)
+sealed record ShaderResources
+{
+    public HashSet<string> Textures { get; } = [];
+    public HashSet<string> Uniforms { get; } = [];
+}
+
+sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, ShaderResources Pixel, ShaderResources Inputs,
+    ShaderResources Tessellation, HashSet<string> Buffers, bool NoVertexColor)
 {
     sealed record Report(ShaderInspection.Shader[] Shaders);
     static readonly Regex EngineResource = new(@"^(?:unity_|UnityPer|_Camera|_Blit|MainLightShadows$|_MainLight|_AdditionalLight|_AdditionalShadow|hlslcc_|_ScreenParams|_ScreenSpace|_ReflectionProbe|_ShadowMap|_Lightmap|_ForwardPlus|_ZBin|_TileList|_DBuffer|_GBuffer|_Cluster|_ProbeVolume)");
@@ -42,7 +48,8 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
 
     public static ShaderEvidence Collect(ShaderInspection.Shader shader)
     {
-        HashSet<string> textures = [], buffers = [], uniforms = [];
+        ShaderResources pixel = new(), inputs = new(), tessellation = new();
+        HashSet<string> buffers = [];
         bool lights = false;
         List<bool> discards = [];
         HashSet<string> alpha = [];
@@ -50,6 +57,7 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
         {
             string stage = program.Model.Split('_')[0];
             if (stage is not ("ps" or "vs" or "gs" or "hs" or "ds")) continue;
+            var resources = stage switch { "ps" => pixel, "vs" or "gs" => inputs, _ => tessellation };
             var lines = program.Instructions;
             if (stage == "ps")
             {
@@ -69,7 +77,7 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
                     if (EngineResource.IsMatch(name) || EngineUniform.IsMatch(name)) continue;
                     if (buffer.Name != "UnityPerMaterial" && EngineResource.IsMatch(buffer.Name)) continue;
                     if (variable.Type != null && !UniformType.IsMatch(variable.Type)) continue;
-                    if (Regex.IsMatch(name, @"^[A-Za-z_]\w*$")) uniforms.Add(name);
+                    if (Regex.IsMatch(name, @"^[A-Za-z_]\w*$")) resources.Uniforms.Add(name);
                 }
             }
             HashSet<int> sampled = [];
@@ -85,7 +93,7 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
                 if (stage is "vs" or "gs" && (binding.Kind is "structured" or "byte_address" or "uav_structured" or "uav_byte_address" ||
                     name is "attributeBuffer" or "deadListBuffer" or "indirectBuffer")) buffers.Add(name);
                 else if (binding.Kind == "texture" && (lines is not { Count: > 0 } ||
-                    sampled.Any(slot => slot >= binding.BindPoint && slot - binding.BindPoint < Math.Max(1, binding.Count)))) textures.Add(name);
+                    sampled.Any(slot => slot >= binding.BindPoint && slot - binding.BindPoint < Math.Max(1, binding.Count)))) resources.Textures.Add(name);
             }
         }
         // Inspection does not map individual DXBC programs to ShaderLab passes.
@@ -100,7 +108,7 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
         bool noVertexColor = vertices.Length > 0 && vertices.All(p => p.Inputs is { Count: > 0 } &&
             !p.Inputs.Any(i => Regex.IsMatch(i.Name, @"^(?i:COLOR)\d*$") && i.UsedMask != 0));
         return new(discard, !onlyAuxiliary && lights, covered && alpha.Count == 1 ? alpha.Single() : "unknown",
-            textures, buffers, uniforms, noVertexColor);
+            pixel, inputs, tessellation, buffers, noVertexColor);
     }
 
     static string AlphaOutput(List<string>? lines)

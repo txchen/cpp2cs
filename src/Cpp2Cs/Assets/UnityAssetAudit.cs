@@ -214,7 +214,7 @@ sealed partial class UnityAssetAudit
         return null;
     }
 
-    static string AssemblyName(string path)
+    internal static string AssemblyName(string path)
     {
         try
         {
@@ -402,6 +402,22 @@ sealed partial class UnityAssetAudit
                 assembly.StartsWith("System", StringComparison.OrdinalIgnoreCase)) continue;
             add("UNITY_EVENT_MISSING_ASSEMBLY", $"UnityEvent target {target[..comma]} references missing assembly {assembly}.");
         }
+    }
+
+    internal static IEnumerable<(string Script, string Type, string Method, string Mode, bool Static)> EventTargets(string text)
+    {
+        var local = Objects(text);
+        foreach (var persistent in Sections(text, "m_PersistentCalls"))
+            foreach (string calls in Blocks(persistent.Body, "m_Calls"))
+                foreach (string entry in ListItems(calls))
+                {
+                    string method = Scalar(Field(entry, "m_MethodName"));
+                    if (method.Length == 0) continue;
+                    string target = Field(entry, "m_Target"), id = ReferenceId(target);
+                    string script = EmptyGuid(ReferenceGuid(target)) && local.TryGetValue(id, out var obj)
+                        ? Field(obj.Body, "m_Script") : "";
+                    yield return (script, Scalar(Field(entry, "m_TargetAssemblyTypeName")), method, Scalar(Field(entry, "m_Mode")), id == "0");
+                }
     }
 
     void CheckEvents(string text, Action<string, string> add)

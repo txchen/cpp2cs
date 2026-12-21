@@ -118,13 +118,59 @@ static class Reachability
             "OnSubmit" or "OnCancel" or "OnSelect" or "OnDeselect" or "OnMove" or "OnBeforeSerialize" or "OnAfterDeserialize" ||
             CallbackPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.Ordinal));
 
+        static bool MountedCallback(string name) => name is "CreatePlayable" or "CreateTrackMixer" or "OnBehaviourPlay" or
+            "OnBehaviourPause" or "OnGraphStart" or "OnGraphStop" or "OnPlayableCreate" or "OnPlayableDestroy" or
+            "PrepareData" or "PrepareFrame" or "ProcessFrame" or "ProcessAnimation" or "ProcessRootMotion" or
+            "OnDidApplyAnimationProperties" or "OnCanvasGroupChanged" or "OnCanvasHierarchyChanged" or
+            "OnRectTransformDimensionsChange" or "OnBeforeTransformParentChanged" or "OnInitializePotentialDrag" or
+            "OnUpdateSelected" or "OnJointBreak" or "OnJointBreak2D" or "OnConnectedToServer" or "OnDisconnectedFromServer" ||
+            name.StartsWith("OnBecame", StringComparison.Ordinal) || name.StartsWith("OnState", StringComparison.Ordinal);
+
+        IEnumerable<TypeInfo> Hierarchy(string owner)
+        {
+            HashSet<string> seen = [];
+            for (string? id = owner; id != null && seen.Add(id) && types.TryGetValue(id, out var type); id = type.Base)
+                yield return type;
+        }
+
+        public Dictionary<Method, string> AssetRoots(string project)
+        {
+            Dictionary<Method, string> roots = [];
+            foreach (var mount in Assets.MountedScripts.Read(project, types.Keys))
+            {
+                foreach (var type in Hierarchy(mount.Owner))
+                {
+                    if (mount.Method == null)
+                    {
+                        foreach (var method in type.Methods)
+                            if (Methods[method].Root || MountedCallback(method.Name)) roots.TryAdd(method, mount.Path);
+                        continue;
+                    }
+                    var listeners = type.Methods.Where(m => m.Name == mount.Method && m.Result == "System.Void" &&
+                        m.Arity == 0 && (!mount.Static || !m.Instance) && (mount.Mode switch
+                        {
+                            "1" => m.ParameterCount == 0,
+                            "2" => m.ParameterCount == 1,
+                            "3" => m.Parameters == "System.Int32",
+                            "4" => m.Parameters == "System.Single",
+                            "5" => m.Parameters == "System.String",
+                            "6" => m.Parameters == "System.Boolean",
+                            _ => true
+                        })).ToArray();
+                    if (listeners.Length == 0) continue;
+                    if (listeners is [var listener]) roots.TryAdd(listener, mount.Path);
+                    break;
+                }
+            }
+            return roots;
+        }
+
         public void IndexDispatch()
         {
             foreach (var (owner, type) in types)
             {
-                List<TypeInfo> chain = [type];
+                var chain = Hierarchy(owner).ToArray();
                 HashSet<string> seen = [owner];
-                while (chain[^1].Base is string parent && seen.Add(parent) && types.TryGetValue(parent, out var inherited)) chain.Add(inherited);
                 foreach (var body in type.Methods)
                 {
                     if ((Methods[body].Flags & (MethodAttributes.Virtual | MethodAttributes.NewSlot)) != MethodAttributes.Virtual) continue;
@@ -202,7 +248,7 @@ static class Reachability
         return matches;
     }
 
-    public static int Run(string directory, List<string> games, string? binary, string? metadata, bool strict, string? json, string? tsv)
+    public static int Run(string directory, List<string> games, string? binary, string? metadata, bool strict, string? json, string? tsv, string? project)
     {
         if ((binary == null) != (metadata == null)) throw new InvalidDataException("Supply --binary and --metadata together.");
         if (games.Count == 0) games = ["Assembly-CSharp"];
@@ -210,13 +256,17 @@ static class Reachability
         var graph = new Graph();
         var files = Directory.GetFiles(directory, "*.dll").Order(StringComparer.Ordinal).ToArray();
         var paths = files.Append(binary).Append(metadata).Where(p => p != null).Select(p => Path.GetFullPath(p!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (project != null) project = Assets.AssetPaths.DirectoryInput(project);
         foreach (var path in new[] { json, tsv })
-            if (path != null && !paths.Add(Path.GetFullPath(path))) throw new InvalidDataException("Use separate input and report files.");
+            if (path != null && (!paths.Add(Path.GetFullPath(path)) ||
+                project != null && Assets.AssetPaths.Contains(Path.Combine(project, "Assets"), Assets.AssetPaths.Resolve(path))))
+                throw new InvalidDataException("Use separate input and report files.");
         foreach (string file in files) graph.Load(file);
         foreach (string name in images)
             if (!graph.Images.Contains(name)) throw new InvalidDataException($"Missing game assembly: {name}. Use --game-assemblies.");
         graph.IndexDispatch();
-        var game = graph.Walk(graph.Methods.Keys.Where(k => images.Contains(k.Owner[..k.Owner.IndexOf('!')])));
+        Dictionary<Method, string> mounts = project == null ? [] : graph.AssetRoots(project);
+        var game = graph.Walk(mounts.Keys.Concat(graph.Methods.Keys.Where(k => images.Contains(k.Owner[..k.Owner.IndexOf('!')]))));
         var other = graph.Walk(graph.Methods.Where(p => p.Value.Root).Select(p => p.Key));
         var stubs = graph.Methods.Where(p => p.Value.Stub).Select(p => p.Key).OrderBy(m => m.ToString(), StringComparer.Ordinal).ToArray();
         HashSet<Method> intentional = binary == null ? [] : NativeIntent(stubs, binary, metadata!);
@@ -226,7 +276,11 @@ static class Reachability
             bool reachable = game.ContainsKey(stub);
             var parents = reachable ? game : other;
             Stack<string> path = [];
-            for (Method? node = stub; node.HasValue && parents.TryGetValue(node.Value, out var parent); node = parent) path.Push(node.Value.ToString());
+            for (Method? node = stub; node.HasValue && parents.TryGetValue(node.Value, out var parent); node = parent)
+            {
+                path.Push(node.Value.ToString());
+                if (parent == null && mounts.TryGetValue(node.Value, out string? asset)) path.Push("asset:" + asset);
+            }
             string bucket = intentional.Contains(stub) ? Intentional : reachable ? Game : Other;
             items.Add(new(bucket, stub.ToString(), [.. path]));
             Console.WriteLine($"[{(bucket == Intentional ? "native-intentional" : bucket)}] {(path.Count == 0 ? stub + " (no root path)" : string.Join(" => ", path))}");

@@ -24,6 +24,144 @@ public sealed class ReachabilityTests : IDisposable
     int Run(params string[] options) => Program.Main(["check-reachability", "--dll-dir", dir, "--json", Json, "--tsv", Tsv, .. options]);
     JsonElement Report() => JsonSerializer.Deserialize<JsonElement>(File.ReadAllBytes(Json));
 
+    const string Guid = "abcdef1234567890abcdef1234567890";
+    string Project => Path.Combine(dir, "Project");
+
+    void Asset(string name, string text)
+    {
+        string path = Path.Combine(Project, "Assets", name);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, text);
+    }
+
+    [Fact]
+    public void PromoteOnlyMountedMiddlewareAndFollowInheritedCallbacks()
+    {
+        Build("Assembly-CSharp", "public class GameCore {}");
+        Build("ExampleRuntime", """
+            namespace UnityEngine { public class MonoBehaviour {} }
+            public class BaseEffect : UnityEngine.MonoBehaviour {
+                void OnDestroy() => throw new System.NotImplementedException();
+                public virtual void Render() {}
+            }
+            """);
+        const string script = """
+            namespace Effects;
+            public class ExampleExplosion : BaseEffect {
+                void Awake() => Initialize();
+                void Initialize() => throw new System.NotImplementedException();
+                public override void Render() => throw new System.NotImplementedException();
+                void Unused() => throw new System.NotImplementedException();
+            }
+            class OtherEffect { void Awake() => throw new System.NotImplementedException(); }
+            """;
+        Build("ExampleMiddleware", script);
+        Build("ExampleOther", "namespace Effects; public class ExampleExplosion { void Start() => throw new System.NotImplementedException(); }");
+        Asset("Effects/Effects.asmdef", """{"name":"ExampleMiddleware"}""");
+        Asset("Effects/Scripts/ExampleExplosion.cs", script);
+        Asset("Effects/Scripts/ExampleExplosion.cs.meta", $"guid: {Guid}");
+        Asset("Effects/Example.prefab", $"MonoBehaviour:\n  m_Script: {{fileID: 11500000, guid: {Guid.ToUpperInvariant()}, type: 3}}");
+        Assert.Equal(0, Run());
+        Assert.Equal(6, Report().GetProperty("counts").GetProperty("third_party_uncalled_roots").GetInt32());
+        Assert.Equal(2, Run("--project", Project));
+        var reachable = Report().GetProperty("items").EnumerateArray()
+            .Where(i => i.GetProperty("bucket").GetString() == "game_reachable_unrecovered").ToArray();
+        Assert.Equal(3, reachable.Length);
+        Assert.All(reachable, i => Assert.Equal("asset:Assets/Effects/Example.prefab", i.GetProperty("path")[0].GetString()));
+        var path = reachable.Single(i => i.GetProperty("method").GetString()!.Contains("::Initialize")).GetProperty("path");
+        Assert.Contains("ExampleMiddleware.dll!Effects.ExampleExplosion::Awake()", path[1].GetString());
+        Assert.Contains(reachable, i => i.GetProperty("method").GetString()!.Contains("ExampleRuntime.dll!BaseEffect::OnDestroy"));
+        Assert.Contains(reachable, i => i.GetProperty("method").GetString()!.Contains("::Render"));
+        Assert.Contains("asset:Assets/Effects/Example.prefab => ", File.ReadAllText(Tsv));
+    }
+
+    [Fact]
+    public void MatchPluginByFileIdAndBindLocalPersistentCallByMode()
+    {
+        Build("Assembly-CSharp", "public class GameCore {}");
+        Build("ExampleMiddleware", """
+            namespace Example;
+            public class ExampleTrack {
+                void CreateTrackMixer() => throw new System.NotImplementedException();
+                public void Play(int id) => throw new System.NotImplementedException();
+                public void Play() => throw new System.NotImplementedException();
+            }
+            public class OtherTrack { void Awake() => throw new System.NotImplementedException(); }
+            """);
+        Asset("ExampleMiddleware.dll.meta", $"guid: {Guid}");
+        int id = Assets.ScriptFileId.For("Example", "ExampleTrack");
+        Asset("Example.unity", $$"""
+            --- !u!114 &20
+            MonoBehaviour:
+              m_Script: {guid: {{Guid}}, fileID: {{id}}, type: 3}
+            --- !u!114 &30
+            MonoBehaviour:
+              m_Event:
+                m_PersistentCalls:
+                  m_Calls:
+                  - m_Target: {fileID: 20}
+                    m_MethodName: Play
+                    m_Mode: 3
+            """);
+        Assert.Equal(2, Run("--project", Project));
+        var items = Report().GetProperty("items").EnumerateArray()
+            .Where(i => i.GetProperty("bucket").GetString() == "game_reachable_unrecovered");
+        Assert.Equal(["CreateTrackMixer()", "Play(System.Int32)"], items.Select(i => i.GetProperty("method").GetString()!.Split("::")[1].Split("->")[0]));
+    }
+
+    [Fact]
+    public void RequireAnUnambiguousScriptButAcceptAnAssemblyQualifiedListener()
+    {
+        Build("Assembly-CSharp", "public class GameCore {}");
+        const string script = """
+            public struct ExampleReceiver {
+                void OnEnable() => throw new System.NotImplementedException();
+                public static void Notify() => throw new System.NotImplementedException();
+            }
+            """;
+        Build("ExampleFirst", script);
+        Build("ExampleSecond", script);
+        Asset("ExampleReceiver.cs", script);
+        Asset("ExampleReceiver.cs.meta", $"guid: {Guid}");
+        Asset("Example.asset", $$"""
+            MonoBehaviour:
+              m_Script: {fileID: 11500000, guid: {{Guid}}}
+              m_Event:
+                m_PersistentCalls:
+                  m_Calls:
+                  - m_Target: {fileID: 0}
+                    m_TargetAssemblyTypeName: ExampleReceiver, ExampleSecond
+                    m_MethodName: Notify
+                    m_Mode: 1
+            """);
+        Assert.Equal(2, Run("--project", Project));
+        var item = Assert.Single(Report().GetProperty("items").EnumerateArray(),
+            i => i.GetProperty("bucket").GetString() == "game_reachable_unrecovered");
+        Assert.Equal("ExampleSecond.dll!ExampleReceiver::Notify()->System.Void", item.GetProperty("method").GetString());
+    }
+
+    [Fact]
+    public void IgnoreNullAndCommentedMountsThenSeedAssetConstructors()
+    {
+        Build("Assembly-CSharp", "public class GameCore {}");
+        const string script = """
+            public class ExampleData {
+                public ExampleData() => throw new System.NotImplementedException();
+                static ExampleData() => throw new System.NotImplementedException();
+                void OnAfterDeserialize() => throw new System.NotImplementedException();
+            }
+            """;
+        Build("ExampleMiddleware", script);
+        Asset("ExampleData.cs", script);
+        Asset("ExampleData.cs.meta", $"guid: {Guid}");
+        Asset("Example.asset", $"m_Script: {{fileID: 0, guid: {Guid}}}\n# m_Script: {{fileID: 11500000, guid: {Guid}}}");
+        Assert.Equal(0, Run("--project", Project));
+        Asset("Example.asset", $"m_Script: {{fileID: 11500000, guid: {Guid}}}");
+        Assert.Equal(2, Run("--project", Project));
+        Assert.Equal(3, Report().GetProperty("counts").GetProperty("game_reachable_unrecovered").GetInt32());
+        Assert.Equal(1, Run("--project", Path.Combine(Project, "Assets")));
+    }
+
     [Fact]
     public void TraverseCrossAssemblyCallsAndDispatchWithoutMergingOverloads()
     {
@@ -103,6 +241,12 @@ public sealed class ReachabilityTests : IDisposable
     {
         Build("Sample", "public static class DoubleConstReturnSample { public static double Read() => throw new System.NotImplementedException(); }");
         Assert.Equal(2, Run("--game-assemblies", "Sample"));
+        Build("Assembly-CSharp", "public class GameCore {}");
+        const string script = "public class ExampleEffect { void Awake() => DoubleConstReturnSample.Read(); }";
+        Build("ExampleMiddleware", script);
+        Asset("ExampleEffect.cs", script);
+        Asset("ExampleEffect.cs.meta", $"guid: {Guid}");
+        Asset("Example.prefab", $"m_Script: {{fileID: 11500000, guid: {Guid}}}");
         var s = new BinarySample();
         s.Tables[19].AddRange(BinarySample.Words(s.Name(exception), s.Name("System"), 4, -1, 2, -1, -1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x02000002));
         s.Set(20, 12, 2);
@@ -117,7 +261,8 @@ public sealed class ReachabilityTests : IDisposable
         s.Word(2100, BinarySample.Base + 0x1000); s.Word(2108, BinarySample.Base + 0x1020);
         Convert.FromHexString("4883EC28E817000000CC").CopyTo(s.Image, 512);
         s.Image[544] = 0xc3;
-        Assert.Equal(status, s.Files((binary, metadata) => Run("--game-assemblies", "Sample", "--binary", binary, "--metadata", metadata, "--strict-third-party")));
+        Assert.Equal(status, s.Files((binary, metadata) => Run("--project", Project, "--binary", binary, "--metadata", metadata, "--strict-third-party")));
+        Assert.Equal("asset:Assets/Example.prefab", Report().GetProperty("items")[0].GetProperty("path")[0].GetString());
         Assert.Equal(status == 0 ? 1 : 0, Report().GetProperty("counts").GetProperty("native_intentional").GetInt32());
     }
 }

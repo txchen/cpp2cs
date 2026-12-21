@@ -25,7 +25,7 @@ public static class Program
         ["slice"] = "--method --methods-file --out",
         ["lift"] = "--assembly --out --method --tier --fill-stubs --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity --check-extra-game-calls",
         ["apply"] = "--assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity --check-extra-game-calls",
-        ["check-reachability"] = "--dll-dir --game-assemblies --binary --metadata --json --tsv --strict-third-party",
+        ["check-reachability"] = "--dll-dir --project --game-assemblies --binary --metadata --json --tsv --strict-third-party",
         ["verify"] = "--assembly-alias --assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
     };
 
@@ -136,7 +136,7 @@ public static class Program
         string? Arg(string key) => values.GetValueOrDefault(key);
         string Need(string key) => Arg(key) ?? throw new InvalidDataException($"Missing {key}.");
         if (verb == "check-reachability")
-            return Reachability.Run(Need("--dll-dir"), gameAssemblies, Arg("--binary"), Arg("--metadata"), Arg("--strict-third-party") != null, Arg("--json"), Arg("--tsv"));
+            return Reachability.Run(Need("--dll-dir"), gameAssemblies, Arg("--binary"), Arg("--metadata"), Arg("--strict-third-party") != null, Arg("--json"), Arg("--tsv"), Arg("--project"));
         if (verb == "verify-shaders")
             return Assets.ShaderVerification.Run(Need("--project"), Arg("--dxbc"), Arg("--json"), Arg("--tsv"), values.ContainsKey("--strict"));
         if (verb == "inspect-shaders")

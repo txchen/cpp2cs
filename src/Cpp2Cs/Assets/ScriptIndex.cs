@@ -210,7 +210,7 @@ sealed class ScriptIndex
         return string.Join('.', match.Groups[1].Value.Split('.').Select(part => part.Trim().TrimStart('@')));
     }
     static string AssemblyName(string value) => value.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? value[..^4] : value;
-    static string? ReadGuid(string meta) => GuidLine.Match(File.ReadAllText(meta)) is { Success: true } m ? m.Groups[1].Value.ToLowerInvariant() : null;
+    internal static string? ReadGuid(string meta) => GuidLine.Match(File.ReadAllText(meta)) is { Success: true } m ? m.Groups[1].Value.ToLowerInvariant() : null;
 
     public string Repair(string yaml) => Reference.Replace(yaml, m =>
         int.TryParse(m.Groups[2].Value, out int id) && id != 0 && targets.TryGetValue((m.Groups[3].Value.ToLowerInvariant(), id), out string? target) && sources.Contains(target) && (id != SourceId || !target.Equals(m.Groups[3].Value, StringComparison.OrdinalIgnoreCase))

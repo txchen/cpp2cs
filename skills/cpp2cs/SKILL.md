@@ -3,11 +3,11 @@ name: cpp2cs
 description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity metadata drift, silent degradation and portability, restore texture compression, inspect serialized shader DXBC, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Check for `0.20.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
+Run `cpp2cs --version`. Check for `0.21.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
 ## Choose the starting point
 
-- **Compiled DLLs, zero-stub gate:** Go to [Check reachability](#check-reachability). No scene export required.
+- **Compiled DLLs, zero-stub gate:** Go to [Check reachability](#check-reachability). Use the Unity project for release checks.
 - **Existing source or assemblies:** Preserve the candidate. Start at [Verify early](#verify-early). Skip scaffold and lift.
 - **IL2CPP recovery:** Follow [Recover code](#recover-code). Stop at the requested artifact. For a complete project, also generate dummy DLLs and follow [Assets and shaders](#assets-and-shaders).
 - **Mono, standalone project or assets only:** Use [Assets and shaders](#assets-and-shaders) without native inputs.
@@ -38,7 +38,9 @@ Use `--type NAME` or `--type-prefix PREFIX` for fast iterations. Add `--check-ex
 
 ## Check reachability
 
-Run `cpp2cs check-reachability --dll-dir Managed --game-assemblies GameCore --json gate.json --tsv gate.tsv`. Include compiled game and middleware implementations, not declaration DLLs. Supply the original native pair for automatic `[native-intentional]` classification.
+Run `cpp2cs check-reachability --dll-dir Managed --project repaired-project --game-assemblies GameCore --json gate.json --tsv gate.tsv`. Include compiled game and middleware implementations, not declaration DLLs. Supply the original native pair for automatic `[native-intentional]` classification.
+
+**Require `--project` to catch asset-mounted middleware.** Without it, label the result DLL-only. A prefab can invoke `Awake` or `OnDestroy` with no C# caller. Follow `asset:Assets/...` to the exact scene, prefab or serialized asset. Check inherited callbacks and persistent listeners.
 
 Require zero `game_reachable_unrecovered`. Follow each shortest game path to the first broken body. Review `native_intentional` separately. Inspect `third_party_uncalled_roots` for engine, reflection and asset entry points. Use `--strict-third-party` to block on those stubs too. See [gate scope and reports](REFERENCE.md#zero-stub-gate). A scene-only ledger cannot replace this gate.
 
@@ -62,10 +64,12 @@ Start with the [Non-Code Visual/Audio/Engine Parity Checklist](REFERENCE.md#non-
 
 **Required after shader recovery.** Zero Metal or Vulkan compile errors do not prove visual fidelity. Run `cpp2cs inspect-shaders --in raw-project/Assets --disasm --out shaders.json`, then `cpp2cs verify-shaders --project repaired-project --dxbc shaders.json`. Add `--json FILE` or `--tsv FILE` outside the project. Without `--dxbc`, report source-only coverage.
 
+Review stage coverage. An incomplete URP `Blit.hlsl` vertex entry does not suppress checks on a complete local fragment. For instanced VFX, inspect nested includes, instancing guards and vertex or geometry buffer reads.
+
 Require zero HIGH findings: `SHADER_MISSING_DISCARD`, `SHADER_VFX_BUFFER_MISSING`, `SHADER_UNUSED_DXBC_TEXTURE`, `SHADER_UNUSED_DXBC_UNIFORM`, `SHADER_VERTEX_INPUT_MISMATCH`, `SHADER_MISSING_FORWARD_PLUS`. Review MEDIUM findings: `SHADER_PREMULTIPLY_ALPHA_MISSING`, `SHADER_UNDECLARED_MATERIAL_KEYWORD`. Exit 2 blocks on HIGH or, with `--strict`, any finding. Otherwise the check exits 0. [Triage each code](REFERENCE.md#shader-recovery-verification-gate), check DXBC matches and incomplete passes, then compare output on the target GPU.
 
 ## Runtime and release
 
-Start a headless Unity PlayMode sweep of every scene as soon as the project loads. Audit the progression graph for blocked transitions and unreachable objectives. Repeat after major repairs. Keep editor drivers in `Assets/Editor/`. Before shipping, inspect Release `Managed/` with an IL reader or Cecil and require zero test code. Follow [runtime checks and packaging boundary](REFERENCE.md#post-parity-verification).
+Start a headless Unity PlayMode sweep of every scene as soon as the project loads. Audit the progression graph for blocked transitions and unreachable objectives. Repeat after major repairs. Keep editor drivers in `Assets/Editor/`. Before shipping, complete the [Final Pre-Gold-Master Red-Team Checklist](REFERENCE.md#final-pre-gold-master-red-team-checklist). Inspect Release `Managed/` with an IL reader or Cecil and require zero test code. Follow [runtime checks and packaging boundary](REFERENCE.md#post-parity-verification).
 
 Handle each exit: **0** contract met; **1** fix inputs or setup; **2** keep the files and triage findings; **3** stop and report the tool, I/O or provider failure.

@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.20.0-$rid.tar.gz"
+archive="cpp2cs-v0.21.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.20.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.21.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.20.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.21.0 --source ./packages
 ```
 
 ### Agent skill
@@ -147,11 +147,13 @@ Review raw Unity object null tests (`UNITY_OBJECT_NULL_COALESCING`), discarded s
 ### Cross-assembly zero-stub gate
 
 ```sh
-cpp2cs check-reachability --dll-dir Managed --game-assemblies GameCore \
+cpp2cs check-reachability --dll-dir Managed --project repaired-project --game-assemblies GameCore \
   --binary GameAssembly.dll --metadata global-metadata.dat --json gate.json --tsv gate.tsv
 ```
 
 Use compiled implementations, not dummy DLLs. Omit both native files for an IL-only scan. Repeat `--game-assemblies` or separate names with commas. The default is `Assembly-CSharp`. The gate searches from **all** game methods, not just scene bindings. Follow shortest paths across direct calls, delegates, virtual methods and interfaces.
+
+**Use `--project` for the release gate.** Unity can call a middleware component without a managed caller. Supply the project root with text scenes, prefabs, `.asset` files and script metadata under `Assets/`. The gate adds callbacks, constructors and virtual methods on mounted types and their loaded base types. It also follows resolved UnityEvent listeners. A path such as `asset:Assets/Effects/Example.prefab => ExampleMiddleware.dll!ExampleExplosion::Awake()->System.Void` identifies the mount. Omit `--project` for the original DLL-only scan.
 
 - `game_reachable_unrecovered`: exit 2. Recover these bodies first.
 - `native_intentional`: the paired native method also constructs or raises `System.NotImplementedException`. Informational even in strict mode.
@@ -184,6 +186,8 @@ cpp2cs verify-shaders --project repaired-project --dxbc shaders.json --json find
 
 Only `--project DIR` is required. Without `--dxbc FILE`, the check has no original resource or instruction evidence. Keep optional `--json FILE` and `--tsv FILE` outside the project. Exit **2** means at least one HIGH finding, or any finding with `--strict`. Otherwise the check exits **0**. Check the DXBC match count and incomplete passes before accepting a clean report.
 
+The gate checks stages independently. A missing package vertex entry such as `Vert` in URP `Blit.hlsl` still counts as incomplete. A resolved local fragment can still report missing discard, premultiplication, texture samples and uniform reads. For instanced VFX, the gate follows nested local includes, entry aliases and possible instancing branches. Empty stages and generated surface programs do not establish missing reads.
+
 | Finding | What to check |
 |---|---|
 | `SHADER_MISSING_DISCARD` | HIGH: Restore forward fragment clipping. A depth-only clip does not remove solid squares. |
@@ -205,7 +209,7 @@ Only `--project DIR` is required. Without `--dxbc FILE`, the check has no origin
 | `lift` | Recover method bodies and record open items. |
 | `slice` | Print the native evidence and draft for one or more methods (`--method` or `--methods-file`, optional `--out`). |
 | `apply` | Check a candidate body or batch before accepting edits. |
-| `check-reachability` | Trace compiled game methods to throwing stubs across managed DLLs. |
+| `check-reachability` | Trace game methods and optional asset callbacks to throwing stubs across managed DLLs. |
 | `verify` | Check source or supplied assemblies against native evidence. |
 | `repair-assets` | Repair a separate copy of an exported project. |
 | `inspect-shaders` | Inspect serialized shader state and embedded DXBC. |

@@ -22,6 +22,8 @@ cpp2cs verify-shaders --project repaired-project --dxbc shaders.json --json find
 
 Use the root containing `Assets/`. Keep the two optional reports outside it. Without `--dxbc`, label the run source-only. Check `matchedDxbc` against the intended scope and resolve `incompletePasses` before signing off. The checker matches unique GUIDs or exact names. Inspection lists programs separately from passes. Review mixed variants manually. Check unresolved includes, external helpers and `UsePass` in the target project.
 
+Read `incompletePasses` as a coverage warning, not a count of skipped passes. If the package supplies `Vert` in URP `Blit.hlsl`, check the local `Frag` results for discard, premultiplication and pixel reads. Do not infer vertex coverage from those results. For instanced VFX, follow multiline entry points, macro aliases, nested includes and both `INSTANCING_ON` and `PROCEDURAL_INSTANCING_ON` branches. Missing-resource checks need a complete, nonempty stage group across passes. Inspect empty stages, generated surface shaders and unavailable includes manually.
+
 | Code | Action |
 |---|---|
 | `SHADER_MISSING_DISCARD` | HIGH. Compare pixel `discard_nz` and `discard_z` with the forward fragment. Follow local includes and the active pass defines. A depth-only `clip()` cannot fix an opaque AlphaTest quad. |
@@ -145,17 +147,19 @@ On an existing partially recovered workspace, run `lift --tier 1 --fill-stubs --
 ## Zero-stub gate
 
 ```sh
-cpp2cs check-reachability --dll-dir Managed --game-assemblies GameCore,GameUI \
+cpp2cs check-reachability --dll-dir Managed --project repaired-project --game-assemblies GameCore,GameUI \
   --binary GameAssembly.dll --metadata global-metadata.dat --json gate.json --tsv gate.tsv
 ```
+
+**Use `--project` for release checks.** Point it at the root containing `Assets/`. Keep text scenes, prefabs, `.asset` files, `.cs.meta`, `.dll.meta` and assembly definitions. Check the source namespace and the nearest `.asmdef`. For DLL scripts, match both the GUID and the script file ID. The gate adds constructors, callbacks and virtual methods through the loaded base chain. It also follows resolved persistent UnityEvent targets. Without the project a live middleware callback can appear uncalled. Check binary assets and ambiguous targets in PlayMode.
 
 Scan one directory of managed implementations. Repeat `--game-assemblies` or separate names with commas. The default is `Assembly-CSharp`. Supply both native files or neither. Without them, no site is exempt. JSON v1 contains `schemaVersion`, `counts` and `items`. Each item and TSV row contains `bucket`, `method` and `path`.
 
 | Bucket | Action |
 |---|---|
-| `game_reachable_unrecovered` | Exit 2. Repair the stub and recompile. The shortest witness starts at a game method and can cross DLLs, delegate targets and virtual or interface calls. |
+| `game_reachable_unrecovered` | Exit 2. Repair the stub and recompile. The shortest witness starts at a game method or `asset:Assets/...` and can cross DLLs, delegate targets and virtual or interface calls. |
 | `native_intentional` | Informational, including in strict mode. The matching native method constructs or raises the same exception. An untyped throw is insufficient. |
-| `third_party_uncalled_roots` | No path from the selected game DLLs. Review the shortest path from a constructor, callback, runtime initializer or virtual root. An empty path means no known root. Add `--strict-third-party` for exit 2 on this bucket. |
+| `third_party_uncalled_roots` | No path from the selected game DLLs or resolved asset roots. Review the shortest path from a constructor, callback, runtime initializer or virtual root. An empty path means no known root. Add `--strict-third-party` for exit 2 on this bucket. |
 
 The gate replaces a scene-only count. It cannot see all reflection, dynamically loaded code or serialized callbacks. Include all dependencies and test those paths at runtime. The native exemption applies only to this gate, not to `verify` publication.
 
@@ -326,6 +330,17 @@ The tables list 77 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `SHIM_UNITY_API_MISSING` | H | Its original observable engine side effect is absent from the replacement's resolved call closure through depth 4. |
 
 Shim checks compare selected original image identities to managed candidates supplied for those images. Reachability starts from managed/native calls and public lifecycle signatures. It needs no scenes, project files or editor API.
+
+## Final Pre-Gold-Master Red-Team Checklist
+
+Record the tested build, coverage and failures for each step. Repeat failed cases after repair.
+
+1. **Asset-mounted reachability.** Run the [zero-stub gate](#zero-stub-gate) with `--project` and all implementation DLLs. Require zero `game_reachable_unrecovered`. Review every native exemption.
+2. **Spawnable Prefab Instantiation & Destroy Sweep.** Instantiate and activate every spawnable prefab in PlayMode. Let it update, then destroy it and wait for teardown. Require zero exceptions from `Awake` through `OnDestroy`.
+3. **DOTween lifetimes.** Audit 100% of tween and sequence owners. Verify `.SetLink` or explicit `.Kill()` in `OnDestroy`. Destroy each owner mid-tween. Require no callbacks on destroyed targets.
+4. **State reset.** Audit 100% of mutable `static` fields and retained `ScriptableObject` instances. Change each value before Return-to-Menu and Slot-Switch. Verify reset or reload from the selected slot. Require no state leaks.
+5. **Execution order.** Compare `executionOrder` in 100% of `.cs.meta` files against the retail export. Match scripts by identity. Resolve every missing or changed entry.
+6. **PlayMode regression.** Exercise multiple bosses, every weapon and every minigame. Test Death → Reload and Slot-2 isolation. Repeat rapid inventory changes, combat actions and map transitions. Verify progress, saves and logs after each sequence.
 
 ## Post-parity verification
 

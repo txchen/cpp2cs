@@ -97,10 +97,9 @@ static class ShaderVerification
             incomplete += passes.Count(p => !p.Complete);
             void Add(string code, string detail, string severity) => findings.Add(new(code, severity, Relative(shader.Path), name, detail));
             foreach (var (index, pass) in passes.Index()) CheckPass(pass, index, evidence, forwardPlus, Add);
-            if (passes.Any(p => !p.Complete) || Regex.IsMatch(shader.BodyText, @"\bUsePass\s+")) continue;
-            if (uniqueGuid) keywords[shader.Guid] = passes.SelectMany(p => p.Keywords).ToHashSet();
-            if (evidence == null || passes.Length == 0) continue;
-            CheckResources(passes, evidence, Add);
+            if (Regex.IsMatch(shader.BodyText, @"\bUsePass\s+")) continue;
+            if (uniqueGuid && passes.All(p => p.Complete)) keywords[shader.Guid] = passes.SelectMany(p => p.Keywords).ToHashSet();
+            if (evidence != null && passes.Length > 0) CheckResources(passes, evidence, Add);
         }
         foreach (string path in Files(".mat"))
         {
@@ -122,20 +121,20 @@ static class ShaderVerification
 
     static void CheckPass(ShaderSourcePass pass, int index, ShaderEvidence? evidence, bool forwardPlus, AddFinding add)
     {
-        if (!pass.Complete) return;
         string label = $"Pass {index + 1} {pass.Name} {pass.LightMode}".TrimEnd();
         if (pass.UsesVertexColor)
             add("SHADER_VERTEX_INPUT_MISMATCH", $"{label}: the pass consumes vertex COLOR, but no DXBC vs_5_0 input signature reads COLOR.");
-        if (pass.Fragment.Length == 0) return;
+        if (!pass.Pixel.Available) return;
+        string fragment = pass.Pixel.Code;
         bool cutout = Regex.IsMatch(pass.Queue, @"(?i)^AlphaTest(?:[+-]\d+)?$") && pass.Blend.ToUpperInvariant() is "" or "ONE ZERO" or "OFF";
-        if (pass.Forward && (cutout || evidence?.Discard == true) && !Regex.IsMatch(pass.Fragment, @"\b(?:(?:clip|AlphaDiscard)\s*\(|discard\b)"))
+        if (pass.Forward && (cutout || evidence?.Discard == true) && !Regex.IsMatch(fragment, @"\b(?:(?:clip|AlphaDiscard)\s*\(|discard\b)"))
             add("SHADER_MISSING_DISCARD", $"{label}: no clip or discard for {(cutout ? "opaque AlphaTest" : "DXBC pixel discard")}.");
-        if (pass.Blend.Equals("One OneMinusSrcAlpha", StringComparison.OrdinalIgnoreCase) && !Premultiply.IsMatch(pass.Fragment) &&
-            !Regex.IsMatch(pass.Fragment, @"\breturn\s+(?:half|fixed|float)4\([^;]*,\s*1(?:\.0*)?[fh]?\s*\)\s*;"))
+        if (pass.Blend.Equals("One OneMinusSrcAlpha", StringComparison.OrdinalIgnoreCase) && !Premultiply.IsMatch(fragment) &&
+            !Regex.IsMatch(fragment, @"\breturn\s+(?:half|fixed|float)4\([^;]*,\s*1(?:\.0*)?[fh]?\s*\)\s*;"))
             add("SHADER_PREMULTIPLY_ALPHA_MISSING", $"{label}: no RGB by alpha multiply. DXBC: {evidence?.Alpha ?? "unknown"}.", "MEDIUM");
         if (!forwardPlus || !Regex.IsMatch(pass.LightMode, @"(?i)^UniversalForward(?:Only)?$")) return;
-        bool lights = Regex.IsMatch(pass.Fragment, @"\bGetAdditionalLight(?:sCount)?\s*\(");
-        bool missingLoop = lights && (!pass.ClusterVariant || !Regex.IsMatch(pass.Fragment, @"\bLIGHT_LOOP_BEGIN\s*\("));
+        bool lights = Regex.IsMatch(fragment, @"\bGetAdditionalLight(?:sCount)?\s*\(");
+        bool missingLoop = lights && (!pass.ClusterVariant || !Regex.IsMatch(fragment, @"\bLIGHT_LOOP_BEGIN\s*\("));
         bool missingVariant = evidence?.AdditionalLights == true && !pass.Keywords.Any(k => k is "_ADDITIONAL_LIGHTS" or "_ADDITIONAL_LIGHTS_VERTEX");
         if (missingLoop || missingVariant)
             add("SHADER_MISSING_FORWARD_PLUS", $"{label}: check {(missingLoop ? "_CLUSTER_LIGHT_LOOP and LIGHT_LOOP_BEGIN" : "_ADDITIONAL_LIGHTS variants")}.");
@@ -143,16 +142,26 @@ static class ShaderVerification
 
     static void CheckResources(ShaderSourcePass[] passes, ShaderEvidence evidence, AddFinding add)
     {
-        var sampled = passes.SelectMany(p => Sample.Matches(p.Code)).Select(m => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value).ToHashSet();
-        var read = passes.SelectMany(p => BufferRead.Matches(p.VertexGeometry)).Select(m => m.Groups[1].Value).ToHashSet();
-        foreach (string texture in evidence.Textures.Except(sampled))
+        // DXBC has stage information but no pass index. Require coverage across passes.
+        List<ShaderResources> resources = [];
+        bool inputs = passes.All(p => p.Inputs.Available);
+        if (inputs) resources.Add(evidence.Inputs);
+        if (passes.All(p => p.Pixel.Available)) resources.Add(evidence.Pixel);
+        if (passes.All(p => p.Tessellation.Available)) resources.Add(evidence.Tessellation);
+        if (resources.Count == 0) return;
+        var code = passes.SelectMany(p => new[] { p.Pixel, p.Inputs, p.Tessellation })
+            .Where(stage => stage.Available).Select(stage => stage.Code).ToArray();
+        var sampled = code.SelectMany(body => Sample.Matches(body)).Select(m => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value);
+        foreach (string texture in resources.SelectMany(r => r.Textures).Except(sampled))
             add("SHADER_UNUSED_DXBC_TEXTURE", $"No sample or load of {texture}.");
-        if (evidence.Uniforms.Count > 0)
+        if (resources.Any(r => r.Uniforms.Count > 0))
         {
-            var referenced = passes.SelectMany(p => ShaderSource.Identifier.Matches(p.Code)).Select(m => m.Value);
-            foreach (string uniform in evidence.Uniforms.Except(referenced))
+            var referenced = code.SelectMany(body => ShaderSource.Identifier.Matches(body)).Select(m => m.Value);
+            foreach (string uniform in resources.SelectMany(r => r.Uniforms).Except(referenced))
                 add("SHADER_UNUSED_DXBC_UNIFORM", $"No reachable reference to DXBC uniform {uniform}.");
         }
+        if (!inputs) return;
+        var read = passes.SelectMany(p => BufferRead.Matches(p.Inputs.Code)).Select(m => m.Groups[1].Value);
         foreach (string buffer in evidence.Buffers.Except(read))
             add("SHADER_VFX_BUFFER_MISSING", $"No vertex or geometry read of {buffer}.");
     }
