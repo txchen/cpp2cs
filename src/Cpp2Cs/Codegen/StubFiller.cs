@@ -87,7 +87,8 @@ static class StubFiller
                     continue;
                 if (node is AccessorDeclarationSyntax acc && acc.Parent?.Parent is EventDeclarationSyntax parentEv && collapsedEvents.Contains(parentEv))
                     continue;
-                if (!IsExactStub(node, model) || node.ContainsDirectives) continue;
+                if (!IsExactStub(node, model) || node.ContainsDirectives && node.DescendantTrivia().Any(t => t.IsDirective &&
+                    (node.Span.Contains(t.Span) || t.Kind() is not (SyntaxKind.RegionDirectiveTrivia or SyntaxKind.EndRegionDirectiveTrivia)))) continue;
                 if (model.GetDeclaredSymbol(node) is not IMethodSymbol declared) continue;
                 string ownerName = DeclarationJoin.NativeName(declared.ContainingType);
                 var matches = methodLookup[(ownerName, declared.MetadataName, declared.IsStatic)]

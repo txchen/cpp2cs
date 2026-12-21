@@ -1,9 +1,9 @@
 ---
 name: cpp2cs
-description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity metadata drift, silent degradation and portability, restore texture compression, inspect serialized shaders, lift DXBC to named HLSL with lift-shader, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
+description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, track source provenance and manual recovery risk, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity metadata drift, silent degradation and portability, restore texture compression, inspect serialized shaders, lift DXBC to named HLSL with lift-shader, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Check for `0.22.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
+Run `cpp2cs --version`. Check for `0.23.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
 ## Choose the starting point
 
@@ -21,6 +21,10 @@ For native commands, pass `--binary GameAssembly.dll --metadata global-metadata.
 3. **Recover middleware first.** Trace runtime decoders, data loaders and shims. Apply the [silent-degradation recovery playbook](#silent-degradation-recovery-playbook) before bulk gameplay batches. A compiling shim with an empty body is not evidence of behavior.
 4. **Lift offline.** Run `lift --tier 1 --out work` without chat options. Use `--tier 0` for the smaller pass. On edited source, use `--fill-stubs` to replace only exact placeholders. Check lifted and reverted counts and `needs-review.json`. See [offline limits](REFERENCE.md#offline-recovery-and-incremental-stub-filling).
 5. **Inspect open bodies.** Run `slice --method KEY`. Repeat `--method`, or use `--methods-file FILE` with optional `--out DIR`. Check unknowns, generated children, virtual slots, exception paths and runtime helpers against [slice idioms](REFERENCE.md#scoped-verification-and-slice-idioms). Submit a block or matching declaration with `apply --method KEY --out work --candidate FILE`. Use `--candidates FILE` for batches. For authorized model repair, see [chat clients and tier selection](REFERENCE.md#model-repair).
+
+## Minimize `hand-*`
+
+Keep a single line 1 header: `// cpp2cs: <origin> | method=<method> | tool=<version>`. Put `// mod: <concise reason>` only above intentional post-recovery behavior changes. Run `cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --fail-on-missing` after each batch. Regenerate this ledger from source. Use the [Risk Heatmap](REFERENCE.md#source-provenance) to trace stale versions and each `hand-slice`, `hand-shader` and `hand-shim`. Replace approximations with `lift`, `lift-shader` or binary-table shims. Run `--fail-on-hand` to confirm zero manual files.
 
 ## Verify early
 
@@ -66,7 +70,9 @@ Start with the [Non-Code Visual/Audio/Engine Parity Checklist](REFERENCE.md#non-
 
 Review stage coverage. An incomplete URP `Blit.hlsl` vertex entry does not suppress checks on a complete local fragment. For instanced VFX, inspect nested includes, instancing guards and vertex or geometry buffer reads.
 
-Check all nine rules. Require zero HIGH findings: `SHADER_LINEAR_CONTRAST_MIDPOINT` (Linear contrast uses 0.21763764, not 0.5), `SHADER_MISSING_DISCARD`, `SHADER_VFX_BUFFER_MISSING`, `SHADER_UNUSED_DXBC_TEXTURE`, `SHADER_UNUSED_DXBC_UNIFORM`, `SHADER_VERTEX_INPUT_MISMATCH`, `SHADER_MISSING_FORWARD_PLUS`. Review MEDIUM findings: `SHADER_PREMULTIPLY_ALPHA_MISSING`, `SHADER_UNDECLARED_MATERIAL_KEYWORD`. Exit 2 blocks on HIGH or, with `--strict`, any finding. Otherwise the check exits 0. [Triage each code](REFERENCE.md#shader-recovery-verification-gate), check DXBC matches and incomplete passes, then compare output on the target GPU.
+For hand-translated HLSL, add `--check-constants` with `--dxbc`. Trace each `SHADER_CONST_MISMATCH` to the original operand. It is MEDIUM, or HIGH with `--strict`.
+
+Check all nine default rules. Require zero HIGH findings: `SHADER_LINEAR_CONTRAST_MIDPOINT` (Linear contrast uses 0.21763764, not 0.5), `SHADER_MISSING_DISCARD`, `SHADER_VFX_BUFFER_MISSING`, `SHADER_UNUSED_DXBC_TEXTURE`, `SHADER_UNUSED_DXBC_UNIFORM`, `SHADER_VERTEX_INPUT_MISMATCH`, `SHADER_MISSING_FORWARD_PLUS`. Review MEDIUM findings: `SHADER_PREMULTIPLY_ALPHA_MISSING`, `SHADER_UNDECLARED_MATERIAL_KEYWORD`. Exit 2 blocks on HIGH or, with `--strict`, any finding. Otherwise the check exits 0. [Triage each code](REFERENCE.md#shader-recovery-verification-gate), check DXBC matches and incomplete passes, then compare output on the target GPU.
 
 ## Runtime and release
 

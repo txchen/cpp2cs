@@ -32,7 +32,7 @@ static class ShaderVerification
         (?:\.[aw]|\balpha|\ba)\s*\*\s*(?:\w+\.(?:rgb|xyz)|rgb)\b
         """, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.IgnorePatternWhitespace);
 
-    public static int Run(string project, string? dxbc, string? json, string? tsv, bool strict)
+    public static int Run(string project, string? dxbc, string? json, string? tsv, bool strict, bool checkConstants)
     {
         project = AssetPaths.DirectoryInput(project);
         if (dxbc != null) dxbc = AssetPaths.Resolve(dxbc);
@@ -47,7 +47,7 @@ static class ShaderVerification
         }
         json = Output(json);
         tsv = Output(tsv);
-        var report = Check(project, dxbc);
+        var report = Check(project, dxbc, checkConstants, strict);
         if (json != null)
         {
             using var file = File.Create(json);
@@ -66,8 +66,9 @@ static class ShaderVerification
         return report.Items.Any(item => strict || item.Severity == "HIGH") ? 2 : 0;
     }
 
-    internal static Report Check(string project, string? dxbc)
+    internal static Report Check(string project, string? dxbc, bool checkConstants = false, bool strict = false)
     {
+        if (checkConstants && dxbc == null) throw new InvalidDataException("Supply --dxbc with --check-constants.");
         string assets = Path.Combine(project, "Assets");
         if (!Directory.Exists(assets) || new DirectoryInfo(assets).LinkTarget != null)
             throw new InvalidDataException("Supply a project with an Assets directory without links.");
@@ -95,16 +96,16 @@ static class ShaderVerification
             var candidates = uniqueGuid && byGuid.Contains(shader.Guid) ? byGuid[shader.Guid] : names[name].Count() == 1 ? byName[name] : [];
             if (candidates.ToArray() is [var original] && original.Programs.Any(p => p.Model.Split('_')[0] is "ps" or "vs" or "gs" or "hs" or "ds"))
             {
-                evidence = ShaderEvidence.Collect(original);
+                evidence = ShaderEvidence.Collect(original, checkConstants);
                 matched++;
             }
-            var passes = reader.Read(shader, evidence?.NoVertexColor == true).ToArray();
+            var passes = reader.Read(shader, evidence?.NoVertexColor == true, checkConstants && evidence != null).ToArray();
             incomplete += passes.Count(p => !p.Complete);
             void Add(string code, string detail, string severity) => findings.Add(new(code, severity, Relative(shader.Path), name, detail));
             foreach (var (index, pass) in passes.Index()) CheckPass(pass, index, evidence, forwardPlus, Add);
             if (Regex.IsMatch(shader.BodyText, @"\bUsePass\s+")) continue;
             if (uniqueGuid && passes.All(p => p.Complete)) keywords[shader.Guid] = passes.SelectMany(p => p.Keywords).ToHashSet();
-            if (evidence != null && passes.Length > 0) CheckResources(passes, evidence, Add);
+            if (evidence != null && passes.Length > 0) CheckResources(passes, evidence, Add, strict);
         }
         foreach (string path in Files(".mat"))
         {
@@ -148,7 +149,7 @@ static class ShaderVerification
             add("SHADER_MISSING_FORWARD_PLUS", $"{label}: check {(missingLoop ? "_CLUSTER_LIGHT_LOOP and LIGHT_LOOP_BEGIN" : "_ADDITIONAL_LIGHTS variants")}.");
     }
 
-    static void CheckResources(ShaderSourcePass[] passes, ShaderEvidence evidence, AddFinding add)
+    static void CheckResources(ShaderSourcePass[] passes, ShaderEvidence evidence, AddFinding add, bool strict)
     {
         // DXBC has stage information but no pass index. Require coverage across passes.
         List<ShaderResources> resources = [];
@@ -168,6 +169,9 @@ static class ShaderVerification
             foreach (string uniform in resources.SelectMany(r => r.Uniforms).Except(referenced))
                 add("SHADER_UNUSED_DXBC_UNIFORM", $"No reachable reference to DXBC uniform {uniform}.");
         }
+        if (resources.Any(r => r.Constants.Count > 0))
+            foreach (var value in ShaderConstants.Missing(resources.SelectMany(r => r.Constants), code))
+                add("SHADER_CONST_MISMATCH", FormattableString.Invariant($"No reachable literal matches DXBC constant {value:R}."), strict ? "HIGH" : "MEDIUM");
         if (!inputs) return;
         var read = passes.SelectMany(p => BufferRead.Matches(p.Inputs.Code)).Select(m => m.Groups[1].Value);
         foreach (string buffer in evidence.Buffers.Except(read))

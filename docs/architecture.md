@@ -48,9 +48,18 @@ Target `net11.0` and RyuJIT. Publish each supported host RID with `dotnet publis
 | `check-reachability --dll-dir DIR [--project DIR] [--game-assemblies NAME[,NAME]...]... [B] [--strict-third-party] [--json FILE] [--tsv FILE]` | Scan compiled implementations without executing them. Report shortest paths to NotImplementedException sites. Exit 2 for game-reachable stubs or, in strict mode, any unexplained stub. |
 | `inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]` | Read serialized Shader (class 48) or ComputeShader (class 72) YAML. Scan directories for `.shader`, `.compute` and shader `.asset` files. Report state, texture references, LZ4 block ranges and DXBC programs. Each inline compute block identifies its kernel and variant. Select JSON by output suffix. |
 | `lift-shader --dxbc FILE (--shader GUID-OR-NAME or --all) [--stage vs/ps/cs] [--program INDEX or --all-programs] [--out FILE-OR-DIR]` | Lift inspection JSON to one HLSL source per selected program. |
-| `verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--strict]` | Check reconstructed shader passes and material variants without Unity Editor. Supply inspection JSON for DXBC comparisons. |
+| `provenance --in DIR [--in DIR]... [--out FILE] [--json FILE] [--fail-on-missing] [--fail-on-hand]` | Derive a sorted source ledger and print the Risk Heatmap. |
+| `verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--check-constants] [--strict]` | Check reconstructed shader passes and material variants without Unity Editor. Supply inspection JSON for DXBC comparisons. |
 | `repair-assets --raw DIR (--out DIR \| --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--restore-compression] [--report FILE]` | Copy the export to a separate, new or empty directory, or simulate all repairs in place without writing project files when `--dry-run` is set. Use APFS clones when available. Read the optional original player data for Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager paths and MonoBehaviour fields. Use recovered source and its identity map for script references, and `--guid-remap FILE` for config-driven YAML GUID migration. |
 | `audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE \| --verify-manifest FILE] [--portability] [--report FILE \| --report - \| --json]` | Check Assets and ProjectSettings without changing them. Supply `--package-cache DIR` to index external UPM packages when `Library/PackageCache` is absent. Exit 2 for findings, 0 for none, 1 for invalid input and 3 for I/O failure. |
+
+### Source provenance
+
+Use a single line at the start of each generated file: `// cpp2cs: <origin> | method=<method> | tool=<version>`. Use the same version as `--version`. C# uses `Image.dll!0x02000002` with the native top-level TypeDef token, not a dummy token. Methods are `scaffold`, `lift-t0` or `lift-t1` for the deterministic pass. This records file generation, not individual method proof or model history. `--fill-stubs` updates the header only on changed files. Preserve explicit `hand-*` labels and extra fields. HLSL uses `shader!<GUID-or-name>` and `lift-shader` above the program metadata. Put `// mod: <concise reason>` directly above intentional post-recovery behavior changes only.
+
+Scan `.cs`, `.hlsl`, `.cginc`, `.shader` and `.compute`. Skip links and subdirectories named `bin`, `obj`, `.git`, `Library` or `Temp`. Accept a UTF-8 BOM and extra `key=value` fields. Count lines that start with `// mod:` after indentation. Missing or malformed line 1 gives method `missing`. Sort by ordinal relative path with forward slashes. Prefix paths with the input directory name for multiple roots. Reject path collisions. Regenerate `manifests/provenance.tsv` from source with columns `target_path`, `kind` (lowercase extension without dot), `source_origin`, `method`, `tool_version` and `mods`. JSON v1 holds `summary` and the same `rows` in camel case. Compare tool versions numerically with the running version. Write reports before returning 2 for enabled gates.
+
+**Minimize `hand-*`.** Track `hand-slice`, `hand-shader` and `hand-shim` until mechanical lifts or binary-table shims replace them. Provenance never grants ownership or changes policy `cpp2cs.m4.14`.
 
 ### Managed reachability
 
@@ -92,6 +101,7 @@ Use ISGN `inputs[].usedMask`, not the declared `mask`. Skip missing signatures a
 
 | Code | Severity | Evidence |
 |---|---|---|
+| `SHADER_CONST_MISMATCH` | MEDIUM (HIGH with `--strict`) | Only with `--check-constants` and `--dxbc`. A distinctive float in a covered stage group has no match in reachable HLSL. |
 | `SHADER_LINEAR_CONTRAST_MIDPOINT` | HIGH | A pixel instruction has the literal 0.21763764 or -0.21763764. A complete reachable fragment subtracts 0.5 or .5 in a `_Contrast` or `Contrast` multiply and lacks the Linear midpoint. Ignore unrelated half offsets. |
 | `SHADER_MISSING_DISCARD` | HIGH | Forward fragment lacks `clip` or `discard` despite pixel `discard_z` or `discard_nz` evidence or an opaque AlphaTest queue. |
 | `SHADER_VFX_BUFFER_MISSING` | HIGH | Vertex or geometry buffer from RDEF or a matching YAML load lacks an indexed read or load. Exclude engine resources. |
@@ -101,6 +111,8 @@ Use ISGN `inputs[].usedMask`, not the declared `mask`. Skip missing signatures a
 | `SHADER_PREMULTIPLY_ALPHA_MISSING` | MEDIUM | `Blend One OneMinusSrcAlpha` lacks a recognizable RGB by alpha multiply or premultiply helper. Distinguish direct DXBC samples and simple output multiplies. Report unknown for other shapes. |
 | `SHADER_MISSING_FORWARD_PLUS` | HIGH | A Universal Renderer asset has `m_RenderingMode: 2`. A UniversalForward pass queries additional lights without both the clustered multi-compile variant and light loop, or lacks additional light variants despite original light bindings. |
 | `SHADER_UNDECLARED_MATERIAL_KEYWORD` | MEDIUM | A unique shader GUID resolves a material's `m_ValidKeywords` entry but no pass declares it with `shader_feature*` or `multi_compile*`. Exclude engine and URP globals. |
+
+For constant checks, collect finite decimal floats from disassembled DXBC `l(...)` operands. Use the same complete stage groups as resource checks. Ignore hex masks, small integers, powers of two, common thresholds, scales, math and luma coefficients. Compare distinct magnitudes against numeric literals in reachable bodies, macros and referenced global constants. Allow an absolute error of `max(1e-4, abs(v) * 1e-3)`. Also compare `1 / d` for explicit literal divisors `/ d`. A match does not prove that the shader uses the value in the correct expression.
 
 Exit 0 without HIGH findings. Exit 2 for HIGH findings, or any finding with `--strict`. Use 1 for invalid inputs and 3 for operational failures. Write distinct optional reports outside the project and DXBC input. JSON has `schemaVersion: 1`, counts `shaders`, `matchedDxbc` and `incompletePasses`, boolean `forwardPlus` and array `items`. Each item and TSV row has `code`, `severity`, project-relative `path`, `shader` and `detail`. Sort by code, path, shader and detail in ordinal order.
 

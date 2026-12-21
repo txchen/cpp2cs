@@ -604,6 +604,8 @@ public class Tier1ExpansionTests
             Assert.Equal(0, Run("lift", "--tier", "1"));
             var path = Directory.GetFiles(Path.Combine(work, "src", "Sample.dll"), "*.cs").Single();
             string text = File.ReadAllText(path);
+            string provenance = $"// cpp2cs: Sample.dll!0x02000002 | method=lift-t1 | tool={SourceHeader.ToolVersion}";
+            Assert.Equal(provenance, File.ReadLines(path).First());
             Assert.Contains(table ? "switch" : "if (", text);
             Assert.Equal(0, Run("verify"));
             var root = CSharpSyntaxTree.ParseText(text).GetRoot();
@@ -615,9 +617,12 @@ public class Tier1ExpansionTests
                 .Replace(first.ToString(), "", StringComparison.Ordinal);
             string part = Path.Combine(Path.GetDirectoryName(path)!, "Part.cs");
             File.WriteAllText(path, primary);
-            File.WriteAllText(part, header + " { // note\n public static int @Read0(int @value) " + stub + " }");
+            File.WriteAllText(part, header + " { // note\n#region Methods\n public static int @Read0(int @value) " + stub + "\n#endregion\n}");
             Assert.Equal(0, Run("lift", "--tier", "1", "--fill-stubs"));
             Assert.Equal(primary, File.ReadAllText(path));
+            Assert.Equal(provenance, File.ReadLines(part).First());
+            Assert.Contains("#region Methods", File.ReadAllText(part));
+            Assert.Contains("#endregion", File.ReadAllText(part));
             Assert.Contains("// note", File.ReadAllText(part));
             Assert.DoesNotContain("NotImplementedException", File.ReadAllText(part));
             return 0;

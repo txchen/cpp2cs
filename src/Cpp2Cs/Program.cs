@@ -15,7 +15,8 @@ public static class Program
 {
     static readonly Dictionary<string, string> Options = new()
     {
-        ["verify-shaders"] = "--project --dxbc --json --tsv --strict",
+        ["provenance"] = "--in --out --json --fail-on-missing --fail-on-hand",
+        ["verify-shaders"] = "--project --dxbc --json --tsv --strict --check-constants",
         ["lift-shader"] = "--dxbc --shader --all --stage --program --all-programs --out",
         ["inspect-shaders"] = "--in --shader --disasm --out",
         ["repair-assets"] = "--raw --out --dry-run --original --identity-map --code --guid-remap --restore-compression --report",
@@ -83,12 +84,12 @@ public static class Program
         if (args.Length == 0 || !Options.TryGetValue(args[0], out var options))
             throw new InvalidDataException("Select a supported verb. Use --help.");
         string verb = args[0],
-            grammar = verb is "repair-assets" or "audit-assets" or "inspect-shaders" or "lift-shader" or "verify-shaders" or "check-reachability" ? options : (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
+            grammar = verb is "provenance" or "repair-assets" or "audit-assets" or "inspect-shaders" or "lift-shader" or "verify-shaders" or "check-reachability" ? options : (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
         if (args is [_, "--help"]) return CliHelp.Usage(verb);
         Dictionary<string, string> values = [];
         SortedSet<string> assemblies = new(StringComparer.Ordinal);
         List<string> gameAssemblies = [], assemblyAliases = [];
-        List<string> couplings = [], shimDirs = [], sliceMethods = [], verifyTypes = [], verifyTypePrefixes = [];
+        List<string> inputs = [], couplings = [], shimDirs = [], sliceMethods = [], verifyTypes = [], verifyTypePrefixes = [];
         List<string> references = [],
             dummies = [];
         for (int n = 1; n < args.Length; n++)
@@ -97,7 +98,7 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key == "--json" && verb != "audit-assets" || key is not ("--strict" or "--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
+            if (key == "--json" && verb != "audit-assets" || key is not ("--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -107,6 +108,7 @@ public static class Program
                 (key == "--dummy" ? dummies : references).AddRange(
                     Directory.GetFiles(value, "*.dll")
                 );
+            else if (verb == "provenance" && key == "--in") inputs.Add(value);
             else if (key == "--shim-dir") shimDirs.Add(value);
             else if (key == "--assembly") assemblies.Add(value);
             else if (key == "--assembly-alias") assemblyAliases.Add(value);
@@ -136,10 +138,12 @@ public static class Program
         }
         string? Arg(string key) => values.GetValueOrDefault(key);
         string Need(string key) => Arg(key) ?? throw new InvalidDataException($"Missing {key}.");
+        if (verb == "provenance")
+            return Provenance.Run(inputs, Arg("--out"), Arg("--json"), values.ContainsKey("--fail-on-missing"), values.ContainsKey("--fail-on-hand"));
         if (verb == "check-reachability")
             return Reachability.Run(Need("--dll-dir"), gameAssemblies, Arg("--binary"), Arg("--metadata"), Arg("--strict-third-party") != null, Arg("--json"), Arg("--tsv"), Arg("--project"));
         if (verb == "verify-shaders")
-            return Assets.ShaderVerification.Run(Need("--project"), Arg("--dxbc"), Arg("--json"), Arg("--tsv"), values.ContainsKey("--strict"));
+            return Assets.ShaderVerification.Run(Need("--project"), Arg("--dxbc"), Arg("--json"), Arg("--tsv"), values.ContainsKey("--strict"), values.ContainsKey("--check-constants"));
         if (verb == "lift-shader")
             return Assets.ShaderLift.Run(Need("--dxbc"), Arg("--shader"), values.ContainsKey("--all"), Arg("--stage"),
                 Arg("--program"), values.ContainsKey("--all-programs"), Arg("--out"));
@@ -406,6 +410,7 @@ public static class Program
             var compilation = Managed.Compile(g, tree, referenceSet.Values);
             var lifted = Managed.Replace(tree, g.Result, g.Value);
             var candidate = verb == "lift" ? lifted : tree;
+            bool stamp = verb is "lift" or "scaffold";
             if (File.Exists(source))
             {
                 if (verb is "verify" or "apply")
@@ -417,17 +422,19 @@ public static class Program
                 else
                 {
                     string current = File.ReadAllText(source);
-                    if (verb == "scaffold") candidate = CSharpSyntaxTree.ParseText(current);
-                    else if (current != tree.ToString() && current != lifted.ToString())
+                    var saved = CSharpSyntaxTree.ParseText(current);
+                    string bodyText = SourceHeader.WithoutHeader(current);
+                    bool placeholder = bodyText == tree.ToString();
+                    stamp = verb == "lift" && (!fillStubs || placeholder);
+                    candidate = verb == "lift" && placeholder ? Managed.Replace(saved, g.Result, g.Value) : saved;
+                    if (verb == "lift" && !placeholder && bodyText != lifted.ToString())
                     {
-                        var saved = CSharpSyntaxTree.ParseText(current);
                         string ownership = Path.Combine(dir, "accepted-bodies.json");
                         string path = relative.Replace(Path.DirectorySeparatorChar, '/');
                         if (!File.Exists(ownership) || !ScalarDeclaration(saved, tree) ||
                             Reports.Load<Dictionary<string, string[]>>(ownership).GetValueOrDefault(path) is not [string hash] ||
                             BodyEdits.Hashes(saved, tree, null, []) is not [string body] || hash != body)
                             throw new InvalidDataException("Source edit conflict.");
-                        candidate = saved;
                     }
                 }
             }
@@ -461,6 +468,8 @@ public static class Program
                     .TypeKind == Microsoft.CodeAnalysis.TypeKind.Error
             )
                 throw new InvalidDataException("Supply a core library reference.");
+            if (stamp)
+                candidate = SourceHeader.Stamp(candidate, g.Image, catalog.Types[0].Token, verb == "scaffold" ? "scaffold" : offlineTier1 ? "lift-t1" : "lift-t0");
             expectedDeclaration = compilation;
             compilation = compilation.ReplaceSyntaxTree(tree, candidate);
             text = candidate.ToString();

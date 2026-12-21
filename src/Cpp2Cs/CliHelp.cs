@@ -4,20 +4,25 @@ static class CliHelp
 {
     public static int Version()
     {
-        Console.WriteLine(typeof(Program).Assembly.GetName().Version!.ToString(3));
+        Console.WriteLine(SourceHeader.ToolVersion);
         return 0;
     }
 
     public static int Overview()
     {
         Console.WriteLine(
-            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | check-reachability | inspect-shaders | lift-shader | verify-shaders | repair-assets | audit-assets\nUse VERB --help for options."
+            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | provenance | check-reachability | inspect-shaders | lift-shader | verify-shaders | repair-assets | audit-assets\nUse VERB --help for options."
         );
         return 0;
     }
 
     public static int Usage(string verb)
     {
+        if (verb == "provenance")
+        {
+            Console.WriteLine("cpp2cs provenance --in DIR [--in DIR]... [--out FILE] [--json FILE] [--fail-on-missing] [--fail-on-hand]\nScan source headers and // mod: lines. Print a risk heatmap and optionally write TSV and JSON. Exit 2 for selected missing headers or hand-* methods.");
+            return 0;
+        }
         if (verb == "check-reachability")
         {
             Console.WriteLine("cpp2cs check-reachability --dll-dir DIR [--project DIR] [--game-assemblies NAME[,NAME]...]... [--binary FILE --metadata FILE] [--strict-third-party] [--json FILE] [--tsv FILE]\nTrace NotImplementedException sites from all game methods (default Assembly-CSharp). Add --project to include asset-mounted callbacks. Exit 2 for reachable stubs.");
@@ -25,7 +30,7 @@ static class CliHelp
         }
         if (verb == "verify-shaders")
         {
-            Console.WriteLine("cpp2cs verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--strict]\nCheck shader passes and material keywords. Supply inspect-shaders --disasm JSON for DXBC evidence. Exit 2 for HIGH findings or any finding with --strict.");
+            Console.WriteLine("cpp2cs verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--check-constants] [--strict]\nCheck shader passes and material keywords. Supply inspect-shaders --disasm JSON for DXBC evidence. Add --check-constants to compare distinctive literals. Exit 2 for HIGH findings or any finding with --strict.");
             return 0;
         }
         if (verb == "lift-shader")

@@ -49,6 +49,7 @@ public sealed class ShaderLiftTests : IDisposable
         };
         Write(pixel);
         string source = Run("--shader", "CUTout");
+        Assert.StartsWith($"// cpp2cs: shader!abc123 | method=lift-shader | tool={SourceHeader.ToolVersion}\n// Shader:", source);
         foreach (string expected in new[] { "Example/Cutout", "abc123", "ps_5_0", "Program: 0", "EXAMPLE_CUTOUT", "struct Input", "struct Output",
             "float4 sv_position : SV_Position", "centroid float2 texcoord2 : TEXCOORD2", "v1.zw = input.texcoord2;", "v1.xy = input.color;", "float4 sv_target0 : SV_Target0",
             "TEXTURE2D(_Map)", "SAMPLER(sampler_Map)", "float4 r1 = 0;", "SAMPLE_TEXTURE2D(_Map, sampler_Map, v1.zw)", "r1.w = dot(r0.xyz, _ShadowColor.xyz);",
@@ -118,6 +119,7 @@ public sealed class ShaderLiftTests : IDisposable
             Bindings = [new("ExampleLayout", "cbuffer", 1, 1, 0)]
         };
         string source = new ShaderHlsl(program).Emit("Example", "", 0);
+        Assert.StartsWith($"// cpp2cs: shader!Example | method=lift-shader | tool={SourceHeader.ToolVersion}\n", source);
         Assert.Contains("r0.zw = float2(_B, _A);", source);
         Assert.Contains("r1.xyz = _Rows[1][1].xyz;", source);
         Assert.Contains("r2.xy = transpose(_Columns)[1].yx;", source);

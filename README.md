@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.22.0-$rid.tar.gz"
+archive="cpp2cs-v0.23.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.22.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.23.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.22.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.23.0 --source ./packages
 ```
 
 ### Agent skill
@@ -144,6 +144,23 @@ Recover middleware decoders and shims before large gameplay batches. Run whole-a
 
 Review raw Unity object null tests (`UNITY_OBJECT_NULL_COALESCING`), discarded status checks (`RETURN_VALUE_IGNORED`), lost constructor defaults (`CTOR_MISSING_INIT`) and writes through other objects (`FIELD_MISSING`). The verifier matches known Unity static values to their getters, not to arbitrary values of the same type.
 
+### Source provenance
+
+`scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
+
+```text
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.23.0
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.23.0
+```
+
+Use `// mod: <concise reason>` only above an intentional post-recovery behavior change. Do not mark unmodified recovery. Keep the headers as the source of truth. Regenerate the ledger instead of editing it:
+
+```sh
+cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --json manifests/provenance.json --fail-on-missing
+```
+
+The Risk Heatmap lists file counts by method and tool version, flags older versions and totals the mod annotations. **Minimize `hand-*`.** Track `hand-slice`, `hand-shader` and `hand-shim` files. Replace approximations with `lift`, `lift-shader` or shims driven by binary tables. Add `--fail-on-hand` to require zero manual files. Each enabled gate exits 2 on a match.
+
 ### Cross-assembly zero-stub gate
 
 ```sh
@@ -205,6 +222,7 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 
 | Finding | What to check |
 |---|---|
+| `SHADER_CONST_MISMATCH` | Opt in with `--dxbc shaders.json --check-constants`. Compare distinctive DXBC literals with reachable HLSL on complete stages. Review missing values against the instructions. MEDIUM by default, HIGH with `--strict`. |
 | `SHADER_LINEAR_CONTRAST_MIDPOINT` | HIGH: Pixel DXBC uses ±0.21763764. Restore the Linear contrast midpoint on both sides of the multiply instead of 0.5. |
 | `SHADER_MISSING_DISCARD` | HIGH: Restore forward fragment clipping. A depth-only clip does not remove solid squares. |
 | `SHADER_VFX_BUFFER_MISSING` | HIGH: Restore vertex or geometry reads of structured or byte-address buffers. |
@@ -230,6 +248,7 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 | `repair-assets` | Repair a separate copy of an exported project. |
 | `inspect-shaders` | Inspect serialized shader state and embedded DXBC. |
 | `lift-shader` | Lift inspected vertex, pixel or compute DXBC to named HLSL. |
+| `provenance` | Scan source headers and mod annotations. Print a Risk Heatmap and export TSV or JSON. |
 | `verify-shaders` | Compare reconstructed shaders with DXBC and material keywords. |
 | `audit-assets` | Find static asset defects without changing the project. |
 
@@ -254,7 +273,7 @@ With `--chat-client`, Tier 1 runs Tier 0 and model repair for acyclic methods. U
 |---:|---|
 | 0 | The command produced its artifact or the selected checks passed. |
 | 1 | Correct the invocation, inputs or setup. |
-| 2 | Recovery is incomplete or a verification, reachability or asset check found defects. Keep the report. |
+| 2 | Recovery is incomplete or a provenance, verification, reachability or asset check found defects. Keep the report. |
 | 3 | A tool, I/O or provider failure stopped the command. |
 
 [Architecture and CLI contract](docs/architecture.md) · [Agent workflow](skills/cpp2cs/SKILL.md) · [Report schemas and triage reference](skills/cpp2cs/REFERENCE.md)

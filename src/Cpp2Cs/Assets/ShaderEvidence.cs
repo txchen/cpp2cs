@@ -7,6 +7,7 @@ sealed record ShaderResources
 {
     public HashSet<string> Textures { get; } = [];
     public HashSet<string> Uniforms { get; } = [];
+    public HashSet<float> Constants { get; } = [];
 }
 
 sealed record ShaderEvidence(bool Discard, bool LinearMidpoint, bool AdditionalLights, string Alpha, ShaderResources Pixel, ShaderResources Inputs,
@@ -48,7 +49,7 @@ sealed record ShaderEvidence(bool Discard, bool LinearMidpoint, bool AdditionalL
             p.Keywords?.Any(k => k == null) == true ||
             p.Instructions?.Any(line => line == null) == true);
 
-    public static ShaderEvidence Collect(ShaderInspection.Shader shader)
+    public static ShaderEvidence Collect(ShaderInspection.Shader shader, bool checkConstants)
     {
         ShaderResources pixel = new(), inputs = new(), tessellation = new();
         HashSet<string> buffers = [];
@@ -86,7 +87,10 @@ sealed record ShaderEvidence(bool Discard, bool LinearMidpoint, bool AdditionalL
             HashSet<int> sampled = [];
             if (lines != null)
                 foreach (string line in lines)
+                {
+                    if (checkConstants) ShaderConstants.Collect(line, resources.Constants);
                     if (int.TryParse(ShaderDisassembly.TextureRead.Match(line).Groups[1].Value, out int slot)) sampled.Add(slot);
+                }
             foreach (var binding in program.Bindings ?? [])
             {
                 if (binding.Used == false) continue;

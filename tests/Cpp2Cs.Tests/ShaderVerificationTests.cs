@@ -59,6 +59,77 @@ public sealed class ShaderVerificationTests : IDisposable
     ShaderVerification.Report Check() => ShaderVerification.Check(Project, File.Exists(Dxbc) ? Dxbc : null);
     void Codes(params string[] expected) => Assert.Equal(expected, Check().Items.Select(i => i.Code));
 
+    [Fact]
+    public void ReportOnlyMissingDistinctiveConstantsAndPromoteInStrictMode()
+    {
+        Shader("return 1; /* 289.0 */", header: "float Unused() { return 2.4817283; }");
+        Evidence("ps_5_0", [], ["mad r0.xy, v0.xy, l(289, 2.4817283, 289, 0), l(-289)"]);
+        string path = Path.Combine(root, "report.json");
+        int Run(params string[] flags) => Program.Main(["verify-shaders", "--project", Project, "--dxbc", Dxbc, "--json", path, .. flags]);
+        ShaderVerification.Finding[] Items() => Reports.Load<ShaderVerification.Report>(path).Items;
+        Assert.Equal(0, Run("--strict"));
+        Assert.Empty(Items());
+        Assert.Equal(0, Run("--check-constants"));
+        var items = Items();
+        Assert.Equal(2, items.Length);
+        Assert.Contains(items, i => i.Detail.Contains("289"));
+        Assert.Contains(items, i => i.Detail.Contains("2.4817283"));
+        Assert.All(items, i => Assert.Equal(("SHADER_CONST_MISMATCH", "MEDIUM"), (i.Code, i.Severity)));
+        Assert.Equal(2, Run("--check-constants", "--strict"));
+        Assert.Equal(["HIGH", "HIGH"], Items().Select(i => i.Severity));
+        Assert.Equal(1, Program.Main(["verify-shaders", "--project", Project, "--check-constants"]));
+    }
+
+    [Theory]
+    [InlineData("289", "289.0f")]
+    [InlineData("-2.4817283", "2.48")]
+    [InlineData("3.063099", "-3.063099h")]
+    [InlineData("0.45", "-.45")]
+    [InlineData("0.21763764", "2.1764e-1F")]
+    [InlineData("0.16666667", "1.0 / 6.0")]
+    [InlineData("0.16666667", "c / 6")]
+    public void MatchReachableIncludeAndMacroLiterals(string dxbc, string expression)
+    {
+        Asset("Math.hlsl", $"#define SCALE ({expression})\nfloat Shade() {{ return SCALE; }}");
+        Shader("return Shade();", header: "#include \"Math.hlsl\"");
+        Evidence("ps_5_0", [], [$"mov r0.x, l({dxbc})"]);
+        Assert.Empty(ShaderVerification.Check(Project, Dxbc, checkConstants: true).Items);
+    }
+
+    [Fact]
+    public void FollowOnlyReferencedGlobalConstants()
+    {
+        Asset("Weights.hlsl", "static const float Scale = 2.4817283; static const float Unused = 289;");
+        Shader("return c * Scale;", header: "#include \"Weights.hlsl\"");
+        Evidence("ps_5_0", [], ["mul r0, v0, l(289, 2.4817283)"]);
+        var missing = Assert.Single(ShaderVerification.Check(Project, Dxbc, checkConstants: true).Items);
+        Assert.Contains("289", missing.Detail);
+    }
+
+    [Fact]
+    public void SkipCommonConstantsMasksAndNonfiniteValues()
+    {
+        Shader("return 0;");
+        Evidence("ps_5_0", [], [
+            "mov r0, l(-16, 7, 0.125, 0.75)", "mov r1, l(32, 128, 512, 1024)", "mov r2, l(100, 255, 360, 0.8)",
+            "mov r3, l(0.0001, 1e-5, 5.9604645e-8, 0.01)", "mov r4, l(0.21260001, 0.7152, 0.0722, 0.33333334)",
+            "mov r5, l(0.6666667, 3.1415927, 6.2831855, 0x7fffffff)", "mov r6, l(NaN, Infinity, -Infinity, 0.1)"
+        ]);
+        Assert.Empty(ShaderVerification.Check(Project, Dxbc, checkConstants: true).Items);
+    }
+
+    [Fact]
+    public void RequireCompleteStageAndAnActualDivisor()
+    {
+        Shader("return 6.0 + 0.451;", vertex: "");
+        Evidence("vs_5_0", [], ["mov r0, l(289)"]);
+        Assert.Empty(ShaderVerification.Check(Project, Dxbc, checkConstants: true).Items);
+        Evidence("ps_5_0", [], ["mov r0, l(0.16666667, 0.45)"]);
+        var report = ShaderVerification.Check(Project, Dxbc, checkConstants: true);
+        Assert.Equal(1, report.IncompletePasses);
+        Assert.Equal(2, report.Items.Length);
+    }
+
     [Theory]
     [InlineData("0.21763764", "return (c.rgb - .5) * _Contrast + .5;")]
     [InlineData("0.21763764", "c.rgb -= 0.5h; c.rgb *= _Contrast; return c.rgb + .5;")]

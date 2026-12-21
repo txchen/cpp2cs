@@ -27,6 +27,7 @@ public class ScalarBatchRecoveryTests
             string[] args = [.. Inputs(binary, metadata), "--out", work];
             Assert.Equal(0, Program.Main(["scaffold", .. args]));
             string source = Directory.GetFiles(Path.Combine(work, "src"), "*.cs", SearchOption.AllDirectories).Single();
+            Assert.Equal($"// cpp2cs: Sample.dll!0x02000001 | method=scaffold | tool={SourceHeader.ToolVersion}", File.ReadLines(source).First());
             string edited = "// Keep this note.\n" + File.ReadAllText(source);
             File.WriteAllText(source, edited);
 
@@ -34,11 +35,38 @@ public class ScalarBatchRecoveryTests
             string actual = File.ReadAllText(source);
             if (batch)
             {
-                Assert.StartsWith("// Keep this note.", actual);
+                Assert.StartsWith($"// cpp2cs: Sample.dll!0x02000001 | method=lift-t0 | tool={SourceHeader.ToolVersion}\n// Keep this note.", actual);
+                Assert.Single(File.ReadLines(source), line => line.StartsWith("// cpp2cs:", StringComparison.Ordinal));
                 Assert.Contains("return 1d;", actual);
             }
             else
                 Assert.Equal(edited, actual);
+            return 0;
+        });
+    }
+
+    [Theory]
+    [InlineData(false, 0, "scaffold", "lift-t1")]
+    [InlineData(true, 2, "scaffold", "lift-t1")]
+    [InlineData(true, 2, "hand-slice", "hand-slice")]
+    public void KeepOneHeaderAndExtraFieldsWhenFillingStubs(bool batch, int exitCode, string before, string after)
+    {
+        Sample(batch).Files((binary, metadata) =>
+        {
+            string work = Path.Combine(Path.GetDirectoryName(binary)!, "work");
+            string[] args = [.. Inputs(binary, metadata), "--out", work];
+            Assert.Equal(0, Program.Main(["scaffold", .. args]));
+            string source = Directory.GetFiles(Path.Combine(work, "src"), "*.cs", SearchOption.AllDirectories).Single();
+            string Header(string method, string version) => $"// cpp2cs: Sample.dll!0x02000001 | method={method} | tool={version} | upstream=Example";
+            string original = File.ReadAllText(source);
+            File.WriteAllText(source, Header(before, "0.9.0") + original[original.IndexOf('\n')..]);
+            Assert.Equal(exitCode, Program.Main(["lift", "--tier", "1", "--fill-stubs", .. args]));
+            string filled = File.ReadAllText(source);
+            Assert.StartsWith(Header(after, before == "hand-slice" ? "0.9.0" : SourceHeader.ToolVersion) + "\n", filled);
+            Assert.Single(File.ReadLines(source), line => line.StartsWith("// cpp2cs:", StringComparison.Ordinal));
+            Assert.Contains("return 1d;", filled);
+            Assert.Equal(exitCode, Program.Main(["lift", "--fill-stubs", .. args]));
+            Assert.Equal(filled, File.ReadAllText(source));
             return 0;
         });
     }
@@ -56,6 +84,8 @@ public class ScalarBatchRecoveryTests
             Report ReadReport() => Reports.Load<Report>(Path.Combine(work, "needs-review.json"));
 
             Assert.Equal(fullExit, Program.Main(["lift", .. args]));
+            string source = Directory.GetFiles(Path.Combine(work, "src"), "*.cs", SearchOption.AllDirectories).Single();
+            Assert.Equal($"// cpp2cs: Sample.dll!0x02000001 | method=lift-t0 | tool={SourceHeader.ToolVersion}", File.ReadLines(source).First());
             Assert.False(Directory.Exists(verified));
             Assert.Equal(fullExit, Program.Main(["verify", .. args]));
             var full = ReadReport();

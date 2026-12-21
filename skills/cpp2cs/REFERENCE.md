@@ -1,5 +1,17 @@
 # cpp2cs reference
 
+## Source provenance
+
+Use one header on line 1. Keep `// cpp2cs: Example.dll!0x02000002 | method=lift-t0 | tool=0.23.0` for a Tier 0 lift. Use `scaffold` for declarations and `lift-t1` for offline Tier 1. Keep `// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.23.0` above shader metadata when no GUID is available. Preserve the actual tool version. Add optional fields such as `| upstream=ExampleMiddleware`. Put `// mod: <concise reason>` above intentional deviations only. A recovery correction is not a mod.
+
+```sh
+cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --json manifests/provenance.json --fail-on-missing
+```
+
+Select only recovered roots. The scanner reads `.cs`, `.hlsl`, `.cginc`, `.shader` and `.compute`. It skips `bin`, `obj`, `.git`, `Library` and `Temp`. Read the Risk Heatmap by method and tool version. Check older outputs and review each mod. Fix missing or malformed headers from evidence. Regenerate the TSV from the headers. Never hand-edit the ledger.
+
+**Minimize `hand-*`.** Filter the method column. Trace each `hand-slice` to its native body and retry `lift`. Replace each `hand-shader` approximation with `lift-shader` output. Replace each `hand-shim` guess with a decoder driven by the original binary tables. Verify each replacement before changing its label. Add `--fail-on-hand` to enforce zero manual files. Either enabled gate returns 2 when it finds a match.
+
 ## Shader inspection
 
 Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. Filter by a case-insensitive name substring. Keep the output outside the input. Omit `--out` for stdout. Use `.json` for a `shaders` array.
@@ -23,7 +35,7 @@ Compare program indices, keywords when present, and pass states. Follow each pac
 
 ## Shader Recovery Verification Gate
 
-After each reconstruction, check all nine rules. Run `cpp2cs verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--strict]`. **Zero Metal or Vulkan compile errors do not prove visual fidelity.**
+After each reconstruction, check the nine default rules. Run `cpp2cs verify-shaders --project DIR [--dxbc FILE] [--check-constants] [--json FILE] [--tsv FILE] [--strict]`. **Zero Metal or Vulkan compile errors do not prove visual fidelity.**
 
 ```sh
 cpp2cs inspect-shaders --in raw-project/Assets --disasm --out shaders.json
@@ -36,6 +48,7 @@ Read `incompletePasses` as a coverage warning, not a count of skipped passes. If
 
 | Code | Action |
 |---|---|
+| `SHADER_CONST_MISMATCH` | Opt in with `--dxbc shaders.json --check-constants`. MEDIUM, or HIGH with `--strict`. Compare missing distinctive literals with the original `l(...)` operands. Check reachable includes on complete stages. Signs, rounding and literal divisors such as `1.0 / 6.0` can match. Check folded expressions before changing code. |
 | `SHADER_LINEAR_CONTRAST_MIDPOINT` | HIGH. Pixel DXBC uses ±0.21763764. In the reachable fragment, use `(rgb - 0.21763764) * _Contrast + 0.21763764`. The Linear midpoint is `0.5^2.2`. Check dark tones on the GPU. |
 | `SHADER_MISSING_DISCARD` | HIGH. Compare pixel `discard_nz` and `discard_z` with the forward fragment. Follow local includes and the active pass defines. A depth-only `clip()` cannot fix an opaque AlphaTest quad. |
 | `SHADER_VFX_BUFFER_MISSING` | HIGH. Restore structured and byte-address buffer reads before computing vertex positions. Check the live effect. |

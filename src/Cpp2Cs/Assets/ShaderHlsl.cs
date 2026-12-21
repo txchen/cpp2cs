@@ -32,6 +32,8 @@ sealed partial class ShaderHlsl(ShaderProgram program)
 
     public string Emit(string? name, string? guid, int index)
     {
+        string? origin = string.IsNullOrWhiteSpace(guid) ? name : guid;
+        declarations.AppendLine(SourceHeader.Format("shader!" + Comment(origin), "lift-shader"));
         declarations.AppendLine($"// Shader: {Comment(name)} | GUID: {Comment(guid)} | Stage: {Comment(program.Model)} | Program: {index}");
         if (program.Keywords is { Length: > 0 }) declarations.AppendLine("// Keywords: " + Comment(string.Join(' ', program.Keywords)));
         bool input = program.Inputs is { Count: > 0 }, output = program.Outputs is { Count: > 0 };

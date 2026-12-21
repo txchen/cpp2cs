@@ -506,6 +506,15 @@ static class AssemblyRecovery
             Func<int, SyntaxTree>? regenerateFreshTree = null;
             Dictionary<int, Func<SyntaxTree>> proofSources = [];
             var proofBodies = proofs.Count == 0 ? bodies : bodies.Concat(proofs).ToDictionary();
+            string liftMethod = deterministicTier == 1 ? "lift-t1" : "lift-t0";
+            SyntaxTree Fill(int index, List<StubEdit> changes)
+            {
+                var tree = StubFiller.Apply(originals[index], changes);
+                if (changes.Count == 0) return tree;
+                int owner = catalog.Methods[indices[changes[0].Keys[0]]].Owner;
+                while (runtime.Declaring(owner) is int parent && parent >= 0) owner = parent;
+                return SourceHeader.Stamp(tree, image.Name, catalog.Types[owner].Token, liftMethod);
+            }
             if (verb == "lift" && fillStubs)
             {
                 string assemblySourceDir = Path.Combine(dir, "src", folder);
@@ -576,8 +585,8 @@ static class AssemblyRecovery
                     var selected = scope == null ? generated : BuildTopTree(topIndex, selectedBodies);
                     string path = paths[topIndex];
                     if (editSource && startingSource.TryGetValue(path, out var priorText) && priorText != null)
-                        return BodyEdits.Merge(CSharpSyntaxTree.ParseText(priorText), scaffold, generated, selected, localNames, recorded.GetValueOrDefault(Path.GetRelativePath(dir, path).Replace(Path.DirectorySeparatorChar, '/')), bodyScopes.GetValueOrDefault(path), replacement == null ? null : BodyEdits.Scope(BuildTopTree(topIndex, replacement)));
-                    return selected;
+                        selected = BodyEdits.Merge(CSharpSyntaxTree.ParseText(priorText), scaffold, generated, selected, localNames, recorded.GetValueOrDefault(Path.GetRelativePath(dir, path).Replace(Path.DirectorySeparatorChar, '/')), bodyScopes.GetValueOrDefault(path), replacement == null ? null : BodyEdits.Scope(BuildTopTree(topIndex, replacement)));
+                    return SourceHeader.Stamp(selected, image.Name, top[topIndex].Token, liftMethod);
                 };
                 for (int topIndex = 0; topIndex < top.Count; topIndex++)
                 {
@@ -610,6 +619,8 @@ static class AssemblyRecovery
                         }
                     }
                     else if (verb == "verify" && supplied == null) throw new InvalidDataException("Missing candidate source.");
+                    if (verb == "lift" || verb == "scaffold" && !File.Exists(path))
+                        tree = SourceHeader.Stamp(tree, image.Name, nativeToken, verb == "lift" ? liftMethod : "scaffold");
                     int treeIndex = topIndex;
                     proofSources[treeIndex] = () => BuildTopTree(treeIndex, proofBodies);
                     generatedTrees.Add(proofs.Count == 0 ? generated : Source(proofBodies));
@@ -739,7 +750,7 @@ static class AssemblyRecovery
                 }
                 activeStubEdits = StubFiller.Plan(baselineCompilation, originals, liftedStubs, fieldLikeEventStubs, catalog, Selected);
                 foreach (var group in activeStubEdits.GroupBy(e => e.TreeIndex))
-                    trees[group.Key] = StubFiller.Apply(originals[group.Key], [.. group]);
+                    trees[group.Key] = Fill(group.Key, [.. group]);
             }
             var edits = supplied == null ? AssemblyEdits.Emit(baselineCompilation, trees,
                 offlineLift && !fillStubs ? (batch, errors) => RemoveErrors(batch, errors, proof: false) : null) : new AssemblyEditResult(baselineCompilation, [], []);
@@ -752,7 +763,7 @@ static class AssemblyRecovery
                     List<StubEdit> surviving = [];
                     foreach (var edit in treeEdits)
                     {
-                        var singleTree = StubFiller.Apply(originals[rejectedTree], [.. surviving, edit]);
+                        var singleTree = Fill(rejectedTree, [.. surviving, edit]);
                         var probeList = originals.ToList();
                         probeList[rejectedTree] = singleTree;
                         var singleAttempt = AssemblyEdits.Emit(baselineCompilation, probeList);
@@ -766,7 +777,7 @@ static class AssemblyRecovery
                     }
                     activeStubEdits.RemoveAll(e => e.TreeIndex == rejectedTree);
                     activeStubEdits.AddRange(surviving);
-                    trees[rejectedTree] = StubFiller.Apply(originals[rejectedTree], surviving);
+                    trees[rejectedTree] = Fill(rejectedTree, surviving);
                 }
                 edits = AssemblyEdits.Emit(baselineCompilation, trees);
                 if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
@@ -869,7 +880,7 @@ static class AssemblyRecovery
                             foreach (string key in bad.Keys) tiers[key] = "unclassified";
                         }
                         foreach (int ti in affected)
-                            trees[ti] = StubFiller.Apply(originals[ti], activeStubEdits.Where(e => e.TreeIndex == ti).ToList());
+                            trees[ti] = Fill(ti, activeStubEdits.Where(e => e.TreeIndex == ti).ToList());
                     }
                     else if (regenerateFreshTree != null)
                     {

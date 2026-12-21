@@ -41,7 +41,7 @@ sealed class ShaderSource(string root)
 
     static string JoinLines(string text) => text.Replace("\\\r\n", " ").Replace("\\\n", " ");
 
-    public IEnumerable<ShaderSourcePass> Read(ShaderAudit.Shader shader, bool checkVertexColor)
+    public IEnumerable<ShaderSourcePass> Read(ShaderAudit.Shader shader, bool checkVertexColor, bool checkConstants = false)
     {
         var states = States(shader.BodyText);
         foreach (var (program, parts) in ShaderPrograms.Split(shader.BodyText))
@@ -55,7 +55,7 @@ sealed class ShaderSource(string root)
             {
                 var source = new PassSource(this, stage, hintKeywords, requireKnown);
                 foreach (string text in sources) source.Process(text, shader.Path, 0);
-                source.IndexFunctions();
+                source.IndexFunctions(checkConstants);
                 return source;
             }
             var pixel = Expand("FRAGMENT");
@@ -242,9 +242,10 @@ sealed class ShaderSource(string root)
             return name;
         }
 
-        public void IndexFunctions()
+        public void IndexFunctions(bool checkConstants)
         {
             Text = ShaderPrograms.MaskStrings(code.ToString());
+            if (checkConstants) ShaderConstants.IndexGlobals(Text, defines);
             foreach (Match match in Function.Matches(Text))
             {
                 string function = Alias(match.Groups[2].Value);
