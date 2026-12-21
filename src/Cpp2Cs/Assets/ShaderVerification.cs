@@ -21,6 +21,11 @@ static class ShaderVerification
         \b(\w+)\s*\.\s*(?:Sample\w*|Gather\w*|Load)\s*\(
         """, RegexOptions.IgnorePatternWhitespace);
     static readonly Regex BufferRead = new(@"\b(\w+)\s*(?:\[|\.\s*Load\d?\s*\()");
+    static readonly Regex HalfContrast = new("""
+        [\w\])]\s*-\s*0?\.50*[fhFH]?\s*\)+\s*\*\s*\(?\s*_?Contrast\b |
+        \b_?Contrast\s*\*\s*\([^;{}]*?-\s*0?\.50*[fhFH]?\s*\) |
+        \b(?<color>\w+(?:\.\w+)?)\s*-=\s*0?\.50*[fhFH]?\s*;\s*\k<color>\s*\*=\s*_?Contrast\b
+        """, RegexOptions.IgnorePatternWhitespace);
     static readonly Regex Premultiply = new("""
         \b\w*premult\w*\s*\( |
         (?:\.(?:rgb|xyz)|\brgb)\s*\*=?\s*(?:\w+\.[aw]|alpha|a)\b |
@@ -126,6 +131,9 @@ static class ShaderVerification
             add("SHADER_VERTEX_INPUT_MISMATCH", $"{label}: the pass consumes vertex COLOR, but no DXBC vs_5_0 input signature reads COLOR.");
         if (!pass.Pixel.Available) return;
         string fragment = pass.Pixel.Code;
+        if (evidence?.LinearMidpoint == true && !Regex.IsMatch(fragment, @"(?<![\w.])0?\.217637640*[fhFH]?\b") &&
+            HalfContrast.IsMatch(fragment))
+            add("SHADER_LINEAR_CONTRAST_MIDPOINT", $"{label}: contrast subtracts 0.5. Pixel DXBC uses the linear midpoint 0.21763764.");
         bool cutout = Regex.IsMatch(pass.Queue, @"(?i)^AlphaTest(?:[+-]\d+)?$") && pass.Blend.ToUpperInvariant() is "" or "ONE ZERO" or "OFF";
         if (pass.Forward && (cutout || evidence?.Discard == true) && !Regex.IsMatch(fragment, @"\b(?:(?:clip|AlphaDiscard)\s*\(|discard\b)"))
             add("SHADER_MISSING_DISCARD", $"{label}: no clip or discard for {(cutout ? "opaque AlphaTest" : "DXBC pixel discard")}.");

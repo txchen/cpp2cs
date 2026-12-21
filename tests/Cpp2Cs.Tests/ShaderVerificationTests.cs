@@ -60,6 +60,44 @@ public sealed class ShaderVerificationTests : IDisposable
     void Codes(params string[] expected) => Assert.Equal(expected, Check().Items.Select(i => i.Code));
 
     [Theory]
+    [InlineData("0.21763764", "return (c.rgb - .5) * _Contrast + .5;")]
+    [InlineData("0.21763764", "c.rgb -= 0.5h; c.rgb *= _Contrast; return c.rgb + .5;")]
+    [InlineData("-0.21763764", "return Contrast * (c - 0.5f) + 0.5f;")]
+    public void RequireLinearContrastInReachablePixelCode(string literal, string expression)
+    {
+        Evidence("ps_5_0", [], [$"add r0.xyz, v0.xyzw, l(0, {literal}, 0, 0)"]);
+        Shader("return Adjust(c);", header: $"float3 Adjust(float3 c) {{ {expression} }} float Unused() {{ return 0.21763764; }}");
+        var finding = Assert.Single(Check().Items);
+        Assert.Equal("SHADER_LINEAR_CONTRAST_MIDPOINT", finding.Code);
+        Assert.Equal("HIGH", finding.Severity);
+    }
+
+    [Theory]
+    [InlineData("ps", "0.5", "return (c - .5) * _Contrast + .5;")]
+    [InlineData("ps", "0.217637641", "return (c - .5) * _Contrast + .5;")]
+    [InlineData("vs", "0.21763764", "return (c - .5) * _Contrast + .5;")]
+    [InlineData("ps", "0.21763764", "return (c - 0.21763764) * _Contrast + 0.21763764;")]
+    [InlineData("ps", "0.21763764", "return (c - .5) * _Contrast + .21763764f;")]
+    [InlineData("ps", "0.21763764", "return (c - .55) * _Contrast + .5;")]
+    [InlineData("ps", "0.21763764", "return (c - .5) * _ContrastScale + .5;")]
+    [InlineData("ps", "0.21763764", "float2 uv = i.uv - .5; return c * _Contrast;")]
+    [InlineData("ps", "0.21763764", "return c; /* (c - .5) * Contrast */")]
+    public void IgnoreUnrelatedMidpoints(string stage, string literal, string body)
+    {
+        Evidence(stage + "_5_0", [], [$"mov r0.x, l({literal})"]);
+        Shader(body, vertex: "return (c - .5) * _Contrast + .5;");
+        Codes();
+    }
+
+    [Fact]
+    public void SkipIncompleteContrastFragment()
+    {
+        Evidence("ps_5_0", [], ["mov r0.x, l(-0.21763764)"]);
+        Shader("return (c - .5) * _Contrast + .5;", header: "#include \"Missing.hlsl\"");
+        Codes();
+    }
+
+    [Theory]
     [InlineData("DEPTH_ONLY")]
     [InlineData("SP_DepthOnly")]
     public void IsolatePassDefinesAcrossRecursiveIncludes(string macro)

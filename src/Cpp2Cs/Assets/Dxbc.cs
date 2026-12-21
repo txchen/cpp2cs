@@ -11,9 +11,17 @@ sealed record ShaderBinding(string Name, string Kind, int BindPoint, int Count, 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Used { get; init; }
 }
-sealed record ShaderSemantic(string Name, int Index, uint Register, int Mask, int? UsedMask);
+sealed record ShaderSemantic(string Name, int Index, uint Register, int Mask, int? UsedMask)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ComponentType { get; init; }
+}
 sealed record ShaderProgram(int Block, int Offset, string Model, List<ShaderBuffer> Buffers, List<ShaderBinding> Bindings,
-    List<ShaderSemantic> Inputs, List<ShaderSemantic> Outputs, List<string>? Instructions);
+    List<ShaderSemantic> Inputs, List<ShaderSemantic> Outputs, List<string>? Instructions)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? Keywords { get; init; }
+}
 
 static class Dxbc
 {
@@ -106,7 +114,10 @@ static class Dxbc
     {
         var entries = Table(data, 8, Number(data, 0), 24);
         for (; !entries.IsEmpty; entries = entries[24..])
-            result.Add(new(Name(data, entries), Number(entries, 4), Word(entries, 16), entries[20], entries[21]));
+            result.Add(new(Name(data, entries), Number(entries, 4), Word(entries, 16), entries[20], entries[21])
+            {
+                ComponentType = Word(entries, 12) switch { 1 => "uint", 2 => "int", 3 => "float", _ => null }
+            });
     }
 
     static string Name(ReadOnlySpan<byte> data, ReadOnlySpan<byte> record)

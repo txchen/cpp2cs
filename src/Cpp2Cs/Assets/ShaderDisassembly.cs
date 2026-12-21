@@ -48,6 +48,11 @@ static class ShaderDisassembly
             155 => "dcl_thread_group", 156 => "dcl_uav_typed", 157 => "dcl_uav_raw", 158 => "dcl_uav_structured",
             161 => "dcl_resource_raw", 162 => "dcl_resource_structured", 163 => "ld_uav_typed", 164 => "store_uav_typed",
             165 => "ld_raw", 166 => "store_raw", 167 => "ld_structured", 168 => "store_structured",
+            169 => "atomic_and", 170 => "atomic_or", 171 => "atomic_xor", 172 => "atomic_cmp_store",
+            173 => "atomic_iadd", 174 => "atomic_imax", 175 => "atomic_imin", 176 => "atomic_umax", 177 => "atomic_umin",
+            178 => "imm_atomic_alloc", 179 => "imm_atomic_consume", 180 => "imm_atomic_iadd", 181 => "imm_atomic_and",
+            182 => "imm_atomic_or", 183 => "imm_atomic_xor", 184 => "imm_atomic_exch", 185 => "imm_atomic_cmp_exch",
+            186 => "imm_atomic_imax", 187 => "imm_atomic_imin", 188 => "imm_atomic_umax", 189 => "imm_atomic_umin",
             _ => throw new InvalidDataException()
         };
         if (opcode == 53) throw new InvalidDataException();
@@ -128,7 +133,7 @@ static class ShaderDisassembly
             {
                 uint bits = Take(ref words);
                 float value = BitConverter.UInt32BitsToSingle(bits);
-                values.Add(float.IsSubnormal(value) || !float.IsFinite(value) ? $"0x{bits:X8}" : value.ToString("R", CultureInfo.InvariantCulture));
+                values.Add(bits == 0x80000000 || float.IsSubnormal(value) || !float.IsFinite(value) ? $"0x{bits:X8}" : value.ToString("R", CultureInfo.InvariantCulture));
             }
             result += "(" + string.Join(", ", values) + ")";
         }

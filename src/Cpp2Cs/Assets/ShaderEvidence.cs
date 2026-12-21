@@ -9,7 +9,7 @@ sealed record ShaderResources
     public HashSet<string> Uniforms { get; } = [];
 }
 
-sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, ShaderResources Pixel, ShaderResources Inputs,
+sealed record ShaderEvidence(bool Discard, bool LinearMidpoint, bool AdditionalLights, string Alpha, ShaderResources Pixel, ShaderResources Inputs,
     ShaderResources Tessellation, HashSet<string> Buffers, bool NoVertexColor)
 {
     sealed record Report(ShaderInspection.Shader[] Shaders);
@@ -44,13 +44,15 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
             p.Bindings?.Any(b => b == null || string.IsNullOrEmpty(b.Name) || string.IsNullOrEmpty(b.Kind) || b.BindPoint < 0 || b.Count < 0) == true ||
             p.Buffers?.Any(b => b?.Name == null || b.Variables?.Any(v => v?.Name == null) == true) == true ||
             p.Inputs?.Any(i => i == null || string.IsNullOrEmpty(i.Name)) == true ||
+            p.Outputs?.Any(i => i == null || string.IsNullOrEmpty(i.Name)) == true ||
+            p.Keywords?.Any(k => k == null) == true ||
             p.Instructions?.Any(line => line == null) == true);
 
     public static ShaderEvidence Collect(ShaderInspection.Shader shader)
     {
         ShaderResources pixel = new(), inputs = new(), tessellation = new();
         HashSet<string> buffers = [];
-        bool lights = false;
+        bool lights = false, linearMidpoint = false;
         List<bool> discards = [];
         HashSet<string> alpha = [];
         foreach (var program in shader.Programs)
@@ -63,6 +65,7 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
             {
                 discards.Add(lines?.Any(line => Regex.IsMatch(line, @"^discard_(?:nz|z)\b")) == true);
                 alpha.Add(AlphaOutput(lines));
+                linearMidpoint |= lines?.Any(line => Regex.IsMatch(line, @"\bl\((?:[^()]*,)?\s*-?0\.21763764\s*[,)]")) == true;
             }
             foreach (var buffer in program.Buffers ?? [])
             {
@@ -107,7 +110,7 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
         // An empty list can mean the input signature was stripped.
         bool noVertexColor = vertices.Length > 0 && vertices.All(p => p.Inputs is { Count: > 0 } &&
             !p.Inputs.Any(i => Regex.IsMatch(i.Name, @"^(?i:COLOR)\d*$") && i.UsedMask != 0));
-        return new(discard, !onlyAuxiliary && lights, covered && alpha.Count == 1 ? alpha.Single() : "unknown",
+        return new(discard, linearMidpoint, !onlyAuxiliary && lights, covered && alpha.Count == 1 ? alpha.Single() : "unknown",
             pixel, inputs, tessellation, buffers, noVertexColor);
     }
 

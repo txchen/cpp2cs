@@ -1,9 +1,9 @@
 ---
 name: cpp2cs
-description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity metadata drift, silent degradation and portability, restore texture compression, inspect serialized shader DXBC, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
+description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity metadata drift, silent degradation and portability, restore texture compression, inspect serialized shaders, lift DXBC to named HLSL with lift-shader, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Check for `0.21.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
+Run `cpp2cs --version`. Check for `0.22.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
 ## Choose the starting point
 
@@ -48,14 +48,14 @@ Require zero `game_reachable_unrecovered`. Follow each shortest game path to the
 
 1. **Shader fidelity.** Run the [shader gate](#shader-recovery-verification-gate) even after a clean Metal or Vulkan build. Check Unity 6 YAML reads when RDEF is stripped, ISGN vertex color, pixel discard and `.mat` keyword coverage.
 2. **Middleware decoders.** Inventory every serialized discriminant and enum value present in FSM, dialogue and save data. Map each value to its recovered decoder `switch` case. Exercise the branch. Require 100% coverage of observed values and zero silent defaults.
-3. **Audio shims.** Verify event loops beyond the sample boundary, Timeline audio playback, explicit non-spatial 2D routing and dedicated `AudioListener` ownership. Change parameters during playback. Confirm attenuation and filtering respond.
+3. **Data-driven audio shims.** [Decode bank tables](REFERENCE.md#data-driven-audio-and-middleware-shims) into a generic multi-track mixer. Do not infer behavior from event names. Verify event loops beyond the sample boundary, Timeline audio playback, explicit non-spatial 2D routing and dedicated `AudioListener` ownership. Change parameters during playback. Confirm attenuation and filtering respond.
 4. **AssetRipper metadata drift.** Run `audit-assets`. Check Linear LUT, normal and mask importers for `sRGBTexture: 0`. Compare AnimationClip `m_LoopTime`, Light `m_RenderingLayerMask`, TagManager SortingLayers and the Physics2DSettings CollisionMatrix with the original settings. [Triage the three automated checks](REFERENCE.md#metadata-drift).
 
 ## Assets and shaders
 
 Start with the [Non-Code Visual/Audio/Engine Parity Checklist](REFERENCE.md#non-code-visualaudioengine-parity-checklist). After reconstructing shaders, run the [required shader gate](#shader-recovery-verification-gate).
 
-- **Inspect shaders:** Run `inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. See [DXBC and shader classes](REFERENCE.md#shader-inspection).
+- **Lift shaders first:** Run `cpp2cs inspect-shaders --in PATH --disasm --out shaders.json`, then `cpp2cs lift-shader --dxbc shaders.json --shader ExampleWind --all-programs --out variants`. Use the named HLSL instead of approximating the math. Resolve each raw binding and `UNLIFTED` line. See [program selection and integration](REFERENCE.md#lift-dxbc-to-hlsl).
 - **Vertex displacement and custom surfaces:** Trace `used` uniforms from RDEF or YAML plus disassembly, especially `_Global*` weather and time inputs. Check ISGN `usedMask` before choosing `uv.y` or `v.color` as a mask.
 - **Repair exports:** Follow [asset repair and audit](REFERENCE.md#asset-repair-and-audit). Preview changes with `--dry-run`. If one DLL GUID covers several scripts, remap exact `(fromGuid, fromFileId)` pairs with `--guid-remap`. Never remap that DLL by GUID alone.
 - **Audit:** Follow [before opening scenes](REFERENCE.md#before-opening-scenes-in-unity-editor). Run `audit-assets --project DIR --report -`. Add `--portability` before WebGL or mobile ports. Check shader property types and texture block alignment. Preview `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json` before staging.
@@ -66,10 +66,10 @@ Start with the [Non-Code Visual/Audio/Engine Parity Checklist](REFERENCE.md#non-
 
 Review stage coverage. An incomplete URP `Blit.hlsl` vertex entry does not suppress checks on a complete local fragment. For instanced VFX, inspect nested includes, instancing guards and vertex or geometry buffer reads.
 
-Require zero HIGH findings: `SHADER_MISSING_DISCARD`, `SHADER_VFX_BUFFER_MISSING`, `SHADER_UNUSED_DXBC_TEXTURE`, `SHADER_UNUSED_DXBC_UNIFORM`, `SHADER_VERTEX_INPUT_MISMATCH`, `SHADER_MISSING_FORWARD_PLUS`. Review MEDIUM findings: `SHADER_PREMULTIPLY_ALPHA_MISSING`, `SHADER_UNDECLARED_MATERIAL_KEYWORD`. Exit 2 blocks on HIGH or, with `--strict`, any finding. Otherwise the check exits 0. [Triage each code](REFERENCE.md#shader-recovery-verification-gate), check DXBC matches and incomplete passes, then compare output on the target GPU.
+Check all nine rules. Require zero HIGH findings: `SHADER_LINEAR_CONTRAST_MIDPOINT` (Linear contrast uses 0.21763764, not 0.5), `SHADER_MISSING_DISCARD`, `SHADER_VFX_BUFFER_MISSING`, `SHADER_UNUSED_DXBC_TEXTURE`, `SHADER_UNUSED_DXBC_UNIFORM`, `SHADER_VERTEX_INPUT_MISMATCH`, `SHADER_MISSING_FORWARD_PLUS`. Review MEDIUM findings: `SHADER_PREMULTIPLY_ALPHA_MISSING`, `SHADER_UNDECLARED_MATERIAL_KEYWORD`. Exit 2 blocks on HIGH or, with `--strict`, any finding. Otherwise the check exits 0. [Triage each code](REFERENCE.md#shader-recovery-verification-gate), check DXBC matches and incomplete passes, then compare output on the target GPU.
 
 ## Runtime and release
 
-Start a headless Unity PlayMode sweep of every scene as soon as the project loads. Audit the progression graph for blocked transitions and unreachable objectives. Repeat after major repairs. Keep editor drivers in `Assets/Editor/`. Before shipping, complete the [Final Pre-Gold-Master Red-Team Checklist](REFERENCE.md#final-pre-gold-master-red-team-checklist). Inspect Release `Managed/` with an IL reader or Cecil and require zero test code. Follow [runtime checks and packaging boundary](REFERENCE.md#post-parity-verification).
+Pair static parity with [headless walkability sweeps](REFERENCE.md#headless-behavior-and-walkability) in every scene. Drive virtual `InputSystem` devices through real bindings. Require movement and objective changes, not just teleport success or zero exceptions. Audit the progression graph for blocked transitions and unreachable objectives. Repeat after major repairs. Keep editor drivers in `Assets/Editor/`. Before shipping, complete the [Final Pre-Gold-Master Red-Team Checklist](REFERENCE.md#final-pre-gold-master-red-team-checklist). Inspect Release `Managed/` with an IL reader or Cecil and require zero test code. Follow [runtime checks and packaging boundary](REFERENCE.md#post-parity-verification).
 
 Handle each exit: **0** contract met; **1** fix inputs or setup; **2** keep the files and triage findings; **3** stop and report the tool, I/O or provider failure.

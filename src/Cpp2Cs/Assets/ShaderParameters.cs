@@ -14,7 +14,8 @@ sealed class ShaderParameters
     }
 
     sealed record Layout(List<ShaderBuffer> Buffers, List<ShaderBinding> Bindings);
-    sealed record Variant(string Stage, Layout Common, Layout Local);
+    sealed record Variant(string Stage, Layout Common, Layout Local, string[] Keywords);
+    string[] keywordNames = [];
     readonly Dictionary<int, List<Variant>> variants = [];
     readonly Dictionary<int, List<(int Start, int Length, int Blob)>> segments = [];
     int platform = -1, segment;
@@ -49,7 +50,12 @@ sealed class ShaderParameters
                 continue;
             }
             int colon = entry.IndexOf(':');
-            if (colon < 0) continue;
+            if (colon < 0)
+            {
+                if (parents.Peek().Field.Key == "" && !entry.IsEmpty)
+                    parents.Peek().Field.Children.Add(new("", Scalar(entry)));
+                continue;
+            }
             Field field = new(Scalar(entry[..colon]), Scalar(entry[(colon + 1)..]));
             parents.Peek().Field.Children.Add(field);
             if (field.Value.Length == 0)
@@ -58,6 +64,7 @@ sealed class ShaderParameters
         }
         var shader = root.Children.FirstOrDefault(f => f.Key == "Shader") ?? root;
         var form = shader.Children.FirstOrDefault(f => f.Key == "m_ParsedForm") ?? shader;
+        result.keywordNames = Values(form, "m_KeywordNames");
         var names = result.ReadScope(form, []);
         foreach (var sub in form.Items("m_SubShaders"))
         {
@@ -68,6 +75,33 @@ sealed class ShaderParameters
     }
 
     static string Scalar(ReadOnlySpan<char> value) => value.Trim().ToString().Trim('\'', '"');
+
+    static string[] Values(Field field, string key)
+    {
+        string value = field.Get(key);
+        if (value.StartsWith('[') && value.EndsWith(']'))
+            return [.. value[1..^1].Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Select(s => Scalar(s))];
+        return [.. field.Items(key).SelectMany(item => item.Children).Select(f => f.Value)];
+    }
+
+    string[] Keywords(Field row)
+    {
+        string[] names = Values(row, "m_Keywords");
+        if (names.Length != 0 || keywordNames.Length == 0) return names;
+        string packed = row.Get("m_KeywordIndices");
+        List<int> indices = [];
+        if (packed.Length > 0 && packed.Length % 4 == 0 && packed.All(char.IsAsciiHexDigit))
+        {
+            byte[] bytes = Convert.FromHexString(packed);
+            for (int i = 0; i < bytes.Length; i += 2) indices.Add(BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(i)));
+        }
+        else foreach (string item in Values(row, "m_KeywordIndices"))
+        {
+            if (!int.TryParse(item, out int index)) return [];
+            indices.Add(index);
+        }
+        return indices.All(i => i >= 0 && i < keywordNames.Length) ? [.. indices.Select(i => keywordNames[i])] : [];
+    }
 
     static void AddPairs(Field parent, string map)
     {
@@ -110,7 +144,7 @@ sealed class ShaderParameters
                 int blob = row.Number("m_BlobIndex");
                 if (!variants.TryGetValue(blob, out var list)) variants[blob] = list = [];
                 var local = ReadLayout(row.Children.Where(f => f.Key is "m_Parameters" or "m_Bindings").Prepend(row), names);
-                list.Add(new(model, common, local));
+                list.Add(new(model, common, local, Keywords(row)));
             }
         }
         return names;
@@ -151,15 +185,18 @@ sealed class ShaderParameters
                 string? kind = table.Key switch
                 {
                     "m_ConstantBufferBindings" => "cbuffer", "m_TextureParams" or "m_TextureBindings" => "texture",
-                    "m_BufferParams" or "m_BufferBindings" => "structured", _ => null
+                    "m_BufferParams" or "m_BufferBindings" => "structured", "m_UAVParams" or "m_UAVBindings" => "uav", _ => null
                 };
                 if (kind == null) continue;
                 foreach (var row in table.Children)
                 {
                     string name = Name(row);
                     int slot = row.Number("m_BindIndex", row.Number("m_Index"));
-                    if (slot >= 0 && name.Length > 0)
-                        layout.Bindings.Add(new(name, kind, slot, Math.Max(1, row.Number("m_ArraySize")), row.Number("m_Dim", 0)));
+                    if (slot < 0 || name.Length == 0) continue;
+                    layout.Bindings.Add(new(name, kind, slot, Math.Max(1, row.Number("m_ArraySize")), row.Number("m_Dim", 0)));
+                    int sampler = row.Number("m_SamplerIndex");
+                    if (kind == "texture" && sampler is >= 0 and < 16)
+                        layout.Bindings.Add(new("sampler" + name, "sampler", sampler, 1, 0));
                 }
             }
         }
@@ -187,8 +224,9 @@ sealed class ShaderParameters
         var ranges = segments.GetValueOrDefault(segment++);
         int next = 0;
         ranges?.Sort((a, b) => a.Start.CompareTo(b.Start));
-        foreach (var (ordinal, program) in programs.Index())
+        for (int ordinal = 0; ordinal < programs.Count; ordinal++)
         {
+            var program = programs[ordinal];
             int blob = ordinal;
             if (ranges != null)
             {
@@ -204,6 +242,8 @@ sealed class ShaderParameters
             var candidates = choices.Where(c => c.Stage == "" || c.Stage == stage).ToArray();
             if (candidates.Length == 0) continue;
             var variant = candidates[0];
+            if (variant.Keywords.Length > 0 && candidates.All(c => c.Keywords.SequenceEqual(variant.Keywords)))
+                programs[ordinal] = program = program with { Keywords = variant.Keywords };
             if (candidates.Skip(1).All(c => Same(c.Common, variant.Common) && Same(c.Local, variant.Local)))
                 Recover(program, variant);
         }
@@ -280,6 +320,11 @@ sealed class ShaderParameters
         }
         foreach (var binding in bindings)
         {
+            if (binding.Kind is "sampler" or "uav")
+            {
+                program.Bindings.Add(binding);
+                continue;
+            }
             if (binding.Kind == "cbuffer")
             {
                 bool ambiguous = Ambiguous(binding.BindPoint, binding.Name);

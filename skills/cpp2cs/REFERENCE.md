@@ -11,9 +11,19 @@ Run `cpp2cs inspect-shaders --in PATH [--shader NAME] [--disasm] [--out FILE]`. 
 
 For example, `m_Index: 16` in a buffer bound at slot 2 maps to `cb2[1]`. A declaration of `cb2[5]` does not prove a read. Check the actual selected lanes. For YAML textures and buffers, trace `bindings[].used` to a sample, gather or load on the matching `tN`. Without disassembly, these declarations do not establish use. Treat unsupported instructions and dynamic indices as gaps, not proof of absence.
 
+## Lift DXBC to HLSL
+
+**Use the compiled math first.** Run `cpp2cs inspect-shaders --in raw-project/Assets --disasm --out shaders.json`. Then choose the scope:
+
+- **One stage:** `cpp2cs lift-shader --dxbc shaders.json --shader ExampleCutout --stage ps --out fragment.hlsl`. Omit `--out` for stdout. Select `vs`, `ps` or `cs`. Match a GUID or name without case. An exact match wins. Narrow an ambiguous substring or add `--all`.
+- **One variant:** Use `--program 2` for the third entry in that shader's original `programs` array. The stage filter does not renumber entries.
+- **Compare variants:** `cpp2cs lift-shader --dxbc shaders.json --all --all-programs --out variants`. Use a directory for multiple results. Without a program option, inspect the cleanest program per stage first. This choice does not identify the active material variant.
+
+Compare program indices, keywords when present, and pass states. Follow each packed semantic through the register swizzles. Check scalar lanes, matrix rows and texture slots against RDEF or the recovered YAML bindings. Resolve raw `cb0[42]` reads against the target pipeline. Review structured buffer strides and every `// UNLIFTED:` instruction. Supply pipeline texture macros and restore pass state, property names and GUIDs. Compile each required variant before the shader gate.
+
 ## Shader Recovery Verification Gate
 
-After each reconstruction, run `cpp2cs verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--strict]`. **Zero Metal or Vulkan compile errors do not prove visual fidelity.**
+After each reconstruction, check all nine rules. Run `cpp2cs verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--strict]`. **Zero Metal or Vulkan compile errors do not prove visual fidelity.**
 
 ```sh
 cpp2cs inspect-shaders --in raw-project/Assets --disasm --out shaders.json
@@ -26,6 +36,7 @@ Read `incompletePasses` as a coverage warning, not a count of skipped passes. If
 
 | Code | Action |
 |---|---|
+| `SHADER_LINEAR_CONTRAST_MIDPOINT` | HIGH. Pixel DXBC uses ±0.21763764. In the reachable fragment, use `(rgb - 0.21763764) * _Contrast + 0.21763764`. The Linear midpoint is `0.5^2.2`. Check dark tones on the GPU. |
 | `SHADER_MISSING_DISCARD` | HIGH. Compare pixel `discard_nz` and `discard_z` with the forward fragment. Follow local includes and the active pass defines. A depth-only `clip()` cannot fix an opaque AlphaTest quad. |
 | `SHADER_VFX_BUFFER_MISSING` | HIGH. Restore structured and byte-address buffer reads before computing vertex positions. Check the live effect. |
 | `SHADER_UNUSED_DXBC_TEXTURE` | HIGH. Trace each RDEF or YAML texture slot to a sample, gather or load. A ShaderLab property or sampler declaration is insufficient. |
@@ -46,6 +57,16 @@ Run the [silent-degradation recovery playbook](SKILL.md#silent-degradation-recov
 - Change bus volume during playback. Compare sorting layer IDs and order. Test each interacting physics layer pair.
 - Render localized text with TMP. Check missing glyphs and fallback fonts.
 
+### Data-driven audio and middleware shims
+
+Decode the binary bank or container tables. Check record counts, offsets, sizes and references. Join event IDs to tracks, clips, loop points, gain curves, routing and parameter ranges. Feed those records to one multi-track mixer. Event-name substrings are not routing rules. Report unknown records and missing IDs. Exercise every observed record type. Measure concurrent tracks, loop boundaries and gain changes while playing.
+
+### Headless behavior and walkability
+
+Run without graphics or a physical device. Add virtual keyboard or gamepad devices to the Unity Input System. Queue press, hold and release states through the real action maps. Advance input updates, gameplay and physics at fixed steps. Record the action values, displacement, grounded state, collisions and objective changes.
+
+Sweep reachable routes from normal spawns through slopes, narrow passages, doors and scene transitions. Test blocked routes too. Fail on stalls, unintended crossings or missing state transitions. Log the input sequence and first failing step. Remove virtual devices after each test. Teleporting to a checkpoint can set up a test. It cannot prove that the player can reach it. A clean exception log is not a behavior check.
+
 ## Asset repair and audit
 
 `repair-assets` and `audit-assets` work on IL2CPP recoveries, Mono games and standalone Unity projects. They do not require native IL2CPP binaries or Unity Editor.
@@ -54,7 +75,7 @@ For a read-only audit, skip step 1. Use `cpp2cs audit-assets --project DIR --rep
 
 1. Run `cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src --identity-map work/script-identity-map.json --original player-data [--guid-remap remaps.json] --report repairs.json`. Select a new or empty output directory. Pass `--dry-run` (omitting `--out`) to preview every repair in `--report repairs.json` without copying or modifying project files. Use source from the same recovery as the map. Omit the code options to keep existing scripts. Omit the original directory to skip Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager path restoration and MonoBehaviour field restoration.
 2. Run `cpp2cs audit-assets --project repaired-project [--original player-data] [--built-data built-player-data] [--package-cache DIR] [--shim-dir Assets/Shims] [--addressables-spec spec.json] [--write-manifest manifest.json | --verify-manifest manifest.json] --report audit.json`. Keep the audit report outside the project. Pass `--package-cache DIR` to index external UPM package `.asmdef`, `.cs.meta` and `.dll.meta` files when `Library/PackageCache` is absent. On exit 2, use each item's project-relative path to locate the finding.
-3. Triage the remaining items. For missing scripts, check source, DLL and installed package metadata. For dummy shaders, prioritize by material reference count. Reconstruct the shader from authorized source or known material requirements. Preserve its metadata GUID and property names. Test the result in the target renderer and repeat the audit.
+3. Triage the remaining items. For missing scripts, check source, DLL and installed package metadata. For dummy shaders, prioritize by material reference count. Start with the [DXBC lift](#lift-dxbc-to-hlsl) when compiled programs are available. Preserve its metadata GUID and property names. Test the result in the target renderer and repeat the audit.
 
 ### Before opening scenes in Unity Editor
 

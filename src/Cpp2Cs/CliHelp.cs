@@ -11,7 +11,7 @@ static class CliHelp
     public static int Overview()
     {
         Console.WriteLine(
-            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | check-reachability | inspect-shaders | verify-shaders | repair-assets | audit-assets\nUse VERB --help for options."
+            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | check-reachability | inspect-shaders | lift-shader | verify-shaders | repair-assets | audit-assets\nUse VERB --help for options."
         );
         return 0;
     }
@@ -26,6 +26,11 @@ static class CliHelp
         if (verb == "verify-shaders")
         {
             Console.WriteLine("cpp2cs verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--strict]\nCheck shader passes and material keywords. Supply inspect-shaders --disasm JSON for DXBC evidence. Exit 2 for HIGH findings or any finding with --strict.");
+            return 0;
+        }
+        if (verb == "lift-shader")
+        {
+            Console.WriteLine("cpp2cs lift-shader --dxbc FILE (--shader GUID-OR-NAME | --all) [--stage vs|ps|cs] [--program INDEX | --all-programs] [--out FILE-OR-DIR]\nLift inspect-shaders --disasm JSON to HLSL. Select one program per stage by default. INDEX is zero-based in programs. Use --out DIR for multiple results. One result defaults to stdout.");
             return 0;
         }
         if (verb == "inspect-shaders")

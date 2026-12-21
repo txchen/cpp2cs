@@ -16,6 +16,7 @@ public static class Program
     static readonly Dictionary<string, string> Options = new()
     {
         ["verify-shaders"] = "--project --dxbc --json --tsv --strict",
+        ["lift-shader"] = "--dxbc --shader --all --stage --program --all-programs --out",
         ["inspect-shaders"] = "--in --shader --disasm --out",
         ["repair-assets"] = "--raw --out --dry-run --original --identity-map --code --guid-remap --restore-compression --report",
         ["audit-assets"] = "--project --original --built-data --package-cache --shim-dir --addressables-spec --write-manifest --verify-manifest --portability --report --json",
@@ -82,7 +83,7 @@ public static class Program
         if (args.Length == 0 || !Options.TryGetValue(args[0], out var options))
             throw new InvalidDataException("Select a supported verb. Use --help.");
         string verb = args[0],
-            grammar = verb is "repair-assets" or "audit-assets" or "inspect-shaders" or "verify-shaders" or "check-reachability" ? options : (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
+            grammar = verb is "repair-assets" or "audit-assets" or "inspect-shaders" or "lift-shader" or "verify-shaders" or "check-reachability" ? options : (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
         if (args is [_, "--help"]) return CliHelp.Usage(verb);
         Dictionary<string, string> values = [];
         SortedSet<string> assemblies = new(StringComparer.Ordinal);
@@ -96,7 +97,7 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key == "--json" && verb != "audit-assets" || key is not ("--strict" or "--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--json" or "--portability" or "--restore-compression"))
+            if (key == "--json" && verb != "audit-assets" || key is not ("--strict" or "--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -139,6 +140,9 @@ public static class Program
             return Reachability.Run(Need("--dll-dir"), gameAssemblies, Arg("--binary"), Arg("--metadata"), Arg("--strict-third-party") != null, Arg("--json"), Arg("--tsv"), Arg("--project"));
         if (verb == "verify-shaders")
             return Assets.ShaderVerification.Run(Need("--project"), Arg("--dxbc"), Arg("--json"), Arg("--tsv"), values.ContainsKey("--strict"));
+        if (verb == "lift-shader")
+            return Assets.ShaderLift.Run(Need("--dxbc"), Arg("--shader"), values.ContainsKey("--all"), Arg("--stage"),
+                Arg("--program"), values.ContainsKey("--all-programs"), Arg("--out"));
         if (verb == "inspect-shaders")
             return Assets.ShaderInspection.Run(Need("--in"), Arg("--shader"), values.ContainsKey("--disasm"), Arg("--out"));
         if (verb == "repair-assets")

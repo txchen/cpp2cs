@@ -1,6 +1,6 @@
 # cpp2cs
 
-**Unity assets and shaders:** For Mono, standalone Unity projects or asset-only work, use [`inspect-shaders`](#inspect-serialized-shaders), [`verify-shaders`](#shader-recovery-verification-gate), [`repair-assets` or `audit-assets`](skills/cpp2cs/REFERENCE.md#asset-repair-and-audit). No IL2CPP inputs are required. Skip `inspect`, `dummy`, `scaffold`, `lift`, `slice`, `apply` and `verify`.
+**Unity assets and shaders:** For Mono, standalone Unity projects or asset-only work, use [`inspect-shaders`](#inspect-serialized-shaders), [`lift-shader`](#lift-dxbc-to-hlsl), [`verify-shaders`](#shader-recovery-verification-gate), [`repair-assets` or `audit-assets`](skills/cpp2cs/REFERENCE.md#asset-repair-and-audit). No IL2CPP inputs are required. Skip `inspect`, `dummy`, `scaffold`, `lift`, `slice`, `apply` and `verify`.
 
 **IL2CPP code recovery:** cpp2cs reads a Windows x86-64 PE or Linux x86-64 ELF image and its matching `global-metadata.dat`. It recovers C# source and managed assemblies without executing the image. **Verified** means the selected scope compiled against its references, every required body was accounted for, and the enabled parity checks and native evidence requirements passed.
 
@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.21.0-$rid.tar.gz"
+archive="cpp2cs-v0.22.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.21.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.22.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.21.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.22.0 --source ./packages
 ```
 
 ### Agent skill
@@ -118,7 +118,7 @@ cpp2cs verify --binary GameAssembly.dll --metadata global-metadata.dat --assembl
 
 Use `--report -` or `--json` for one JSON report on stdout without file writes. Exit 2 means findings. Use `--report audit.json` to save it instead. Before porting to WebGL, Android or iOS, add `--portability` to check player scripts for threading, file access, device and display assumptions.
 
-Check each result separately. Omit `--original` here too if unavailable. During iterative recovery, add repeatable `--type NAME` or `--type-prefix PREFIX` on `verify` to check only selected types and their nested children without publishing `verified/`. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with bounded two-level inline checks. For `DUMMY_SHADER_PRESENT`, reconstruct the shader from authorized source or material requirements, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
+Check each result separately. Omit `--original` here too if unavailable. During iterative recovery, add repeatable `--type NAME` or `--type-prefix PREFIX` on `verify` to check only selected types and their nested children without publishing `verified/`. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with bounded two-level inline checks. For `DUMMY_SHADER_PRESENT`, lift the original DXBC with `lift-shader` when available, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
 
 Check these import and lighting findings before testing scenes:
 
@@ -175,6 +175,21 @@ Unity 6 can strip DXBC `RDEF`. With `--disasm`, inspection matches serialized YA
 
 Before merging shaders with the same name, compare compiled programs and keyword sets. One shader can have an extra `INSTANCING_ON` variant.
 
+### Lift DXBC to HLSL
+
+**Start shader recovery with a mechanical lift.** Use the original register reads and constants instead of guessing channels or rewriting the math from a screenshot.
+
+```sh
+cpp2cs inspect-shaders --in raw-project/Assets --disasm --out shaders.json
+cpp2cs lift-shader --dxbc shaders.json --shader ExampleCutout --stage ps
+cpp2cs lift-shader --dxbc shaders.json --shader ExampleWind --out stages
+cpp2cs lift-shader --dxbc shaders.json --all --all-programs --out variants
+```
+
+Select a GUID or name (case-insensitive, exact before substring). Add `--all` to keep multiple matches. By default the command picks the program with the fewest unsupported instructions, then the fewest unmapped reads or bindings, per `vs`, `ps` or `cs` stage. Use `--program N` for a zero-based index in the shader's original `programs` array. One result goes to stdout or `--out FILE`. Use `--out DIR` for multiple results.
+
+The HLSL uses signature masks, named uniforms, resource slots and the original literal precision. Review each `// UNLIFTED:` line, raw register and unknown stride. Supply the pipeline macros and ShaderLab pass state. Keep the GUID. The lift is a starting point, not proof of compilation or parity.
+
 ### Shader Recovery Verification Gate
 
 **Required after shader recovery:** Zero Metal or Vulkan compile errors do not prove visual fidelity. Compare the reconstructed sources with the original inspection report. Then render representative materials on the target GPU.
@@ -190,6 +205,7 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 
 | Finding | What to check |
 |---|---|
+| `SHADER_LINEAR_CONTRAST_MIDPOINT` | HIGH: Pixel DXBC uses ±0.21763764. Restore the Linear contrast midpoint on both sides of the multiply instead of 0.5. |
 | `SHADER_MISSING_DISCARD` | HIGH: Restore forward fragment clipping. A depth-only clip does not remove solid squares. |
 | `SHADER_VFX_BUFFER_MISSING` | HIGH: Restore vertex or geometry reads of structured or byte-address buffers. |
 | `SHADER_UNUSED_DXBC_TEXTURE` | HIGH: Sample the bound texture. A property is not a sample. |
@@ -213,6 +229,7 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 | `verify` | Check source or supplied assemblies against native evidence. |
 | `repair-assets` | Repair a separate copy of an exported project. |
 | `inspect-shaders` | Inspect serialized shader state and embedded DXBC. |
+| `lift-shader` | Lift inspected vertex, pixel or compute DXBC to named HLSL. |
 | `verify-shaders` | Compare reconstructed shaders with DXBC and material keywords. |
 | `audit-assets` | Find static asset defects without changing the project. |
 
