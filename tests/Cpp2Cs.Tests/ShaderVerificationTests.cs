@@ -25,11 +25,12 @@ public sealed class ShaderVerificationTests : IDisposable
         File.WriteAllText(file, text);
     }
 
-    void Shader(string fragment, string state = "", string header = "", string mode = "UniversalForward", string vertex = "return 0;")
+    void Shader(string fragment, string state = "", string header = "", string mode = "UniversalForward", string vertex = "return 0;",
+        string properties = "")
     {
         Asset("Example.shader", $$"""
             Shader "ExampleCutout" {
-                Properties { _Foo ("Texture", 2D) = "white" {} }
+                Properties { _Foo ("Texture", 2D) = "white" {} {{properties}} }
                 SubShader {
                     {{state}}
                     Pass {
@@ -249,6 +250,200 @@ public sealed class ShaderVerificationTests : IDisposable
         Assert.Contains("_Foo", Assert.Single(Check().Items).Detail);
         Shader("return Fetch();", header: $"half4 Fetch() {{ return {sample}; }}");
         Codes();
+    }
+
+    [Fact]
+    public void RequireUsedUniformsInReachableBodiesAcrossStages()
+    {
+        File.WriteAllText(Dxbc, """
+            {"shaders":[{"name":"ExampleCutout","programs":[
+              {"model":"vs_5_0","buffers":[
+                {"name":"$Globals","variables":[{"name":"_GlobalWindScale","type":"float","used":true}]},
+                {"name":"UnityPerMaterial","variables":[{"name":"_MinWind","type":"float4","used":true},
+                  {"name":"_Padding","type":"float","used":false}]}]},
+              {"model":"ps_5_0","buffers":[{"name":"$Globals","variables":[
+                {"name":"_GlobalWindScale","type":"float","used":true},{"name":"_Freq","type":"float"}]}]},
+              {"model":"cs_5_0","buffers":[{"name":"$Globals","variables":[{"name":"_Compute","used":true}]}]}
+            ]}]}
+            """);
+        const string header = """
+            CBUFFER_START(UnityPerMaterial)
+                float4 _MinWind;
+            CBUFFER_END
+            float _GlobalWindScale;
+            #define SCALE _GlobalWindScale
+            float Wind() { return SCALE; }
+            float Unused() { return _MinWind.x; }
+            """;
+        Shader("return _MinWindExtra; // _MinWind\n", header: header, vertex: "\n#if 0\nreturn Wind();\n#endif\nreturn 0;",
+            properties: "_MinWind (\"Minimum\", Vector) = (0,0,0,0)");
+        var items = Check().Items;
+        Assert.Equal(2, items.Length);
+        Assert.All(items, item =>
+        {
+            Assert.Equal("HIGH", item.Severity);
+            Assert.Equal("SHADER_UNUSED_DXBC_UNIFORM", item.Code);
+        });
+        Assert.Contains("_GlobalWindScale", items[0].Detail);
+        Assert.Contains("_MinWind", items[1].Detail);
+        Shader("return _MinWind;", header: header, vertex: "return Wind();");
+        Codes();
+        Shader("return 0;", header: "#include \"Missing.hlsl\"");
+        Codes();
+    }
+
+    [Fact]
+    public void ExcludeEngineUniformsAndVfxStateWithoutIgnoringCustomGlobals()
+    {
+        string[] names = ["unity_ObjectToWorld", "UNITY_MATRIX_VP", "glstate_light", "_Time", "_SinTime", "_CosTime", "_DeltaTime",
+            "_ScreenParams", "_ScaledScreenParams", "_ProjectionParams", "_ZBufferParams", "_WorldSpaceCameraPos", "_MainLightColor",
+            "_CascadeShadowSplitSpheres0", "_CascadeShadowSplitSpheres1", "_CascadeShadowSplitSpheres2", "_CascadeShadowSplitSpheres3",
+            "_CascadeShadowSplitSphereRadii", "_ShadowPancaking", "_AmbientOcclusionParam", "_SubtractiveShadowColor",
+            "_LightShadowData", "_LightSplitsNear", "_LightSplitsFar",
+            "_AdditionalLightsCount", "_GlossyEnvironmentColor", "_CameraDepthTexture", "_BlitScaleBias", "_Surface", "_Blend", "_Cull",
+            "_ZWrite", "_SrcBlend", "_DstBlend", "_QueueOffset", "_ReceiveShadows", "_MainTex_ST", "_MainTex_TexelSize", "_Sky_HDR",
+            "hlslcc_mtx4x4unity_ObjectToWorld", "CBUFFER_TEST", "nbMax", "seed", "deltaTime", "systemSeed", "_GlobalWindScale"];
+        var variables = names.Select(name => new { name, used = true, type = "float" });
+        object[] buffers = [
+            new { name = "$Globals", variables },
+            new { name = "MainLightShadows", variables = new[] { new { name = "_ShadowFilterWeights", used = true, type = "float4" } } }
+        ];
+        Programs(new { model = "vs_5_0", buffers });
+        Shader("return 0;");
+        var item = Assert.Single(Check().Items);
+        Assert.Equal("SHADER_UNUSED_DXBC_UNIFORM", item.Code);
+        Assert.Contains("_GlobalWindScale", item.Detail);
+    }
+
+    void Programs(params object[] programs)
+    {
+        File.WriteAllText(Dxbc, JsonSerializer.Serialize(new { shaders = new[] { new { name = "ExampleCutout", programs } } }));
+    }
+
+    static object VertexProgram(int colorMask) => new
+    {
+        model = "vs_5_0",
+        inputs = new[] { new { name = "POSITION", mask = 15, usedMask = 7 }, new { name = "COLOR", mask = 15, usedMask = colorMask } }
+    };
+
+    void Vertex(string body, string header = "", string semantic = "COLOR0")
+    {
+        Asset("Example.shader", $$"""
+            Shader "ExampleCutout" { SubShader { Pass {
+                HLSLPROGRAM
+                #pragma vertex Vert
+                #pragma fragment Frag
+                struct Attributes { float4 position : POSITION; float4 color : {{semantic}}; };
+                {{header}}
+                float4 Vert(Attributes v) : SV_POSITION { {{body}} }
+                half4 Frag() : SV_Target { return 1; }
+                ENDHLSL
+            } } }
+            """);
+    }
+
+    [Fact]
+    public void RequireUnusedColorAcrossAllVertexSignatures()
+    {
+        Vertex("v.position.x += _Freq * v.color.r; return v.position;");
+        Programs(VertexProgram(0));
+        var item = Assert.Single(Check().Items);
+        Assert.Equal("SHADER_VERTEX_INPUT_MISMATCH", item.Code);
+        Assert.Equal("HIGH", item.Severity);
+        Assert.Contains("COLOR", item.Detail);
+        Programs(VertexProgram(0), VertexProgram(8));
+        Codes();
+        Programs(VertexProgram(0), new { model = "vs_5_0", inputs = Array.Empty<object>() });
+        Codes();
+        Programs(new { model = "vs_5_0", inputs = new[] { new { name = "COLOR", mask = 15 } } });
+        Codes();
+        Programs(new { model = "ps_5_0", inputs = new[] { new { name = "TEXCOORD", usedMask = 3 } } });
+        Codes();
+    }
+
+    [Fact]
+    public void BindTheInputSemanticAndFollowItsValueThroughHelpers()
+    {
+        Programs(new { model = "vs_5_0", inputs = new[] { new { name = "POSITION", usedMask = 7 } } });
+        const string header = """
+            float Mask(Attributes input) { return saturate(input.color.r); }
+            float4 Unused(Attributes input) { return input.color; }
+            """;
+        const string body = "float sway = Mask(v); return v.position * sway;";
+        Vertex(body, header, "COLOR");
+        Codes("SHADER_VERTEX_INPUT_MISMATCH");
+        Vertex(body, header, "TEXCOORD0");
+        Codes();
+        Vertex("return v.position * light.color.r;", header);
+        Codes();
+        Vertex("return v.position * v.color.a;", "#include \"Missing.hlsl\"");
+        Codes();
+    }
+
+    [Fact]
+    public void OnlyReportDefiniteReadsThroughLocalDisplacement()
+    {
+        Programs(VertexProgram(0));
+        const string body = """
+
+            float4 pos = v.position;
+            #if defined(_VERTEX_COLOR)
+                pos.y += sin(_Time.x) * v.color.g;
+            #endif
+            return pos;
+            """;
+        Vertex(body);
+        Codes();
+        Vertex(body, "#define _VERTEX_COLOR 1");
+        Codes("SHADER_VERTEX_INPUT_MISMATCH");
+    }
+
+    [Theory]
+    [InlineData("return point.tint;")]
+    [InlineData("clip(point.tint.a - 0.5); return 1;")]
+    [InlineData("return lerp(0, 1, point.tint.r);")]
+    public void IgnoreUnreadColorCopiesInSharedVertexCode(string consume)
+    {
+        Asset("Surface.hlsl", $$"""
+            #pragma vertex Vert
+            #pragma fragment Frag
+            struct Input { float4 position : POSITION; float4 mask : COLOR; };
+            struct SurfacePoint { float4 pos : SV_POSITION; float4 tint : TEXCOORD0; };
+            SurfacePoint Vert(Input input) {
+                SurfacePoint o;
+                o.pos = input.position;
+                o.tint = input.mask;
+                return o;
+            }
+            half4 Shade(SurfacePoint point) {
+            #ifdef VertexColor
+                {{consume}}
+            #else
+                return 1;
+            #endif
+            }
+            half4 Frag(SurfacePoint i) : SV_Target { return Shade(i); }
+            """);
+        foreach (string name in new[] { "ExampleWind", "ExampleFoliage" })
+            Asset(name + ".shader", $$"""
+                Shader "{{name}}" { SubShader { Pass {
+                    HLSLPROGRAM
+                    {{(name == "ExampleWind" ? "#define VertexColor 1" : "")}}
+                    #include "Surface.hlsl"
+                    ENDHLSL
+                } } }
+                """);
+        File.WriteAllText(Dxbc, """
+            {"shaders":[
+              {"name":"ExampleWind","programs":[{"model":"vs_5_0","inputs":[{"name":"POSITION","usedMask":7}]}]},
+              {"name":"ExampleFoliage","programs":[{"model":"vs_5_0","inputs":[{"name":"POSITION","usedMask":7}]}]}
+            ]}
+            """);
+        var report = Check();
+        Assert.Equal(2, report.MatchedDxbc);
+        var item = Assert.Single(report.Items);
+        Assert.Equal("SHADER_VERTEX_INPUT_MISMATCH", item.Code);
+        Assert.Equal("ExampleWind", item.Shader);
     }
 
     [Fact]

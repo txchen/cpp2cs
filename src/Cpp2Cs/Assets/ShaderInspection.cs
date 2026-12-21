@@ -97,12 +97,12 @@ static class ShaderInspection
                 foreach (var buffer in program.Buffers)
                 {
                     writer.WriteLine($"      cbuffer {buffer.Name} ({buffer.Size} bytes)");
-                    foreach (var variable in buffer.Variables) writer.WriteLine($"        +{variable.Offset}: {variable.Type} {variable.Name} ({variable.Size} bytes)");
+                    foreach (var variable in buffer.Variables) writer.WriteLine($"        +{variable.Offset}: {variable.Type} {variable.Name} ({variable.Size} bytes, used={variable.Used})");
                 }
                 foreach (var binding in program.Bindings) writer.WriteLine($"      {binding.Kind} {binding.Name} slot {binding.BindPoint} count {binding.Count} dimension {binding.Dimension}");
                 void Signature(string label, List<ShaderSemantic> values)
                 {
-                    foreach (var v in values) writer.WriteLine($"      {label} {v.Name}{v.Index} register {v.Register} mask 0x{v.Mask:X}");
+                    foreach (var v in values) writer.WriteLine($"      {label} {v.Name}{v.Index} register {v.Register} mask 0x{v.Mask:X} usedMask 0x{v.UsedMask:X}");
                 }
                 Signature("in", program.Inputs);
                 Signature("out", program.Outputs);

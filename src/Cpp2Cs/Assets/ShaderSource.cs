@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 namespace Cpp2Cs.Assets;
 
 sealed record ShaderSourcePass(string Name, string LightMode, string Queue, string RenderType, string Blend, string ZWrite, string Cull,
-    HashSet<string> Keywords, bool ClusterVariant, string Fragment, string VertexGeometry, string Code, bool Complete)
+    HashSet<string> Keywords, bool ClusterVariant, string Fragment, string VertexGeometry, string Code, bool Complete, bool UsesVertexColor)
 {
     public bool Forward => LightMode.ToUpperInvariant() switch
     {
@@ -24,13 +24,13 @@ sealed class ShaderSource(string root)
     static readonly Regex Tag = new(""" "(\w+)"\s*=\s*"([^"]*)" """, RegexOptions.IgnorePatternWhitespace);
     static readonly Regex Directive = new(@"^\s*#\s*(\w+)\s*(.*)");
     static readonly Regex VariantPragma = new(@"(?m)^[ \t]*#[ \t]*pragma[ \t]+(?:multi_compile|shader_feature)\w*[ \t]+([^\r\n]*)");
-    static readonly Regex Function = new(@"\b\w+\s+(\w+)\s*\([^;{}]*\)\s*(?::\s*\w+)?\s*\{");
-    static readonly Regex Identifier = new(@"\b[A-Za-z_]\w*\b");
+    static readonly Regex Function = new(@"\b(\w+)\s+(\w+)\s*\(([^;{}]*)\)\s*(?::\s*\w+)?\s*\{");
+    internal static readonly Regex Identifier = new(@"\b[A-Za-z_]\w*\b");
     readonly Dictionary<string, string> includes = new(StringComparer.Ordinal);
 
     static string JoinLines(string text) => text.Replace("\\\r\n", " ").Replace("\\\n", " ");
 
-    public IEnumerable<ShaderSourcePass> Read(ShaderAudit.Shader shader)
+    public IEnumerable<ShaderSourcePass> Read(ShaderAudit.Shader shader, bool checkVertexColor)
     {
         var states = States(shader.BodyText);
         foreach (var (program, parts) in ShaderPrograms.Split(shader.BodyText))
@@ -40,9 +40,9 @@ sealed class ShaderSource(string root)
             var sources = parts.Select(part => JoinLines(part.Text)).ToArray();
             var hintKeywords = sources.SelectMany(text => VariantPragma.Matches(text))
                 .SelectMany(match => Identifier.Matches(match.Groups[1].Value)).Select(token => token.Value).ToHashSet(StringComparer.Ordinal);
-            PassSource Expand(string stage)
+            PassSource Expand(string stage, bool requireKnown = false)
             {
-                var source = new PassSource(this, stage, hintKeywords);
+                var source = new PassSource(this, stage, hintKeywords, requireKnown);
                 foreach (string text in sources) source.Process(text, shader.Path, 0);
                 source.IndexFunctions();
                 return source;
@@ -53,11 +53,16 @@ sealed class ShaderSource(string root)
             var keywords = pixel.Keywords;
             keywords.UnionWith(vertex.Keywords);
             keywords.UnionWith(geometry.Keywords);
-            string fragment = pixel.Reachable("fragment", "frag", "Frag", "Fragment", "PS");
-            string inputs = vertex.Reachable("vertex", "vert", "Vert", "VS") + geometry.Reachable("geometry", "geom", "Geom", "GS");
-            string all = fragment + inputs + vertex.Reachable("hull", "hull") + vertex.Reachable("domain", "domain");
+            string fragment = pixel.Reachable("fragment");
+            string vertexCode = vertex.Reachable("vertex");
+            string inputs = vertexCode + geometry.Reachable("geometry");
+            string all = fragment + inputs + vertex.Reachable("hull") + vertex.Reachable("domain");
+            bool complete = all.Length > 0 && pixel.Complete && vertex.Complete && geometry.Complete;
+            // A possible branch can supply a missing resource, but cannot prove a color read.
+            bool usesColor = checkVertexColor && complete && vertexCode.Length > 0 && ShaderVertexColor.Consumed(
+                vertex.UnknownGuards ? Expand("VERTEX", true) : vertex, pixel.UnknownGuards ? Expand("FRAGMENT", true) : pixel);
             yield return new(Get("Name"), Get("LightMode"), Get("Queue"), Get("RenderType"), Get("Blend"), Get("ZWrite"), Get("Cull"),
-                keywords, pixel.ClusterVariant, fragment, inputs, all, all.Length > 0 && pixel.Complete && vertex.Complete && geometry.Complete);
+                keywords, pixel.ClusterVariant, fragment, inputs, all, complete, usesColor);
         }
     }
 
@@ -99,13 +104,17 @@ sealed class ShaderSource(string root)
         return null;
     }
 
-    sealed class PassSource(ShaderSource project, string stage, HashSet<string> hintKeywords)
+    internal sealed record FunctionBody(string Result, string Parameters, string Body);
+
+    internal sealed class PassSource(ShaderSource project, string stage, HashSet<string> hintKeywords, bool requireKnown)
     {
         readonly Dictionary<string, string> defines = [];
         readonly HashSet<string> undefined = [], visiting = [];
-        readonly Dictionary<string, List<string>> bodies = [];
+        readonly Dictionary<string, List<FunctionBody>> bodies = [];
         readonly Dictionary<string, HashSet<string>> entries = [];
         readonly StringBuilder code = new();
+        public string Text { get; private set; } = "";
+        public bool UnknownGuards { get; private set; }
         public bool Complete { get; private set; } = true;
         public bool StageGuard { get; private set; }
         public bool ClusterVariant { get; private set; }
@@ -146,8 +155,9 @@ sealed class ShaderSource(string root)
                 if (op is "if" or "ifdef" or "ifndef")
                 {
                     var condition = Condition(op, argument);
-                    branches.Push((active, condition == true));
-                    active &= condition != false;
+                    UnknownGuards |= active && condition == null;
+                    branches.Push((active, condition ?? requireKnown));
+                    active &= condition ?? !requireKnown;
                 }
                 else if (op is "elif" or "else" or "endif")
                 {
@@ -155,8 +165,9 @@ sealed class ShaderSource(string root)
                     active = prior.Parent;
                     if (op == "endif") continue;
                     var condition = op == "else" ? true : Condition(op, argument);
-                    branches.Push((active, prior.Taken || condition == true));
-                    active &= !prior.Taken && condition != false;
+                    UnknownGuards |= active && !prior.Taken && condition == null;
+                    branches.Push((active, prior.Taken || (condition ?? requireKnown)));
+                    active &= !prior.Taken && (condition ?? !requireKnown);
                 }
                 else if (active) Apply(op, argument, path, depth);
             }
@@ -208,22 +219,34 @@ sealed class ShaderSource(string root)
 
         public void IndexFunctions()
         {
-            string text = ShaderPrograms.MaskStrings(code.ToString());
-            foreach (Match match in Function.Matches(text))
+            Text = ShaderPrograms.MaskStrings(code.ToString());
+            foreach (Match match in Function.Matches(Text))
             {
-                string function = match.Groups[1].Value;
+                string function = match.Groups[2].Value;
                 if (function is "if" or "for" or "while" or "switch") continue;
                 int start = match.Index + match.Length;
-                int end = ShaderPrograms.BodyEnd(text, start);
+                int end = ShaderPrograms.BodyEnd(Text, start);
                 if (end < 0) { Complete = false; continue; }
                 if (!bodies.TryGetValue(function, out var list)) bodies[function] = list = [];
-                list.Add(text[start..end]);
+                list.Add(new(match.Groups[1].Value, match.Groups[3].Value, Text[start..end]));
             }
         }
 
-        public string Reachable(string entry, params string[] fallback)
+        IEnumerable<string> EntryNames(string entry) => entries.TryGetValue(entry, out var names) ? names : entry switch
         {
-            Queue<string> pending = new(entries.TryGetValue(entry, out var names) ? names : fallback);
+            "fragment" => ["frag", "Frag", "Fragment", "PS"],
+            "vertex" => ["vert", "Vert", "VS"],
+            "geometry" => ["geom", "Geom", "GS"],
+            _ => [entry]
+        };
+
+        public FunctionBody? SingleFunction(string name) => bodies.GetValueOrDefault(name) is [var function] ? function : null;
+        public FunctionBody? Entry(string entry) =>
+            EntryNames(entry).Where(bodies.ContainsKey).ToArray() is [var name] ? SingleFunction(name) : null;
+
+        public string Reachable(string entry)
+        {
+            Queue<string> pending = new(EntryNames(entry));
             HashSet<string> seen = [];
             StringBuilder result = new();
             void Add(string body)
@@ -236,9 +259,9 @@ sealed class ShaderSource(string root)
             {
                 if (!seen.Add(id)) continue;
                 if (defines.TryGetValue(id, out var macro)) Add(macro);
-                if (bodies.TryGetValue(id, out var functions)) foreach (string body in functions) Add(body);
+                if (bodies.TryGetValue(id, out var functions)) foreach (var function in functions) Add(function.Body);
             }
-            if (names != null && result.Length == 0) Complete = false;
+            if (entries.ContainsKey(entry) && result.Length == 0) Complete = false;
             return result.ToString();
         }
     }

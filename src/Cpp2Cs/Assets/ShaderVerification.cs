@@ -93,7 +93,7 @@ static class ShaderVerification
                 evidence = ShaderEvidence.Collect(original);
                 matched++;
             }
-            var passes = reader.Read(shader).ToArray();
+            var passes = reader.Read(shader, evidence?.NoVertexColor == true).ToArray();
             incomplete += passes.Count(p => !p.Complete);
             void Add(string code, string detail, string severity) => findings.Add(new(code, severity, Relative(shader.Path), name, detail));
             foreach (var (index, pass) in passes.Index()) CheckPass(pass, index, evidence, forwardPlus, Add);
@@ -122,8 +122,11 @@ static class ShaderVerification
 
     static void CheckPass(ShaderSourcePass pass, int index, ShaderEvidence? evidence, bool forwardPlus, AddFinding add)
     {
-        if (!pass.Complete || pass.Fragment.Length == 0) return;
+        if (!pass.Complete) return;
         string label = $"Pass {index + 1} {pass.Name} {pass.LightMode}".TrimEnd();
+        if (pass.UsesVertexColor)
+            add("SHADER_VERTEX_INPUT_MISMATCH", $"{label}: the pass consumes vertex COLOR, but no DXBC vs_5_0 input signature reads COLOR.");
+        if (pass.Fragment.Length == 0) return;
         bool cutout = Regex.IsMatch(pass.Queue, @"(?i)^AlphaTest(?:[+-]\d+)?$") && pass.Blend.ToUpperInvariant() is "" or "ONE ZERO" or "OFF";
         if (pass.Forward && (cutout || evidence?.Discard == true) && !Regex.IsMatch(pass.Fragment, @"\b(?:(?:clip|AlphaDiscard)\s*\(|discard\b)"))
             add("SHADER_MISSING_DISCARD", $"{label}: no clip or discard for {(cutout ? "opaque AlphaTest" : "DXBC pixel discard")}.");
@@ -144,6 +147,12 @@ static class ShaderVerification
         var read = passes.SelectMany(p => BufferRead.Matches(p.VertexGeometry)).Select(m => m.Groups[1].Value).ToHashSet();
         foreach (string texture in evidence.Textures.Except(sampled))
             add("SHADER_UNUSED_DXBC_TEXTURE", $"No sample or load of {texture}.");
+        if (evidence.Uniforms.Count > 0)
+        {
+            var referenced = passes.SelectMany(p => ShaderSource.Identifier.Matches(p.Code)).Select(m => m.Value);
+            foreach (string uniform in evidence.Uniforms.Except(referenced))
+                add("SHADER_UNUSED_DXBC_UNIFORM", $"No reachable reference to DXBC uniform {uniform}.");
+        }
         foreach (string buffer in evidence.Buffers.Except(read))
             add("SHADER_VFX_BUFFER_MISSING", $"No vertex or geometry read of {buffer}.");
     }

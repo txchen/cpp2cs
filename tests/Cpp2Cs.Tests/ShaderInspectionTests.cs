@@ -9,11 +9,11 @@ public sealed class ShaderInspectionTests
 {
     static byte[] LiteralBlock(byte[] bytes) => [0xf0, 255, checked((byte)(bytes.Length - 270)), .. bytes];
 
-    static byte[] Container(int model = 0x50)
+    static byte[] Container(int model = 0x50, int flags = 3)
     {
         byte[] reflection = [.. Words(1, 60, 1, 84, 0x500, 0, 0), .. new byte[32],
             .. Words(172, 1, 116, 48, 0, 0), .. Words(194, 2, 5, 4, 0, 3, 1, 0),
-            .. Words(189, 16, 16, 0, 156, 0, -1, 0, -1, 0), .. Words(0x30001, 0x40001, 0, 0),
+            .. Words(189, 16, 16, flags, 156, 0, -1, 0, -1, 0), .. Words(0x30001, 0x40001, 0, 0),
             .. "UnityPerMaterial\0Tint\0Surface\0"u8];
         byte[] signature = [.. Words(1, 8, 32, 1, 0, 3, 2, 0x303), .. "TEXCOORD\0\0\0\0"u8];
         byte[] code = Words(model, 9, 0x05000036, 0x100012, 0, 0x4001, 0x3f800000, 0x010007fe, 0x0100003e);
@@ -21,6 +21,16 @@ public sealed class ShaderInspectionTests
         return [.. "DXBC"u8, .. new byte[16], .. Words(1, instructions + 8 + code.Length, 4, 48, input, output, instructions),
             .. "RDEF"u8, .. Words(reflection.Length), .. reflection, .. "ISGN"u8, .. Words(signature.Length), .. signature,
             .. "OSGN"u8, .. Words(signature.Length), .. signature, .. "SHEX"u8, .. Words(code.Length), .. code];
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public void DecodeOnlyTheUsedBitInVariableFlags(int flags, bool used)
+    {
+        var program = Assert.Single(Dxbc.Read(Container(flags: flags), 0, false));
+        Assert.Equal(used, program.Buffers[0].Variables[0].Used);
     }
 
     [Fact]
@@ -82,8 +92,10 @@ public sealed class ShaderInspectionTests
             Assert.Equal("UnityPerMaterial", program.GetProperty("buffers")[0].GetProperty("name").GetString());
             var variable = program.GetProperty("buffers")[0].GetProperty("variables")[0];
             Assert.Equal("float4", variable.GetProperty("type").GetString());
+            Assert.True(variable.GetProperty("used").GetBoolean());
             Assert.Equal(16, variable.GetProperty("offset").GetInt32());
             Assert.Equal(3, program.GetProperty("bindings")[0].GetProperty("bindPoint").GetInt32());
+            Assert.Equal(3, program.GetProperty("inputs")[0].GetProperty("usedMask").GetInt32());
             Assert.Equal(2, program.GetProperty("inputs")[0].GetProperty("register").GetInt32());
             Assert.Equal("TEXCOORD", program.GetProperty("outputs")[0].GetProperty("name").GetString());
             Assert.Equal(["mov r0.x, l(1)", "0x010007FE", "ret"], program.GetProperty("instructions").EnumerateArray().Select(i => i.GetString()));

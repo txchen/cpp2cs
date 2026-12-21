@@ -3,10 +3,23 @@ using System.Text.RegularExpressions;
 
 namespace Cpp2Cs.Assets;
 
-sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, HashSet<string> Textures, HashSet<string> Buffers)
+sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, HashSet<string> Textures, HashSet<string> Buffers,
+    HashSet<string> Uniforms, bool NoVertexColor)
 {
     sealed record Report(ShaderInspection.Shader[] Shaders);
-    static readonly Regex EngineResource = new(@"^(?:unity_|UnityPer|_Camera|_MainLight|_AdditionalLight|_AdditionalShadow|hlslcc_|_ScreenParams|_ScreenSpace|_ReflectionProbe|_ShadowMap|_Lightmap|_ForwardPlus|_ZBin|_TileList|_DBuffer|_GBuffer|_Cluster|_ProbeVolume)");
+    static readonly Regex EngineResource = new(@"^(?:unity_|UnityPer|_Camera|MainLightShadows$|_MainLight|_AdditionalLight|_AdditionalShadow|hlslcc_|_ScreenParams|_ScreenSpace|_ReflectionProbe|_ShadowMap|_Lightmap|_ForwardPlus|_ZBin|_TileList|_DBuffer|_GBuffer|_Cluster|_ProbeVolume)");
+    static readonly Regex EngineUniform = new("""
+        ^(?:UNITY_|glstate_|CBUFFER_|_GlossyEnvironment|_Blit|_ShaderGraph|_VFX|_WorldSpaceLight|_LightColor|_ShadowBias|
+            _CascadeShadowSplitSphere|_LightDirection|_LightPosition|_GlobalMipBias|_RTHandle|_ScreenSize|_ViewProjMatrix|_InvViewProjMatrix|VFX_|vfx_) |
+        ^(?:_Time|_TimeParameters|_LastTimeParameters|_SinTime|_CosTime|_DeltaTime|_ProjectionParams|_ZBufferParams|
+            _WorldSpaceCameraPos|_ScaledScreenParams|_OrthoParams|_FogColor|_FogParams|_AmbientColor|_AmbientSkyColor|
+            _ShadowPancaking|_AmbientOcclusionParam|_SubtractiveShadowColor|_LightShadowData|_LightSplitsNear|_LightSplitsFar|
+            _AmbientEquatorColor|_AmbientGroundColor|_Surface|_Blend|_Cull|_ZWrite|_ZWriteControl|_ZTest|
+            _SrcBlend|_DstBlend|_SrcBlendAlpha|_DstBlendAlpha|_QueueOffset|_QueueControl|_ReceiveShadows|_AlphaClip|
+            _AlphaToMask|_BlendModePreserveSpecular|nbMax|seed|deltaTime|systemSeed|totalTime|spawnCount|spawnIndex|
+            particleIndex|deadCount|aliveCount|attributeBufferSize|maxParticleCount|systemBounds|systemTime|frameIndex)$ | _(?:ST|TexelSize|HDR)$
+        """, RegexOptions.IgnorePatternWhitespace);
+    static readonly Regex UniformType = new(@"^(?:bool|u?int|uint8|float|half|double|min(?:8|10|12|16)(?:float|u?int))[1-4]?$");
     static readonly Regex Light = new(@"^_?AdditionalLights?(?:$|Count|Buffer|Indices|Position|Color|Attenuation|SpotDir|Occlusion|LayerMasks|Shadow)");
     static readonly Regex ReadSlot = new(@"^(?:sample(?:_[cldb]\w*)?|gather4\w*|ld(?:_ms)?)(?:_offset\([^)]*\))?\s+.*?\bt(\d+)\b");
 
@@ -25,11 +38,12 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
         shader.Programs.Any(p => p == null || string.IsNullOrEmpty(p.Model) ||
             p.Bindings?.Any(b => b == null || string.IsNullOrEmpty(b.Name) || string.IsNullOrEmpty(b.Kind) || b.BindPoint < 0 || b.Count < 0) == true ||
             p.Buffers?.Any(b => b?.Name == null || b.Variables?.Any(v => v?.Name == null) == true) == true ||
+            p.Inputs?.Any(i => i == null || string.IsNullOrEmpty(i.Name)) == true ||
             p.Instructions?.Any(line => line == null) == true);
 
     public static ShaderEvidence Collect(ShaderInspection.Shader shader)
     {
-        HashSet<string> textures = [], buffers = [];
+        HashSet<string> textures = [], buffers = [], uniforms = [];
         bool lights = false;
         List<bool> discards = [];
         HashSet<string> alpha = [];
@@ -43,7 +57,19 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
                 discards.Add(lines?.Any(line => Regex.IsMatch(line, @"^discard_(?:nz|z)\b")) == true);
                 alpha.Add(AlphaOutput(lines));
             }
-            lights |= program.Buffers?.Any(b => Light.IsMatch(b.Name) || b.Variables?.Any(v => Light.IsMatch(v.Name)) == true) == true;
+            foreach (var buffer in program.Buffers ?? [])
+            {
+                lights |= Light.IsMatch(buffer.Name);
+                foreach (var variable in buffer.Variables ?? [])
+                {
+                    string name = variable.Name;
+                    if (Light.IsMatch(name)) { lights = true; continue; }
+                    if (!variable.Used || EngineResource.IsMatch(name) || EngineUniform.IsMatch(name)) continue;
+                    if (buffer.Name != "UnityPerMaterial" && EngineResource.IsMatch(buffer.Name)) continue;
+                    if (variable.Type != null && !UniformType.IsMatch(variable.Type)) continue;
+                    if (Regex.IsMatch(name, @"^[A-Za-z_]\w*$")) uniforms.Add(name);
+                }
+            }
             HashSet<int> sampled = [];
             if (lines != null)
                 foreach (string line in lines)
@@ -66,7 +92,12 @@ sealed record ShaderEvidence(bool Discard, bool AdditionalLights, string Alpha, 
             @"(?i)depth|shadow|meta|motionvectors|gbuffer"));
         bool covered = !onlyAuxiliary && discards.Count >= passes.Length;
         bool discard = covered && discards.Contains(true) && (passes.Length == 1 || discards.All(d => d));
-        return new(discard, !onlyAuxiliary && lights, covered && alpha.Count == 1 ? alpha.Single() : "unknown", textures, buffers);
+        var vertices = shader.Programs.Where(p => p.Model == "vs_5_0").ToArray();
+        // An empty list can mean the input signature was stripped.
+        bool noVertexColor = vertices.Length > 0 && vertices.All(p => p.Inputs is { Count: > 0 } &&
+            !p.Inputs.Any(i => Regex.IsMatch(i.Name, @"^(?i:COLOR)\d*$") && i.UsedMask != 0));
+        return new(discard, !onlyAuxiliary && lights, covered && alpha.Count == 1 ? alpha.Single() : "unknown",
+            textures, buffers, uniforms, noVertexColor);
     }
 
     static string AlphaOutput(List<string>? lines)

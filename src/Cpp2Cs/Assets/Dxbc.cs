@@ -3,10 +3,10 @@ using System.Text;
 
 namespace Cpp2Cs.Assets;
 
-sealed record ShaderVariable(string Name, int Offset, int Size, string Type);
+sealed record ShaderVariable(string Name, int Offset, int Size, string Type, bool Used = false);
 sealed record ShaderBuffer(string Name, int Size, List<ShaderVariable> Variables);
 sealed record ShaderBinding(string Name, string Kind, int BindPoint, int Count, int Dimension);
-sealed record ShaderSemantic(string Name, int Index, uint Register, int Mask, int UsedMask);
+sealed record ShaderSemantic(string Name, int Index, uint Register, int Mask, int? UsedMask);
 sealed record ShaderProgram(int Block, int Offset, string Model, List<ShaderBuffer> Buffers, List<ShaderBinding> Bindings,
     List<ShaderSemantic> Inputs, List<ShaderSemantic> Outputs, List<string>? Instructions);
 
@@ -89,7 +89,9 @@ static class Dxbc
                 if (elements > 0) typeName += $"[{elements}]";
                 int offset = Number(variables, 4), size = Number(variables, 8);
                 if (offset > buffer.Size - size) throw new InvalidDataException("DXBC variable exceeds its buffer.");
-                buffer.Variables.Add(new(Name(data, variables), offset, size, typeName));
+                const uint D3D_SVF_USED = 2;
+                bool used = (Word(variables, 12) & D3D_SVF_USED) != 0;
+                buffer.Variables.Add(new(Name(data, variables), offset, size, typeName, used));
             }
             program.Buffers.Add(buffer);
         }
