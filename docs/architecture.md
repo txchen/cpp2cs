@@ -59,7 +59,7 @@ Use a single line at the start of each generated file: `// cpp2cs: <origin> | me
 
 Scan `.cs`, `.hlsl`, `.cginc`, `.shader` and `.compute`. Skip links and subdirectories named `bin`, `obj`, `.git`, `Library` or `Temp`. Accept a UTF-8 BOM and extra `key=value` fields. Count lines that start with `// mod:` after indentation. Missing or malformed line 1 gives method `missing`. Sort by ordinal relative path with forward slashes. Prefix paths with the input directory name for multiple roots. Reject path collisions. Regenerate `manifests/provenance.tsv` from source with columns `target_path`, `kind` (lowercase extension without dot), `source_origin`, `method`, `tool_version` and `mods`. JSON v1 holds `summary` and the same `rows` in camel case. Compare tool versions numerically with the running version. Write reports before returning 2 for enabled gates.
 
-**Minimize `hand-*`.** Track `hand-slice`, `hand-shader` and `hand-shim` until mechanical lifts or binary-table shims replace them. Provenance never grants ownership or changes policy `cpp2cs.m4.15`.
+**Minimize `hand-*`.** Track `hand-slice`, `hand-shader` and `hand-shim` until mechanical lifts or binary-table shims replace them. Provenance never grants ownership or changes policy `cpp2cs.m4.16`.
 
 ### Managed reachability
 
@@ -394,7 +394,7 @@ For `MoveNext`, lambdas and local functions, group by enclosing type and origina
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.15
+### Comparison evidence in policy cpp2cs.m4.16
 
 - Map each configured original assembly name to its final candidate name for calls and declared field types. Compare aliased types by simple assembly name on both sides. Keep full assembly identities for other types. Include the sorted map in the policy hash. Keep native keys and selectors unchanged.
 - Match Unity static value fields only to their corresponding parameterless getter on the same value type.
@@ -415,7 +415,7 @@ Parse the primary source file before its partial files. Sort paths by the stem w
 
 ### Parity catalog
 
-The catalog contains **78 distinct reporting codes**, including the separate completeness diagnostic `ISIL_TRUNCATED_SIZE_GAP`. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
+The catalog contains **80 distinct reporting codes**, including the separate completeness diagnostic `ISIL_TRUNCATED_SIZE_GAP`. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -452,6 +452,7 @@ The catalog contains **78 distinct reporting codes**, including the separate com
 | `VECTOR_AXIS_COMPARE_MISMATCH` | H | Tracked Vector2/Vector3 axis comparisons swap components (.x/.y/.z) on the same source pair or strictly invert canonical comparison polarity on a single-comparison return or guard. |
 | `DIV_OP_MISSING` | H | Native scalar division lacks matching float division, operator division or equivalent reciprocal multiply. |
 | `ARITH_SIGN_MISMATCH` | H | Pure add becomes pure subtract or conversely in a compact method (up to 120 native operations and 80 IL instructions, no neg/rem). |
+| `ARITHMETIC_OP_MISMATCH` | H | A uniquely matched numeric expression flips `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). |
 | `ARRAY_INDEX_OFFSET_MISMATCH` | H | Recovered CIL applies a constant +/-1 offset to an argument or field before indexing an array while native indexes directly, or vice versa. |
 | `EDGE_GUARD_MISSING` | H | A pre-mutation snapshot guarding a transition/event is compared after mutation or the guard disappears. |
 
@@ -498,6 +499,7 @@ The catalog contains **78 distinct reporting codes**, including the separate com
 | `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
 | `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
 | `BRANCH_POLARITY_MISMATCH` | H | A unique boolean getter or field guard reaches a uniquely matched downstream landmark or short-circuit boolean outcome on the opposite polarity. |
+| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. |
 | `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
 | `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands. |
 | `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive. |

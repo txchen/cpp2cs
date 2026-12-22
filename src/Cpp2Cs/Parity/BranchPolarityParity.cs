@@ -7,8 +7,8 @@ namespace Cpp2Cs;
 
 static class BranchPolarityParity
 {
-    readonly record struct Landmark(string Description, ulong NativeSite, ulong CandidateSite);
-    readonly record struct BypassOutcome(bool? BoolReturn, (string FieldKey, bool Value)? BoolFieldWrite, ulong? ResolvedTarget);
+    internal readonly record struct Landmark(string Description, ulong NativeSite, ulong CandidateSite);
+    internal readonly record struct BypassOutcome(bool? BoolReturn, (string FieldKey, bool Value)? BoolFieldWrite, ulong? ResolvedTarget);
 
     internal static bool IsGuardCall(string signature) =>
         signature.EndsWith("->System.Boolean", StringComparison.Ordinal) &&
@@ -435,22 +435,30 @@ static class BranchPolarityParity
         return false;
     }
 
-    static string? BoolWriteKey(FieldAccess f) =>
+    internal static string? BoolWriteKey(FieldAccess f) =>
         f.Access == OpAccess.Write && f.Type == "System.Boolean" &&
         f.DeclaringType != null && f.Receiver.Length > 0 && !f.Receiver.Contains('?')
             ? $"{f.Receiver}:{f.DeclaringType}::{f.Field}"
             : null;
 
-    static bool IsFinalBypassStore(
+    internal static bool IsFinalBypassStore(
         MethodContract body,
         Dictionary<ulong, ContractBlock> blocks,
         FieldAccess store,
+        ulong guardBlockStart) =>
+        IsFinalBypassStore(body.Flow, blocks, body.Fields, store, guardBlockStart);
+
+    internal static bool IsFinalBypassStore(
+        ContractBlock[] flow,
+        Dictionary<ulong, ContractBlock> blocks,
+        FieldAccess[] fields,
+        FieldAccess store,
         ulong guardBlockStart)
     {
-        var storeBlock = body.Flow.FirstOrDefault(b => b.Sites.Contains(store.Site));
+        var storeBlock = flow.FirstOrDefault(b => b.Sites.Contains(store.Site));
         if (storeBlock == null) return false;
         int storeIdx = Array.IndexOf(storeBlock.Sites, store.Site);
-        foreach (var other in body.Fields)
+        foreach (var other in fields)
         {
             if (!other.IsWrite || other.Site == store.Site) continue;
             if (other.Receiver != store.Receiver || other.DeclaringType != store.DeclaringType || other.Field != store.Field)
@@ -472,17 +480,18 @@ static class BranchPolarityParity
             Reports.Fingerprint(new[] { methodKey, code, guard.Kind, guard.Key, landmarkKey }), false);
     }
 
-    static Landmark[] CollectLandmarks(
+    internal static Landmark[] CollectLandmarks(
         MethodContract original,
         MethodContract candidate,
-        BoolGuardBranch guard,
-        Func<string, string, bool> matchesCall)
+        BoolGuardBranch? guard,
+        Func<string, string, bool> matchesCall,
+        double? excludeFloatLiteral = null)
     {
         List<Landmark> result = [];
 
         // L1: Uniquely matched calls (void or non-void, excluding the guard call itself).
         var origCalls = original.Calls
-            .Where(c => c.Candidates is [var raw] && (guard.Kind != "call" || CallSite.Signature(raw) != guard.Key))
+            .Where(c => c.Candidates is [var raw] && (guard == null || guard.Kind != "call" || CallSite.Signature(raw) != guard.Key))
             .GroupBy(c => CallSite.Signature(c.Candidates[0]), StringComparer.Ordinal)
             .Where(g => g.Count() == 1)
             .Select(g => (Sig: g.Key, Site: g.Single().Site));
@@ -534,6 +543,7 @@ static class BranchPolarityParity
             .ToArray();
         foreach (var of in origFloats)
         {
+            if (excludeFloatLiteral is double excl && Near(of.Val, excl)) continue;
             if (origFloats.Count(x => Near(x.Val, of.Val)) != 1) continue;
             var matches = candFloats.Where(x => Near(x.Val, of.Val)).ToArray();
             if (matches is [var cf])
@@ -558,7 +568,7 @@ static class BranchPolarityParity
         return [.. result];
     }
 
-    static bool MayReach(Dictionary<ulong, ContractBlock> blocks, ulong start, ulong targetSite, ulong stopBlock)
+    internal static bool MayReach(Dictionary<ulong, ContractBlock> blocks, ulong start, ulong targetSite, ulong stopBlock)
     {
         HashSet<ulong> visited = [];
         Stack<ulong> pending = new([start]);
@@ -573,7 +583,7 @@ static class BranchPolarityParity
         return false;
     }
 
-    static bool MustReach(
+    internal static bool MustReach(
         Dictionary<ulong, ContractBlock> blocks,
         HashSet<ulong> returnSites,
         ulong start,
@@ -605,7 +615,7 @@ static class BranchPolarityParity
         return true;
     }
 
-    static BypassOutcome? EvaluateCilBypass(CilBody cil, MethodContract candidate, ulong startOffset, ulong guardBlockStart)
+    internal static BypassOutcome? EvaluateCilBypass(CilBody cil, MethodContract candidate, ulong startOffset, ulong guardBlockStart)
     {
         Dictionary<int, int> indexByOffset = new(cil.Instructions.Length);
         for (int k = 0; k < cil.Instructions.Length; k++)
@@ -760,7 +770,7 @@ static class BranchPolarityParity
     {
         if (guardBlock.Instructions.Length < 2) return;
         var branch = guardBlock.Instructions[^1];
-        if (branch.Mnemonic is not (Mnemonic.Je or Mnemonic.Jne)) return;
+        if (branch.FlowControl != FlowControl.ConditionalBranch) return;
         if (startIp != branch.NearBranchTarget && startIp != branch.NextIP) return;
 
         static bool IsAbiCalleeSaved(Register reg) =>
@@ -808,7 +818,8 @@ static class BranchPolarityParity
                     constRegs.Remove(r.Register.GetFullRegister());
         }
 
-        if (flagsIdx >= 0 && IsZeroOneTest(guardBlock.Instructions[flagsIdx], out var testedReg, out int cmpImm))
+        if (branch.Mnemonic is Mnemonic.Je or Mnemonic.Jne &&
+            flagsIdx >= 0 && IsZeroOneTest(guardBlock.Instructions[flagsIdx], out var testedReg, out int cmpImm))
         {
             bool modified = false;
             for (int k = flagsIdx + 1; k < guardBlock.Instructions.Length - 1; k++)
@@ -835,7 +846,7 @@ static class BranchPolarityParity
         }
     }
 
-    static BypassOutcome? EvaluateNativeBypass(MethodContract original, ulong startIp, ulong guardBlockStart)
+    internal static BypassOutcome? EvaluateNativeBypass(MethodContract original, ulong startIp, ulong guardBlockStart)
     {
         if (original.Blocks.Length == 0)
             return EvaluateContractFlowBypass(original, startIp, guardBlockStart);

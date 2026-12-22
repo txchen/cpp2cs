@@ -43,8 +43,85 @@ static class CilContract
         Dictionary<int, ScalarOperation> scalarOperations = [];
         Dictionary<int, Predicate> predicates = [];
         Dictionary<int, BoolGuardBranch> boolGuardBranches = [];
+        Dictionary<int, NumericCompare> numericCompares = [];
+        Dictionary<ulong, (CompareDirectionParity.RawOperand Left, CompareDirectionParity.RawOperand Right, bool IsFloat, string Rel, bool Inverted)> numCompareExprs = [];
+        Dictionary<ulong, (string Key, string FieldType, bool IsFloat, bool IsUnsigned)> numericFieldReads = [];
+        Dictionary<ulong, CompareDirectionParity.RawOperand> negatedExprs = [];
+        Dictionary<int, ArithmeticOp> cilArithmeticOps = [];
+        Dictionary<ulong, (int At, string Family)> arithExprSites = [];
+        HashSet<int> invalidatedArithSites = [];
         Dictionary<ulong, string> boolFieldReads = [];
         Dictionary<ulong, (string Kind, string Key, bool Inverted)> boolGuardExprs = [];
+
+        string? CilParamNumericType(string text)
+        {
+            if (!text.StartsWith("arg", StringComparison.Ordinal) ||
+                !int.TryParse(text.AsSpan(3), CultureInfo.InvariantCulture, out int pIdx) ||
+                (uint)pIdx >= signature.ParameterTypes.Length || referenceParameters[pIdx])
+                return null;
+            string pt = signature.ParameterTypes[pIdx];
+            if (pt == "System.Boolean") return null;
+            return CompareDirectionParity.IsNumericNonBoolType(pt) || !pt.StartsWith("System.", StringComparison.Ordinal) ? pt : null;
+        }
+
+        bool IsCilFloatValue(FrameValue? v) => v switch
+        {
+            { Kind: "scalar" } => true,
+            { Kind: "scalar field", Text: "System.Single" or "System.Double" } => true,
+            { Kind: "parameter" } => CilParamNumericType(v.Text) is "System.Single" or "System.Double",
+            { Kind: "result" } => v.Text.EndsWith("->System.Single", StringComparison.Ordinal) || v.Text.EndsWith("->System.Double", StringComparison.Ordinal),
+            { Kind: "expression" or "negated", Bits: > 0 } when negatedExprs.TryGetValue(v.Bits, out var neg) => neg.IsFloat,
+            _ => false
+        };
+
+        bool IsCilBoolOrRefValue(FrameValue? v)
+        {
+            if (v == null) return false;
+            if (v.Kind is "null" or "usage" or "formal" or "string choice" or "object array" or "method pointer" or "type" or "type handle") return true;
+            if (v.Kind == "receiver" && (v.Text == "System.Boolean" || referenceOrigins.Contains(v.Origin))) return true;
+            if (v.Kind == "result" && (v.Text.EndsWith("->System.Boolean", StringComparison.Ordinal) ||
+                v.Text.EndsWith("->System.String", StringComparison.Ordinal) || v.Text.EndsWith("->System.Object", StringComparison.Ordinal)))
+                return true;
+            if (v.Kind == "parameter" && v.Text.StartsWith("arg", StringComparison.Ordinal) &&
+                int.TryParse(v.Text.AsSpan(3), CultureInfo.InvariantCulture, out int pIdx) &&
+                (uint)pIdx < signature.ParameterTypes.Length &&
+                (referenceParameters[pIdx] || signature.ParameterTypes[pIdx] == "System.Boolean"))
+                return true;
+            if (v.Kind == "expression" && v.Bits > 0 && (boolGuardExprs.ContainsKey(v.Bits) || numCompareExprs.ContainsKey(v.Bits)))
+                return true;
+            return false;
+        }
+
+        CompareDirectionParity.RawOperand ToCilOperand(FrameValue? v, bool isFloat)
+        {
+            if (v == null) return new("other", "", isFloat, false, false, 0, 0, "");
+            if (v.Kind is "expression" or "negated" && v.Bits > 0 && negatedExprs.TryGetValue(v.Bits, out var negOp))
+                return negOp with { IsFloat = isFloat };
+            if (v.Kind == "scalar")
+            {
+                double dv = v.Text.EndsWith('f')
+                    ? BitConverter.UInt32BitsToSingle((uint)v.Bits)
+                    : BitConverter.UInt64BitsToDouble(v.Bits);
+                return new("float-const", "", true, false, false, dv, 0, v.Text);
+            }
+            if (v.Kind == "integer")
+            {
+                long iv = long.TryParse(v.Text, CultureInfo.InvariantCulture, out long parsed) ? parsed : unchecked((long)v.Bits);
+                return new("int-const", "", false, false, false, 0, iv, v.Text);
+            }
+            ulong? readSite = v.Kind == "scalar field" ? v.Bits : v.FieldRead;
+            if (readSite is ulong rs && numericFieldReads.TryGetValue(rs, out var nf))
+                return new("field", nf.Key, nf.IsFloat, nf.IsUnsigned, false, 0, 0, "");
+            if (v.Kind == "parameter" && CilParamNumericType(v.Text) is string pt)
+                return new("param", v.Text, pt is "System.Single" or "System.Double", CompareDirectionParity.IsUnsignedIntType(pt), false, 0, 0, "");
+            return new("other", "", isFloat, false, false, 0, 0, "");
+        }
+
+        bool IsCilNegated(FrameValue? v) =>
+            v != null && (v.Kind == "negated" || (v.Kind == "expression" && (v.Bits > 0 && negatedExprs.ContainsKey(v.Bits) || v.Text.StartsWith("neg(", StringComparison.Ordinal))));
+
+        (CompareDirectionParity.RawOperand Left, CompareDirectionParity.RawOperand Right, bool IsFloat, string Rel, bool Inverted)? ResolveNumCompare(FrameValue? val) =>
+            val is { Kind: "expression" or "numcmp", Bits: > 0 } && numCompareExprs.TryGetValue(val.Bits, out var expr) ? expr : null;
         (string Kind, string Key, bool Inverted)? ResolveBoolGuard(FrameValue? val)
         {
             if (val == null) return null;
@@ -266,6 +343,76 @@ static class CilContract
                     };
                     predicates[at] = new(site, null, condition, (ulong)i.Targets[0], next, [new("taken", (ulong)i.Targets[0], []), new("otherwise", next, [])]) { BoolCall = (name is "brfalse" or "brfalse.s" or "brtrue" or "brtrue.s") && stack.LastOrDefault() is { Kind: "result" } source && source.Text.EndsWith("->System.Boolean", StringComparison.Ordinal) ? source.Text : null };
                     boolGuardBranches.Remove(at);
+                    numericCompares.Remove(at);
+                    if (outcome != 0 && stack.Count >= 2)
+                    {
+                        var lhs = stack[^2]; var rhs = stack[^1];
+                        if (!IsCilBoolOrRefValue(lhs) && !IsCilBoolOrRefValue(rhs))
+                        {
+                            bool isFloat = IsCilFloatValue(lhs) || IsCilFloatValue(rhs);
+                            string? rawRel = shortOp switch
+                            {
+                                "blt" or "blt.un" => "<",
+                                "ble" or "ble.un" => "<=",
+                                "bgt" or "bgt.un" => ">",
+                                "bge" or "bge.un" => ">=",
+                                "beq" => "==",
+                                "bne.un" => "!=",
+                                _ => null
+                            };
+                            if (rawRel != null)
+                            {
+                                var leftOp = ToCilOperand(lhs, isFloat);
+                                var rightOp = ToCilOperand(rhs, isFloat);
+                                bool isIntUnsignedRel = !isFloat && shortOp is "blt.un" or "ble.un" or "bgt.un" or "bge.un";
+                                bool unsignedAllowed = !isIntUnsignedRel ||
+                                    (leftOp.Kind is "field" or "param" && leftOp.IsUnsigned) ||
+                                    (rightOp.Kind is "field" or "param" && rightOp.IsUnsigned);
+                                if (unsignedAllowed && CompareDirectionParity.Build(site, leftOp, rightOp, isFloat, rawRel, (ulong)i.Targets[0], next) is { } builtCmp)
+                                    numericCompares[at] = builtCmp;
+                            }
+                        }
+                    }
+                    if (shortOp is "brfalse" or "brtrue" && stack.Count >= 1)
+                    {
+                        if (ResolveNumCompare(stack[^1]) is { } numExpr)
+                        {
+                            bool trueOnTaken = (shortOp == "brtrue") ^ numExpr.Inverted;
+                            if (CompareDirectionParity.Build(site, numExpr.Left, numExpr.Right, numExpr.IsFloat, numExpr.Rel,
+                                trueOnTaken ? (ulong)i.Targets[0] : next,
+                                trueOnTaken ? next : (ulong)i.Targets[0]) is { } builtNumBr)
+                                numericCompares[at] = builtNumBr;
+                        }
+                        else if (!IsCilBoolOrRefValue(stack[^1]))
+                        {
+                            var topOp = ToCilOperand(stack[^1], isFloat: false);
+                            if (topOp.Kind is "field" or "param" && !topOp.IsFloat)
+                            {
+                                string rawRel = shortOp == "brfalse" ? "==" : "!=";
+                                if (CompareDirectionParity.Build(site, topOp, new("int-const", "", false, topOp.IsUnsigned, false, 0, 0, "0"), false, rawRel, (ulong)i.Targets[0], next) is { } builtZero)
+                                    numericCompares[at] = builtZero;
+                            }
+                        }
+                    }
+                    else if (shortOp is "beq" or "bne.un" && stack.Count >= 2)
+                    {
+                        if (ResolveNumCompare(stack[^2]) is { } lNum && stack[^1] is { Kind: "integer", Bits: 0 or 1 } rC)
+                        {
+                            bool trueOnTaken = ((shortOp == "bne.un") ^ (rC.Bits == 1)) ^ lNum.Inverted;
+                            if (CompareDirectionParity.Build(site, lNum.Left, lNum.Right, lNum.IsFloat, lNum.Rel,
+                                trueOnTaken ? (ulong)i.Targets[0] : next,
+                                trueOnTaken ? next : (ulong)i.Targets[0]) is { } builtNumEq)
+                                numericCompares[at] = builtNumEq;
+                        }
+                        else if (ResolveNumCompare(stack[^1]) is { } rNum && stack[^2] is { Kind: "integer", Bits: 0 or 1 } lC)
+                        {
+                            bool trueOnTaken = ((shortOp == "bne.un") ^ (lC.Bits == 1)) ^ rNum.Inverted;
+                            if (CompareDirectionParity.Build(site, rNum.Left, rNum.Right, rNum.IsFloat, rNum.Rel,
+                                trueOnTaken ? (ulong)i.Targets[0] : next,
+                                trueOnTaken ? next : (ulong)i.Targets[0]) is { } builtNumEq)
+                                numericCompares[at] = builtNumEq;
+                        }
+                    }
                     if (shortOp is "brfalse" or "brtrue" && stack.Count >= 1 && ResolveBoolGuard(stack[^1]) is var (gKind, gKey, gInv))
                     {
                         bool trueOnTaken = (shortOp == "brtrue") ^ gInv;
@@ -441,7 +588,21 @@ static class CilContract
                 if (write && Slice.IsNumericRmwType(fieldType) && value is { Kind: "expression", Bits: > 0 } &&
                     fieldRmwExprs.TryGetValue(value.Bits, out var rmw) && rmw.FieldOrigin == origin + "." + field)
                     rmwOp = rmw.Direction;
-                fields[at] = new(site, origin, field, fieldType, write ? OpAccess.Write : OpAccess.Read, stored) { DeclaringType = declaringType, RmwOp = rmwOp };
+                if (write && rmwOp != null && value is { Kind: "expression" or "arith", Bits: > 0 } &&
+                    arithExprSites.TryGetValue(value.Bits, out var rmwArith) &&
+                    cilArithmeticOps.TryGetValue(rmwArith.At, out var existingArith))
+                    cilArithmeticOps[rmwArith.At] = existingArith with { RmwFieldKey = declaringType + "::" + field };
+                numericCompares.Remove(at);
+                var fieldAccess = new FieldAccess(site, origin, field, fieldType, write ? OpAccess.Write : OpAccess.Read, stored) { DeclaringType = declaringType, RmwOp = rmwOp };
+                fields[at] = fieldAccess;
+                if (write && BranchPolarityParity.BoolWriteKey(fieldAccess) is string boolWriteKey &&
+                    ResolveNumCompare(value) is { } storeNumCmp)
+                {
+                    if (CompareDirectionParity.Build(site, storeNumCmp.Left, storeNumCmp.Right, storeNumCmp.IsFloat, storeNumCmp.Rel, 0, 0,
+                        directBoolResultOnRawTrue: !storeNumCmp.Inverted,
+                        directBoolFieldWrite: boolWriteKey) is { } builtStoreCmp)
+                        numericCompares[at] = builtStoreCmp;
+                }
                 if (!write)
                 {
                     if (name.EndsWith('a'))
@@ -457,6 +618,10 @@ static class CilContract
                         fieldReadMeta[origin + "." + field] = (declaringType, field, fieldType);
                         if (fieldType == "System.Boolean")
                             boolFieldReads[site] = declaringType + "::" + field;
+                        else if (!fieldIsReference && !CompareDirectionParity.IsInfrastructureField(field) &&
+                            CompareDirectionParity.IsCanonicalReceiver(origin) &&
+                            (CompareDirectionParity.IsNumericNonBoolType(fieldType) || !fieldType.StartsWith("System.", StringComparison.Ordinal)))
+                            numericFieldReads[site] = (origin == "static" ? $"static:{declaringType}::{field}" : $"{origin}.{field}", fieldType, fieldType is "System.Single" or "System.Double", CompareDirectionParity.IsUnsignedIntType(fieldType));
                     }
                     if (!name.EndsWith('a') && fieldIsReference && receiver != null && TrackedNullOrigin(origin + "." + field))
                         referenceOrigins.Add(origin + "." + field);
@@ -475,7 +640,7 @@ static class CilContract
             }
             else if (operations.ContainsKey(at))
             {
-                static string? Text(FrameValue? v) => v is { Origin.Length: > 0 } ? v.Origin : v?.Text;
+                static string? Text(FrameValue? v) => v is null or { Kind: "negated" or "numcmp" or "arith" } ? null : v.Origin.Length > 0 ? v.Origin : v.Text;
                 var rhs = Pop();
                 bool unary = op == OpCodes.Neg || op == OpCodes.Not;
                 var lhs = unary ? null : Pop();
@@ -484,9 +649,59 @@ static class CilContract
                 vectorExprCompares.Remove(site);
                 fieldRmwExprs.Remove(site);
                 boolGuardExprs.Remove(site);
+                numCompareExprs.Remove(site);
+                negatedExprs.Remove(site);
+                cilArithmeticOps.Remove(at);
+                arithExprSites.Remove(site);
                 ulong exprBits = 0;
+                string? fallbackKind = null;
+                if (op == OpCodes.Neg)
+                {
+                    if (rhs is { Kind: "expression" or "arith", Bits: > 0 } && arithExprSites.TryGetValue(rhs.Bits, out var negArith) && negArith.Family == "addsub")
+                        invalidatedArithSites.Add(negArith.At);
+                    bool negFloat = IsCilFloatValue(rhs);
+                    var innerOp = ToCilOperand(rhs, negFloat);
+                    negatedExprs[site] = innerOp with { IsNegated = !innerOp.IsNegated };
+                    exprBits = site;
+                    fallbackKind = "negated";
+                }
                 if (name is "clt" or "clt.un" or "cgt" or "cgt.un" or "ceq")
                 {
+                    if (name == "ceq" && ResolveNumCompare(lhs) is { } negL && rhs is { Kind: "integer", Bits: 0 or 1 } negRC)
+                    {
+                        numCompareExprs[site] = negL with { Inverted = negRC.Bits == 0 ? !negL.Inverted : negL.Inverted };
+                        exprBits = site;
+                        fallbackKind = "numcmp";
+                    }
+                    else if (name == "ceq" && ResolveNumCompare(rhs) is { } negR && lhs is { Kind: "integer", Bits: 0 or 1 } negLC)
+                    {
+                        numCompareExprs[site] = negR with { Inverted = negLC.Bits == 0 ? !negR.Inverted : negR.Inverted };
+                        exprBits = site;
+                        fallbackKind = "numcmp";
+                    }
+                    else if (name == "cgt.un" && ResolveNumCompare(lhs) is { } posL && rhs is { Kind: "integer", Bits: 0 })
+                    {
+                        numCompareExprs[site] = posL;
+                        exprBits = site;
+                        fallbackKind = "numcmp";
+                    }
+                    else if (!IsCilBoolOrRefValue(lhs) && !IsCilBoolOrRefValue(rhs))
+                    {
+                        bool isFloat = IsCilFloatValue(lhs) || IsCilFloatValue(rhs);
+                        var leftOp = ToCilOperand(lhs, isFloat);
+                        var rightOp = ToCilOperand(rhs, isFloat);
+                        bool isIntUnsignedRel = !isFloat && name is "clt.un" or "cgt.un";
+                        bool unsignedAllowed = !isIntUnsignedRel ||
+                            (leftOp.Kind is "field" or "param" && leftOp.IsUnsigned) ||
+                            (rightOp.Kind is "field" or "param" && rightOp.IsUnsigned);
+                        if (unsignedAllowed)
+                        {
+                            string rawRel = name is "clt" or "clt.un" ? "<" : name is "cgt" or "cgt.un" ? ">" : "==";
+                            numCompareExprs[site] = (leftOp, rightOp, isFloat, rawRel, false);
+                            exprBits = site;
+                            fallbackKind = "numcmp";
+                        }
+                    }
                     RecordFieldTest(lhs, rhs, name switch { "ceq" => 2, "clt" => 1, "clt.un" => 9, "cgt" => 4, _ => 12 });
                     if (name is "clt" or "clt.un" or "cgt" or "cgt.un" &&
                         TryReadVectorOperand(lhs, vectorReads, out var vl) && TryReadVectorOperand(rhs, vectorReads, out var vr) &&
@@ -550,9 +765,56 @@ static class CilContract
                         exprBits = site;
                     }
                 }
+                if (name is "add" or "add.ovf" or "add.ovf.un" or "sub" or "sub.ovf" or "sub.ovf.un" or "mul" or "mul.ovf" or "mul.ovf.un" or "div" or "div.un")
+                {
+                    string baseOp = name.StartsWith("add", StringComparison.Ordinal) ? "add"
+                        : name.StartsWith("sub", StringComparison.Ordinal) ? "sub"
+                        : name.StartsWith("mul", StringComparison.Ordinal) ? "mul" : "div";
+                    string family = baseOp is "add" or "sub" ? "addsub" : "muldiv";
+                    if (baseOp == "sub" && rhs is { Kind: "expression" or "arith", Bits: > 0 } &&
+                        arithExprSites.TryGetValue(rhs.Bits, out var subArith) && subArith.Family == "addsub")
+                        invalidatedArithSites.Add(subArith.At);
+                    if (baseOp == "div" && rhs is { Kind: "expression" or "arith", Bits: > 0 } &&
+                        arithExprSites.TryGetValue(rhs.Bits, out var divArith) && divArith.Family == "muldiv")
+                        invalidatedArithSites.Add(divArith.At);
+
+                    bool isFloat = IsCilFloatValue(lhs) || IsCilFloatValue(rhs);
+                    var leftOp = ToCilOperand(lhs, isFloat);
+                    var rightOp = ToCilOperand(rhs, isFloat);
+                    bool lhsNeg = IsCilNegated(lhs);
+                    bool rhsNeg = IsCilNegated(rhs);
+                    ArithmeticOp? builtArith = null;
+                    if (isFloat)
+                    {
+                        if (rightOp.Kind == "float-const" && leftOp.Kind != "float-const")
+                            builtArith = ArithmeticOpParity.BuildFloatConst(site, family, baseOp, leftOp.Kind is "field" or "param" ? leftOp.Key : "", rightOp.FloatValue, rightOp.Text, constOnLeft: false, operandNegated: lhsNeg);
+                        else if (leftOp.Kind == "float-const" && rightOp.Kind != "float-const")
+                            builtArith = ArithmeticOpParity.BuildFloatConst(site, family, baseOp, rightOp.Kind is "field" or "param" ? rightOp.Key : "", leftOp.FloatValue, leftOp.Text, constOnLeft: true, operandNegated: rhsNeg);
+                        else if (leftOp.Kind == "field" && rightOp.Kind == "field")
+                            builtArith = ArithmeticOpParity.BuildFieldPair(site, family, baseOp, leftOp.Key, rightOp.Key, lhsNeg, rhsNeg);
+                    }
+                    else
+                    {
+                        if (rightOp.Kind == "int-const" && leftOp.Kind != "int-const")
+                            builtArith = ArithmeticOpParity.BuildIntConst(site, family, baseOp, leftOp.Kind is "field" or "param" ? leftOp.Key : "", rightOp.IntValue, constOnLeft: false, operandNegated: lhsNeg);
+                        else if (leftOp.Kind == "int-const" && rightOp.Kind != "int-const")
+                            builtArith = ArithmeticOpParity.BuildIntConst(site, family, baseOp, rightOp.Kind is "field" or "param" ? rightOp.Key : "", leftOp.IntValue, constOnLeft: true, operandNegated: rhsNeg);
+                        else if (leftOp.Kind == "field" && rightOp.Kind == "field")
+                            builtArith = ArithmeticOpParity.BuildFieldPair(site, family, baseOp, leftOp.Key, rightOp.Key, lhsNeg, rhsNeg);
+                    }
+                    if (builtArith != null)
+                    {
+                        cilArithmeticOps[at] = builtArith;
+                        arithExprSites[site] = (at, family);
+                        exprBits = site;
+                        fallbackKind ??= "arith";
+                    }
+                }
                 string? right = Text(rhs);
                 string? left = unary ? "" : Text(lhs);
-                stack.Add(left == null || right == null || left.Length + right.Length > 256 ? null : new("expression", unary ? $"{name}({right})" : $"{name}({left},{right})", exprBits));
+                stack.Add(left == null || right == null || left.Length + right.Length > 256
+                    ? (fallbackKind != null && exprBits > 0 ? new(fallbackKind, "", exprBits) : null)
+                    : new("expression", unary ? $"{name}({right})" : $"{name}({left},{right})", exprBits));
             }
             else if (op == OpCodes.Ldftn || op == OpCodes.Ldvirtftn)
             {
@@ -619,6 +881,13 @@ static class CilContract
                 {
                     consumedVectorExprs.Add(value.Bits);
                     vectorReturns[at] = (site, retVec.LeftSource, retVec.LeftAxis, retVec.RightSource, retVec.RightAxis, retVec.Relation);
+                }
+                numericCompares.Remove(at);
+                if (signature.ReturnType == "System.Boolean" && ResolveNumCompare(value) is { } retNumCmp)
+                {
+                    if (CompareDirectionParity.Build(site, retNumCmp.Left, retNumCmp.Right, retNumCmp.IsFloat, retNumCmp.Rel, 0, 0,
+                        directBoolResultOnRawTrue: !retNumCmp.Inverted) is { } builtRetCmp)
+                        numericCompares[at] = builtRetCmp;
                 }
                 returns[at] = new(site, signature.ReturnType, signature.ReturnType == "System.Void" ? "" : value is { Origin.Length: > 0 } ? value.Origin : value?.Text) { StringValue = value, SourceCall = value is { Kind: "result" } && value.Origin.StartsWith("call:", StringComparison.Ordinal) && ulong.TryParse(value.Origin.AsSpan(5), out ulong source) ? source : null };
                 retValues[at] = value;
@@ -754,7 +1023,20 @@ static class CilContract
 
         var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, callArgLiterals, unresolvedCallArgSlots, returnConstants, returnConstantsPartial, guardReturnChoices, discardedQueryCalls) = ExtractCilCallLiterals(metadata, names, body, indices, contractCalls, calls, signature.ReturnType, retValues, inputs, body.Regions.Length == 0 && unknowns.Count == 0);
 
-        return contract with { Flow = contractFlow, FloatBranches = [.. floatBranches.Values], MaskTests = [.. maskTests.Values], StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], BoolGuardBranches = [.. boolGuardBranches.OrderBy(p => p.Key).Select(p => p.Value)], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, HasDoubleToUInt64 = hasDoubleToUInt64, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        var cilFlowByStart = contractFlow.ToDictionary(b => b.Start);
+        var cilNumericCompares = numericCompares
+            .OrderBy(p => p.Key)
+            .Select(p => p.Value)
+            .Where(nc =>
+            {
+                if (nc.DirectBoolFieldWrite == null) return true;
+                if (!fields.TryGetValue((int)nc.Site, out var storeField)) return false;
+                var storeBlock = contractFlow.FirstOrDefault(b => b.Sites.Contains(nc.Site));
+                return storeBlock != null && BranchPolarityParity.IsFinalBypassStore(contractFlow, cilFlowByStart, contractFields, storeField, storeBlock.Start);
+            })
+            .ToArray();
+
+        return contract with { Flow = contractFlow, FloatBranches = [.. floatBranches.Values], MaskTests = [.. maskTests.Values], StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], BoolGuardBranches = [.. boolGuardBranches.OrderBy(p => p.Key).Select(p => p.Value)], NumericCompares = cilNumericCompares, ArithmeticOps = [.. cilArithmeticOps.Where(p => !invalidatedArithSites.Contains(p.Key)).OrderBy(p => p.Key).Select(p => p.Value)], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, HasDoubleToUInt64 = hasDoubleToUInt64, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
     }
 
     static bool CouldBeDouble(FrameValue? val, MethodSignature<string> signature)

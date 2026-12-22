@@ -51,6 +51,30 @@ record Predicate(ulong Site, Instruction? Flags, Mnemonic Condition, ulong Taken
     public bool IsNullTrap { get; init; }
 }
 record BoolGuardBranch(ulong Site, string Kind, string Key, ulong TrueTarget, ulong FalseTarget);
+record NumericCompare(
+    ulong Site,
+    string Kind,
+    string OperandKey,
+    bool IsFloat,
+    bool IsEquality,
+    double FloatConstant,
+    long IntConstant,
+    long IntCutPoint,
+    string ConstantText,
+    ulong FirstTarget,
+    ulong SecondTarget,
+    bool? DirectBoolOnSecond = null,
+    string? DirectBoolFieldWrite = null);
+record ArithmeticOp(
+    ulong Site,
+    string Kind,
+    string Family,
+    string Operator,
+    string OperandKey,
+    double FloatConstant,
+    long IntConstant,
+    string ConstantText,
+    string? RmwFieldKey = null);
 record NullTrapCheck(ulong Site, string Origin);
 record NullBranch(ulong Site, string Origin, ulong NullTarget, ulong NonNullTarget);
 record ElementWrite(ulong Site, string? Receiver);
@@ -114,6 +138,8 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public FloatThresholdCompare[] FloatThresholdCompares { get; init; } = [];
     public Predicate[] Predicates { get; init; } = [];
     public BoolGuardBranch[] BoolGuardBranches { get; init; } = [];
+    public NumericCompare[] NumericCompares { get; init; } = [];
+    public ArithmeticOp[] ArithmeticOps { get; init; } = [];
     public NullTrapCheck[] NullTraps { get; init; } = [];
     public NullBranch[] NullBranches { get; init; } = [];
     public ElementWrite[] ElementWrites { get; init; } = [];

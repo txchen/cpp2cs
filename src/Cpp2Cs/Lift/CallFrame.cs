@@ -356,11 +356,11 @@ sealed class CallFrame
             }
         }
         else if (i.Mnemonic == Mnemonic.Neg && i.Op0Kind == OpKind.Register && i.Op0Register.GetSize() >= 4)
-            value = new("negated", "");
+            value = NegatedValue(Value(i.Op0Register));
         else if (i.Mnemonic == Mnemonic.Sub && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && i.Op0Register.GetSize() >= 4 && Value(i.Op0Register) is { Kind: "integer", Bits: 0 })
-            value = new("negated", "");
+            value = NegatedValue(Value(i.Op1Register));
         else if (i.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && i.Op0Kind == OpKind.Register && !(i.Op1Kind == OpKind.Register && i.Op0Register == i.Op1Register))
-            value = new("negated", "");
+            value = NegatedValue(Value(i.Op0Register), i.IP);
         else if (i.Mnemonic == Mnemonic.Xor && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && i.Op0Register == i.Op1Register && (i.Op0Register.GetSize() >= 4 || IsTrackedLowByteArgRegister(i.Op0Register))) value = new("integer", "0");
         foreach (var r in info.GetInfo(i).GetUsedRegisters())
         {
@@ -425,6 +425,13 @@ sealed class CallFrame
         else if (i.Op0Register.GetSize() < 8 && !(i.Op0Register.GetSize() == 4 && (IntegerSource(value) || value.Kind is "field rmw" or "negated"))) return;
         Assign(i.Op0Register, value);
     }
+
+    static FrameValue NegatedValue(FrameValue? inner, ulong? xorSite = null) => inner switch
+    {
+        { Kind: "scalar field", Origin.Length: > 0 } => new("negated", inner.Text, inner.Bits, "field:" + inner.Origin, LiteralSite: xorSite),
+        { Kind: "parameter", Text.Length: > 0 } => new("negated", inner.Text, inner.Bits, "param:" + inner.Text, LiteralSite: xorSite),
+        _ => new("negated", "", 0, "", LiteralSite: xorSite)
+    };
 
     static bool IntegerSource(FrameValue value) => value.Kind is "parameter" or "index offset" or "native result" ||
         value is { Kind: "scalar field", Text: "System.Int32" };

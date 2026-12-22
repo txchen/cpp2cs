@@ -2,7 +2,7 @@
 
 ## Source provenance
 
-Use one header on line 1. Keep `// cpp2cs: Example.dll!0x02000002 | method=lift-t0 | tool=0.24.0` for a Tier 0 lift. Use `scaffold` for declarations and `lift-t1` for offline Tier 1. Keep `// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.24.0` above shader metadata when no GUID is available. Preserve the actual tool version. Add optional fields such as `| upstream=ExampleMiddleware`. Put `// mod: <concise reason>` above intentional deviations only. A recovery correction is not a mod.
+Use one header on line 1. Keep `// cpp2cs: Example.dll!0x02000002 | method=lift-t0 | tool=0.25.0` for a Tier 0 lift. Use `scaffold` for declarations and `lift-t1` for offline Tier 1. Keep `// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.25.0` above shader metadata when no GUID is available. Preserve the actual tool version. Add optional fields such as `| upstream=ExampleMiddleware`. Put `// mod: <concise reason>` above intentional deviations only. A recovery correction is not a mod.
 
 ```sh
 cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --json manifests/provenance.json --fail-on-missing
@@ -10,7 +10,7 @@ cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --jso
 
 Select only recovered roots. The scanner reads `.cs`, `.hlsl`, `.cginc`, `.shader` and `.compute`. It skips `bin`, `obj`, `.git`, `Library` and `Temp`. Read the Risk Heatmap by method and tool version. Check older outputs and review each mod. Fix missing or malformed headers from evidence. Regenerate the TSV from the headers. Never hand-edit the ledger.
 
-**Minimize `hand-*` (Blast-Radius Burn-Down).** Filter `provenance.tsv` by method and prioritize by runtime blast radius: (1) runtime middleware core, (2) character controller and combat input, (3) save/load and audio managers. Sweep each priority tier with `cpp2cs verify` (checking `BRANCH_POLARITY_MISMATCH` alongside call, field and literal parity). Trace each `hand-slice` to its native body and retry `lift`. Replace each `hand-shader` approximation with `lift-shader` output. Replace each `hand-shim` guess with a decoder driven by the original binary tables. Verify each replacement before changing its label. Add `--fail-on-hand` to enforce zero manual files. Either enabled gate returns 2 when it finds a match.
+**Minimize `hand-*` (Blast-Radius Burn-Down).** Filter `provenance.tsv` by method and prioritize by runtime blast radius: (1) runtime middleware core, (2) character controller and combat input, (3) save/load and audio managers. Sweep each priority tier with `cpp2cs verify` (checking `BRANCH_POLARITY_MISMATCH`, `COMPARE_DIRECTION_MISMATCH` and `ARITHMETIC_OP_MISMATCH` alongside call, field and literal parity). Trace each `hand-slice` to its native body and retry `lift`. Replace each `hand-shader` approximation with `lift-shader` output. Replace each `hand-shim` guess with a decoder driven by the original binary tables. Verify each replacement before changing its label. Add `--fail-on-hand` to enforce zero manual files. Either enabled gate returns 2 when it finds a match.
 
 ## Closed-source runtime middleware contract gate
 
@@ -283,7 +283,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 78 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 80 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -320,6 +320,7 @@ The tables list 78 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `VECTOR_AXIS_COMPARE_MISMATCH` | H | Tracked Vector2/Vector3 axis comparisons swap components (.x/.y/.z) on the same source pair or strictly invert canonical comparison polarity on a single-comparison return or guard. |
 | `DIV_OP_MISSING` | H | Native scalar division lacks matching float division, operator division or equivalent reciprocal multiply. |
 | `ARITH_SIGN_MISMATCH` | H | Pure add becomes pure subtract or conversely in a compact method (up to 120 native operations and 80 IL instructions, no neg/rem). |
+| `ARITHMETIC_OP_MISMATCH` | H | A uniquely matched numeric expression flips `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). |
 | `ARRAY_INDEX_OFFSET_MISMATCH` | H | Recovered CIL applies a constant +/-1 offset to an argument or field before indexing an array while native indexes directly, or vice versa. |
 | `EDGE_GUARD_MISSING` | H | A pre-mutation snapshot guarding a transition/event is compared after mutation or the guard disappears. |
 
@@ -366,6 +367,7 @@ The tables list 78 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
 | `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
 | `BRANCH_POLARITY_MISMATCH` | H | A unique boolean getter or field guard reaches a uniquely matched downstream landmark or short-circuit boolean outcome on the opposite polarity. |
+| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. |
 | `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
 | `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands. |
 | `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive. |

@@ -1367,6 +1367,11 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             List<Predicate> predicates = [];
             List<FieldTest> tests = [];
             List<FloatThresholdCompare> thresholdCompares = [];
+            HashSet<ulong> signNegationSites32 = [];
+            HashSet<ulong> signNegationSites64 = [];
+            Dictionary<ulong, (string Key, string StorageType)> fieldKeyByReadSite = [];
+            Dictionary<ulong, CompareDirectionParity.RawCompare> rawNumericCompares = [];
+            List<(ArithmeticOp Op, Register DstReg)> rawArithmeticOps = [];
             Dictionary<ulong, (FrameValue Field, string? Constant, bool Reversed)> floatTests = [];
             Dictionary<ulong, (string LeftSource, string LeftAxis, string RightSource, string RightAxis)> vectorCompares = [];
             List<(ulong Site, (string LeftSource, string LeftAxis, string RightSource, string RightAxis) Cmp, string Relation, Register Dest)> vectorSetccs = [];
@@ -1388,6 +1393,16 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                             if (IsAbsoluteMask(i.Mnemonic, mask)) absoluteValues.Add(i.IP);
                         }
                         catch (InvalidDataException) { unknowns.Add(new(i.IP, "unreadable packed mask")); }
+                    }
+                    if (i.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && i.IsIPRelativeMemoryOperand && i.SegmentPrefix == Register.None)
+                    {
+                        try
+                        {
+                            var mask = image.Read(i.IPRelativeMemoryAddress, 16, SectionCharacteristics.MemRead, true);
+                            if (IsSignMask32(mask)) signNegationSites32.Add(i.IP);
+                            if (IsSignMask64(mask)) signNegationSites64.Add(i.IP);
+                        }
+                        catch (InvalidDataException) { }
                     }
                     int width = i.MemorySize.GetSize();
                     if (i.Mnemonic is Mnemonic.Movsd or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd or Mnemonic.Movss or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Ucomiss or Mnemonic.Ucomisd or Mnemonic.Comiss or Mnemonic.Comisd && i.Op1Kind == OpKind.Memory && i.IsIPRelativeMemoryOperand && i.SegmentPrefix == Register.None && width is 4 or 8)
@@ -1610,7 +1625,33 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                         if (double.IsFinite(cmpVal) && cmpVal is not (0 or 1 or -1))
                             thresholdCompares.Add(new(i.IP, fldOp.Bits, fldOp.Origin, fldOp.Text, cmpWidth, constOp.Bits, constOp.Text));
                     }
+                    if (i.Mnemonic is Mnemonic.Ucomiss or Mnemonic.Ucomisd or Mnemonic.Comiss or Mnemonic.Comisd)
+                    {
+                        int cmpWidth = i.Mnemonic is Mnemonic.Ucomiss or Mnemonic.Comiss ? 4 : 8;
+                        var lhsOp = ToNativeFloatOperand(a, cmpWidth, null);
+                        (string Key, string DeclField, string Storage)? memField = null;
+                        if (i.Op1Kind == OpKind.Memory && i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None && !i.IsIPRelativeMemoryOperand)
+                            memField = ResolveNativeMemField(i, frame);
+                        var rhsOp = ToNativeFloatOperand(b, cmpWidth, memField);
+                        rawNumericCompares[i.IP] = new(i.IP, lhsOp, rhsOp, IsFloat: true);
+                    }
                 }
+                if (i.Mnemonic == Mnemonic.Cmp && i.OpCount == 2)
+                {
+                    RecordNativeIntCompare(i, frame);
+                }
+                else if (i.Mnemonic == Mnemonic.Test && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register &&
+                    i.Op0Register == i.Op1Register && i.Op0Register.GetSize() is 4 or 8)
+                {
+                    var testedVal = frame.Value(i.Op0Register);
+                    if (testedVal?.Kind is not ("receiver" or "class" or "type" or "buffer" or "static fields" or "member"))
+                    {
+                        var tested = ToNativeIntOperand(testedVal, null);
+                        if (tested.Kind is "field" or "param" || i.Op0Register.GetSize() == 4 && tested.Kind == "other")
+                            rawNumericCompares[i.IP] = new(i.IP, tested, new("int-const", "", false, false, false, 0, 0, "0"), IsFloat: false);
+                    }
+                }
+                RecordNativeArithmetic(i, frame);
                 if (RuntimeGuards.IsNullTest(i, out var nullTestedReg))
                 {
                     string? testedOrigin = frame.Value(nullTestedReg) is { Kind: "receiver", Origin.Length: > 0 } tested && TrackedNullOrigin(tested.Origin) ? tested.Origin : null;
@@ -1927,7 +1968,355 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     }
                 }
                 fields.Add(new(i.IP, receiver.Origin, field.Name, types.Type(field.Type), memory[0].Access, value) { DeclaringType = types.Name(t), StorageType = fieldStorageType, RmwOp = rmwOp });
+                if (memory[0].Access == OpAccess.Read && !CompareDirectionParity.IsInfrastructureField(field.Name) &&
+                    CompareDirectionParity.IsCanonicalReceiver(receiver.Origin) &&
+                    CompareDirectionParity.IsNumericNonBoolType(fieldStorageType))
+                    fieldKeyByReadSite[i.IP] = (isStaticField ? $"static:{types.Name(t)}::{field.Name}" : $"{receiver.Origin}.{field.Name}", fieldStorageType);
             }, staticFields.Value, abi, vtableBase.Value, IsRegisterOnlyRuntimeHelper, IsKnownRuntimeHelper, (site, target, frame) => ResolveRuntimeHelper(site, target, frame, abi));
+
+            (string Key, string DeclField, string Storage)? ResolveNativeMemField(Instruction ins, CallFrame curFrame)
+            {
+                if (ins.MemoryIndex != Register.None || ins.SegmentPrefix != Register.None || ins.IsIPRelativeMemoryOperand)
+                    return null;
+                if (curFrame.Value(ins.MemoryBase) is not { Kind: "receiver" or "static fields" } recv)
+                    return null;
+                if (!CompareDirectionParity.IsCanonicalReceiver(recv.Origin)) return null;
+                if (!owners.TryGetValue(recv.Text, out int decl) || metadata.Types[decl].Container >= 0) return null;
+                bool isStatic = recv.Kind == "static fields";
+                if (types.FieldAt(decl, ins.MemoryDisplacement64, isStatic) is not { } fld) return null;
+                if (CompareDirectionParity.IsInfrastructureField(fld.Name)) return null;
+                string storage = types.StorageType(fld.Type);
+                if (!CompareDirectionParity.IsNumericNonBoolType(storage)) return null;
+                string declField = $"{types.Name(decl)}::{fld.Name}";
+                return (isStatic ? $"static:{declField}" : $"{recv.Origin}.{fld.Name}", declField, storage);
+            }
+
+            string? ParameterNumericStorage(string paramText)
+            {
+                if (!paramText.StartsWith("arg", StringComparison.Ordinal) ||
+                    !int.TryParse(paramText.AsSpan(3), CultureInfo.InvariantCulture, out int pIdx) ||
+                    (uint)pIdx >= method.Parameters.Count)
+                    return null;
+                string storage = types.StorageType(metadata.Parameters[method.Parameters.Start + pIdx].Type);
+                return CompareDirectionParity.IsNumericNonBoolType(storage) ? storage : null;
+            }
+
+            CompareDirectionParity.RawOperand ToNativeFloatOperand(FrameValue? v, int width, (string Key, string DeclField, string Storage)? memField)
+            {
+                if (memField is var (mKey, _, mStorage) && mStorage is "System.Single" or "System.Double")
+                    return new("field", mKey, true, false, false, 0, 0, "");
+                if (v == null) return new("other", "", true, false, false, 0, 0, "");
+                if (v.Kind == "zero vector")
+                    return new("float-const", "", true, false, false, 0.0, 0, width == 4 ? "0f" : "0d");
+                if (v.Kind == "scalar")
+                {
+                    double dv = width == 4 ? BitConverter.UInt32BitsToSingle((uint)v.Bits) : BitConverter.UInt64BitsToDouble(v.Bits);
+                    return new("float-const", "", true, false, false, dv, 0, v.Text);
+                }
+                if (v.Kind == "scalar field" && fieldKeyByReadSite.TryGetValue(v.Bits, out var fk) && fk.StorageType is "System.Single" or "System.Double")
+                    return new("field", fk.Key, true, false, false, 0, 0, "");
+                if (v.Kind == "parameter" && ParameterNumericStorage(v.Text) is "System.Single" or "System.Double")
+                    return new("param", v.Text, true, false, false, 0, 0, "");
+                if (v.Kind == "negated")
+                {
+                    bool isSignNeg = v.LiteralSite == null ||
+                        (width == 4 ? signNegationSites32 : signNegationSites64).Contains(v.LiteralSite.Value);
+                    if (!isSignNeg) return new("blocked", "", true, false, false, 0, 0, "");
+                    if (v.Origin.StartsWith("field:", StringComparison.Ordinal) && fieldKeyByReadSite.TryGetValue(v.Bits, out var nfk) && nfk.StorageType is "System.Single" or "System.Double")
+                        return new("field", nfk.Key, true, false, true, 0, 0, "");
+                    if (v.Origin.StartsWith("param:", StringComparison.Ordinal) && ParameterNumericStorage(v.Text) is "System.Single" or "System.Double")
+                        return new("param", v.Text, true, false, true, 0, 0, "");
+                    return new("other", "", true, false, true, 0, 0, "");
+                }
+                return new("other", "", true, false, false, 0, 0, "");
+            }
+
+            CompareDirectionParity.RawOperand ToNativeIntOperand(FrameValue? v, (string Key, string DeclField, string Storage)? memField)
+            {
+                if (memField is var (mKey, _, mStorage) && mStorage is not ("System.Single" or "System.Double"))
+                    return new("field", mKey, false, CompareDirectionParity.IsUnsignedIntType(mStorage), false, 0, 0, "");
+                if (v == null) return new("other", "", false, false, false, 0, 0, "");
+                if (v.Kind == "scalar field" && fieldKeyByReadSite.TryGetValue(v.Bits, out var fk) && fk.StorageType is not ("System.Single" or "System.Double"))
+                    return new("field", fk.Key, false, CompareDirectionParity.IsUnsignedIntType(fk.StorageType), false, 0, 0, "");
+                if (v.Kind == "parameter" && ParameterNumericStorage(v.Text) is string ps && ps is not ("System.Single" or "System.Double"))
+                    return new("param", v.Text, false, CompareDirectionParity.IsUnsignedIntType(ps), false, 0, 0, "");
+                if (v.Kind == "negated" && v.LiteralSite == null)
+                {
+                    if (v.Origin.StartsWith("field:", StringComparison.Ordinal) && fieldKeyByReadSite.TryGetValue(v.Bits, out var nfk) && nfk.StorageType is not ("System.Single" or "System.Double"))
+                        return new("field", nfk.Key, false, CompareDirectionParity.IsUnsignedIntType(nfk.StorageType), true, 0, 0, "");
+                    if (v.Origin.StartsWith("param:", StringComparison.Ordinal) && ParameterNumericStorage(v.Text) is string nps && nps is not ("System.Single" or "System.Double"))
+                        return new("param", v.Text, false, CompareDirectionParity.IsUnsignedIntType(nps), true, 0, 0, "");
+                    return new("other", "", false, false, true, 0, 0, "");
+                }
+                return new("other", "", false, false, false, 0, 0, "");
+            }
+
+            static long DecodeIntImm(ulong raw, int width, bool unsigned) => width switch
+            {
+                1 => unsigned ? (byte)raw : unchecked((sbyte)raw),
+                2 => unsigned ? (ushort)raw : unchecked((short)raw),
+                4 => unsigned ? (uint)raw : unchecked((int)raw),
+                _ => unchecked((long)raw)
+            };
+
+            void RecordNativeIntCompare(Instruction ins, CallFrame curFrame)
+            {
+                int width = ins.Op0Kind == OpKind.Register ? ins.Op0Register.GetSize() : ins.Op0Kind == OpKind.Memory ? ins.MemorySize.GetSize() : 0;
+                if (width is not (1 or 2 or 4 or 8)) return;
+
+                (string Key, string DeclField, string Storage)? mem0 = ins.Op0Kind == OpKind.Memory ? ResolveNativeMemField(ins, curFrame) : null;
+                (string Key, string DeclField, string Storage)? mem1 = ins.Op1Kind == OpKind.Memory ? ResolveNativeMemField(ins, curFrame) : null;
+                var val0 = ins.Op0Kind == OpKind.Register ? curFrame.Value(ins.Op0Register) : null;
+                var val1 = ins.Op1Kind == OpKind.Register ? curFrame.Value(ins.Op1Register) : null;
+
+                // Reject pointer / reference / null comparisons.
+                if (val0?.Kind is "receiver" or "class" or "type" or "buffer" or "static fields" or "member") return;
+                if (val1?.Kind is "receiver" or "class" or "type" or "buffer" or "static fields" or "member") return;
+
+                var leftOp = ToNativeIntOperand(val0, mem0);
+                CompareDirectionParity.RawOperand rightOp;
+                if (ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate8to16 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32to64)
+                {
+                    if (width == 8 && leftOp.Kind is not ("field" or "param")) return;
+                    if (width == 1 && leftOp.Kind is not ("field" or "param")) return;
+                    long imm = DecodeIntImm(ins.GetImmediate(1), width, leftOp.IsUnsigned);
+                    rightOp = new("int-const", "", false, leftOp.IsUnsigned, false, 0, imm, imm.ToString(CultureInfo.InvariantCulture));
+                }
+                else if (val1 is { Kind: "integer" })
+                {
+                    if (width == 8 && leftOp.Kind is not ("field" or "param")) return;
+                    if (width == 1 && leftOp.Kind is not ("field" or "param")) return;
+                    long imm = DecodeIntImm(val1.Bits, width, leftOp.IsUnsigned);
+                    rightOp = new("int-const", "", false, leftOp.IsUnsigned, false, 0, imm, imm.ToString(CultureInfo.InvariantCulture));
+                }
+                else if (val0 is { Kind: "integer" })
+                {
+                    rightOp = ToNativeIntOperand(val1, mem1);
+                    if (width == 8 && rightOp.Kind is not ("field" or "param")) return;
+                    if (width == 1 && rightOp.Kind is not ("field" or "param")) return;
+                    long imm = DecodeIntImm(val0.Bits, width, rightOp.IsUnsigned);
+                    leftOp = new("int-const", "", false, rightOp.IsUnsigned, false, 0, imm, imm.ToString(CultureInfo.InvariantCulture));
+                }
+                else
+                {
+                    rightOp = ToNativeIntOperand(val1, mem1);
+                    if (leftOp.Kind != "field" || rightOp.Kind != "field") return;
+                }
+
+                rawNumericCompares[ins.IP] = new(ins.IP, leftOp, rightOp, IsFloat: false);
+            }
+
+            void RecordNativeArithmetic(Instruction ins, CallFrame curFrame)
+            {
+                if (ins.Mnemonic is Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd or Mnemonic.Mulss or Mnemonic.Mulsd or Mnemonic.Divss or Mnemonic.Divsd)
+                {
+                    int width = ins.Mnemonic is Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss ? 4 : 8;
+                    string rawOp = ins.Mnemonic.ToString()[..3].ToLowerInvariant();
+                    string family = rawOp is "add" or "sub" ? "addsub" : "muldiv";
+                    var a = curFrame.Value(ins.Op0Register);
+                    FrameValue? b = null;
+                    (string Key, string DeclField, string Storage)? memB = null;
+                    if (ins.Op1Kind == OpKind.Register)
+                        b = curFrame.Value(ins.Op1Register);
+                    else if (ins.Op1Kind == OpKind.Memory)
+                    {
+                        if (literalBySite.TryGetValue(ins.IP, out var lit))
+                            b = new("scalar", lit.Text, lit.Bits, LiteralSite: lit.Site);
+                        else
+                        {
+                            memB = ResolveNativeMemField(ins, curFrame);
+                            if (memB == null) b = curFrame.StackSlot(ins);
+                        }
+                    }
+                    var lhs = ToNativeFloatOperand(a, width, null);
+                    var rhs = ToNativeFloatOperand(b, width, memB);
+                    bool lhsNeg = a?.Kind == "negated";
+                    bool rhsNeg = b?.Kind == "negated";
+                    ArithmeticOp? built = null;
+                    if (rhs.Kind == "float-const" && lhs.Kind != "float-const")
+                        built = ArithmeticOpParity.BuildFloatConst(ins.IP, family, rawOp, lhs.Kind is "field" or "param" ? lhs.Key : "", rhs.FloatValue, rhs.Text, constOnLeft: false, operandNegated: lhsNeg);
+                    else if (lhs.Kind == "float-const" && rhs.Kind != "float-const")
+                        built = ArithmeticOpParity.BuildFloatConst(ins.IP, family, rawOp, rhs.Kind is "field" or "param" ? rhs.Key : "", lhs.FloatValue, lhs.Text, constOnLeft: true, operandNegated: rhsNeg);
+                    else if (lhs.Kind == "field" && rhs.Kind == "field")
+                        built = ArithmeticOpParity.BuildFieldPair(ins.IP, family, rawOp, lhs.Key, rhs.Key, lhsNeg, rhsNeg);
+                    if (built != null) rawArithmeticOps.Add((built, ins.Op0Register));
+                    return;
+                }
+
+                if (ins.Mnemonic is Mnemonic.Add or Mnemonic.Sub)
+                {
+                    string rawOp = ins.Mnemonic == Mnemonic.Add ? "add" : "sub";
+                    if (ins.Op0Kind == OpKind.Memory &&
+                        ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate8to16 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32to64 &&
+                        ResolveNativeMemField(ins, curFrame) is var (mKey, mDeclField, mStorage) && mStorage is not ("System.Single" or "System.Double"))
+                    {
+                        int mw = ins.MemorySize.GetSize();
+                        if (mw is 4 or 8)
+                        {
+                            long imm = mw == 4 ? unchecked((int)ins.GetImmediate(1)) : unchecked((long)ins.GetImmediate(1));
+                            if (ArithmeticOpParity.BuildIntConst(ins.IP, "addsub", rawOp, mKey, imm, constOnLeft: false, operandNegated: false, rmwFieldKey: mDeclField) is { } memBuilt)
+                                rawArithmeticOps.Add((memBuilt, Register.None));
+                        }
+                        return;
+                    }
+                    if (ins.Op0Kind != OpKind.Register) return;
+                    var full0 = ins.Op0Register.GetFullRegister();
+                    if (full0 is Register.RSP or Register.RBP) return;
+                    var val0 = curFrame.Value(ins.Op0Register);
+                    if (val0?.Kind is "receiver" or "class" or "type" or "buffer" or "static fields" or "member") return;
+                    int w = ins.Op0Register.GetSize();
+                    if (w != 4 && !(w == 8 && ToNativeIntOperand(val0, null).Kind is "field" or "param")) return;
+                    var lhs = ToNativeIntOperand(val0, null);
+                    bool lhsNeg = val0?.Kind == "negated";
+                    ArithmeticOp? built = null;
+                    if (ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64)
+                    {
+                        long imm = w == 4 ? unchecked((int)ins.GetImmediate(1)) : unchecked((long)ins.GetImmediate(1));
+                        built = ArithmeticOpParity.BuildIntConst(ins.IP, "addsub", rawOp, lhs.Kind is "field" or "param" ? lhs.Key : "", imm, constOnLeft: false, operandNegated: lhsNeg);
+                    }
+                    else if (ins.Op1Kind == OpKind.Register)
+                    {
+                        var val1 = curFrame.Value(ins.Op1Register);
+                        if (val1?.Kind is "receiver" or "class" or "type" or "buffer" or "static fields" or "member") return;
+                        if (val1 is { Kind: "integer" })
+                        {
+                            long imm = w == 4 ? unchecked((int)val1.Bits) : unchecked((long)val1.Bits);
+                            built = ArithmeticOpParity.BuildIntConst(ins.IP, "addsub", rawOp, lhs.Kind is "field" or "param" ? lhs.Key : "", imm, constOnLeft: false, operandNegated: lhsNeg);
+                        }
+                        else if (val0 is { Kind: "integer" })
+                        {
+                            var rhs = ToNativeIntOperand(val1, null);
+                            long imm = w == 4 ? unchecked((int)val0.Bits) : unchecked((long)val0.Bits);
+                            built = ArithmeticOpParity.BuildIntConst(ins.IP, "addsub", rawOp, rhs.Kind is "field" or "param" ? rhs.Key : "", imm, constOnLeft: true, operandNegated: val1?.Kind == "negated");
+                        }
+                        else
+                        {
+                            var rhs = ToNativeIntOperand(val1, null);
+                            if (lhs.Kind == "field" && rhs.Kind == "field")
+                                built = ArithmeticOpParity.BuildFieldPair(ins.IP, "addsub", rawOp, lhs.Key, rhs.Key, lhsNeg, val1?.Kind == "negated");
+                        }
+                    }
+                    else if (ins.Op1Kind == OpKind.Memory &&
+                        ResolveNativeMemField(ins, curFrame) is var (memKey, _, memStorage) &&
+                        memStorage is not ("System.Single" or "System.Double"))
+                    {
+                        if (val0 is { Kind: "integer" })
+                        {
+                            long imm = w == 4 ? unchecked((int)val0.Bits) : unchecked((long)val0.Bits);
+                            built = ArithmeticOpParity.BuildIntConst(ins.IP, "addsub", rawOp, memKey, imm, constOnLeft: true, operandNegated: false);
+                        }
+                        else if (lhs.Kind == "field")
+                        {
+                            built = ArithmeticOpParity.BuildFieldPair(ins.IP, "addsub", rawOp, lhs.Key, memKey, lhsNeg, false);
+                        }
+                    }
+                    if (built != null) rawArithmeticOps.Add((built, ins.Op0Register));
+                    return;
+                }
+
+                if (ins.Mnemonic == Mnemonic.Lea && ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR32() &&
+                    ins.Op1Kind == OpKind.Memory && !ins.IsIPRelativeMemoryOperand &&
+                    ins.MemoryBase != Register.None && ins.MemoryIndex == Register.None && ins.SegmentPrefix == Register.None)
+                {
+                    var fullBase = ins.MemoryBase.GetFullRegister();
+                    if (fullBase is Register.RSP or Register.RBP) return;
+                    var baseVal = curFrame.Value(ins.MemoryBase);
+                    if (baseVal?.Kind is "receiver" or "class" or "type" or "buffer" or "static fields" or "member" or "negated") return;
+                    long disp = unchecked((int)ins.MemoryDisplacement64);
+                    var baseOp = ToNativeIntOperand(baseVal, null);
+                    if (ArithmeticOpParity.BuildIntConst(ins.IP, "addsub", "add", baseOp.Kind is "field" or "param" ? baseOp.Key : "", disp, constOnLeft: false, operandNegated: false) is { } leaBuilt)
+                        rawArithmeticOps.Add((leaBuilt, ins.Op0Register));
+                    return;
+                }
+
+                if (ins.Mnemonic == Mnemonic.Imul && ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR32())
+                {
+                    ArithmeticOp? built = null;
+                    if (ins.OpCount == 3 && ins.Op2Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32)
+                    {
+                        var srcVal = ins.Op1Kind == OpKind.Register ? curFrame.Value(ins.Op1Register) : null;
+                        var srcMem = ins.Op1Kind == OpKind.Memory ? ResolveNativeMemField(ins, curFrame) : null;
+                        var srcOp = ToNativeIntOperand(srcVal, srcMem);
+                        long imm = unchecked((int)ins.GetImmediate(2));
+                        built = ArithmeticOpParity.BuildIntConst(ins.IP, "muldiv", "mul", srcOp.Kind is "field" or "param" ? srcOp.Key : "", imm, constOnLeft: false, operandNegated: srcVal?.Kind == "negated");
+                    }
+                    else if (ins.OpCount == 2)
+                    {
+                        var val0 = curFrame.Value(ins.Op0Register);
+                        var lhs = ToNativeIntOperand(val0, null);
+                        if (ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32)
+                        {
+                            long imm = unchecked((int)ins.GetImmediate(1));
+                            built = ArithmeticOpParity.BuildIntConst(ins.IP, "muldiv", "mul", lhs.Kind is "field" or "param" ? lhs.Key : "", imm, constOnLeft: false, operandNegated: val0?.Kind == "negated");
+                        }
+                        else if (ins.Op1Kind == OpKind.Register)
+                        {
+                            var val1 = curFrame.Value(ins.Op1Register);
+                            if (val1 is { Kind: "integer" })
+                                built = ArithmeticOpParity.BuildIntConst(ins.IP, "muldiv", "mul", lhs.Kind is "field" or "param" ? lhs.Key : "", unchecked((int)val1.Bits), constOnLeft: false, operandNegated: val0?.Kind == "negated");
+                            else if (val0 is { Kind: "integer" })
+                            {
+                                var rhs = ToNativeIntOperand(val1, null);
+                                built = ArithmeticOpParity.BuildIntConst(ins.IP, "muldiv", "mul", rhs.Kind is "field" or "param" ? rhs.Key : "", unchecked((int)val0.Bits), constOnLeft: true, operandNegated: val1?.Kind == "negated");
+                            }
+                            else
+                            {
+                                var rhs = ToNativeIntOperand(val1, null);
+                                if (lhs.Kind == "field" && rhs.Kind == "field")
+                                    built = ArithmeticOpParity.BuildFieldPair(ins.IP, "muldiv", "mul", lhs.Key, rhs.Key, val0?.Kind == "negated", val1?.Kind == "negated");
+                            }
+                        }
+                        else if (ins.Op1Kind == OpKind.Memory &&
+                            ResolveNativeMemField(ins, curFrame) is var (memKey, _, memStorage) &&
+                            memStorage is not ("System.Single" or "System.Double"))
+                        {
+                            if (val0 is { Kind: "integer" })
+                                built = ArithmeticOpParity.BuildIntConst(ins.IP, "muldiv", "mul", memKey, unchecked((int)val0.Bits), constOnLeft: true, operandNegated: false);
+                            else if (lhs.Kind == "field")
+                                built = ArithmeticOpParity.BuildFieldPair(ins.IP, "muldiv", "mul", lhs.Key, memKey, val0?.Kind == "negated", false);
+                        }
+                    }
+                    if (built != null) rawArithmeticOps.Add((built, ins.Op0Register));
+                    return;
+                }
+
+                if (ins.Mnemonic is Mnemonic.Idiv or Mnemonic.Div && ins.OpCount == 1 &&
+                    (ins.Op0Kind == OpKind.Register && ins.Op0Register.IsGPR32() || ins.Op0Kind == OpKind.Memory && ins.MemorySize.GetSize() == 4))
+                {
+                    var dividendVal = curFrame.Value(Register.RAX);
+                    var dividendOp = ToNativeIntOperand(dividendVal, null);
+                    ArithmeticOp? built = null;
+                    if (ins.Op0Kind == OpKind.Register)
+                    {
+                        var divisorVal = curFrame.Value(ins.Op0Register);
+                        if (divisorVal is { Kind: "integer" })
+                        {
+                            long imm = ins.Mnemonic == Mnemonic.Div ? (uint)divisorVal.Bits : unchecked((int)divisorVal.Bits);
+                            built = ArithmeticOpParity.BuildIntConst(ins.IP, "muldiv", "div", dividendOp.Kind is "field" or "param" ? dividendOp.Key : "", imm, constOnLeft: false, operandNegated: dividendVal?.Kind == "negated");
+                        }
+                        else
+                        {
+                            var divisorOp = ToNativeIntOperand(divisorVal, null);
+                            if (dividendOp.Kind == "field" && divisorOp.Kind == "field")
+                                built = ArithmeticOpParity.BuildFieldPair(ins.IP, "muldiv", "div", dividendOp.Key, divisorOp.Key, dividendVal?.Kind == "negated", divisorVal?.Kind == "negated");
+                        }
+                    }
+                    else if (ResolveNativeMemField(ins, curFrame) is var (memKey, _, memStorage) &&
+                        memStorage is not ("System.Single" or "System.Double"))
+                    {
+                        if (dividendVal is { Kind: "integer" })
+                        {
+                            long imm = ins.Mnemonic == Mnemonic.Div ? (uint)dividendVal.Bits : unchecked((int)dividendVal.Bits);
+                            built = ArithmeticOpParity.BuildIntConst(ins.IP, "muldiv", "div", memKey, imm, constOnLeft: true, operandNegated: false);
+                        }
+                        else if (dividendOp.Kind == "field")
+                        {
+                            built = ArithmeticOpParity.BuildFieldPair(ins.IP, "muldiv", "div", dividendOp.Key, memKey, dividendVal?.Kind == "negated", false);
+                        }
+                    }
+                    if (built != null) rawArithmeticOps.Add((built, Register.EAX));
+                }
+            }
             if (stackImm32BySite.Count != 0)
             {
                 var rawBlockBySite = blocks.SelectMany(b => b.Instructions.Select(ins => (ins.IP, Block: b))).ToDictionary(p => p.IP, p => p.Block);
@@ -2294,6 +2683,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 nullTrapBlocks,
                 firstArgReg,
                 entries);
+            var numericCompares = CompareDirectionParity.ExtractNative(projected, contractFlow, predicates, contractFields, contractReturns.ToList(), rawNumericCompares, fieldKeyByReadSite, info);
+            var arithmeticOps = ArithmeticOpParity.FilterNative(projected, rawArithmeticOps, fields, info);
             contracts.Add(new(Key(metadata, m), types.Method(m), entry, identity)
             {
                 Specialization = specialization,
@@ -2326,6 +2717,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     .ToArray(),
                 Predicates = predicates.ToArray(),
                 BoolGuardBranches = boolGuardBranches,
+                NumericCompares = numericCompares,
+                ArithmeticOps = arithmeticOps,
                 NullTraps = unresolvedNullTraps,
                 FieldTests = [.. tests.Where(t => live.Contains(t.Site) && live.Contains(t.Read))],
                 FloatThresholdCompares = [.. thresholdCompares.Where(c => live.Contains(c.Site) && live.Contains(c.Read))],
@@ -2916,6 +3309,12 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         ulong expected = op == Mnemonic.Andps ? 0x7FFFFFFF7FFFFFFFUL : 0x7FFFFFFFFFFFFFFFUL;
         return BinaryPrimitives.ReadUInt64LittleEndian(mask) == expected && BinaryPrimitives.ReadUInt64LittleEndian(mask[8..]) == expected;
     }
+
+    internal static bool IsSignMask32(ReadOnlySpan<byte> mask) =>
+        mask.Length == 16 && BinaryPrimitives.ReadUInt32LittleEndian(mask) == 0x80000000U;
+
+    internal static bool IsSignMask64(ReadOnlySpan<byte> mask) =>
+        mask.Length == 16 && BinaryPrimitives.ReadUInt64LittleEndian(mask) == 0x8000000000000000UL;
 
     static string PredicateText(Predicate p)
     {

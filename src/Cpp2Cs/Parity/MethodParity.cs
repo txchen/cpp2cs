@@ -27,6 +27,34 @@ static class MethodParity
         if (original.Calls.Length != 0 || candidate.Calls.Length != 0) findings.AddRange(IlCalls.Compare(original, imageBase, pe, token, table, options, decoded, candidate, diagnosticSlot, compared, originalMethod, originalPe, sameVirtualSlot, resolveOriginal, staticRootedFields));
         if (method.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>().Skip(1).Any()) findings.AddRange(OverloadCoverage.Compare(pe, token, original));
         if (original.Fields.Length != 0) findings.AddRange(FieldParity.Compare(original, imageBase, pe, token, family?.CaptureTypes, resolveOriginal));
+        if (original.NumericCompares.Length != 0 && candidate.NumericCompares.Length != 0)
+        {
+            HashSet<ulong> suppressedCmpSites = [];
+            foreach (var f in findings)
+                if (f.Code is "NUMERIC_CMP_OP_MISMATCH" or "VECTOR_AXIS_COMPARE_MISMATCH" && f.Site is { Length: > 2 } s &&
+                    ulong.TryParse(s.AsSpan(2), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out ulong rva))
+                    suppressedCmpSites.Add(imageBase + rva);
+            findings.AddRange(CompareDirectionParity.Compare(original, candidate, decoded, imageBase, sameVirtualSlot, suppressedSites: suppressedCmpSites));
+        }
+        if (original.ArithmeticOps.Length != 0 && candidate.ArithmeticOps.Length != 0)
+        {
+            HashSet<ulong> suppressedArithSites = [];
+            HashSet<string> suppressedRmwFields = new(StringComparer.Ordinal);
+            foreach (var f in findings)
+            {
+                if (f.Code is "ARITH_SIGN_MISMATCH" or "DIV_OP_MISSING" && f.Site is { Length: > 2 } s &&
+                    ulong.TryParse(s.AsSpan(2), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out ulong rva))
+                    suppressedArithSites.Add(imageBase + rva);
+                if (f.Code == "FIELD_RMW_SIGN_MISMATCH")
+                {
+                    int sep = f.Expected.IndexOf(": ", StringComparison.Ordinal);
+                    int paren = f.Expected.LastIndexOf(" (", StringComparison.Ordinal);
+                    if (sep >= 0 && paren > sep + 2)
+                        suppressedRmwFields.Add(f.Expected[(sep + 2)..paren]);
+                }
+            }
+            findings.AddRange(ArithmeticOpParity.Compare(original, candidate, imageBase, suppressedArithSites, suppressedRmwFields));
+        }
         if (original.DelegateInvokes.Length != 0) findings.AddRange(DelegateInvokeParity.Compare(original, candidate, imageBase, pe, token, resolveOriginal));
         if (original.TryBlocks.Length != 0) findings.AddRange(CatchHandlerParity.Compare(original, imageBase, pe, handle, decoded, sameVirtualSlot));
         if (original.CompleteExtent && !original.OpaqueHandler && original.Flow.Sum(b => b.Sites.Length) >= 20 && (original.Predicates.Length != 0 || original.Calls.Length != 0) && original.Returns.Any(r => r.Value == null) && method.ReturnType.SpecialType is SpecialType.System_Boolean or SpecialType.System_Int32 && ScalarParity.Read(body.GetILReader(), method.ReturnType.SpecialType == SpecialType.System_Boolean ? "System.Boolean" : "System.Int32") is double value)

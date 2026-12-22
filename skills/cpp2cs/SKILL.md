@@ -3,7 +3,7 @@ name: cpp2cs
 description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, track source provenance and manual recovery risk, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity metadata drift, silent degradation and portability, restore texture compression, inspect serialized shaders, lift DXBC to named HLSL with lift-shader, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Check for `0.24.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
+Run `cpp2cs --version`. Check for `0.25.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
 ## Choose the starting point
 
@@ -24,11 +24,11 @@ For native commands, pass `--binary GameAssembly.dll --metadata global-metadata.
 
 ## Minimize `hand-*`
 
-Keep a single line 1 header: `// cpp2cs: <origin> | method=<method> | tool=<version>`. Put `// mod: <concise reason>` only above intentional post-recovery behavior changes. Run `cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --fail-on-missing` after each batch. Regenerate this ledger from source. Use the [Risk Heatmap](REFERENCE.md#source-provenance) to burn down `hand-*` files by runtime blast radius: middleware core, then character controller and combat input, then save/load and audio managers. Sweep each batch with `cpp2cs verify` (including `BRANCH_POLARITY_MISMATCH`). Replace approximations with `lift`, `lift-shader` or binary-table shims. Run `--fail-on-hand` to confirm zero manual files.
+Keep a single line 1 header: `// cpp2cs: <origin> | method=<method> | tool=<version>`. Put `// mod: <concise reason>` only above intentional post-recovery behavior changes. Run `cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --fail-on-missing` after each batch. Regenerate this ledger from source. Use the [Risk Heatmap](REFERENCE.md#source-provenance) to burn down `hand-*` files by runtime blast radius: middleware core, then character controller and combat input, then save/load and audio managers. Sweep each batch with `cpp2cs verify` (including `BRANCH_POLARITY_MISMATCH`, `COMPARE_DIRECTION_MISMATCH` and `ARITHMETIC_OP_MISMATCH`). Replace approximations with `lift`, `lift-shader` or binary-table shims. Run `--fail-on-hand` to confirm zero manual files.
 
 ## Verify early
 
-Run whole-assembly `verify --out work` after tool upgrades, middleware recovery and each major milestone. Use `work/src` or add `--assemblies DLL_DIR` for compiled candidates. Repeat `--assembly-alias ExampleMiddleware=Game.Middleware` for renamed or merged dependencies. Review findings under policy `cpp2cs.m4.15`; do not carry over an older baseline.
+Run whole-assembly `verify --out work` after tool upgrades, middleware recovery and each major milestone. Use `work/src` or add `--assemblies DLL_DIR` for compiled candidates. Repeat `--assembly-alias ExampleMiddleware=Game.Middleware` for renamed or merged dependencies. Review findings under policy `cpp2cs.m4.16`; do not carry over an older baseline.
 
 Use `--type NAME` or `--type-prefix PREFIX` for fast iterations. Add `--check-extra-game-calls` to investigate fabricated calls. Report the exact scope, passed count and open items. Only a clean, whole-selection source run publishes `work/verified`. For baselines and report fields see [data contracts](REFERENCE.md#version-1-data-contracts).
 
@@ -39,6 +39,8 @@ Use `--type NAME` or `--type-prefix PREFIX` for fast iterations. Add `--check-ex
 - `RETURN_VALUE_IGNORED`: follow both arms of each bool or integer status check. Restore the branch, not just the call.
 - `FIELD_MISSING`: follow non-`this` writes through field loads and getters. A read is not a write. Check the receiver and setter.
 - `BRANCH_POLARITY_MISMATCH`: compare boolean getter and field guards (`!flag && cond` vs `flag || cond`, `if (flag)` vs `if (!flag)`) against their native short-circuit outcome and guarded landmark.
+- `COMPARE_DIRECTION_MISMATCH`: check relational (`<`/`<=` vs `>`/`>=`) and equality (`==` vs `!=`) numeric comparisons on matched constants or fields against their guarded landmark or boolean outcome.
+- `ARITHMETIC_OP_MISMATCH`: check uniquely matched numeric expressions for flipped `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization).
 - For `Cull Front`, compare triangle winding, axis signs and negative scales. Render both sides on the target GPU.
 
 ## Check reachability
