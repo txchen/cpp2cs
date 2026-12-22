@@ -175,6 +175,7 @@ static class AssetCommands
             });
             if (!repair)
             {
+                audit?.Complete(Add);
                 if (playerOriginal != null)
                     PlayerAssetChecks.Audit(root, files, playerOriginal, playerBuilt, Add, packageCache);
                 if (shimDirs.Length != 0)

@@ -2058,6 +2058,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 int index = predicates.FindIndex(p => p.Site == branch.IP);
                 if (index >= 0) predicates[index] = predicates[index] with { BoolCall = CallSite.Signature(target) };
             }
+            var boolGuardBranches = BranchPolarityParity.ExtractNative(projected, predicates, calls, fields, info, abi);
             usages.RemoveAll(u => !live.Contains(u.Site));
             slotAddresses.RemoveAll(u => !live.Contains(u.Site));
             returns.RemoveAll(r => !live.Contains(r.Site));
@@ -2324,6 +2325,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     .DistinctBy(d => (d.Site, d.DeclaringType, d.Field))
                     .ToArray(),
                 Predicates = predicates.ToArray(),
+                BoolGuardBranches = boolGuardBranches,
                 NullTraps = unresolvedNullTraps,
                 FieldTests = [.. tests.Where(t => live.Contains(t.Site) && live.Contains(t.Read))],
                 FloatThresholdCompares = [.. thresholdCompares.Where(c => live.Contains(c.Site) && live.Contains(c.Read))],

@@ -13,7 +13,7 @@
 ## Highlights
 
 - Read Windows PE64 and Linux ELF64 SysV images with IL2CPP metadata (v27–v31, v39 and v108), native EH landing pads (including PE64 MSVC FH4 try/catch metadata) and P/Invoke evidence directly. Emit declaration DLLs with `dummy` without Cpp2IL or Unity Editor.
-- Compare CIL against native evidence with 77 reporting codes. Scope iterative checks with `verify --type` or `--type-prefix`. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
+- Compare CIL against native evidence with 78 reporting codes (including `BRANCH_POLARITY_MISMATCH` for inverted boolean getter/field guards and short-circuit `&&`/`||` flips). Scope iterative checks with `verify --type` or `--type-prefix`. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
 - Run `lift --tier 1` offline to recover Tier-0 bodies and small Win64 branches and switches. Add `--fill-stubs` to change only exact placeholders. Each new body must compile, match its CIL proof and pass the parity and evidence checks.
 - Reuse a logged-in `codex`, `claude` or `pi` CLI, select one with `auto`, or use local `ollama`. No additional API key is needed. Submit your own edits with `apply`.
 - Stage and repair an AssetRipper export with `repair-assets` (including BC6H/HDR OpenEXR decoding, TMP atlas PNG reconstruction, ResourceManager path restoration, MonoBehaviour field restoration and `--guid-remap`). Audit scripts, shaders, sprites, audio, shims and snapshot manifests with `audit-assets`.
@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.23.0-$rid.tar.gz"
+archive="cpp2cs-v0.24.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.23.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.24.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.23.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.24.0 --source ./packages
 ```
 
 ### Agent skill
@@ -116,7 +116,7 @@ cpp2cs audit-assets --project repaired-project --original player-data --report -
 cpp2cs verify --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work
 ```
 
-Use `--report -` or `--json` for one JSON report on stdout without file writes. Exit 2 means findings. Use `--report audit.json` to save it instead. Before porting to WebGL, Android or iOS, add `--portability` to check player scripts for threading, file access, device and display assumptions.
+Use `--report -` or `--json` for one JSON report on stdout without file writes. Exit 2 means findings. Use `--report audit.json` to save it instead. Before porting to WebGL, Android, iOS or non-English locales, add `--portability` to check player scripts for culture-dependent floating-point parsing (`CULTURE_DEPENDENT_PARSE`), threading, file access, device and display assumptions.
 
 Check each result separately. Omit `--original` here too if unavailable. During iterative recovery, add repeatable `--type NAME` or `--type-prefix PREFIX` on `verify` to check only selected types and their nested children without publishing `verified/`. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with bounded two-level inline checks. For `DUMMY_SHADER_PRESENT`, lift the original DXBC with `lift-shader` when available, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
 
@@ -134,11 +134,11 @@ See the [silent-degradation recovery playbook](skills/cpp2cs/SKILL.md#silent-deg
 
 `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
 
-`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. Policy `cpp2cs.m4.14` invalidates earlier baselines. Review the findings before you write a new baseline.
+`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. Policy `cpp2cs.m4.15` adds `BRANCH_POLARITY_MISMATCH` and invalidates earlier baselines. Review the findings before you write a new baseline.
 
 For integer calls, `verify` compares a direct value with the same value plus or minus one. It checks aligned `int` arguments and `Int32.ToString` receivers. It skips loops and unknown sources.
 
-`audit-assets` flags direct construction of MonoBehaviour and ScriptableObject subclasses, engine access in finalizers and dangling Localization shared data. It checks PCM and float WAV frames and sample loops. Supply original shader YAML or importer metadata under `--original` to check for lost non-modifiable textures.
+`audit-assets` flags direct construction of MonoBehaviour and ScriptableObject subclasses, engine access in finalizers, dangling Localization shared data, bare 2-point `EdgeCollider2D` seam clusters (`PHYSICS2D_BARE_EDGE_SEAMS`) and missing non-ASCII glyphs in static TMP font atlases (`TMP_CJK_MISSING_GLYPHS`). It checks PCM and float WAV frames and sample loops. Supply original shader YAML or importer metadata under `--original` to check for lost non-modifiable textures.
 
 Recover middleware decoders and shims before large gameplay batches. Run whole-assembly `verify` after upgrades and major milestones. For a rename or merge, repeat `--assembly-alias ExampleMiddleware=Game.Middleware` with each original name and its final name. Supply final dependencies through `--reference` for source or `--assemblies` for DLLs. Select the original image with `--assembly`.
 
@@ -149,8 +149,8 @@ Review raw Unity object null tests (`UNITY_OBJECT_NULL_COALESCING`), discarded s
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.23.0
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.23.0
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.24.0
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.24.0
 ```
 
 Use `// mod: <concise reason>` only above an intentional post-recovery behavior change. Do not mark unmodified recovery. Keep the headers as the source of truth. Regenerate the ledger instead of editing it:

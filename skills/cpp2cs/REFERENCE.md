@@ -2,7 +2,7 @@
 
 ## Source provenance
 
-Use one header on line 1. Keep `// cpp2cs: Example.dll!0x02000002 | method=lift-t0 | tool=0.23.0` for a Tier 0 lift. Use `scaffold` for declarations and `lift-t1` for offline Tier 1. Keep `// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.23.0` above shader metadata when no GUID is available. Preserve the actual tool version. Add optional fields such as `| upstream=ExampleMiddleware`. Put `// mod: <concise reason>` above intentional deviations only. A recovery correction is not a mod.
+Use one header on line 1. Keep `// cpp2cs: Example.dll!0x02000002 | method=lift-t0 | tool=0.24.0` for a Tier 0 lift. Use `scaffold` for declarations and `lift-t1` for offline Tier 1. Keep `// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.24.0` above shader metadata when no GUID is available. Preserve the actual tool version. Add optional fields such as `| upstream=ExampleMiddleware`. Put `// mod: <concise reason>` above intentional deviations only. A recovery correction is not a mod.
 
 ```sh
 cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --json manifests/provenance.json --fail-on-missing
@@ -10,7 +10,14 @@ cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --jso
 
 Select only recovered roots. The scanner reads `.cs`, `.hlsl`, `.cginc`, `.shader` and `.compute`. It skips `bin`, `obj`, `.git`, `Library` and `Temp`. Read the Risk Heatmap by method and tool version. Check older outputs and review each mod. Fix missing or malformed headers from evidence. Regenerate the TSV from the headers. Never hand-edit the ledger.
 
-**Minimize `hand-*`.** Filter the method column. Trace each `hand-slice` to its native body and retry `lift`. Replace each `hand-shader` approximation with `lift-shader` output. Replace each `hand-shim` guess with a decoder driven by the original binary tables. Verify each replacement before changing its label. Add `--fail-on-hand` to enforce zero manual files. Either enabled gate returns 2 when it finds a match.
+**Minimize `hand-*` (Blast-Radius Burn-Down).** Filter `provenance.tsv` by method and prioritize by runtime blast radius: (1) runtime middleware core, (2) character controller and combat input, (3) save/load and audio managers. Sweep each priority tier with `cpp2cs verify` (checking `BRANCH_POLARITY_MISMATCH` alongside call, field and literal parity). Trace each `hand-slice` to its native body and retry `lift`. Replace each `hand-shader` approximation with `lift-shader` output. Replace each `hand-shim` guess with a decoder driven by the original binary tables. Verify each replacement before changing its label. Add `--fail-on-hand` to enforce zero manual files. Either enabled gate returns 2 when it finds a match.
+
+## Closed-source runtime middleware contract gate
+
+Hand-recovered runtime engines (FSM schedulers, 2D sprite animators, audio shims and expression evaluators) carry high blast radius. Do not accept compile-only shims.
+
+1. **Native-slice contract audit.** Slice every scheduler tick, transition dispatch, event hook and expression evaluator entry point. Verify state order, re-entrancy, null handling and locale-invariant parsing (`CultureInfo.InvariantCulture`).
+2. **Fast standalone offline unit tests (`< 1s`).** Build a small host-runnable test harness outside Unity Editor that exercises state transitions, loop boundaries, animation frame events, parameter routing and expression evaluation. Run it after every edit and require sub-second green execution before Unity integration.
 
 ## Shader inspection
 
@@ -121,7 +128,7 @@ For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `
 | `PIXEL_ART_META` | `PIXEL_ART_LOSSY_COMPRESSION` |
 | `TEXTURE_COMPRESSION_RESTORE` (opt-in) | `TEXTURE_UNCOMPRESSED_EXPANSION` |
 | Manual alignment | `TEXTURE_BLOCK_MISALIGNED` |
-| Player script review | `WEBGL_THREADING`, `WEBGL_STREAMING_ASSETS`, `TOUCH_DEVICE_NULL`, `DESKTOP_RESOLUTION`, `DESKTOP_ASSET_DIRECTORY` |
+| Player script review | `CULTURE_DEPENDENT_PARSE`, `WEBGL_THREADING`, `WEBGL_STREAMING_ASSETS`, `TOUCH_DEVICE_NULL`, `DESKTOP_RESOLUTION`, `DESKTOP_ASSET_DIRECTORY` |
 | `ALPHA_CUTOFF` | `SPRITE_MASK_CUTOFF_ONE` |
 | `HDR_PROBE_EXR` | `HDR_CUBEMAP_CLIPPED_TO_UNORM` |
 | `TMP_ATLAS_RESTORE` | `TMP_ATLAS_MISSING` |
@@ -131,7 +138,7 @@ For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `
 | Manual or agent triage | `DUMMY_SHADER_PRESENT`, `MATERIAL_SHADER_PROP_MISSING`, `TILE_EMPTY_SPRITE`, `SHADER_FIND_MISSING`, `SHADER_RUNTIME_KEYWORD_STRIPPED`, `MATERIAL_ALPHATEST_CUTOFF_ONE`, `SHADER_DOUBLE_VERTEX_COLOR`, `SHADER_SPRITE_MISSING_RENDERER_COLOR`, `SHADER_UI_MISSING_PER_RENDERER_DATA` |
 | Manual or agent triage | `ANIM_EVENT_MISSING_RECEIVER`, `UNITY_EVENT_BROKEN_BINDING`, `UNITY_EVENT_MISSING_ASSEMBLY`, `CONTROLLER_BROKEN_REF`, `ADDRESSABLE_GUID_MISSING`, `QUALITY_STANDALONE_MISMATCH`, `RUNTIME_INIT_ON_LOAD_MISSING` |
 | Manual or agent triage | `SPINE_PMA_ALPHA_IS_TRANSPARENCY`, `TEXTURE3D_ZERO_FLIPBOOK`, `WAV_INVALID_HEADER`, `SHIM_SCRIPT_AMBIGUOUS`, `SHIM_FIELD_UNREAD`, `CLIP_TRANSITION_EARLY_END`, `MANIFEST_FILE_MISSING`, `MANIFEST_HASH_MISMATCH`, `MANIFEST_UNEXPECTED_FILE` |
-| Manual or agent triage | `UNITY_OBJECT_NEW`, `UNITY_FINALIZER_API`, `SHADER_NON_MODIFIABLE_TEXTURE_MISSING`, `LOCALIZATION_SHARED_DATA_MISSING` |
+| Manual or agent triage | `UNITY_OBJECT_NEW`, `UNITY_FINALIZER_API`, `SHADER_NON_MODIFIABLE_TEXTURE_MISSING`, `LOCALIZATION_SHARED_DATA_MISSING`, `PHYSICS2D_BARE_EDGE_SEAMS`, `TMP_CJK_MISSING_GLYPHS` |
 
 ### Metadata drift
 
@@ -146,7 +153,17 @@ Review clip loops, sorting layers and the collision matrix manually. A clean aud
 - **Compression:** Check uncompressed RGB24/RGBA32 against the original player. A large image alone is not repair evidence. Run `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json`. Review each proposed change. Replace `--dry-run` with `--out NEW_DIR` to stage, then audit again. The tool needs a unique matching Texture2D name and dimensions. It skips point-filtered, readable, normal, sprite, known UI and font textures. Inspect the built format on each platform.
 - **Block alignment:** Check both dimensions before using DXT, BC or Crunch. A non-multiple of four can force RGBA32. Do not resize a packed sheet without updating its UVs. The tool does not change pixels.
 - **Rendering:** The pixel-art check requires a small image (both sides at most 512). Check the prefab or scene material binding for a UI shader finding. Shader names alone do not prove UI use.
-- **Portability:** Review the reported player lines. Replace unsupported threading and synchronous StreamingAssets URL reads. Guard missing input devices. Check resolution changes and assumptions about physical asset directories. The scan processes separate player branches, not Editor or standalone branches. It cannot resolve all aliases, project defines or runtime guards.
+- **Portability:** Review the reported player lines. Pass `CultureInfo.InvariantCulture` to `float`/`double`/`decimal` `Parse` and `TryParse` (`CULTURE_DEPENDENT_PARSE`) so comma-decimal locales do not crash. Replace unsupported threading and synchronous StreamingAssets URL reads. Guard missing input devices. Check resolution changes and assumptions about physical asset directories. The scan processes separate player branches, not Editor or standalone branches. It cannot resolve all aliases, project defines or runtime guards.
+
+### 2D cross-platform Box2D and localization hardening
+
+When porting 2D Unity builds from Windows x64 to arm64 or WebGL (Wasm), audit three Box2D hazards and static TMP glyph atlases:
+
+1. **`distance == 0` contact ties.** Box2D shape casts can return multiple zero-distance hits in different orders across CPU FMA and SIMD implementations. Break `distance == 0` ties deterministically by normal alignment or collider order instead of trusting array slot 0.
+2. **`Mathf.Sign(0)` polarity.** `Mathf.Sign(0f)` returns `+1f`, not `0f`. Guard zero horizontal velocity or zero input explicitly before multiplying by `Mathf.Sign`, or a resting body drifts across platforms.
+3. **Bare 2-point `EdgeCollider2D` endpoint caps (`PHYSICS2D_BARE_EDGE_SEAMS`).** A 2-point `EdgeCollider2D` with `m_UseAdjacentStartPoint: 0` and `m_UseAdjacentEndPoint: 0` exposes sharp internal caps at floor seams that can snag sliding capsules on arm64/Wasm. Prefer adjacent ghost vertices, merged chains, or a guarded ankle micro-step.
+4. **5-invariant ankle micro-step pattern.** When adding a seam micro-step to a 2D character controller, enforce all five invariants: (a) trigger only while grounded with horizontal intent and a low ankle hit, (b) cap step height to a small seam threshold (never climb walls), (c) verify head clearance above the raised capsule before stepping, (d) require solid ground support under the stepped position, and (e) reject the micro-step on trigger-only or one-way non-blocking contacts.
+5. **TMP CJK dynamic fallback verification (`TMP_CJK_MISSING_GLYPHS`).** When `audit-assets` reports missing non-ASCII codepoints for a locale, verify that a dynamic fallback `TMP_FontAsset` (`m_AtlasPopulationMode: 1`) has a live `m_SourceFontFile` reference in `Assets/`, is registered in the active font fallback chain (or `TMP_Settings` default fallbacks), and renders every missing sample codepoint on the target player.
 - **Unity object lifetime:** Replace direct construction of MonoBehaviour or ScriptableObject subclasses with `AddComponent` or `CreateInstance`. Move engine calls from finalizers to main-thread cleanup.
 - **Shared data:** Check that each Localization `m_SharedData` GUID identifies one live project asset. Restore its matching metadata.
 - **Shader property types:** Match texture properties to samplers or texture macros, scalar properties to scalars, and Color or Vector to vectors. Check declarations in CG and HLSL programs and local `.hlsl` and `.cginc` includes.
@@ -266,7 +283,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 77 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 78 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -348,6 +365,7 @@ The tables list 77 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `BOOL_SHORTCIRCUIT_INVERSION` | H | Two non-negated bool calls change between conjunction and disjunction. |
 | `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
 | `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
+| `BRANCH_POLARITY_MISMATCH` | H | A unique boolean getter or field guard reaches a uniquely matched downstream landmark or short-circuit boolean outcome on the opposite polarity. |
 | `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
 | `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands. |
 | `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive. |

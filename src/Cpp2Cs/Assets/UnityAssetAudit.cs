@@ -48,6 +48,7 @@ sealed partial class UnityAssetAudit
 
     public UnityAssetAudit(string root, string[] files, string? spec, Action<string, string, string> finding, string? packageCache)
     {
+        projectRoot = root;
         assets = AssetsByGuid(files);
         addressables = spec != null || files.Any(path =>
             Path.GetFileName(Path.GetDirectoryName(path)) == "AssetGroups" &&
@@ -234,6 +235,7 @@ sealed partial class UnityAssetAudit
             if (LinearColorSpace) CheckMaterialTextures(text, Add);
             return;
         }
+        CheckCrossPlatformAssets(path, extension, text);
         if (extension == ".asset" && (text.Contains("m_Texture:") || text.Contains("texture:"))) CheckColorLookup(text, Add);
         if (extension is ".unity" or ".prefab" && text.Contains("m_RenderingLayerMask:")) CheckLights(text, Add);
         if (extension == ".anim")

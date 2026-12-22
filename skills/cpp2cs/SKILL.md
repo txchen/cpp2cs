@@ -3,7 +3,7 @@ name: cpp2cs
 description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, track source provenance and manual recovery risk, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity metadata drift, silent degradation and portability, restore texture compression, inspect serialized shaders, lift DXBC to named HLSL with lift-shader, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Check for `0.23.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
+Run `cpp2cs --version`. Check for `0.24.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
 ## Choose the starting point
 
@@ -18,17 +18,17 @@ For native commands, pass `--binary GameAssembly.dll --metadata global-metadata.
 
 1. **Inspect.** Run `cpp2cs inspect` with the pair. Check for `PE32+ AMD64` or `ELF64 AMD64 SysV`, metadata 27–31, 39 or 108, unique registration and the requested images. Copy exact method keys. For a dependency inventory, repeat `--coupling PREFIX`. Use `--project DIR` for a scene frontier, not a release gate.
 2. **Prepare.** For project export, run `dummy --out declarations` and use those DLLs with AssetRipper outside the checkout. Run `scaffold --out work --script-identity-map`. Check `work/src` and `script-identity-map.json`. Use separate workspaces for different builds.
-3. **Recover middleware first.** Trace runtime decoders, data loaders and shims. Apply the [silent-degradation recovery playbook](#silent-degradation-recovery-playbook) before bulk gameplay batches. A compiling shim with an empty body is not evidence of behavior.
+3. **Recover middleware first.** Trace runtime decoders, data loaders and shims. Apply the [silent-degradation recovery playbook](#silent-degradation-recovery-playbook) and the [Closed-source Runtime Middleware Contract Gate](REFERENCE.md#closed-source-runtime-middleware-contract-gate) before bulk gameplay batches. A compiling shim with an empty body is not evidence of behavior.
 4. **Lift offline.** Run `lift --tier 1 --out work` without chat options. Use `--tier 0` for the smaller pass. On edited source, use `--fill-stubs` to replace only exact placeholders. Check lifted and reverted counts and `needs-review.json`. See [offline limits](REFERENCE.md#offline-recovery-and-incremental-stub-filling).
 5. **Inspect open bodies.** Run `slice --method KEY`. Repeat `--method`, or use `--methods-file FILE` with optional `--out DIR`. Check unknowns, generated children, virtual slots, exception paths and runtime helpers against [slice idioms](REFERENCE.md#scoped-verification-and-slice-idioms). Submit a block or matching declaration with `apply --method KEY --out work --candidate FILE`. Use `--candidates FILE` for batches. For authorized model repair, see [chat clients and tier selection](REFERENCE.md#model-repair).
 
 ## Minimize `hand-*`
 
-Keep a single line 1 header: `// cpp2cs: <origin> | method=<method> | tool=<version>`. Put `// mod: <concise reason>` only above intentional post-recovery behavior changes. Run `cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --fail-on-missing` after each batch. Regenerate this ledger from source. Use the [Risk Heatmap](REFERENCE.md#source-provenance) to trace stale versions and each `hand-slice`, `hand-shader` and `hand-shim`. Replace approximations with `lift`, `lift-shader` or binary-table shims. Run `--fail-on-hand` to confirm zero manual files.
+Keep a single line 1 header: `// cpp2cs: <origin> | method=<method> | tool=<version>`. Put `// mod: <concise reason>` only above intentional post-recovery behavior changes. Run `cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --fail-on-missing` after each batch. Regenerate this ledger from source. Use the [Risk Heatmap](REFERENCE.md#source-provenance) to burn down `hand-*` files by runtime blast radius: middleware core, then character controller and combat input, then save/load and audio managers. Sweep each batch with `cpp2cs verify` (including `BRANCH_POLARITY_MISMATCH`). Replace approximations with `lift`, `lift-shader` or binary-table shims. Run `--fail-on-hand` to confirm zero manual files.
 
 ## Verify early
 
-Run whole-assembly `verify --out work` after tool upgrades, middleware recovery and each major milestone. Use `work/src` or add `--assemblies DLL_DIR` for compiled candidates. Repeat `--assembly-alias ExampleMiddleware=Game.Middleware` for renamed or merged dependencies. Review findings under policy `cpp2cs.m4.14`; do not carry over an older baseline.
+Run whole-assembly `verify --out work` after tool upgrades, middleware recovery and each major milestone. Use `work/src` or add `--assemblies DLL_DIR` for compiled candidates. Repeat `--assembly-alias ExampleMiddleware=Game.Middleware` for renamed or merged dependencies. Review findings under policy `cpp2cs.m4.15`; do not carry over an older baseline.
 
 Use `--type NAME` or `--type-prefix PREFIX` for fast iterations. Add `--check-extra-game-calls` to investigate fabricated calls. Report the exact scope, passed count and open items. Only a clean, whole-selection source run publishes `work/verified`. For baselines and report fields see [data contracts](REFERENCE.md#version-1-data-contracts).
 
@@ -38,6 +38,7 @@ Use `--type NAME` or `--type-prefix PREFIX` for fast iterations. Add `--check-ex
 - `CTOR_MISSING_INIT`: check `.ctor` and `.cctor`, including non-serialized collections, arrays and nonzero defaults. Check the owning instance, not a new child.
 - `RETURN_VALUE_IGNORED`: follow both arms of each bool or integer status check. Restore the branch, not just the call.
 - `FIELD_MISSING`: follow non-`this` writes through field loads and getters. A read is not a write. Check the receiver and setter.
+- `BRANCH_POLARITY_MISMATCH`: compare boolean getter and field guards (`!flag && cond` vs `flag || cond`, `if (flag)` vs `if (!flag)`) against their native short-circuit outcome and guarded landmark.
 - For `Cull Front`, compare triangle winding, axis signs and negative scales. Render both sides on the target GPU.
 
 ## Check reachability
@@ -62,7 +63,7 @@ Start with the [Non-Code Visual/Audio/Engine Parity Checklist](REFERENCE.md#non-
 - **Lift shaders first:** Run `cpp2cs inspect-shaders --in PATH --disasm --out shaders.json`, then `cpp2cs lift-shader --dxbc shaders.json --shader ExampleWind --all-programs --out variants`. Use the named HLSL instead of approximating the math. Resolve each raw binding and `UNLIFTED` line. See [program selection and integration](REFERENCE.md#lift-dxbc-to-hlsl).
 - **Vertex displacement and custom surfaces:** Trace `used` uniforms from RDEF or YAML plus disassembly, especially `_Global*` weather and time inputs. Check ISGN `usedMask` before choosing `uv.y` or `v.color` as a mask.
 - **Repair exports:** Follow [asset repair and audit](REFERENCE.md#asset-repair-and-audit). Preview changes with `--dry-run`. If one DLL GUID covers several scripts, remap exact `(fromGuid, fromFileId)` pairs with `--guid-remap`. Never remap that DLL by GUID alone.
-- **Audit:** Follow [before opening scenes](REFERENCE.md#before-opening-scenes-in-unity-editor). Run `audit-assets --project DIR --report -`. Add `--portability` before WebGL or mobile ports. Check shader property types and texture block alignment. Preview `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json` before staging.
+- **Audit:** Follow [before opening scenes](REFERENCE.md#before-opening-scenes-in-unity-editor). Run `audit-assets --project DIR --report -`. Add `--portability` before WebGL, mobile or multi-locale ports (checks `CULTURE_DEPENDENT_PARSE`, `PHYSICS2D_BARE_EDGE_SEAMS` and `TMP_CJK_MISSING_GLYPHS`). Review [2D Cross-Platform Box2D & Localization Hardening](REFERENCE.md#2d-cross-platform-box2d-and-localization-hardening). Preview `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json` before staging.
 
 ## Shader Recovery Verification Gate
 

@@ -77,6 +77,7 @@ static class ParityCatalog
         new("BOOL_SHORTCIRCUIT_INVERSION", "HIGH", "Two non-negated bool calls change between conjunction and disjunction."),
         new("BOOL_GUARD_POLARITY_MISMATCH", "HIGH", "A proved constant early exit flips ahead of a computed bool tail."),
         new("BRANCH_CALL_POLARITY_MISMATCH", "HIGH", "A unique predicate controls a unique observable call on the opposite truth arm."),
+        new("BRANCH_POLARITY_MISMATCH", "HIGH", "A unique boolean getter or field guard reaches a uniquely matched downstream landmark or short-circuit boolean outcome on the opposite polarity."),
         new("NULL_ELSE_FALLTHROUGH", "HIGH", "Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm."),
         new("NUMERIC_CMP_OP_MISMATCH", "HIGH", "Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands."),
         new("TEST_BITAND_VS_CMP_MISMATCH", "HIGH", "A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive."),

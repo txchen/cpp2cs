@@ -50,6 +50,7 @@ record Predicate(ulong Site, Instruction? Flags, Mnemonic Condition, ulong Taken
     public string? BoolCall { get; init; }
     public bool IsNullTrap { get; init; }
 }
+record BoolGuardBranch(ulong Site, string Kind, string Key, ulong TrueTarget, ulong FalseTarget);
 record NullTrapCheck(ulong Site, string Origin);
 record NullBranch(ulong Site, string Origin, ulong NullTarget, ulong NonNullTarget);
 record ElementWrite(ulong Site, string? Receiver);
@@ -112,6 +113,7 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public FieldTest[] FieldTests { get; init; } = [];
     public FloatThresholdCompare[] FloatThresholdCompares { get; init; } = [];
     public Predicate[] Predicates { get; init; } = [];
+    public BoolGuardBranch[] BoolGuardBranches { get; init; } = [];
     public NullTrapCheck[] NullTraps { get; init; } = [];
     public NullBranch[] NullBranches { get; init; } = [];
     public ElementWrite[] ElementWrites { get; init; } = [];

@@ -37,10 +37,11 @@ record ParityOptions(bool IncludeDebug, bool CheckFloatMultiplicity, string[] De
         Delegates = [.. body.Delegates.Select(d => d with { Method = CandidateCall(d.Method) })],
         TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = CandidateCall(t.Callee) })],
         GuardReturnChoices = [.. body.GuardReturnChoices.Select(g => g with { Callee = CandidateCall(g.Callee) })],
-        ConsumedQueryCalls = [.. body.ConsumedQueryCalls.Select(c => c with { Callee = CandidateCall(c.Callee) })]
+        ConsumedQueryCalls = [.. body.ConsumedQueryCalls.Select(c => c with { Callee = CandidateCall(c.Callee) })],
+        BoolGuardBranches = [.. body.BoolGuardBranches.Select(g => g.Kind == "call" ? g with { Key = CandidateCall(g.Key) } : g)]
     };
 
-    public string Hash => Reports.Digest(new { Version = "cpp2cs.m4.14", AssemblyAliases, Options = new object[] { IncludeDebug, CheckFloatMultiplicity, DebugMethods, CriticalCalls, LogCalls, StringCalls, ShimAssemblies, VectorConsumers, ExtraGameCalls } });
+    public string Hash => Reports.Digest(new { Version = "cpp2cs.m4.15", AssemblyAliases, Options = new object[] { IncludeDebug, CheckFloatMultiplicity, DebugMethods, CriticalCalls, LogCalls, StringCalls, ShimAssemblies, VectorConsumers, ExtraGameCalls } });
 
     public bool Downgrade(string signature, string name, bool callback) => !IncludeDebug && (DebugMethods.Contains(signature, StringComparer.Ordinal) || callback && name is ("OnDrawGizmos" or "OnDrawGizmosSelected" or "OnValidate"));
 }

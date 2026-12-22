@@ -89,7 +89,102 @@ static class PortabilityAudit
                 report(call, "DESKTOP_RESOLUTION", "Check Screen.SetResolution on the target display.");
             if (name == "Exists" && Api(owner, "System.IO.Directory") && first != null && ContainsPath(first, false))
                 report(call, "DESKTOP_ASSET_DIRECTORY", "Packaged assets need not exist as directories.");
+            if (name is "Parse" or "TryParse" && IsCultureDependentFloatParse(model, invocation, owner, name, Api))
+                report(call, "CULTURE_DEPENDENT_PARSE", $"Pass CultureInfo.InvariantCulture to {call} to avoid locale-dependent decimal parsing.");
         }
+    }
+
+    static bool IsCultureDependentFloatParse(
+        SemanticModel model,
+        InvocationExpressionSyntax invocation,
+        ExpressionSyntax owner,
+        string name,
+        Func<ExpressionSyntax, string, bool> api)
+    {
+        static bool IsFloatSpecialType(SpecialType special) =>
+            special is SpecialType.System_Single or SpecialType.System_Double or SpecialType.System_Decimal;
+
+        static bool IsNullOrDefault(ExpressionSyntax expr)
+        {
+            while (expr is ParenthesizedExpressionSyntax p) expr = p.Expression;
+            return expr.IsKind(SyntaxKind.NullLiteralExpression) ||
+                expr.IsKind(SyntaxKind.DefaultLiteralExpression) ||
+                expr is DefaultExpressionSyntax;
+        }
+
+        static bool IsNumberStyles(SemanticModel semanticModel, ExpressionSyntax expr)
+        {
+            if (semanticModel.GetTypeInfo(expr).Type?.ToDisplayString() == "System.Globalization.NumberStyles")
+                return true;
+            return expr.ToString().Contains("NumberStyles", StringComparison.Ordinal);
+        }
+
+        bool IsFloatTypeReceiver(ExpressionSyntax receiver)
+        {
+            if (receiver is PredefinedTypeSyntax pre)
+                return pre.Keyword.IsKind(SyntaxKind.FloatKeyword) || pre.Keyword.IsKind(SyntaxKind.DoubleKeyword) || pre.Keyword.IsKind(SyntaxKind.DecimalKeyword);
+            string text = receiver.ToString().Replace("global::", "", StringComparison.Ordinal);
+            if (text is not ("Single" or "System.Single" or "Double" or "System.Double" or "Decimal" or "System.Decimal"))
+                return false;
+            return model.GetSymbolInfo(receiver).Symbol switch
+            {
+                INamedTypeSymbol type => IsFloatSpecialType(type.SpecialType),
+                null => true,
+                _ => false
+            };
+        }
+
+        if (!IsFloatTypeReceiver(owner)) return false;
+
+
+        var args = invocation.ArgumentList.Arguments;
+        if (args.Count == 0) return false;
+
+        if (model.GetSymbolInfo(invocation).Symbol is IMethodSymbol method)
+        {
+            if (!IsFloatSpecialType(method.ContainingType.SpecialType)) return false;
+            int providerIndex = -1;
+            string? providerName = null;
+            for (int i = 0; i < method.Parameters.Length; i++)
+            {
+                var pt = method.Parameters[i].Type;
+                if (pt.Name == "IFormatProvider" && pt.ContainingNamespace?.ToDisplayString() == "System")
+                {
+                    providerIndex = i;
+                    providerName = method.Parameters[i].Name;
+                    break;
+                }
+            }
+            if (providerIndex < 0) return true;
+            ArgumentSyntax? bound = args.FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == providerName);
+            if (bound == null && providerIndex < args.Count && args[providerIndex].NameColon == null)
+                bound = args[providerIndex];
+            return bound == null || IsNullOrDefault(bound.Expression);
+        }
+
+        // Fallback when an argument uses an unresolved external type (for example Unity UI text).
+        if (model.GetSymbolInfo(owner).Symbol is INamedTypeSymbol ownerType && !IsFloatSpecialType(ownerType.SpecialType))
+            return false;
+
+        ArgumentSyntax? namedProvider = args.FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == "provider");
+        if (namedProvider != null)
+            return IsNullOrDefault(namedProvider.Expression);
+
+        if (name == "Parse")
+        {
+            if (args.Count == 1) return true;
+            if (args.Count == 2)
+            {
+                if (args[1].NameColon?.Name.Identifier.ValueText == "style") return true;
+                return IsNullOrDefault(args[1].Expression) || IsNumberStyles(model, args[1].Expression);
+            }
+            return args.Count >= 3 && args[2].NameColon == null && IsNullOrDefault(args[2].Expression);
+        }
+
+        if (args.Count == 2) return true;
+        if (args.Count == 3)
+            return args[1].NameColon == null && IsNullOrDefault(args[1].Expression);
+        return args.Count >= 4 && args[2].NameColon == null && IsNullOrDefault(args[2].Expression);
     }
 
     static bool IsDereferenced(ExpressionSyntax device)

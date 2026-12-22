@@ -42,6 +42,21 @@ static class CilContract
         Dictionary<int, NumericOperation> operations = [];
         Dictionary<int, ScalarOperation> scalarOperations = [];
         Dictionary<int, Predicate> predicates = [];
+        Dictionary<int, BoolGuardBranch> boolGuardBranches = [];
+        Dictionary<ulong, string> boolFieldReads = [];
+        Dictionary<ulong, (string Kind, string Key, bool Inverted)> boolGuardExprs = [];
+        (string Kind, string Key, bool Inverted)? ResolveBoolGuard(FrameValue? val)
+        {
+            if (val == null) return null;
+            if (val.Kind == "result" && BranchPolarityParity.IsGuardCall(val.Text))
+                return ("call", val.Text, false);
+            if (val.Kind == "receiver" && val.Text == "System.Boolean" && val.FieldRead is ulong fr &&
+                boolFieldReads.TryGetValue(fr, out string? fk))
+                return ("field", fk, false);
+            if (val.Kind == "expression" && val.Bits > 0 && boolGuardExprs.TryGetValue(val.Bits, out var expr))
+                return expr;
+            return null;
+        }
         Dictionary<int, NullBranch> nullBranches = [];
         Dictionary<int, ElementWrite> elementWrites = [];
         Dictionary<int, ArrayIndexLoad> arrayIndexLoads = [];
@@ -250,6 +265,27 @@ static class CilContract
                         "bgt.un" => Iced.Intel.Mnemonic.Ja, "bge.un" => Iced.Intel.Mnemonic.Jae, "blt.un" => Iced.Intel.Mnemonic.Jb, "ble.un" => Iced.Intel.Mnemonic.Jbe, _ => Iced.Intel.Mnemonic.INVALID
                     };
                     predicates[at] = new(site, null, condition, (ulong)i.Targets[0], next, [new("taken", (ulong)i.Targets[0], []), new("otherwise", next, [])]) { BoolCall = (name is "brfalse" or "brfalse.s" or "brtrue" or "brtrue.s") && stack.LastOrDefault() is { Kind: "result" } source && source.Text.EndsWith("->System.Boolean", StringComparison.Ordinal) ? source.Text : null };
+                    boolGuardBranches.Remove(at);
+                    if (shortOp is "brfalse" or "brtrue" && stack.Count >= 1 && ResolveBoolGuard(stack[^1]) is var (gKind, gKey, gInv))
+                    {
+                        bool trueOnTaken = (shortOp == "brtrue") ^ gInv;
+                        boolGuardBranches[at] = new(site, gKind, gKey, trueOnTaken ? (ulong)i.Targets[0] : next, trueOnTaken ? next : (ulong)i.Targets[0]);
+                    }
+                    else if (shortOp is "beq" or "bne.un" && stack.Count >= 2)
+                    {
+                        var lGuard = ResolveBoolGuard(stack[^2]);
+                        var rGuard = ResolveBoolGuard(stack[^1]);
+                        if (lGuard is var (lk, lkey, linv) && stack[^1] is { Kind: "integer", Bits: 0 or 1 } rc)
+                        {
+                            bool trueOnTaken = ((shortOp == "bne.un") ^ (rc.Bits == 1)) ^ linv;
+                            boolGuardBranches[at] = new(site, lk, lkey, trueOnTaken ? (ulong)i.Targets[0] : next, trueOnTaken ? next : (ulong)i.Targets[0]);
+                        }
+                        else if (rGuard is var (rk, rkey, rinv) && stack[^2] is { Kind: "integer", Bits: 0 or 1 } lc)
+                        {
+                            bool trueOnTaken = ((shortOp == "bne.un") ^ (lc.Bits == 1)) ^ rinv;
+                            boolGuardBranches[at] = new(site, rk, rkey, trueOnTaken ? (ulong)i.Targets[0] : next, trueOnTaken ? next : (ulong)i.Targets[0]);
+                        }
+                    }
                     nullBranches.Remove(at);
                     if (DetectNullBranch(shortOp, stack, calls, referenceOrigins, site, (ulong)i.Targets[0], next) is { } nb)
                         nullBranches[at] = nb;
@@ -417,7 +453,11 @@ static class CilContract
                             parentAddressPath[addressPath] = receiver.Origin;
                     }
                     if (!name.EndsWith('a'))
+                    {
                         fieldReadMeta[origin + "." + field] = (declaringType, field, fieldType);
+                        if (fieldType == "System.Boolean")
+                            boolFieldReads[site] = declaringType + "::" + field;
+                    }
                     if (!name.EndsWith('a') && fieldIsReference && receiver != null && TrackedNullOrigin(origin + "." + field))
                         referenceOrigins.Add(origin + "." + field);
                     if (!name.EndsWith('a') && fieldType == "System.Single" && declaringType is "UnityEngine.Vector2" or "UnityEngine.Vector3" && field is "x" or "y" or "z")
@@ -443,6 +483,7 @@ static class CilContract
                 floatThresholdCompares.Remove(at);
                 vectorExprCompares.Remove(site);
                 fieldRmwExprs.Remove(site);
+                boolGuardExprs.Remove(site);
                 ulong exprBits = 0;
                 if (name is "clt" or "clt.un" or "cgt" or "cgt.un" or "ceq")
                 {
@@ -465,6 +506,24 @@ static class CilContract
                             vectorExprCompares[site] = (inner.LeftSource, inner.LeftAxis, inner.RightSource, inner.RightAxis, VectorAxisCompareParity.Negate(inner.Relation));
                             exprBits = site;
                         }
+                        if (exprBits == 0)
+                        {
+                            if (ResolveBoolGuard(lhs) is var (bk, bkey, binv) && rhs is { Kind: "integer", Bits: 0 or 1 } rconst)
+                            {
+                                boolGuardExprs[site] = (bk, bkey, rconst.Bits == 0 ? !binv : binv);
+                                exprBits = site;
+                            }
+                            else if (ResolveBoolGuard(rhs) is var (bk2, bkey2, binv2) && lhs is { Kind: "integer", Bits: 0 or 1 } lconst)
+                            {
+                                boolGuardExprs[site] = (bk2, bkey2, lconst.Bits == 0 ? !binv2 : binv2);
+                                exprBits = site;
+                            }
+                        }
+                    }
+                    if (name == "cgt.un" && exprBits == 0 && ResolveBoolGuard(lhs) is var (ck, ckey, cinv) && rhs is { Kind: "integer", Bits: 0 })
+                    {
+                        boolGuardExprs[site] = (ck, ckey, cinv);
+                        exprBits = site;
                     }
                 }
                 if (name is "add" or "sub" or "mul" or "div" && lhs is { Kind: "parameter" or "scalar field" } && rhs != null)
@@ -695,7 +754,7 @@ static class CilContract
 
         var (collectionAddLiterals, unresolvedCollectionAddTypes, collectionAddPartial, callArgLiterals, unresolvedCallArgSlots, returnConstants, returnConstantsPartial, guardReturnChoices, discardedQueryCalls) = ExtractCilCallLiterals(metadata, names, body, indices, contractCalls, calls, signature.ReturnType, retValues, inputs, body.Regions.Length == 0 && unknowns.Count == 0);
 
-        return contract with { Flow = contractFlow, FloatBranches = [.. floatBranches.Values], MaskTests = [.. maskTests.Values], StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, HasDoubleToUInt64 = hasDoubleToUInt64, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = contractFlow, FloatBranches = [.. floatBranches.Values], MaskTests = [.. maskTests.Values], StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], BoolGuardBranches = [.. boolGuardBranches.OrderBy(p => p.Key).Select(p => p.Value)], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, HasDoubleToUInt64 = hasDoubleToUInt64, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
     }
 
     static bool CouldBeDouble(FrameValue? val, MethodSignature<string> signature)
