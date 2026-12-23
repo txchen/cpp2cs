@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.25.0-$rid.tar.gz"
+archive="cpp2cs-v0.26.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.25.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.26.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.25.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.26.0 --source ./packages
 ```
 
 ### Agent skill
@@ -116,7 +116,7 @@ cpp2cs audit-assets --project repaired-project --original player-data --report -
 cpp2cs verify --binary GameAssembly.dll --metadata global-metadata.dat --assembly Assembly-CSharp.dll --dummy declarations --out work
 ```
 
-Use `--report -` or `--json` for one JSON report on stdout without file writes. Exit 2 means findings. Use `--report audit.json` to save it instead. Before porting to WebGL, Android, iOS or non-English locales, add `--portability` to check player scripts for culture-dependent floating-point parsing (`CULTURE_DEPENDENT_PARSE`), threading, file access, device and display assumptions.
+Use `--report -` or `--json` for one JSON report on stdout without file writes. Exit 2 means findings. Use `--report audit.json` to save it instead. Before porting to WebGL, Android, iOS or non-English locales, add `--portability` to check player scripts for culture-dependent floating-point parsing (`CULTURE_DEPENDENT_PARSE`), unguarded singleton teardown dereferences (`UNITY_TEARDOWN_UNGUARDED_SINGLETON`), unbalanced `MonoBehaviour` event subscriptions (`UNITY_EVENT_SUBSCRIPTION_UNBALANCED`), threading, file access, device and display assumptions.
 
 Check each result separately. Omit `--original` here too if unavailable. During iterative recovery, add repeatable `--type NAME` or `--type-prefix PREFIX` on `verify` to check only selected types and their nested children without publishing `verified/`. Add `--check-extra-game-calls` (or `"extraGameCalls": true` in parity config) to flag fabricated non-getter same-assembly calls with bounded two-level inline checks. For `DUMMY_SHADER_PRESENT`, lift the original DXBC with `lift-shader` when available, preserve its GUID and repeat the audit. Only a clean, whole-scope source verification publishes matching source and DLLs in `work/verified/`.
 
@@ -134,7 +134,7 @@ See the [silent-degradation recovery playbook](skills/cpp2cs/SKILL.md#silent-deg
 
 `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
 
-`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. Policy `cpp2cs.m4.16` adds `COMPARE_DIRECTION_MISMATCH` and `ARITHMETIC_OP_MISMATCH` and invalidates earlier baselines. Review the findings before you write a new baseline.
+`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. Policy `cpp2cs.m4.17` sharpens `MEDIUM CALLEE_MISSING` by reconciling devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers, and invalidates earlier baselines. Review the findings before you write a new baseline.
 
 For integer calls, `verify` compares a direct value with the same value plus or minus one. It checks aligned `int` arguments and `Int32.ToString` receivers. It skips loops and unknown sources.
 
@@ -149,8 +149,8 @@ Review raw Unity object null tests (`UNITY_OBJECT_NULL_COALESCING`), discarded s
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.25.0
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.25.0
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.26.0
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.26.0
 ```
 
 Use `// mod: <concise reason>` only above an intentional post-recovery behavior change. Do not mark unmodified recovery. Keep the headers as the source of truth. Regenerate the ledger instead of editing it:

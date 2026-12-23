@@ -2,7 +2,7 @@
 
 ## Source provenance
 
-Use one header on line 1. Keep `// cpp2cs: Example.dll!0x02000002 | method=lift-t0 | tool=0.25.0` for a Tier 0 lift. Use `scaffold` for declarations and `lift-t1` for offline Tier 1. Keep `// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.25.0` above shader metadata when no GUID is available. Preserve the actual tool version. Add optional fields such as `| upstream=ExampleMiddleware`. Put `// mod: <concise reason>` above intentional deviations only. A recovery correction is not a mod.
+Use one header on line 1. Keep `// cpp2cs: Example.dll!0x02000002 | method=lift-t0 | tool=0.26.0` for a Tier 0 lift. Use `scaffold` for declarations and `lift-t1` for offline Tier 1. Keep `// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.26.0` above shader metadata when no GUID is available. Preserve the actual tool version. Add optional fields such as `| upstream=ExampleMiddleware`. Put `// mod: <concise reason>` above intentional deviations only. A recovery correction is not a mod.
 
 ```sh
 cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --json manifests/provenance.json --fail-on-missing
@@ -128,7 +128,7 @@ For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `
 | `PIXEL_ART_META` | `PIXEL_ART_LOSSY_COMPRESSION` |
 | `TEXTURE_COMPRESSION_RESTORE` (opt-in) | `TEXTURE_UNCOMPRESSED_EXPANSION` |
 | Manual alignment | `TEXTURE_BLOCK_MISALIGNED` |
-| Player script review | `CULTURE_DEPENDENT_PARSE`, `WEBGL_THREADING`, `WEBGL_STREAMING_ASSETS`, `TOUCH_DEVICE_NULL`, `DESKTOP_RESOLUTION`, `DESKTOP_ASSET_DIRECTORY` |
+| Player script review | `CULTURE_DEPENDENT_PARSE`, `UNITY_TEARDOWN_UNGUARDED_SINGLETON`, `UNITY_EVENT_SUBSCRIPTION_UNBALANCED`, `WEBGL_THREADING`, `WEBGL_STREAMING_ASSETS`, `TOUCH_DEVICE_NULL`, `DESKTOP_RESOLUTION`, `DESKTOP_ASSET_DIRECTORY` |
 | `ALPHA_CUTOFF` | `SPRITE_MASK_CUTOFF_ONE` |
 | `HDR_PROBE_EXR` | `HDR_CUBEMAP_CLIPPED_TO_UNORM` |
 | `TMP_ATLAS_RESTORE` | `TMP_ATLAS_MISSING` |
@@ -153,7 +153,7 @@ Review clip loops, sorting layers and the collision matrix manually. A clean aud
 - **Compression:** Check uncompressed RGB24/RGBA32 against the original player. A large image alone is not repair evidence. Run `repair-assets --raw DIR --original PLAYER --restore-compression --dry-run --report preview.json`. Review each proposed change. Replace `--dry-run` with `--out NEW_DIR` to stage, then audit again. The tool needs a unique matching Texture2D name and dimensions. It skips point-filtered, readable, normal, sprite, known UI and font textures. Inspect the built format on each platform.
 - **Block alignment:** Check both dimensions before using DXT, BC or Crunch. A non-multiple of four can force RGBA32. Do not resize a packed sheet without updating its UVs. The tool does not change pixels.
 - **Rendering:** The pixel-art check requires a small image (both sides at most 512). Check the prefab or scene material binding for a UI shader finding. Shader names alone do not prove UI use.
-- **Portability:** Review the reported player lines. Pass `CultureInfo.InvariantCulture` to `float`/`double`/`decimal` `Parse` and `TryParse` (`CULTURE_DEPENDENT_PARSE`) so comma-decimal locales do not crash. Replace unsupported threading and synchronous StreamingAssets URL reads. Guard missing input devices. Check resolution changes and assumptions about physical asset directories. The scan processes separate player branches, not Editor or standalone branches. It cannot resolve all aliases, project defines or runtime guards.
+- **Portability:** Review the reported player lines. Pass `CultureInfo.InvariantCulture` to `float`/`double`/`decimal` `Parse` and `TryParse` (`CULTURE_DEPENDENT_PARSE`) so comma-decimal locales do not crash. Guard static singleton dereferences in `OnDisable`, `OnDestroy` and `OnApplicationQuit` with a null or existence check or `?.` (`UNITY_TEARDOWN_UNGUARDED_SINGLETON`). Pair external, singleton and InputAction `+=` subscriptions in `MonoBehaviour` classes with a matching `-=` across the class and its partial files (`UNITY_EVENT_SUBSCRIPTION_UNBALANCED`). Replace unsupported threading and synchronous StreamingAssets URL reads. Guard missing input devices. Check resolution changes and assumptions about physical asset directories. The scan processes separate player branches, not Editor or standalone branches. It cannot resolve all aliases, project defines or runtime guards.
 
 ### 2D cross-platform Box2D and localization hardening
 
@@ -216,7 +216,7 @@ The gate replaces a scene-only count. It cannot see all reflection, dynamically 
 
 ## Scoped verification and slice idioms
 
-Start with a whole-assembly run. Select the original image with `--assembly GameCore.dll`. Use `--assembly-alias ExampleMiddleware=Game.Middleware --assembly-alias ExampleTools=Game.Middleware` for a merge. Supply the final DLLs in `--assemblies DIR` or add their directory as `--reference DIR` for source. Use direct original-to-final mappings, not chains. Recheck baselines when the map or policy changes.
+Start with a **full-assembly convergence sweep** across every recovered game and middleware assembly. Select each original image with `--assembly NAME`. Use `--assembly-alias ExampleMiddleware=Game.Middleware --assembly-alias ExampleTools=Game.Middleware` for a merge. Supply the final DLLs in `--assemblies DIR` or add their directory as `--reference DIR` for source. Use direct original-to-final mappings, not chains. Recheck baselines when the map or policy changes. Under policy `cpp2cs.m4.17`, clear all `HIGH` findings first and then inspect the sharpened `MEDIUM CALLEE_MISSING` queue; devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` struct/math wrappers are already normalized.
 
 For Unity value inlining, compare the exact getter. Vector2 and Vector3 support zero and one. Vector3 also supports up, right and forward. Check Quaternion and Matrix4x4 identity and Color white, black and clear. A different value is not interchangeable.
 

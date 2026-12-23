@@ -33,19 +33,246 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
 
     public bool SameVirtualSlot(string expectedCall, string candidateCall)
     {
-        if (!SplitCall(expectedCall, out string expImg, out string expType, out string expSig) ||
-            !SplitCall(candidateCall, out string candImg, out string candType, out string candSig) ||
+        string exp = CalleeEquivalence.NormalizeBcl(expectedCall);
+        string cand = CalleeEquivalence.NormalizeBcl(candidateCall);
+        if (!SplitCall(exp, out string expImg, out string expType, out string expSig) ||
+            !SplitCall(cand, out string candImg, out string candType, out string candSig) ||
             expSig != candSig)
             return false;
         if (expImg == candImg && expType == candType) return true;
+        return IsDevirtualizedCall(exp, cand) || IsDevirtualizedCall(cand, exp);
+    }
+
+    public bool IsDevirtualizedCall(string derivedCall, string baseCall)
+    {
+        string derived = CalleeEquivalence.NormalizeBcl(derivedCall);
+        string ancestor = CalleeEquivalence.NormalizeBcl(baseCall);
+        if (!SplitCall(derived, out string derImg, out string derType, out string derSig) ||
+            !SplitCall(ancestor, out string baseImg, out string baseType, out string baseSig) ||
+            derSig != baseSig)
+            return false;
+        if (derImg == baseImg && derType == baseType) return false;
+        if (!TryResolveType(derImg, derType, out int derIdx, out string[] derArgs) ||
+            !TryResolveType(baseImg, baseType, out int baseIdx, out string[] baseArgs))
+            return false;
+        if (derIdx == baseIdx) return false;
+        if (!SplitMethodGenericArgs(derSig, out string[] methodArgs))
+            return false;
+
+        bool isInterface = (metadata.Types[baseIdx].Flags & 0x20) != 0;
+        if (isInterface)
+            return MatchesInterfaceImplementation(derIdx, derArgs, derSig, baseIdx, baseType, baseArgs, baseSig, methodArgs);
+
+        if (!InheritsClosedType(derIdx, derArgs, baseIdx, baseType))
+            return false;
+        var der = ResolveVirtualMethod(derIdx, derArgs, derSig, methodArgs, stopAtIdx: baseIdx);
+        var anc = ResolveVirtualMethod(baseIdx, baseArgs, baseSig, methodArgs);
+        return der is { BlockedNewSlot: false } d && anc is { } b && d.Slot == b.Slot;
+    }
+
+    bool TryResolveType(string image, string closedType, out int typeIdx, out string[] typeArgs)
+    {
         var map = TypeIndexByKey();
-        if (!map.TryGetValue((expImg, expType), out int expIdx) || !map.TryGetValue((candImg, candType), out int candIdx))
+        string openType = CalleeEquivalence.StripTopLevelGenericArgs(closedType, out typeArgs);
+        if (map.TryGetValue((image, openType), out typeIdx)) return true;
+        if (image.StartsWith("System.", StringComparison.Ordinal) && map.TryGetValue(("mscorlib.dll", openType), out typeIdx))
+            return true;
+        typeIdx = -1;
+        return false;
+    }
+
+    static bool SplitMethodGenericArgs(string sig, out string[] methodArgs)
+    {
+        methodArgs = [];
+        int paren = sig.IndexOf('(');
+        if (paren <= 2) return false;
+        var head = sig.AsSpan(2, paren - 2);
+        int lt = head.IndexOf('<');
+        if (lt < 0) return true;
+        if (head[^1] != '>') return false;
+        methodArgs = CalleeEquivalence.SplitTopLevelParams(head[(lt + 1)..^1]);
+        return true;
+    }
+
+    Dictionary<int, string> BindTypeArgs(int typeIdx, string[] actuals)
+    {
+        Dictionary<int, string> map = [];
+        int container = metadata.Types[typeIdx].Container;
+        if (container < 0 || actuals.Length == 0) return map;
+        var formals = metadata.Containers[container].Parameters;
+        if (formals.Count != actuals.Length) return map;
+        for (int i = 0; i < formals.Count; i++)
+            map[formals.Start + i] = actuals[i];
+        return map;
+    }
+
+    bool MatchesClosedDescriptor(int typeDescIndex, int targetIdx, string targetClosedType, Dictionary<int, string> currentArgs)
+    {
+        ulong desc = Descriptor(typeDescIndex);
+        if (Definition(desc) != targetIdx) return false;
+        if (!targetClosedType.Contains('<')) return true;
+        return Decode(desc, [], currentArgs) == targetClosedType;
+    }
+
+    bool InheritsClosedType(int derivedIdx, string[] derivedArgs, int ancestorIdx, string ancestorClosedType)
+    {
+        int current = derivedIdx;
+        var currentArgs = BindTypeArgs(derivedIdx, derivedArgs);
+        for (int depth = 0; depth < 32; depth++)
+        {
+            int parent = metadata.Types[current].Parent;
+            if (parent < 0) return false;
+            ulong desc = Descriptor(parent);
+            int next = Definition(desc);
+            if (next == ancestorIdx && MatchesClosedDescriptor(parent, ancestorIdx, ancestorClosedType, currentArgs))
+                return true;
+            if (next == current) return false;
+            string parentClosed = Decode(desc, [], currentArgs);
+            CalleeEquivalence.StripTopLevelGenericArgs(parentClosed, out string[] nextArgs);
+            current = next;
+            currentArgs = BindTypeArgs(current, nextArgs);
+        }
+        return false;
+    }
+
+    bool MatchesInterfaceImplementation(int derIdx, string[] derArgs, string derSig, int ifaceIdx, string ifaceClosedType, string[] ifaceArgs, string ifaceSig, string[] methodArgs)
+    {
+        int? ifaceSlot = InterfaceMethodSlot(ifaceIdx, ifaceArgs, ifaceSig, methodArgs);
+        if (ifaceSlot is not int slot) return false;
+
+        int current = derIdx;
+        var currentArgs = BindTypeArgs(derIdx, derArgs);
+        bool implemented = false;
+        int? vtableOffset = null;
+        for (int depth = 0; depth < 32; depth++)
+        {
+            var row = metadata.Types[current];
+            for (int i = row.InterfaceOffsets.Start; i < row.InterfaceOffsets.Start + row.InterfaceOffsets.Count; i++)
+            {
+                var entry = metadata.InterfaceOffsets[i];
+                if (MatchesClosedDescriptor(entry.Type, ifaceIdx, ifaceClosedType, currentArgs))
+                {
+                    implemented = true;
+                    if (current == derIdx) vtableOffset = entry.Offset;
+                    break;
+                }
+            }
+            if (!implemented)
+            {
+                for (int i = row.Interfaces.Start; i < row.Interfaces.Start + row.Interfaces.Count; i++)
+                {
+                    if (MatchesClosedDescriptor(metadata.Interfaces[i], ifaceIdx, ifaceClosedType, currentArgs))
+                    {
+                        implemented = true;
+                        break;
+                    }
+                }
+            }
+            if (implemented) break;
+            int parent = row.Parent;
+            if (parent < 0) break;
+            ulong desc = Descriptor(parent);
+            int next = Definition(desc);
+            if (next == current) break;
+            string parentClosed = Decode(desc, [], currentArgs);
+            CalleeEquivalence.StripTopLevelGenericArgs(parentClosed, out string[] nextArgs);
+            current = next;
+            currentArgs = BindTypeArgs(current, nextArgs);
+        }
+        if (!implemented) return false;
+
+        if (ResolveVirtualMethod(derIdx, derArgs, derSig, methodArgs) is not { } resolved)
             return false;
-        if (!InheritsType(expIdx, candIdx) && !InheritsType(candIdx, expIdx))
+
+        var derRow = metadata.Types[derIdx];
+        if (vtableOffset is int offset && offset >= 0 && offset + slot < derRow.Vtable.Count)
+        {
+            uint raw = metadata.Vtable[derRow.Vtable.Start + offset + slot];
+            int kind = metadata.CanonicalUsageKind((int)(raw >> 29));
+            int index = (int)((raw & 0x1ffffffe) >> 1);
+            if (kind == 3)
+                return index == resolved.Method;
+            if (kind == 6 && (uint)index < (uint)registration.Specs.Length)
+            {
+                var spec = registration.Specs[index];
+                if (spec.Method != resolved.Method) return false;
+                string full = Method(spec.Method, spec.ClassInst, spec.MethodInst);
+                int sep = full.IndexOf("::", StringComparison.Ordinal);
+                return sep >= 0 && full[sep..] == derSig;
+            }
             return false;
-        int? expSlot = VirtualSlotOf(expIdx, expSig);
-        int? candSlot = VirtualSlotOf(candIdx, candSig);
-        return expSlot is int s1 && candSlot is int s2 && s1 == s2;
+        }
+        return vtableOffset is not int off || resolved.Slot == off + slot;
+    }
+
+    int? InterfaceMethodSlot(int ifaceIdx, string[] ifaceArgs, string ifaceSig, string[] methodArgs)
+    {
+        var members = metadata.Types[ifaceIdx].Methods;
+        var typeMap = BindTypeArgs(ifaceIdx, ifaceArgs);
+        int? found = null;
+        for (int m = members.Start; m < members.Start + members.Count; m++)
+        {
+            var mr = metadata.Methods[m];
+            if ((mr.Flags & 0x50) != 0x40 || mr.Slot == ushort.MaxValue) continue;
+            if (!MethodRowMatchesSignature(m, typeMap, methodArgs, ifaceSig)) continue;
+            if (found.HasValue && found.Value != mr.Slot) return null;
+            found = mr.Slot;
+        }
+        return found;
+    }
+
+    (int Method, int Slot, bool BlockedNewSlot)? ResolveVirtualMethod(int typeIdx, string[] typeArgs, string sig, string[] methodArgs, int stopAtIdx = -1)
+    {
+        int current = typeIdx;
+        var currentArgs = BindTypeArgs(typeIdx, typeArgs);
+        bool blockedNewSlot = false;
+        for (int depth = 0; depth < 32; depth++)
+        {
+            var members = metadata.Types[current].Methods;
+            (int Method, int Slot, bool BlockedNewSlot)? found = null;
+            for (int m = members.Start; m < members.Start + members.Count; m++)
+            {
+                if (!MethodRowMatchesSignature(m, currentArgs, methodArgs, sig)) continue;
+                var mr = metadata.Methods[m];
+                if ((mr.Flags & 0x50) != 0x40 || mr.Slot == ushort.MaxValue) return null;
+                blockedNewSlot |= current != stopAtIdx && (mr.Flags & 0x100) != 0;
+                if (found.HasValue && found.Value.Slot != mr.Slot) return null;
+                found = (m, mr.Slot, blockedNewSlot);
+            }
+            if (found.HasValue) return found;
+            if (current == stopAtIdx) break;
+            int parent = metadata.Types[current].Parent;
+            if (parent < 0) break;
+            ulong desc = Descriptor(parent);
+            int next = Definition(desc);
+            if (next == current) break;
+            string parentClosed = Decode(desc, [], currentArgs);
+            CalleeEquivalence.StripTopLevelGenericArgs(parentClosed, out string[] nextArgs);
+            current = next;
+            currentArgs = BindTypeArgs(current, nextArgs);
+        }
+        return null;
+    }
+
+    bool MethodRowMatchesSignature(int methodIndex, Dictionary<int, string> typeMap, string[] methodArgs, string expectedSig)
+    {
+        var m = metadata.Methods[methodIndex];
+        Dictionary<int, string> args = new(typeMap);
+        string methodGen = "";
+        if (m.Container >= 0)
+        {
+            var formals = metadata.Containers[m.Container].Parameters;
+            if (formals.Count != methodArgs.Length) return false;
+            for (int i = 0; i < formals.Count; i++)
+                args[formals.Start + i] = methodArgs[i];
+            methodGen = Format(methodArgs);
+        }
+        else if (methodArgs.Length != 0) return false;
+        string Bound(int i) => Decode(Descriptor(i), [], args);
+        var parameters = Enumerable.Range(Math.Max(0, m.Parameters.Start), m.Parameters.Count)
+            .Select(i => Bound(metadata.Parameters[i].Type));
+        string actual = $"::{m.Name}{methodGen}({string.Join(",", parameters)})->{Bound(m.Result)}";
+        return actual == expectedSig;
     }
 
     static bool SplitCall(string call, out string image, out string type, out string sig)
@@ -129,58 +356,6 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
             current = next;
         }
         return false;
-    }
-
-    int? VirtualSlotOf(int typeIdx, string sig)
-    {
-        var row = metadata.Types[typeIdx];
-        if (row.Vtable.Count > 0)
-        {
-            int? found = null;
-            for (int s = 0; s < row.Vtable.Count; s++)
-            {
-                uint raw = metadata.Vtable[row.Vtable.Start + s];
-                if (metadata.CanonicalUsageKind((int)(raw >> 29)) != 3) continue;
-                int m = (int)((raw & 0x1ffffffe) >> 1);
-                if ((uint)m >= (uint)metadata.Methods.Length) continue;
-                string full = Method(m);
-                int sep = full.IndexOf("::", StringComparison.Ordinal);
-                if (sep >= 0 && full[sep..] == sig)
-                {
-                    if (found.HasValue && found.Value != s) return null;
-                    found = s;
-                }
-            }
-            if (found.HasValue) return found;
-        }
-        int current = typeIdx;
-        for (int depth = 0; depth < 32; depth++)
-        {
-            var members = metadata.Types[current].Methods;
-            int? found = null;
-            for (int m = members.Start; m < members.Start + members.Count; m++)
-            {
-                var mr = metadata.Methods[m];
-                if ((mr.Flags & 0x50) != 0x40 || mr.Slot == ushort.MaxValue) continue;
-                string full = Method(m);
-                int sep = full.IndexOf("::", StringComparison.Ordinal);
-                if (sep >= 0 && full[sep..] == sig)
-                {
-                    if (found.HasValue && found.Value != mr.Slot) return null;
-                    found = mr.Slot;
-                }
-            }
-            if (found.HasValue) return found;
-            int parent = metadata.Types[current].Parent;
-            if (parent < 0) break;
-            ulong desc = Descriptor(parent);
-            byte code = (byte)((Integer(desc + 8) >> 16) & 255);
-            if (code == 0x15) break;
-            int next = Definition(desc);
-            if (next == current) break;
-            current = next;
-        }
-        return null;
     }
 
     public PInvokeInfo? PInvoke(int index, PhysicalMethod? physical = null)

@@ -27,6 +27,11 @@ static class PortabilityAudit
                 }
                 Scan(player.GetSemanticModel(tree), web, Report);
             }
+            LifecycleAudit.Check(player, trees, (tree, site, code, detail) =>
+            {
+                if (seen.Add((tree.FilePath, site.SpanStart, code)))
+                    finding(tree.FilePath, code, $"Line {site.GetLocation().GetLineSpan().StartLinePosition.Line + 1}: {detail}");
+            });
         }
     }
 

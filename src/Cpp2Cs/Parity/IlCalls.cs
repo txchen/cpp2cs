@@ -2,6 +2,7 @@ using System.Reflection.Emit;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
+using Microsoft.CodeAnalysis;
 
 namespace Cpp2Cs;
 
@@ -54,7 +55,7 @@ static class IlCalls
         return decoded.Instructions;
     }
 
-    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, RegistrationTable? table = null, ParityOptions? options = null, CilBody? decoded = null, MethodContract? direct = null, Func<string, int, bool>? diagnosticSlot = null, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null, Func<MethodContract, FieldAccess[]>? staticRootedFields = null)
+    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, RegistrationTable? table = null, ParityOptions? options = null, CilBody? decoded = null, MethodContract? direct = null, Func<string, int, bool>? diagnosticSlot = null, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null, Func<MethodContract, FieldAccess[]>? staticRootedFields = null, Func<string, string, bool>? isDevirtualized = null, IAssemblySymbol? candidateAssembly = null)
     {
         var reader = pe.GetMetadataReader();
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
@@ -74,8 +75,11 @@ static class IlCalls
         if (contract.CompleteExtent && direct.Calls.Any(c => c.Candidates is [var target] && CalleeEquivalence.IsAwaitableStart(target)))
             required = required.Where(g => !CalleeEquivalence.IsAwaitableStartEffect(g.Key)).ToArray();
         if (contract.OpaqueHandler || !direct.CompleteExtent || direct.Calls.Any(c => c.Candidates.Length != 1))
-            return [.. repeated, .. CompareOpaqueVirtualCalls(contract, imageBase, pe, handle, decoded, required, options, sameVirtualSlot, resolveOriginal)];
+            return [.. repeated, .. CompareOpaqueVirtualCalls(contract, imageBase, pe, handle, decoded, required, options, sameVirtualSlot, resolveOriginal, isDevirtualized, candidateAssembly)];
         var calls = direct.Calls.SelectMany(c => c.Candidates).Select(ParentingCall.Normalize).ToHashSet();
+        var virtualCalls = new HashSet<string>(StringComparer.Ordinal);
+        var rootNames = new CallNames(reader);
+        AddCallvirtTargets(decoded, rootNames, virtualCalls);
         var aligned = direct;
         var effects = direct.Calls.Select(c => c.Candidates[0]).ToHashSet();
         bool completeEffects = true;
@@ -119,7 +123,9 @@ static class IlCalls
             calls.UnionWith(paths.Select(p => ParentingCall.Normalize(p.Call.Candidates[0])));
             foreach (var part in expanded.Where(Complete))
             {
-                CalleeEquivalence.AddConstrainedCalls(part.Decoded, reader, new CallNames(reader, [.. part.MethodArguments], [.. part.TypeArguments]), calls);
+                var partNames = new CallNames(reader, [.. part.MethodArguments], [.. part.TypeArguments]);
+                CalleeEquivalence.AddConstrainedCalls(part.Decoded, reader, partNames, calls);
+                AddCallvirtTargets(part.Decoded, partNames, virtualCalls);
                 if (!hasEmptyArrayAlloc && CalleeEquivalence.HasEmptyArrayAllocation(part.Decoded))
                     hasEmptyArrayAlloc = true;
             }
@@ -127,16 +133,19 @@ static class IlCalls
         var il = StraightLine(decoded);
         List<Finding> findings = [.. repeated, .. completeCoverage ? ComponentParity.Compare(contract, direct, calls, imageBase) : [], .. AlignedCallParity.Compare(contract, aligned, imageBase, options), .. stringFindings];
         void Add(string code, string severity, ulong ip, string expected, string actual) => findings.Add(new(code, severity, $"0x{ip - imageBase:X8}", expected, actual, Reports.Fingerprint(new[] { contract.Key, code, expected, actual }), false));
-        var names = new CallNames(reader);
+        var names = rootNames;
         CalleeEquivalence.AddConstrainedCalls(decoded, reader, names, calls);
         var bclCalls = calls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
+        bool allowLocalDevirtualizedFallback = options?.AssemblyAliases.Count > 0;
         bool Matches(IGrouping<string, CallSite> group)
         {
             string expectedBcl = NormalizeBcl(group.Key);
             return calls.Contains(group.Key) || bclCalls.Contains(expectedBcl) ||
                 group.All(c => c.EquivalentGetter != null && calls.Contains(c.EquivalentGetter)) ||
                 CalleeEquivalence.Matches(group.Key, expectedBcl, calls, hasEmptyArrayAlloc) ||
-                group.Any(c => c.Slot.HasValue) && MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot);
+                CalleeEquivalence.MatchesTrailingOptionalParameters(group.Key, calls, reader, names, candidateAssembly) ||
+                group.Any(c => c.Slot.HasValue) && MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot) ||
+                !group.Any(c => c.Slot.HasValue) && virtualCalls.Count != 0 && MatchesDevirtualizedCall(group.Key, virtualCalls, reader, names, isDevirtualized, allowLocalDevirtualizedFallback);
         }
         if (!contract.CompleteExtent)
         {
@@ -356,7 +365,7 @@ static class IlCalls
 
     static string NormalizeBcl(string name) => CalleeEquivalence.NormalizeBcl(name);
 
-    static Finding[] CompareOpaqueVirtualCalls(MethodContract contract, ulong imageBase, PEReader pe, MethodDefinitionHandle root, CilBody decoded, IGrouping<string, CallSite>[] required, ParityOptions? options, Func<string, string, bool>? sameVirtualSlot, Func<string, MethodContract?>? resolveOriginal = null)
+    static Finding[] CompareOpaqueVirtualCalls(MethodContract contract, ulong imageBase, PEReader pe, MethodDefinitionHandle root, CilBody decoded, IGrouping<string, CallSite>[] required, ParityOptions? options, Func<string, string, bool>? sameVirtualSlot, Func<string, MethodContract?>? resolveOriginal = null, Func<string, string, bool>? isDevirtualized = null, IAssemblySymbol? candidateAssembly = null)
     {
         var checkedRequired = contract.CompleteExtent
             ? required.Where(g => g.Any(c => c.Slot.HasValue && c.Dispatch != null) || !IsOpaquePlumbingCall(g.Key)).ToArray()
@@ -368,6 +377,7 @@ static class IlCalls
         var nativeTargets = required.Select(g => g.Key).ToHashSet(StringComparer.Ordinal);
         var nativeTargetsBcl = nativeTargets.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
         HashSet<string> calls = new(StringComparer.Ordinal);
+        HashSet<string> virtualCalls = new(StringComparer.Ordinal);
         List<(MethodDefinitionHandle Target, string[] MethodArgs, string[] TypeArgs)> localHelpers = [];
         bool completeCoverage = true;
         bool directCoverage = true;
@@ -401,6 +411,7 @@ static class IlCalls
             if (names.Method(ins.Member) is not { } target) return [];
             string normalized = ParentingCall.Normalize(target);
             calls.Add(normalized);
+            if (ins.Op == OpCodes.Callvirt) virtualCalls.Add(normalized);
             if (!normalized.StartsWith(image + "!", StringComparison.Ordinal))
             {
                 AccountExternalCall(normalized);
@@ -460,13 +471,16 @@ static class IlCalls
 
         CalleeEquivalence.AddConstrainedCalls(decoded, reader, names, calls);
 
+        bool allowLocalDevirtualizedFallback = options?.AssemblyAliases.Count > 0;
         bool OpaqueMatches(IGrouping<string, CallSite> group, HashSet<string> bclSet)
         {
             string expectedBcl = NormalizeBcl(group.Key);
             return calls.Contains(group.Key) || bclSet.Contains(expectedBcl) ||
                 group.All(c => c.EquivalentGetter != null && calls.Contains(c.EquivalentGetter)) ||
                 CalleeEquivalence.Matches(group.Key, expectedBcl, calls, hasEmptyArrayAlloc) ||
-                group.Any(c => c.Slot.HasValue) && MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot);
+                CalleeEquivalence.MatchesTrailingOptionalParameters(group.Key, calls, reader, names, candidateAssembly) ||
+                group.Any(c => c.Slot.HasValue) && MatchesVirtualOverride(group.Key, calls, reader, names, sameVirtualSlot) ||
+                !group.Any(c => c.Slot.HasValue) && virtualCalls.Count != 0 && MatchesDevirtualizedCall(group.Key, virtualCalls, reader, names, isDevirtualized, allowLocalDevirtualizedFallback);
         }
 
         var initialBcl = calls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
@@ -494,7 +508,9 @@ static class IlCalls
                     else if (!IsArrayIntrinsic(name) && !nativeTargets.Contains(name) && !edges.Contains((part.Contract, c.Site)))
                         completeCoverage = false;
                 }
-                CalleeEquivalence.AddConstrainedCalls(part.Decoded, reader, new CallNames(reader, [.. part.MethodArguments], [.. part.TypeArguments]), calls);
+                var partNames = new CallNames(reader, [.. part.MethodArguments], [.. part.TypeArguments]);
+                CalleeEquivalence.AddConstrainedCalls(part.Decoded, reader, partNames, calls);
+                AddCallvirtTargets(part.Decoded, partNames, virtualCalls);
                 if (!hasEmptyArrayAlloc && CalleeEquivalence.HasEmptyArrayAllocation(part.Decoded))
                     hasEmptyArrayAlloc = true;
             }
@@ -514,6 +530,137 @@ static class IlCalls
                 Reports.Fingerprint(new[] { contract.Key, code, group.Key, "absent" }), false));
         }
         return [.. findings];
+    }
+
+    static void AddCallvirtTargets(CilBody decoded, CallNames names, HashSet<string> virtualCalls)
+    {
+        foreach (var ins in decoded.Instructions)
+            if (ins.Op == OpCodes.Callvirt && names.Method(ins.Member) is { } target)
+                virtualCalls.Add(ParentingCall.Normalize(target));
+    }
+
+    static bool MatchesDevirtualizedCall(
+        string expected,
+        IReadOnlySet<string> virtualCalls,
+        MetadataReader reader,
+        CallNames names,
+        Func<string, string, bool>? isDevirtualized,
+        bool allowLocalFallback)
+    {
+        int bang = expected.IndexOf('!');
+        int sep = expected.IndexOf("::", StringComparison.Ordinal);
+        if (bang < 0 || sep <= bang) return false;
+        string expectedNorm = NormalizeBcl(expected);
+        int expNormBang = expectedNorm.IndexOf('!');
+        int expNormSep = expectedNorm.IndexOf("::", StringComparison.Ordinal);
+        string expectedImage = expectedNorm[..expNormBang];
+        string expectedType = expectedNorm[(expNormBang + 1)..expNormSep];
+        string suffix = expectedNorm[expNormSep..];
+        string localImage = reader.GetString(reader.GetModuleDefinition().Name);
+        Dictionary<string, TypeDefinitionHandle>? localTypes = null;
+
+        bool LocalDerivesOrImplements(string derivedType, string targetImage, string targetType)
+        {
+            if (expectedImage != localImage) return false;
+            localTypes ??= BuildLocalTypeMap(reader, names);
+            int lt = derivedType.IndexOf('<');
+            string openDerived = lt >= 0 ? derivedType[..lt] : derivedType;
+            if (!localTypes.TryGetValue(openDerived, out var derivedHandle)) return false;
+
+            string targetDecl = $"{targetImage}!{targetType}{suffix}";
+
+            bool HasConflictingMethodImpl(TypeDefinitionHandle stopAt, MethodDefinitionHandle matchedBody)
+            {
+                var h = derivedHandle;
+                for (int d = 0; d < 32; d++)
+                {
+                    var td = reader.GetTypeDefinition(h);
+                    foreach (var implHandle in td.GetMethodImplementations())
+                    {
+                        var impl = reader.GetMethodImplementation(implHandle);
+                        if (names.Method(impl.MethodDeclaration) is { } decl &&
+                            NormalizeBcl(decl) == targetDecl &&
+                            impl.MethodBody != matchedBody)
+                            return true;
+                    }
+                    if (h == stopAt || td.BaseType.IsNil) break;
+                    var next = names.TypeInstance(td.BaseType).Type;
+                    if (next.Kind != HandleKind.TypeDefinition) break;
+                    h = (TypeDefinitionHandle)next;
+                }
+                return false;
+            }
+
+            bool ImplementsInterface(TypeDefinitionHandle tdHandle, HashSet<string> visitedIfaces)
+            {
+                var td = reader.GetTypeDefinition(tdHandle);
+                foreach (var implHandle in td.GetInterfaceImplementations())
+                {
+                    var iface = reader.GetInterfaceImplementation(implHandle).Interface;
+                    string ifaceType = names.Owner(iface);
+                    string rawIfaceImg = names.TypeImage(iface);
+                    string ifaceImg = NormalizeBcl($"{rawIfaceImg}!{ifaceType}::X()->System.Void");
+                    ifaceImg = ifaceImg[..ifaceImg.IndexOf('!')];
+                    if (ifaceImg == targetImage && ifaceType == targetType)
+                        return true;
+                    var unwrapped = names.TypeInstance(iface).Type;
+                    if (unwrapped.Kind == HandleKind.TypeDefinition && visitedIfaces.Add(ifaceType) &&
+                        ImplementsInterface((TypeDefinitionHandle)unwrapped, visitedIfaces))
+                        return true;
+                }
+                return false;
+            }
+
+            MethodDefinitionHandle matchedMethod = default;
+            bool blockedBaseOverride = false;
+            var curHandle = derivedHandle;
+            var visitedIfaces = new HashSet<string>(StringComparer.Ordinal);
+            for (int depth = 0; depth < 32; depth++)
+            {
+                var td = reader.GetTypeDefinition(curHandle);
+                foreach (var mh in td.GetMethods())
+                {
+                    if (names.Method(mh) is not { } full || !full.EndsWith(suffix, StringComparison.Ordinal)) continue;
+                    var md = reader.GetMethodDefinition(mh);
+                    if (!md.Attributes.HasFlag(System.Reflection.MethodAttributes.Virtual)) return false;
+                    if (matchedMethod.IsNil) matchedMethod = mh;
+                    if (md.Attributes.HasFlag(System.Reflection.MethodAttributes.NewSlot))
+                        blockedBaseOverride = true;
+                    break;
+                }
+                if (!matchedMethod.IsNil && ImplementsInterface(curHandle, visitedIfaces))
+                    return !HasConflictingMethodImpl(curHandle, matchedMethod);
+                if (td.BaseType.IsNil) return false;
+                string baseType = names.Owner(td.BaseType);
+                string rawBaseImg = names.TypeImage(td.BaseType);
+                string baseImg = NormalizeBcl($"{rawBaseImg}!{baseType}::X()->System.Void");
+                baseImg = baseImg[..baseImg.IndexOf('!')];
+                if (!blockedBaseOverride && !matchedMethod.IsNil && baseImg == targetImage && baseType == targetType)
+                    return true;
+                if (blockedBaseOverride) return false;
+                var next = names.TypeInstance(td.BaseType).Type;
+                if (next.Kind != HandleKind.TypeDefinition) return false;
+                curHandle = (TypeDefinitionHandle)next;
+            }
+            return false;
+        }
+
+        foreach (string cand in virtualCalls)
+        {
+            string candNorm = NormalizeBcl(cand);
+            if (!candNorm.EndsWith(suffix, StringComparison.Ordinal)) continue;
+            if (candNorm == expectedNorm) continue;
+            if (isDevirtualized != null)
+            {
+                if (isDevirtualized(expected, cand)) return true;
+                if (!allowLocalFallback) continue;
+            }
+            int cb = candNorm.IndexOf('!');
+            int cs = candNorm.IndexOf("::", StringComparison.Ordinal);
+            if (cb > 0 && cs > cb && LocalDerivesOrImplements(expectedType, candNorm[..cb], candNorm[(cb + 1)..cs]))
+                return true;
+        }
+        return false;
     }
 
     static bool MatchesVirtualOverride(string expected, IReadOnlySet<string> calls, MetadataReader reader, CallNames names, Func<string, string, bool>? sameVirtualSlot)

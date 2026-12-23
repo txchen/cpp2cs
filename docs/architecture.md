@@ -59,7 +59,7 @@ Use a single line at the start of each generated file: `// cpp2cs: <origin> | me
 
 Scan `.cs`, `.hlsl`, `.cginc`, `.shader` and `.compute`. Skip links and subdirectories named `bin`, `obj`, `.git`, `Library` or `Temp`. Accept a UTF-8 BOM and extra `key=value` fields. Count lines that start with `// mod:` after indentation. Missing or malformed line 1 gives method `missing`. Sort by ordinal relative path with forward slashes. Prefix paths with the input directory name for multiple roots. Reject path collisions. Regenerate `manifests/provenance.tsv` from source with columns `target_path`, `kind` (lowercase extension without dot), `source_origin`, `method`, `tool_version` and `mods`. JSON v1 holds `summary` and the same `rows` in camel case. Compare tool versions numerically with the running version. Write reports before returning 2 for enabled gates.
 
-**Minimize `hand-*`.** Track `hand-slice`, `hand-shader` and `hand-shim` until mechanical lifts or binary-table shims replace them. Provenance never grants ownership or changes policy `cpp2cs.m4.16`.
+**Minimize `hand-*`.** Track `hand-slice`, `hand-shader` and `hand-shim` until mechanical lifts or binary-table shims replace them. Provenance never grants ownership or changes policy `cpp2cs.m4.17`.
 
 ### Managed reachability
 
@@ -154,7 +154,7 @@ Use PNG and TGA dimensions. Limit the point-filter heuristic to 512 pixels per s
 
 `--restore-compression` requires `--original`. Match one exported image and one serialized Texture2D by name and dimensions. Require an aligned 8-bit color PNG and non-point filtering. Restore automatic compression in default settings for DXT1 or DXT5 sources. In active Standalone overrides, restore DXT1 for RGB only, DXT5 or BC7. Leave other platforms and image bytes unchanged.
 
-`--portability` parses separate WebGL, Android and iOS script trees with Roslyn. Exclude Editor folders. Check threading and StreamingAssets reads on WebGL, device dereferences on mobile, and desktop assumptions on all three. Report each site once. The scan does not load project assemblies.
+`--portability` parses separate WebGL, Android and iOS script trees with Roslyn. Exclude Editor folders. Check threading and StreamingAssets reads on WebGL, device dereferences on mobile, and desktop assumptions, culture-dependent floating-point parsing (`CULTURE_DEPENDENT_PARSE`), unguarded static singleton dereferences in Unity teardown callbacks (`UNITY_TEARDOWN_UNGUARDED_SINGLETON`), and unbalanced `MonoBehaviour` event subscriptions across aggregated partial classes (`UNITY_EVENT_SUBSCRIPTION_UNBALANCED`) on all three. Report each site once. The scan does not load project assemblies.
 
 The Sprite reader supports the v22 SerializedFile Sprite layout and uncompressed or LZ4 UnityFS blocks. It reads standalone metadata and Sprite objects by file offset. It skips resource nodes in bundles and decompresses only blocks needed by serialized nodes. Individual metadata and object slices, serialized bundle nodes and decoded blocks have a 512 MiB limit. A repair requires a matching render data key. Ogg repair checks the CRC on the Vorbis identification page. It changes a mono channel byte only when the setup packet and available CRC evidence establish a replacement count. If the setup excludes mono but permits several counts, the audit reports the file and repair leaves it unchanged. The tool does not transcode audio.
 
@@ -394,7 +394,9 @@ For `MoveNext`, lambdas and local functions, group by enclosing type and origina
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.16
+### Comparison evidence in policy cpp2cs.m4.17
+
+- Reconcile devirtualized native calls (`Derived::M`) with candidate `callvirt Base::M` or `callvirt Interface::M` when metadata proves `Derived` inherits from or implements `Base` on the matching virtual slot. Reconcile trailing optional-parameter overload growth when every extra candidate parameter has `HasDefault` or `Optional` in candidate metadata. Normalize Unity 6 `Internal_*` struct and engine wrappers (`Bounds`, `Quaternion`, `GeometryUtility`, `Vector2` and `Vector3` normalization).
 
 - Map each configured original assembly name to its final candidate name for calls and declared field types. Compare aliased types by simple assembly name on both sides. Keep full assembly identities for other types. Include the sorted map in the policy hash. Keep native keys and selectors unchanged.
 - Match Unity static value fields only to their corresponding parameterless getter on the same value type.

@@ -397,4 +397,397 @@ public class CalleeEquivalenceTests
         Assert.Empty(DiscardedQueryParity.Compare(nativeConsumed, ReadCil("UseTryClose"), BinarySample.Base));
         Assert.Empty(DiscardedQueryParity.Compare(nativeNonBool, ReadCil("PopTryGetCount"), BinarySample.Base));
     }
+
+    [Fact]
+    public void ReconcilesDevirtualizedBaseAndInterfaceCallsOnlyWhenHierarchyProvesIt()
+    {
+        const string source = """
+            public interface IWorker
+            {
+                void Run();
+            }
+
+            public class BaseWorker : IWorker
+            {
+                public virtual void Execute(int step) { }
+                public virtual void Run() { }
+                public virtual void Shadow() { }
+            }
+
+            public class DerivedWorker : BaseWorker
+            {
+                public override void Execute(int step) { }
+                public override void Run() { }
+                public new virtual void Shadow() { }
+                public virtual void Extra() { }
+                public void CallBaseDirect(int step) => base.Execute(step);
+            }
+
+            public class SiblingWorker : BaseWorker
+            {
+                public override void Execute(int step) { }
+                public virtual void Extra() { }
+            }
+
+            public class UnrelatedWorker
+            {
+                public virtual void Execute(int step) { }
+                public virtual void Run() { }
+            }
+
+            public class Runner
+            {
+                public void ViaBase(BaseWorker w, int step) => w.Execute(step);
+                public void ViaInterface(IWorker w) => w.Run();
+                public void ViaBaseShadow(BaseWorker w) => w.Shadow();
+                public void ViaDerivedShadow(DerivedWorker w) => w.Shadow();
+                public void ViaDerivedExtra(DerivedWorker w) => w.Extra();
+            }
+            """;
+        using var pe = Compile(source);
+
+        var nativeDerivedExecute = NativeContract("Sample.dll!DerivedWorker::Execute(System.Int32)->System.Void");
+        var nativeDerivedRun = NativeContract("Sample.dll!DerivedWorker::Run()->System.Void");
+        var nativeDerivedShadow = NativeContract("Sample.dll!DerivedWorker::Shadow()->System.Void");
+        var nativeBaseShadow = NativeContract("Sample.dll!BaseWorker::Shadow()->System.Void");
+        var nativeUnrelatedExecute = NativeContract("Sample.dll!UnrelatedWorker::Execute(System.Int32)->System.Void");
+        var nativeSiblingExtra = NativeContract("Sample.dll!SiblingWorker::Extra()->System.Void");
+
+        // Positive: devirtualized Derived::M satisfied by callvirt Base::M or callvirt Interface::M.
+        Assert.DoesNotContain(IlCalls.Compare(nativeDerivedExecute, BinarySample.Base, pe, Token(pe, "ViaBase", "Runner"), originalMethod: _ => true), f => f.Code == "CALLEE_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(nativeDerivedRun, BinarySample.Base, pe, Token(pe, "ViaInterface", "Runner"), originalMethod: _ => true), f => f.Code == "CALLEE_MISSING");
+
+        // Negative: unrelated, sibling, shadowed `new virtual`, non-virtual base.Execute (OpCodes.Call), and reverse direction must NOT match.
+        Assert.Contains(IlCalls.Compare(nativeUnrelatedExecute, BinarySample.Base, pe, Token(pe, "ViaBase", "Runner"), originalMethod: _ => true), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativeSiblingExtra, BinarySample.Base, pe, Token(pe, "ViaDerivedExtra", "Runner"), originalMethod: _ => true), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativeDerivedShadow, BinarySample.Base, pe, Token(pe, "ViaBaseShadow", "Runner"), originalMethod: _ => true), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativeDerivedExecute, BinarySample.Base, pe, Token(pe, "CallBaseDirect", "DerivedWorker"), originalMethod: _ => true), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativeBaseShadow, BinarySample.Base, pe, Token(pe, "ViaDerivedShadow", "Runner"), originalMethod: _ => true), f => f.Code == "CALLEE_MISSING");
+    }
+
+    [Fact]
+    public void ReconcilesTrailingOptionalParameterOverloadGrowthAndRejectsRequiredParameters()
+    {
+        const string extSource = """
+            public static class ExtApi
+            {
+                public static void Shake(float duration, int mode = 1, bool fade = true) { }
+                public static void ShakeRequired(float duration, int mode) { }
+            }
+            """;
+        var extCompilation = CSharpCompilation.Create(
+            "ExtLib",
+            [CSharpSyntaxTree.ParseText(extSource)],
+            References,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+        using var extStream = new MemoryStream();
+        var extEmit = extCompilation.Emit(extStream);
+        Assert.True(extEmit.Success, string.Join(Environment.NewLine, extEmit.Diagnostics));
+        byte[] extBytes = extStream.ToArray();
+
+        const string source = """
+            public static class LocalHelper
+            {
+                public static void Notify(int id, string tag = "default", bool urgent = false) { }
+                public static void NotifyRequired(int id, string tag) { }
+                public static void NotifyFloat(float id, string tag = "default") { }
+            }
+
+            public class Runner
+            {
+                public void CallLocalOptional(int id) => LocalHelper.Notify(id);
+                public void CallLocalRequired(int id) => LocalHelper.NotifyRequired(id, "a");
+                public void CallLocalFloat(float id) => LocalHelper.NotifyFloat(id);
+                public void CallExtOptional(float d) => ExtApi.Shake(d);
+                public void CallExtRequired(float d) => ExtApi.ShakeRequired(d, 1);
+            }
+            """;
+        var mainCompilation = CSharpCompilation.Create(
+            "Sample",
+            [CSharpSyntaxTree.ParseText(source)],
+            [.. References, MetadataReference.CreateFromImage(extBytes)],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+        using var mainStream = new MemoryStream();
+        var mainEmit = mainCompilation.Emit(mainStream);
+        Assert.True(mainEmit.Success, string.Join(Environment.NewLine, mainEmit.Diagnostics));
+        using var pe = new PEReader(ImmutableArray.Create(mainStream.ToArray()));
+        var candidateAssembly = mainCompilation.Assembly;
+
+        // Same-assembly trailing optional parameters match prefix call; required parameters and mismatched prefixes do not.
+        var nativeLocalShort = NativeContract("Sample.dll!LocalHelper::Notify(System.Int32)->System.Void");
+        var nativeLocalRequiredShort = NativeContract("Sample.dll!LocalHelper::NotifyRequired(System.Int32)->System.Void");
+        var nativeLocalFloatAsInt = NativeContract("Sample.dll!LocalHelper::NotifyFloat(System.Int32)->System.Void");
+        Assert.DoesNotContain(IlCalls.Compare(nativeLocalShort, BinarySample.Base, pe, Token(pe, "CallLocalOptional"), candidateAssembly: candidateAssembly), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativeLocalRequiredShort, BinarySample.Base, pe, Token(pe, "CallLocalRequired"), candidateAssembly: candidateAssembly), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativeLocalFloatAsInt, BinarySample.Base, pe, Token(pe, "CallLocalFloat"), candidateAssembly: candidateAssembly), f => f.Code == "CALLEE_MISSING");
+
+        // External-assembly trailing optional parameters match prefix call; required parameters do not.
+        var nativeExtShort = NativeContract("ExtLib.dll!ExtApi::Shake(System.Single)->System.Void");
+        var nativeExtRequiredShort = NativeContract("ExtLib.dll!ExtApi::ShakeRequired(System.Single)->System.Void");
+        Assert.DoesNotContain(IlCalls.Compare(nativeExtShort, BinarySample.Base, pe, Token(pe, "CallExtOptional"), candidateAssembly: candidateAssembly), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativeExtRequiredShort, BinarySample.Base, pe, Token(pe, "CallExtRequired"), candidateAssembly: candidateAssembly), f => f.Code == "CALLEE_MISSING");
+    }
+
+    [Fact]
+    public void ReconcilesUnity6InternalStructAndEngineWrappersStrictly()
+    {
+        const string source = """
+            namespace UnityEngine
+            {
+                public struct Vector2
+                {
+                    public float x, y;
+                    public Vector2 normalized => default;
+                    public void Normalize() { }
+                }
+                public struct Vector3
+                {
+                    public float x, y, z;
+                    public Vector3 normalized => default;
+                    public void Normalize() { }
+                }
+                public struct Plane { }
+                public struct Ray { }
+                public struct Bounds
+                {
+                    public bool Contains(Vector3 p) => false;
+                    public Vector3 ClosestPoint(Vector3 p) => default;
+                    public float SqrDistance(Vector3 p) => 0f;
+                    public bool IntersectRay(Ray r) => false;
+                }
+                public static class GeometryUtility
+                {
+                    public static bool TestPlanesAABB(Plane[] planes, Bounds bounds) => false;
+                }
+            }
+
+            public class Runner
+            {
+                public bool CheckContains(UnityEngine.Bounds b, UnityEngine.Vector3 p) => b.Contains(p);
+                public UnityEngine.Vector3 CheckClosest(UnityEngine.Bounds b, UnityEngine.Vector3 p) => b.ClosestPoint(p);
+                public float CheckSqrDist(UnityEngine.Bounds b, UnityEngine.Vector3 p) => b.SqrDistance(p);
+                public bool CheckRay(UnityEngine.Bounds b, UnityEngine.Ray r) => b.IntersectRay(r);
+                public bool CheckPlanes(UnityEngine.Plane[] pl, UnityEngine.Bounds b) => UnityEngine.GeometryUtility.TestPlanesAABB(pl, b);
+                public UnityEngine.Vector2 Norm2Prop(UnityEngine.Vector2 v) => v.normalized;
+                public void Norm2Method(UnityEngine.Vector2 v) => v.Normalize();
+                public UnityEngine.Vector3 Norm3Prop(UnityEngine.Vector3 v) => v.normalized;
+                public void Empty() { }
+            }
+            """;
+        using var pe = Compile(source);
+
+        var nativeContains = NativeContract("UnityEngine.CoreModule.dll!UnityEngine.Bounds::Internal_Contains(UnityEngine.Vector3&)->System.Boolean");
+        var nativeClosest = NativeContract("UnityEngine.CoreModule.dll!UnityEngine.Bounds::Internal_ClosestPoint(UnityEngine.Vector3&)->UnityEngine.Vector3");
+        var nativeSqrDist = NativeContract("UnityEngine.CoreModule.dll!UnityEngine.Bounds::Internal_SqrDistance(UnityEngine.Vector3&)->System.Single");
+        var nativeRay = NativeContract("UnityEngine.CoreModule.dll!UnityEngine.Bounds::IntersectRayAABB(UnityEngine.Ray&,UnityEngine.Bounds&,System.Single&)->System.Boolean");
+        var nativePlanes = NativeContract("UnityEngine.CoreModule.dll!UnityEngine.GeometryUtility::Internal_TestPlanesAABB(System.ReadOnlySpan`1<UnityEngine.Plane>,UnityEngine.Bounds&)->System.Boolean");
+        var nativeNorm2 = NativeContract("UnityEngine.CoreModule.dll!UnityEngine.Vector2::Normalize(UnityEngine.Vector2&)->UnityEngine.Vector2");
+        var nativeNorm3 = NativeContract("UnityEngine.CoreModule.dll!UnityEngine.Vector3::Normalize(UnityEngine.Vector3&)->UnityEngine.Vector3");
+
+        Assert.DoesNotContain(IlCalls.Compare(nativeContains, BinarySample.Base, pe, Token(pe, "CheckContains")), f => f.Code == "CALLEE_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(nativeClosest, BinarySample.Base, pe, Token(pe, "CheckClosest")), f => f.Code == "CALLEE_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(nativeSqrDist, BinarySample.Base, pe, Token(pe, "CheckSqrDist")), f => f.Code == "CALLEE_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(nativeRay, BinarySample.Base, pe, Token(pe, "CheckRay")), f => f.Code == "CALLEE_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(nativePlanes, BinarySample.Base, pe, Token(pe, "CheckPlanes")), f => f.Code == "CALLEE_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(nativeNorm2, BinarySample.Base, pe, Token(pe, "Norm2Prop")), f => f.Code == "CALLEE_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(nativeNorm2, BinarySample.Base, pe, Token(pe, "Norm2Method")), f => f.Code == "CALLEE_MISSING");
+        Assert.DoesNotContain(IlCalls.Compare(nativeNorm3, BinarySample.Base, pe, Token(pe, "Norm3Prop")), f => f.Code == "CALLEE_MISSING");
+
+        // Negative: distinct Bounds methods or mismatched Vector2/Vector3 must NOT cross-match.
+        Assert.Contains(IlCalls.Compare(nativeContains, BinarySample.Base, pe, Token(pe, "CheckClosest")), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativeClosest, BinarySample.Base, pe, Token(pe, "CheckContains")), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativeNorm2, BinarySample.Base, pe, Token(pe, "Norm3Prop")), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativeNorm3, BinarySample.Base, pe, Token(pe, "Norm2Prop")), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativePlanes, BinarySample.Base, pe, Token(pe, "Empty")), f => f.Code == "CALLEE_MISSING");
+    }
+
+    [Fact]
+    public void RuntimeTypesDevirtualizationRejectsNonVirtualNewAndShadowedInterfaceSlots()
+    {
+        // Types in Sample.dll:
+        //   0: BaseWorker (virtual Act at slot 4)
+        //   1: DerivedWorker : BaseWorker (override Act at slot 4)
+        //   2: HiddenWorker : BaseWorker (non-virtual `new` Act, slot=65535)
+        //   3: NewSlotWorker : BaseWorker (`new virtual` Act, Flags=0x1C6, slot=5)
+        //   4: IFoo (interface, virtual Act at slot 0)
+        //   5: IBar (interface, virtual Act at slot 0)
+        //   6: ExplicitWorker : IFoo, IBar (vtable[0]=IFoo.Act explicit, vtable[1]=Act public for IBar)
+        var s = new BinarySample();
+        int emptyNs = s.Name("");
+
+        void InitType(int typeIndex, string name, int selfDesc, int parentDesc, uint flags, int methodStart, ushort methodCount, int vtableStart = 0, ushort vtableCount = 0, int ifaceOffStart = 0, ushort ifaceOffCount = 0)
+        {
+            while (s.Tables[19].Count < (typeIndex + 1) * 88)
+                s.Tables[19].AddRange(new byte[88]);
+            int o = typeIndex * 88;
+            s.Set(19, o + 0, s.Name(name));
+            s.Set(19, o + 4, emptyNs);
+            s.Set(19, o + 8, selfDesc);
+            s.Set(19, o + 12, -1);
+            s.Set(19, o + 16, parentDesc);
+            s.Set(19, o + 20, selfDesc);
+            s.Set(19, o + 24, -1);
+            s.Set(19, o + 28, unchecked((int)flags));
+            s.Set(19, o + 36, methodStart);
+            s.Set(19, o + 56, vtableStart);
+            s.Set(19, o + 60, ifaceOffStart);
+            s.Set(19, o + 64, methodCount);
+            s.Set(19, o + 72, vtableCount << 16);
+            s.Set(19, o + 76, ifaceOffCount << 16);
+            s.Set(19, o + 80, 0);
+            s.Set(19, o + 84, 0x02000001 + typeIndex);
+        }
+
+        // Type descriptors: 0..6 = types 0..6 (IL2CPP_TYPE_CLASS = 0x12), 7 = System.Void (1)
+        s.Word(176, 8);
+        s.Pointer(184, 1840);
+        for (int t = 0; t < 7; t++)
+        {
+            int descOff = 1920 + t * 16;
+            s.Pointer(1840 + 8 * t, descOff);
+            s.Data(descOff, t, 0, 0x12 << 16);
+        }
+        s.Pointer(1840 + 8 * 7, 2048);
+        s.Data(2048, 0, 0, 1 << 16); // System.Void
+
+        // Methods (0..7):
+        //   0: BaseWorker::Act (Virtual|NewSlot, slot 4)
+        //   1: DerivedWorker::Act (Virtual override, slot 4)
+        //   2: HiddenWorker::Act (non-virtual new, slot 65535)
+        //   3: NewSlotWorker::Act (Virtual|NewSlot, slot 5)
+        //   4: IFoo::Act (Virtual|Abstract|NewSlot, slot 0)
+        //   5: IBar::Act (Virtual|Abstract|NewSlot, slot 0)
+        //   6: ExplicitWorker::IFoo.Act (Virtual|Final|NewSlot, slot 0)
+        //   7: ExplicitWorker::Act (Virtual|Final|NewSlot, slot 1)
+        s.Tables[5].Clear();
+        void AddMethod(string name, int owner, int token, ushort flags, ushort slot) =>
+            s.Tables[5].AddRange(BinarySample.Words(s.Name(name), owner, 7, 0, -1, token, flags, slot));
+
+        AddMethod("Act", 0, 0x06000001, 0x01C6, 4);
+        AddMethod("Act", 1, 0x06000002, 0x00C6, 4);
+        AddMethod("Act", 2, 0x06000003, 0x0086, ushort.MaxValue);
+        AddMethod("Act", 3, 0x06000004, 0x01C6, 5);
+        AddMethod("Act", 4, 0x06000005, 0x05C6, 0);
+        AddMethod("Act", 5, 0x06000006, 0x05C6, 0);
+        AddMethod("IFoo.Act", 6, 0x06000007, 0x01E1, 0);
+        AddMethod("Act", 6, 0x06000008, 0x01E6, 1);
+
+        // Vtable for ExplicitWorker (start=0, count=2): slot 0 -> method 6 (IFoo.Act), slot 1 -> method 7 (Act)
+        static int VtableMethod(int m) => unchecked((int)((3u << 29) | ((uint)m << 1) | 1u));
+        s.Tables[17].Clear();
+        s.Tables[17].AddRange(BinarySample.Words(VtableMethod(6), VtableMethod(7)));
+
+        // InterfaceOffsets for ExplicitWorker (start=0, count=2): (IFoo desc 4, offset 0), (IBar desc 5, offset 1)
+        s.Tables[18].Clear();
+        s.Tables[18].AddRange(BinarySample.Words(4, 0, 5, 1));
+
+        InitType(0, "BaseWorker", 0, -1, 0, methodStart: 0, methodCount: 1);
+        InitType(1, "DerivedWorker", 1, 0, 0, methodStart: 1, methodCount: 1);
+        InitType(2, "HiddenWorker", 2, 0, 0, methodStart: 2, methodCount: 1);
+        InitType(3, "NewSlotWorker", 3, 0, 0, methodStart: 3, methodCount: 1);
+        InitType(4, "IFoo", 4, -1, 0x20, methodStart: 4, methodCount: 1);
+        InitType(5, "IBar", 5, -1, 0x20, methodStart: 5, methodCount: 1);
+        InitType(6, "ExplicitWorker", 6, -1, 0, methodStart: 6, methodCount: 2, vtableStart: 0, vtableCount: 2, ifaceOffStart: 0, ifaceOffCount: 2);
+        s.Set(20, 12, 7);
+
+        s.Word(208, 7); s.Pointer(216, 2200);
+        s.Word(224, 7); s.Pointer(232, 2264);
+        for (int t = 0; t < 7; t++)
+        {
+            s.Pointer(2200 + 8 * t, 2400);
+            s.Pointer(2264 + 8 * t, 2400);
+        }
+        s.Word(48, 8);
+        s.Pointer(56, 2100);
+        for (int i = 0; i < 8; i++)
+            s.Word(2100 + 8 * i, BinarySample.Base + 0x1000 + (ulong)(i * 16));
+
+        const string managedSource = """
+            public interface IFoo { void Act(); }
+            public interface IBar { void Act(); }
+            public class BaseWorker { public virtual void Act() { } }
+            public class Runner
+            {
+                public void CallBase(BaseWorker w) => w.Act();
+                public void CallFoo(IFoo f) => f.Act();
+                public void CallBar(IBar b) => b.Act();
+            }
+            """;
+        using var pe = Compile(managedSource);
+
+        s.Read((binPe, meta) =>
+        {
+            var rt = new RuntimeTypes(binPe, meta, Registrations.Find(binPe, meta));
+            const string baseAct = "Sample.dll!BaseWorker::Act()->System.Void";
+            const string derivedAct = "Sample.dll!DerivedWorker::Act()->System.Void";
+            const string hiddenAct = "Sample.dll!HiddenWorker::Act()->System.Void";
+            const string newSlotAct = "Sample.dll!NewSlotWorker::Act()->System.Void";
+            const string iFooAct = "Sample.dll!IFoo::Act()->System.Void";
+            const string iBarAct = "Sample.dll!IBar::Act()->System.Void";
+            const string explicitAct = "Sample.dll!ExplicitWorker::Act()->System.Void";
+
+            Assert.True(rt.IsDevirtualizedCall(derivedAct, baseAct));
+            Assert.False(rt.IsDevirtualizedCall(hiddenAct, baseAct));
+            Assert.False(rt.IsDevirtualizedCall(newSlotAct, baseAct));
+            Assert.True(rt.IsDevirtualizedCall(explicitAct, iBarAct));
+            Assert.False(rt.IsDevirtualizedCall(explicitAct, iFooAct));
+
+            Assert.DoesNotContain(IlCalls.Compare(NativeContract(derivedAct), BinarySample.Base, pe, Token(pe, "CallBase", "Runner"), originalMethod: _ => true, isDevirtualized: rt.IsDevirtualizedCall), f => f.Code == "CALLEE_MISSING");
+            Assert.Contains(IlCalls.Compare(NativeContract(hiddenAct), BinarySample.Base, pe, Token(pe, "CallBase", "Runner"), originalMethod: _ => true, isDevirtualized: rt.IsDevirtualizedCall), f => f.Code == "CALLEE_MISSING");
+            Assert.Contains(IlCalls.Compare(NativeContract(newSlotAct), BinarySample.Base, pe, Token(pe, "CallBase", "Runner"), originalMethod: _ => true, isDevirtualized: rt.IsDevirtualizedCall), f => f.Code == "CALLEE_MISSING");
+            Assert.DoesNotContain(IlCalls.Compare(NativeContract(explicitAct), BinarySample.Base, pe, Token(pe, "CallBar", "Runner"), originalMethod: _ => true, isDevirtualized: rt.IsDevirtualizedCall), f => f.Code == "CALLEE_MISSING");
+            Assert.Contains(IlCalls.Compare(NativeContract(explicitAct), BinarySample.Base, pe, Token(pe, "CallFoo", "Runner"), originalMethod: _ => true, isDevirtualized: rt.IsDevirtualizedCall), f => f.Code == "CALLEE_MISSING");
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void LocalDevirtualizationRejectsExplicitInterfaceImplementationMismatchAndRespectsAuthoritativeCallback()
+    {
+        const string source = """
+            public interface IFoo { void Act(); }
+            public interface IBar { void Act(); }
+            public class DualWorker : IFoo, IBar
+            {
+                void IFoo.Act() { }
+                public void Act() { }
+            }
+            public class Runner
+            {
+                public void ViaFoo(IFoo f) => f.Act();
+                public void ViaBar(IBar b) => b.Act();
+            }
+            """;
+        using var pe = Compile(source);
+
+        var nativePublicAct = NativeContract("Sample.dll!DualWorker::Act()->System.Void");
+
+        // Local fallback: public DualWorker::Act implements IBar::Act, NOT IFoo::Act (which is explicitly implemented by IFoo.Act).
+        Assert.DoesNotContain(IlCalls.Compare(nativePublicAct, BinarySample.Base, pe, Token(pe, "ViaBar", "Runner"), originalMethod: _ => true), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativePublicAct, BinarySample.Base, pe, Token(pe, "ViaFoo", "Runner"), originalMethod: _ => true), f => f.Code == "CALLEE_MISSING");
+
+        // Authoritative isDevirtualized callback without assembly aliases must not fall back to local metadata.
+        Assert.Contains(IlCalls.Compare(nativePublicAct, BinarySample.Base, pe, Token(pe, "ViaBar", "Runner"), originalMethod: _ => true, isDevirtualized: (_, _) => false), f => f.Code == "CALLEE_MISSING");
+    }
+
+    [Fact]
+    public void LocalDevirtualizationRejectsIntermediateNewSlotBreakInInheritanceChain()
+    {
+        const string source = """
+            public class GrandBase { public virtual void Act() { } }
+            public class Mid : GrandBase { public new virtual void Act() { } }
+            public class Leaf : Mid { public override void Act() { } }
+            public class Runner
+            {
+                public void ViaGrandBase(GrandBase g) => g.Act();
+                public void ViaMid(Mid m) => m.Act();
+            }
+            """;
+        using var pe = Compile(source);
+
+        var nativeLeafAct = NativeContract("Sample.dll!Leaf::Act()->System.Void");
+
+        Assert.DoesNotContain(IlCalls.Compare(nativeLeafAct, BinarySample.Base, pe, Token(pe, "ViaMid", "Runner"), originalMethod: _ => true), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(IlCalls.Compare(nativeLeafAct, BinarySample.Base, pe, Token(pe, "ViaGrandBase", "Runner"), originalMethod: _ => true), f => f.Code == "CALLEE_MISSING");
+    }
 }

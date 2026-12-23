@@ -1,5 +1,8 @@
+using System.Collections.Immutable;
+using System.Reflection;
 using System.Reflection.Emit;
 using System.Reflection.Metadata;
+using Microsoft.CodeAnalysis;
 
 namespace Cpp2Cs;
 
@@ -125,10 +128,328 @@ static class CalleeEquivalence
             candidateCalls.Any(c => IsPublicUnityMathCall(c, mathType)))
             return true;
 
+        if (MatchesUnityInternalWrapper(expected, candidateCalls))
+            return true;
+
         if (IsProfilerCreateMarker(expected) && candidateCalls.Any(IsProfilerMarkerCtor))
             return true;
 
         return false;
+    }
+
+    static bool MatchesUnityInternalWrapper(string expected, IReadOnlySet<string> candidateCalls)
+    {
+        if (!TrySplitCallee(expected, out _, out var expType, out var expMethod))
+            return false;
+
+        if (expType.SequenceEqual("UnityEngine.Bounds"))
+        {
+            string? publicName = expMethod switch
+            {
+                "Internal_Contains" => "Contains",
+                "Internal_ClosestPoint" => "ClosestPoint",
+                "Internal_SqrDistance" => "SqrDistance",
+                "IntersectRayAABB" => "IntersectRay",
+                _ => null
+            };
+            if (publicName != null)
+                return candidateCalls.Any(c => TrySplitCallee(c, out _, out var ct, out var cm) &&
+                    ct.SequenceEqual("UnityEngine.Bounds") && cm.SequenceEqual(publicName));
+            return false;
+        }
+
+        if (expType.SequenceEqual("UnityEngine.GeometryUtility") && expMethod.SequenceEqual("Internal_TestPlanesAABB"))
+            return candidateCalls.Any(c => TrySplitCallee(c, out _, out var ct, out var cm) &&
+                ct.SequenceEqual("UnityEngine.GeometryUtility") && cm.SequenceEqual("TestPlanesAABB"));
+
+        if ((expType.SequenceEqual("UnityEngine.Vector2") || expType.SequenceEqual("UnityEngine.Vector3")) &&
+            expMethod.SequenceEqual("Normalize"))
+        {
+            string targetType = expType.ToString();
+            return candidateCalls.Any(c => TrySplitCallee(c, out _, out var ct, out var cm) &&
+                ct.SequenceEqual(targetType) && (cm.SequenceEqual("Normalize") || cm.SequenceEqual("get_normalized")));
+        }
+
+        return false;
+    }
+
+    public static bool MatchesTrailingOptionalParameters(
+        string expected,
+        IReadOnlySet<string> candidateCalls,
+        MetadataReader reader,
+        CallNames names,
+        IAssemblySymbol? candidateAssembly = null)
+    {
+        if (!TryParseFullCallee(expected, out _, out string expNormImage, out string expType, out string expMethod, out string[] expParams, out string expRet))
+            return false;
+
+        string localImage = reader.GetString(reader.GetModuleDefinition().Name);
+        foreach (string cand in candidateCalls)
+        {
+            if (!TryParseFullCallee(cand, out string candRawImage, out string candNormImage, out string candType, out string candMethod, out string[] candParams, out string candRet))
+                continue;
+            if (candNormImage != expNormImage || candType != expType || candMethod != expMethod || candRet != expRet)
+                continue;
+            if (candParams.Length <= expParams.Length)
+                continue;
+            bool prefixMatch = true;
+            for (int i = 0; i < expParams.Length; i++)
+            {
+                if (candParams[i] != expParams[i])
+                {
+                    prefixMatch = false;
+                    break;
+                }
+            }
+            if (!prefixMatch) continue;
+
+            if (candRawImage == localImage && LocalTrailingParametersAreOptional(reader, names, candType, candMethod, candParams, candRet, expParams.Length))
+                return true;
+            if (candidateAssembly != null && ExternalTrailingParametersAreOptional(candidateAssembly, candRawImage, candNormImage, candType, candMethod, candParams, candRet, expParams.Length))
+                return true;
+        }
+        return false;
+    }
+
+    static bool LocalTrailingParametersAreOptional(
+        MetadataReader reader,
+        CallNames names,
+        string candType,
+        string candMethod,
+        string[] candParams,
+        string candRet,
+        int prefixLength)
+    {
+        string openType = StripTopLevelGenericArgs(candType, out string[] typeArgs);
+        string rawMethod = StripTopLevelGenericArgs(candMethod, out string[] methodArgs);
+        TypeDefinitionHandle ownerHandle = default;
+        foreach (var h in reader.TypeDefinitions)
+        {
+            if (names.GetTypeFromDefinition(reader, h, 0) == openType)
+            {
+                ownerHandle = h;
+                break;
+            }
+        }
+        if (ownerHandle.IsNil) return false;
+
+        var boundNames = typeArgs.Length == 0 && methodArgs.Length == 0
+            ? names
+            : new CallNames(reader, [.. methodArgs], [.. typeArgs]);
+        var td = reader.GetTypeDefinition(ownerHandle);
+        foreach (var mh in td.GetMethods())
+        {
+            var md = reader.GetMethodDefinition(mh);
+            if (reader.GetString(md.Name) != rawMethod) continue;
+            if (md.GetGenericParameters().Count != methodArgs.Length) continue;
+            var sig = md.DecodeSignature(boundNames, ([.. typeArgs], [.. methodArgs]));
+            if (sig.ParameterTypes.Length != candParams.Length || sig.ReturnType != candRet) continue;
+            bool paramsMatch = true;
+            for (int i = 0; i < candParams.Length; i++)
+            {
+                if (sig.ParameterTypes[i] != candParams[i])
+                {
+                    paramsMatch = false;
+                    break;
+                }
+            }
+            if (!paramsMatch) continue;
+
+            int optionalCount = 0;
+            foreach (var ph in md.GetParameters())
+            {
+                var p = reader.GetParameter(ph);
+                if (p.SequenceNumber <= prefixLength) continue;
+                if (p.SequenceNumber <= candParams.Length &&
+                    (p.Attributes & (ParameterAttributes.Optional | ParameterAttributes.HasDefault)) != 0)
+                    optionalCount++;
+            }
+            if (optionalCount == candParams.Length - prefixLength)
+                return true;
+        }
+        return false;
+    }
+
+    static bool ExternalTrailingParametersAreOptional(
+        IAssemblySymbol candidateAssembly,
+        string rawImage,
+        string normImage,
+        string candType,
+        string candMethod,
+        string[] candParams,
+        string candRet,
+        int prefixLength)
+    {
+        string openType = StripTopLevelGenericArgs(candType, out string[] typeArgs);
+        string rawMethod = StripTopLevelGenericArgs(candMethod, out string[] methodArgs);
+        string targetAsmName = rawImage.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? rawImage[..^4] : rawImage;
+        bool isBcl = normImage == "mscorlib.dll";
+
+        IEnumerable<IAssemblySymbol> Assemblies()
+        {
+            yield return candidateAssembly;
+            foreach (var module in candidateAssembly.Modules)
+                foreach (var reference in module.ReferencedAssemblySymbols)
+                    yield return reference;
+        }
+
+        foreach (var asm in Assemblies())
+        {
+            string asmName = asm.Name;
+            bool asmMatches = string.Equals(asmName, targetAsmName, StringComparison.OrdinalIgnoreCase) ||
+                isBcl && asmName is "mscorlib" or "netstandard" or "System.Private.CoreLib" or "System.Runtime" or "System.Core";
+            if (!asmMatches) continue;
+            var typeSymbol = asm.GetTypeByMetadataName(openType);
+            if (typeSymbol == null) continue;
+
+            if (typeSymbol.TypeParameters.Length != typeArgs.Length) continue;
+            var typeParamMap = new Dictionary<ITypeParameterSymbol, string>(SymbolEqualityComparer.Default);
+            for (int i = 0; i < typeArgs.Length; i++)
+                typeParamMap[typeSymbol.TypeParameters[i]] = typeArgs[i];
+
+            foreach (var m in typeSymbol.GetMembers(rawMethod).OfType<IMethodSymbol>())
+            {
+                if (m.Parameters.Length != candParams.Length || m.Arity != methodArgs.Length) continue;
+                var map = new Dictionary<ITypeParameterSymbol, string>(typeParamMap, SymbolEqualityComparer.Default);
+                for (int i = 0; i < methodArgs.Length; i++)
+                    map[m.TypeParameters[i]] = methodArgs[i];
+
+                if (FormatMetadataType(m.ReturnType, RefKind.None, map) != candRet) continue;
+                bool paramsMatch = true;
+                for (int i = 0; i < candParams.Length; i++)
+                {
+                    if (FormatMetadataType(m.Parameters[i].Type, m.Parameters[i].RefKind, map) != candParams[i])
+                    {
+                        paramsMatch = false;
+                        break;
+                    }
+                }
+                if (!paramsMatch) continue;
+
+                bool allTrailingOptional = true;
+                for (int i = prefixLength; i < m.Parameters.Length; i++)
+                {
+                    if (!m.Parameters[i].IsOptional && !m.Parameters[i].HasExplicitDefaultValue)
+                    {
+                        allTrailingOptional = false;
+                        break;
+                    }
+                }
+                if (allTrailingOptional) return true;
+            }
+        }
+        return false;
+    }
+
+    static string FormatMetadataType(ITypeSymbol type, RefKind refKind, Dictionary<ITypeParameterSymbol, string> typeParams)
+    {
+        string formatted = type switch
+        {
+            ITypeParameterSymbol tp => typeParams.TryGetValue(tp, out string? bound) ? bound : tp.Name,
+            IArrayTypeSymbol arr => FormatMetadataType(arr.ElementType, RefKind.None, typeParams) +
+                (arr.Rank == 1 ? "[]" : "[" + new string(',', arr.Rank - 1) + "]"),
+            IPointerTypeSymbol ptr => FormatMetadataType(ptr.PointedAtType, RefKind.None, typeParams) + "*",
+            INamedTypeSymbol named => FormatNamedMetadataType(named, typeParams),
+            _ => type.ToDisplayString()
+        };
+        return refKind == RefKind.None ? formatted : formatted + "&";
+    }
+
+    static string FormatNamedMetadataType(INamedTypeSymbol named, Dictionary<ITypeParameterSymbol, string> typeParams)
+    {
+        static string RawMetadataName(INamedTypeSymbol t)
+        {
+            if (t.ContainingType != null)
+                return RawMetadataName(t.ContainingType) + "+" + t.MetadataName;
+            return t.ContainingNamespace is { IsGlobalNamespace: false } ns
+                ? ns.ToDisplayString() + "." + t.MetadataName
+                : t.MetadataName;
+        }
+
+        string baseName = RawMetadataName(named);
+        if (named.TypeArguments.Length == 0) return baseName;
+        return $"{baseName}<{string.Join(',', named.TypeArguments.Select(a => FormatMetadataType(a, RefKind.None, typeParams)))}>";
+    }
+
+    static bool TryParseFullCallee(
+        string callee,
+        out string rawImage,
+        out string normImage,
+        out string type,
+        out string method,
+        out string[] parameters,
+        out string returnType)
+    {
+        rawImage = normImage = type = method = returnType = "";
+        parameters = [];
+        int bang = callee.IndexOf('!');
+        if (bang <= 0) return false;
+        int sep = callee.IndexOf("::", bang + 1, StringComparison.Ordinal);
+        if (sep <= bang + 1) return false;
+        int paren = callee.IndexOf('(', sep + 2);
+        if (paren <= sep + 2) return false;
+        int arrow = callee.IndexOf(")->", paren + 1, StringComparison.Ordinal);
+        if (arrow < 0) return false;
+
+        rawImage = callee[..bang];
+        string norm = NormalizeBcl(callee);
+        normImage = norm[..norm.IndexOf('!')];
+        type = callee[(bang + 1)..sep];
+        method = callee[(sep + 2)..paren];
+        var paramSpan = callee.AsSpan(paren + 1, arrow - (paren + 1));
+        parameters = paramSpan.IsEmpty ? [] : SplitTopLevelParams(paramSpan);
+        returnType = callee[(arrow + 3)..];
+        return true;
+    }
+
+    internal static string StripTopLevelGenericArgs(string text, out string[] args)
+    {
+        int lt = text.IndexOf('<');
+        if (lt < 0 || !text.EndsWith('>'))
+        {
+            args = [];
+            return text;
+        }
+        int depth = 0;
+        int lastTopLt = -1;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c == '<')
+            {
+                if (depth == 0) lastTopLt = i;
+                depth++;
+            }
+            else if (c == '>' && depth > 0) depth--;
+        }
+        if (lastTopLt < 0 || depth != 0)
+        {
+            args = [];
+            return text;
+        }
+        args = SplitTopLevelParams(text.AsSpan(lastTopLt + 1, text.Length - lastTopLt - 2));
+        return text[..lastTopLt];
+    }
+
+    internal static string[] SplitTopLevelParams(ReadOnlySpan<char> text)
+    {
+        if (text.IsEmpty) return [];
+        List<string> parts = [];
+        int depth = 0;
+        int start = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c is '<' or '[') depth++;
+            else if (c is '>' or ']' && depth > 0) depth--;
+            else if (c == ',' && depth == 0)
+            {
+                parts.Add(text[start..i].ToString());
+                start = i + 1;
+            }
+        }
+        parts.Add(text[start..].ToString());
+        return [.. parts];
     }
 
     internal static bool IsAwaitableStart(string callee) =>

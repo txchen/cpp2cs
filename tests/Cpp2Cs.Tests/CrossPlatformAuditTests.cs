@@ -201,4 +201,430 @@ public sealed class CrossPlatformAuditTests : IDisposable
         Assert.Contains("U+4E2D", zh.Detail);
         Assert.Contains("U+6587", zh.Detail);
     }
+
+    [Fact]
+    public void DetectUnguardedSingletonDereferenceInTeardownAndRespectNullGuards()
+    {
+        Write("Project/Assets/Editor/EditorTeardown.cs", """
+            class EditorTeardown : UnityEngine.MonoBehaviour
+            {
+                void OnDisable() => SomeManager.Instance.Unregister(this);
+            }
+            """);
+
+        Write("Project/Assets/Services.cs", """
+            using System;
+            using System.Collections.Generic;
+
+            class SomeManager
+            {
+                public static SomeManager Instance { get; set; }
+                public static bool HasInstance => Instance != null;
+                public static bool Loaded => Instance != null;
+                public static readonly List<object> Active = new List<object>();
+                public bool IsReady => true;
+                public void Unregister(object o) { }
+            }
+
+            class InputActions
+            {
+                public UiMap UI { get; } = new UiMap();
+                public class UiMap { public ActionSlot Cancel { get; } = new ActionSlot(); }
+                public class ActionSlot { public event Action performed; }
+            }
+
+            class InputManager
+            {
+                public static InputActions Actions { get; set; }
+            }
+
+            class AudioService
+            {
+                public static AudioService Current { get; set; }
+                public void StopAll() { }
+            }
+
+            class SessionState
+            {
+                public static SessionState ActiveSession { get; set; }
+                public void Clear() { }
+            }
+            """);
+
+        Write("Project/Assets/BadTeardown.cs", """
+            using UnityEngine;
+
+            class BadTeardown : MonoBehaviour
+            {
+                void OnDisable()
+                {
+                    SomeManager.Instance.Unregister(this);
+                    SomeManager.Instance.Unregister(this);
+                    SessionState.ActiveSession.Clear();
+                }
+
+                void OnDestroy()
+                {
+                    InputManager.Actions.UI.Cancel.performed -= HandleCancel;
+                    ExternalAudioManager.Instance.Mute();
+                }
+
+                void OnApplicationQuit()
+                {
+                    AudioService.Current.StopAll();
+                }
+
+                void HandleCancel() { }
+            }
+            """);
+
+        Write("Project/Assets/SafeTeardown.cs", """
+            using System;
+            using System.Globalization;
+            using UnityEngine;
+            using UnityEngine.SceneManagement;
+            using DG.Tweening;
+
+            class SafeTeardown : MonoBehaviour
+            {
+                void Start()
+                {
+                    SomeManager.Instance.Unregister(this);
+                }
+
+                void OnDisable()
+                {
+                    SomeManager.Instance?.Unregister(this);
+                    InputManager.Actions?.UI.Cancel.performed.ToString();
+                    if (SomeManager.Instance != null)
+                        SomeManager.Instance.Unregister(this);
+                    if (SomeManager.Instance is not null)
+                        SomeManager.Instance.Unregister(this);
+                    if (!object.ReferenceEquals(SomeManager.Instance, null))
+                        SomeManager.Instance.Unregister(this);
+                    if (SomeManager.Instance != null && SomeManager.Instance.IsReady)
+                        SomeManager.Instance.Unregister(this);
+                    if (SomeManager.HasInstance)
+                        SomeManager.Instance.Unregister(this);
+                    if (SomeManager.Loaded)
+                        SomeManager.Instance.Unregister(this);
+                    if (SomeManager.Instance)
+                        SomeManager.Instance.Unregister(this);
+
+                    SomeManager.Active.Remove(this);
+                    Debug.Log(Time.deltaTime.ToString(CultureInfo.InvariantCulture));
+                    _ = Mathf.Abs(Vector3.zero.x);
+                    _ = Application.isPlaying;
+                    SceneManager.sceneLoaded -= HandleScene;
+                    DOTween.Kill(this);
+                }
+
+                void OnDestroy()
+                {
+                    if (SomeManager.Instance == null) return;
+                    SomeManager.Instance.Unregister(this);
+                }
+
+                void OnApplicationQuit()
+                {
+                    if (ReferenceEquals(AudioService.Current, null)) return;
+                    AudioService.Current.StopAll();
+                }
+
+                void HandleScene(object a, object b) { }
+            }
+            """);
+
+        Assert.DoesNotContain(AuditReport(portability: false).Items, i => i.Code == "UNITY_TEARDOWN_UNGUARDED_SINGLETON");
+
+        var findings = AuditReport(portability: true).Items
+            .Where(i => i.Code == "UNITY_TEARDOWN_UNGUARDED_SINGLETON").ToArray();
+        Assert.Equal(5, findings.Length);
+        Assert.All(findings, f => Assert.Equal("Assets/BadTeardown.cs", f.Path));
+        Assert.Contains(findings, f => f.Detail.Contains("SomeManager.Instance", StringComparison.Ordinal));
+        Assert.Contains(findings, f => f.Detail.Contains("SessionState.ActiveSession", StringComparison.Ordinal));
+        Assert.Contains(findings, f => f.Detail.Contains("InputManager.Actions", StringComparison.Ordinal));
+        Assert.Contains(findings, f => f.Detail.Contains("ExternalAudioManager.Instance", StringComparison.Ordinal));
+        Assert.Contains(findings, f => f.Detail.Contains("AudioService.Current", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void DetectUnbalancedEventSubscriptionsAcrossPartialsAndRejectArithmetic()
+    {
+        Write("Project/Assets/Events.cs", """
+            using System;
+
+            static class GameEvents
+            {
+                public static event Action OnPaused;
+                public static event Action OnResumed;
+            }
+
+            class EventHub
+            {
+                public static EventHub Instance { get; set; }
+                public event Action OnChanged;
+                public event Action OnReset;
+            }
+
+            class HealthComponent
+            {
+                public event Action OnDied;
+            }
+
+            class ActionSlot
+            {
+                public event Action performed;
+            }
+
+            class InputRig
+            {
+                public static InputRig Actions { get; set; }
+                public ActionSlot Cancel { get; } = new ActionSlot();
+            }
+
+            class StatsBox
+            {
+                public float total;
+                public string label;
+            }
+            """);
+
+        Write("Project/Assets/LeakyBehaviour.cs", """
+            using System;
+            using UnityEngine;
+
+            class LeakyBehaviour : MonoBehaviour
+            {
+                HealthComponent m_health;
+                StatsBox m_stats;
+                event Action OnLocalEvent;
+
+                void Awake()
+                {
+                    EventHub.Instance.OnChanged += HandleChanged;
+                }
+
+                void Start()
+                {
+                    InputRig.Actions.Cancel.performed += HandleCancel;
+                    OnLocalEvent += HandleLocal;
+                    this.OnLocalEvent += HandleLocal;
+                }
+
+                void OnEnable()
+                {
+                    GameEvents.OnPaused += HandlePaused;
+                    EventHub.Instance.OnReset += () => ResetState();
+                    BindExternal();
+                }
+
+                void BindExternal()
+                {
+                    m_health.OnDied += HandleDied;
+                }
+
+                void Update()
+                {
+                    int score = 0;
+                    int delta = 1;
+                    score += delta;
+                    score += 5;
+                    float pos = 0f;
+                    float offset = 2f;
+                    pos += offset;
+                    string text = "";
+                    string suffix = "x";
+                    text += suffix;
+                    m_stats.total += offset;
+                    m_stats.label += suffix;
+                }
+
+                void HandleChanged() { }
+                void HandleCancel() { }
+                void HandlePaused() { }
+                void HandleDied() { }
+                void HandleLocal() { }
+                void ResetState() { }
+            }
+            """);
+
+        Write("Project/Assets/BalancedPartial.Enable.cs", """
+            using UnityEngine;
+
+            partial class BalancedPartial : MonoBehaviour
+            {
+                void OnEnable()
+                {
+                    GameEvents.OnResumed += HandleResumed;
+                    InputRig.Actions.Cancel.performed += HandleCancel;
+                }
+
+                void HandleResumed() { }
+                void HandleCancel() { }
+            }
+            """);
+
+        Write("Project/Assets/BalancedPartial.Disable.cs", """
+            partial class BalancedPartial
+            {
+                void OnDisable()
+                {
+                    GameEvents.OnResumed -= HandleResumed;
+                    InputRig.Actions.Cancel.performed -= HandleCancel;
+                }
+            }
+            """);
+
+        Write("Project/Assets/PersistentSingleton.cs", """
+            using UnityEngine;
+
+            class PersistentBase : MonoBehaviour
+            {
+                protected void Persist() => DontDestroyOnLoad(gameObject);
+            }
+
+            class PersistentSingleton : PersistentBase
+            {
+                void Awake()
+                {
+                    Persist();
+                    GameEvents.OnPaused += HandlePaused;
+                }
+
+                void HandlePaused() { }
+            }
+
+            class DirectPersistent : MonoBehaviour
+            {
+                void Awake()
+                {
+                    DontDestroyOnLoad(gameObject);
+                    EventHub.Instance.OnChanged += HandleChanged;
+                }
+
+                void HandleChanged() { }
+            }
+
+            class NonMonoListener
+            {
+                void Start() => GameEvents.OnPaused += HandlePaused;
+                void HandlePaused() { }
+            }
+            """);
+
+        Assert.DoesNotContain(AuditReport(portability: false).Items, i => i.Code == "UNITY_EVENT_SUBSCRIPTION_UNBALANCED");
+
+        var findings = AuditReport(portability: true).Items
+            .Where(i => i.Code == "UNITY_EVENT_SUBSCRIPTION_UNBALANCED").ToArray();
+        Assert.Equal(5, findings.Length);
+        Assert.All(findings, f => Assert.Equal("Assets/LeakyBehaviour.cs", f.Path));
+        Assert.Contains(findings, f => f.Detail.Contains("EventHub.Instance.OnChanged", StringComparison.Ordinal));
+        Assert.Contains(findings, f => f.Detail.Contains("InputRig.Actions.Cancel.performed", StringComparison.Ordinal));
+        Assert.Contains(findings, f => f.Detail.Contains("GameEvents.OnPaused", StringComparison.Ordinal));
+        Assert.Contains(findings, f => f.Detail.Contains("EventHub.Instance.OnReset", StringComparison.Ordinal));
+        Assert.Contains(findings, f => f.Detail.Contains("m_health.OnDied", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void SkipUnbalancedEventSubscriptionsInGenericCrtpDontDestroyOnLoadSubclasses()
+    {
+        Write("Project/Assets/CrtpSingleton.cs", """
+            using System;
+            using UnityEngine;
+
+            static class GlobalBus
+            {
+                public static event Action OnTick;
+            }
+
+            abstract class SingletonBehaviour<T> : MonoBehaviour where T : SingletonBehaviour<T>
+            {
+                protected virtual void Awake()
+                {
+                    DontDestroyOnLoad(gameObject);
+                }
+            }
+
+            class AudioHub : SingletonBehaviour<AudioHub>
+            {
+                void OnEnable()
+                {
+                    GlobalBus.OnTick += HandleTick;
+                }
+
+                void HandleTick() { }
+            }
+            """);
+
+        Assert.DoesNotContain(AuditReport(portability: true).Items, i => i.Code == "UNITY_EVENT_SUBSCRIPTION_UNBALANCED");
+    }
+
+    [Fact]
+    public void TrackEventUnsubscriptionByTargetAndHandlerWithoutCrossActionSuppression()
+    {
+        Write("Project/Assets/InputRig.cs", """
+            using System;
+
+            class ActionSlot
+            {
+                public event Action performed;
+            }
+
+            class InputRig
+            {
+                public static InputRig Actions { get; set; }
+                public ActionSlot Jump { get; } = new ActionSlot();
+                public ActionSlot Cancel { get; } = new ActionSlot();
+                public ActionSlot Submit { get; } = new ActionSlot();
+            }
+            """);
+
+        Write("Project/Assets/PartialUnsubscribe.cs", """
+            using UnityEngine;
+
+            class PartialUnsubscribe : MonoBehaviour
+            {
+                void OnEnable()
+                {
+                    InputRig.Actions.Jump.performed += OnJump;
+                    InputRig.Actions.Cancel.performed += OnCancel;
+                }
+
+                void OnDisable()
+                {
+                    InputRig.Actions.Jump.performed -= OnJump;
+                }
+
+                void OnJump() { }
+                void OnCancel() { }
+            }
+            """);
+
+        Write("Project/Assets/LocalCachedUnsubscribe.cs", """
+            using UnityEngine;
+
+            class LocalCachedUnsubscribe : MonoBehaviour
+            {
+                void OnEnable()
+                {
+                    InputRig.Actions.Submit.performed += OnSubmit;
+                }
+
+                void OnDisable()
+                {
+                    var action = InputRig.Actions.Submit;
+                    action.performed -= OnSubmit;
+                }
+
+                void OnSubmit() { }
+            }
+            """);
+
+        var findings = AuditReport(portability: true).Items
+            .Where(i => i.Code == "UNITY_EVENT_SUBSCRIPTION_UNBALANCED").ToArray();
+        var item = Assert.Single(findings);
+        Assert.Equal("Assets/PartialUnsubscribe.cs", item.Path);
+        Assert.Contains("InputRig.Actions.Cancel.performed", item.Detail);
+    }
 }
