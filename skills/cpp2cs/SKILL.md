@@ -3,7 +3,7 @@ name: cpp2cs
 description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, track source provenance and manual recovery risk, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity metadata drift, silent degradation and portability, restore texture compression, inspect serialized shaders, lift DXBC to named HLSL with lift-shader, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Check for `0.28.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
+Run `cpp2cs --version`. Check for `0.28.1` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
 ## Choose the starting point
 
@@ -50,7 +50,7 @@ Run `cpp2cs check-reachability --dll-dir Managed --project repaired-project --ga
 
 **Require `--project` to catch asset-mounted middleware.** Without it, label the result DLL-only. A prefab can invoke `Awake` or `OnDestroy` with no C# caller. Follow `asset:Assets/...` to the exact scene, prefab or serialized asset. Check inherited callbacks and persistent listeners.
 
-Require zero `game_reachable_unrecovered`. Follow each shortest game path to the first broken body. Review `native_intentional` separately. Inspect `third_party_uncalled_roots` for engine, reflection and asset entry points. Use `--strict-third-party` to block on those stubs too. See [gate scope and reports](REFERENCE.md#zero-stub-gate). A scene-only ledger cannot replace this gate.
+Require zero `game_reachable_unrecovered`. Follow each shortest game path to the first broken body. Review `native_intentional` separately. With both native files, check `[third-party-defensive]` paths on stdout for JIT-only code. Inspect `third_party_uncalled_roots` for engine, reflection and asset entry points. Use `--strict-third-party` to block on both defensive throws and uncalled stubs. See [gate scope and reports](REFERENCE.md#zero-stub-gate). A scene-only ledger cannot replace this gate.
 
 ## Silent-Degradation Recovery Playbook
 

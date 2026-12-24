@@ -5,6 +5,7 @@ using Xunit;
 
 namespace Cpp2Cs.Tests;
 
+[Collection("Console")]
 public sealed class ReachabilityTests : IDisposable
 {
     readonly string dir = Directory.CreateTempSubdirectory().FullName;
@@ -232,6 +233,130 @@ public sealed class ReachabilityTests : IDisposable
         Assert.Equal(1, Run("--game-assemblies", "Missing"));
         Assert.Equal(1, Run("--binary", "image"));
         Assert.Equal(1, Program.Main(["check-reachability", "--dll-dir", dir, "--json", "--tsv", Tsv]));
+    }
+
+    [Fact]
+    public void ExcludeOnlyImplementedThirdPartyFallbacksWithNativeInputs()
+    {
+        Build("ThirdParty", """
+            namespace Vendor;
+            public static class Emitter {
+                public static int Emit(int kind, int value) {
+                    switch (kind) {
+                        case 0: return value + 1;
+                        case 1: return value * 2;
+                        case 2: return value - 1;
+                        case 3: return -value;
+                        default: throw new System.NotImplementedException("unknown kind");
+                    }
+                }
+            }
+            """);
+        Build("GameCore", "class Entry { int Run(int kind) => Vendor.Emitter.Emit(kind, 10); }");
+        Assert.Equal(2, Run("--game-assemblies", "GameCore"));
+        new BinarySample().Files((binary, metadata) =>
+        {
+            string[] pair = ["--binary", binary, "--metadata", metadata];
+            var previous = Console.Out;
+            using var output = new StringWriter();
+            try
+            {
+                Console.SetOut(output);
+                Assert.Equal(0, Run(["--game-assemblies", "GameCore", .. pair]));
+            }
+            finally { Console.SetOut(previous); }
+            Assert.Contains("[third-party-defensive] GameCore.dll!Entry::Run(System.Int32)->System.Int32 => " +
+                "ThirdParty.dll!Vendor.Emitter::Emit(System.Int32,System.Int32)->System.Int32", output.ToString().Split(Environment.NewLine));
+            var report = Report();
+            Assert.Empty(report.GetProperty("items").EnumerateArray());
+            Assert.Equal(0, report.GetProperty("counts").GetProperty("native_intentional").GetInt32());
+            Assert.DoesNotContain("::Emit", File.ReadAllText(Tsv));
+
+            Assert.Equal(2, Run(["--game-assemblies", "GameCore", "--strict-third-party", .. pair]));
+            var item = Assert.Single(Report().GetProperty("items").EnumerateArray());
+            Assert.Equal("game_reachable_unrecovered", item.GetProperty("bucket").GetString());
+            Assert.Equal(2, item.GetProperty("path").GetArrayLength());
+
+            Assert.Equal(2, Run(["--game-assemblies", "GameCore,ThirdParty", .. pair]));
+            Assert.Equal("game_reachable_unrecovered", Report().GetProperty("items")[0].GetProperty("bucket").GetString());
+            return 0;
+        });
+    }
+
+    [Theory]
+    [InlineData("int", "if (kind == 0) return 0;", 2)]
+    [InlineData("int", "if (kind == 0) return 0; if (kind == 1) return 10;", 0)]
+    [InlineData("int", "if (kind > 0) return kind.ToString().Length;", 0)]
+    [InlineData("string", "if (kind == 0) return \"first\"; if (kind == 1) return \"second\";", 0)]
+    public void DistinguishASingleGuardFromAResultMappingOrCall(string result, string cases, int status)
+    {
+        Build("ThirdParty", $$"""
+            public class Emitter {
+                public static {{result}} Emit(int kind) {
+                    {{cases}}
+                    throw new System.NotImplementedException();
+                }
+            }
+            """);
+        Build("Assembly-CSharp", $"class Entry {{ {result} Run(int kind) => Emitter.Emit(kind); }}");
+        Assert.Equal(status, new BinarySample().Files((binary, metadata) => Run("--binary", binary, "--metadata", metadata)));
+    }
+
+    [Theory]
+    [InlineData("throw new System.NotImplementedException();")]
+    [InlineData("throw new System.NotImplementedException(\"missing\");")]
+    [InlineData("if (value == null) return; throw new System.NotImplementedException();")]
+    [InlineData("if (string.IsNullOrEmpty(value)) return; throw new System.NotImplementedException(value.Trim());")]
+    [InlineData("if (value == null) throw new System.NotImplementedException(); if (value.Length > 0) { value.Trim(); return; } " +
+        "try { value.ToString(); } finally { value.GetHashCode(); } return;")]
+    public void KeepThirdPartyStubsWithoutAnImplementedReturn(string body)
+    {
+        Build("ThirdParty", $"public class Emitter {{ public static void Emit(string value) {{ {body} }} }}");
+        Build("Assembly-CSharp", "class Entry { void Run(string value) => Emitter.Emit(value); }");
+        Assert.Equal(2, new BinarySample().Files((binary, metadata) => Run("--binary", binary, "--metadata", metadata)));
+        Assert.Equal("game_reachable_unrecovered", Assert.Single(Report().GetProperty("items").EnumerateArray()).GetProperty("bucket").GetString());
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public void KeepAddedFallbackWhenMetadataHasTheMethodEvenWithoutAnEntry(bool hasEntry, bool genericType, bool genericMethod)
+    {
+        var sample = new BinarySample();
+        bool generic = genericType || genericMethod;
+        if (generic)
+        {
+            sample.Tables[14].AddRange(BinarySample.Words(0, 1, genericMethod ? 1 : 0, 0));
+            sample.Tables[12].AddRange(BinarySample.Words(0, sample.Name("TValue"), 65535, 0));
+            if (genericType)
+            {
+                sample.Set(19, 0, sample.Name("DoubleConstReturnSample`1"));
+                sample.Set(19, 24, 0);
+            }
+            else sample.Set(5, 16, 0);
+            sample.Data(264, 0, 0, (genericMethod ? 0x1e : 0x13) << 16);
+            sample.Set(5, 12, 0);
+            sample.Tables[5][30] = 1;
+            sample.Tables[10].AddRange(BinarySample.Words(sample.Name("value"), 0x08000001, 0));
+        }
+        string declaration = genericMethod ? "T Read<T>(T value)" : genericType ? "T Read(T value)" : "double Read()";
+        string call = genericMethod ? "Read<double>(1.0)" : genericType ? "Read(1.0)" : "Read()";
+        string owner = genericType ? "DoubleConstReturnSample<double>" : "DoubleConstReturnSample";
+        Build("Sample", $$"""
+            public static class DoubleConstReturnSample{{(genericType ? "<T>" : "")}} {
+                public static int Value;
+                public static {{declaration}} {
+                    if (Value > 0) { Value++; return default; }
+                    throw new System.NotImplementedException();
+                }
+            }
+            """);
+        Build("Assembly-CSharp", $"class Entry {{ double Run() => {owner}.{call}; }}");
+        if (!hasEntry) sample.Word(72, 0);
+        Assert.Equal(2, sample.Files((binary, metadata) => Run("--binary", binary, "--metadata", metadata)));
+        Assert.Equal("game_reachable_unrecovered", Assert.Single(Report().GetProperty("items").EnumerateArray()).GetProperty("bucket").GetString());
     }
 
     [Theory]

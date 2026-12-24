@@ -793,18 +793,43 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
 
     public string Method(int index, int classInst = -1, int methodInst = -1) => Signature(index,classInst,methodInst).ToString();
 
+    public string OpenMethod(int index)
+    {
+        if ((uint)index >= metadata.Methods.Length)
+            throw Invalid("methods");
+        var m = metadata.Methods[index];
+        string owner = Name(m.Owner);
+        Dictionary<int, string> arguments = [];
+        void BindOpen(int container, string prefix)
+        {
+            if (container < 0) return;
+            var parameters = metadata.Containers[container].Parameters;
+            for (int i = 0; i < parameters.Count; i++)
+                arguments.Add(parameters.Start + i, prefix + i);
+        }
+        for (int type = m.Owner; type >= 0; type = Declaring(type))
+            BindOpen(metadata.Types[type].Container, "!");
+        BindOpen(m.Container, "!!");
+        return DecodeMethod(m, owner, m.Name, arguments).ToString();
+    }
+
     public MethodSignature Signature(int index, int classInst = -1, int methodInst = -1)
     {
         if ((uint)index >= metadata.Methods.Length)
             throw Invalid("methods");
         var m = metadata.Methods[index];
-        var image = metadata.Images[metadata.TypeImages[m.Owner]];
         Dictionary<int, string> arguments = [];
         string classArguments = Bind(classInst, metadata.Types[m.Owner].Container, arguments);
         string methodArguments = Bind(methodInst, m.Container, arguments);
+        return DecodeMethod(m, Name(m.Owner) + classArguments, m.Name + methodArguments, arguments);
+    }
+
+    MethodSignature DecodeMethod(MethodRow m, string owner, string method, Dictionary<int, string> arguments)
+    {
+        var image = metadata.Images[metadata.TypeImages[m.Owner]];
         string Bound(int i) => Decode(Descriptor(i), [], arguments);
         var parameters = Enumerable.Range(Math.Max(0, m.Parameters.Start), m.Parameters.Count).Select(i => Bound(metadata.Parameters[i].Type));
-        return new($"{image.Name}!{Name(m.Owner)}{classArguments}::{m.Name}{methodArguments}", parameters.ToArray(), Bound(m.Result), arguments.Values.ToArray());
+        return new($"{image.Name}!{owner}::{method}", parameters.ToArray(), Bound(m.Result), arguments.Values.ToArray());
     }
 
     public Usage? Slot(ulong address)

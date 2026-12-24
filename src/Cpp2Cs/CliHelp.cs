@@ -25,7 +25,7 @@ static class CliHelp
         }
         if (verb == "check-reachability")
         {
-            Console.WriteLine("cpp2cs check-reachability --dll-dir DIR [--project DIR] [--game-assemblies NAME[,NAME]...]... [--binary FILE --metadata FILE] [--strict-third-party] [--json FILE] [--tsv FILE]\nTrace NotImplementedException sites from all game methods (default Assembly-CSharp). Add --project to include asset-mounted callbacks. Exit 2 for reachable stubs.");
+            Console.WriteLine("cpp2cs check-reachability --dll-dir DIR [--project DIR] [--game-assemblies NAME[,NAME]...]... [--binary FILE --metadata FILE] [--strict-third-party] [--json FILE] [--tsv FILE]\nTrace NotImplementedException sites from all game methods (default Assembly-CSharp). Add --project to include asset-mounted callbacks. Exit 2 for reachable stubs. Use --strict-third-party to include defensive throws absent from native metadata and uncalled third-party stubs.");
             return 0;
         }
         if (verb == "verify-shaders")

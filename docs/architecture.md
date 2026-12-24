@@ -71,6 +71,14 @@ Add constructors, type initializers, virtual methods, Unity messages and playabl
 
 Search breadth-first from all game methods and any asset roots. Search separately from constructors, virtual methods, Unity callbacks and runtime initialization hooks. Prefer a game witness even if a secondary root is closer. Record a construction or a statically identified throw once per method. With B, match the original image, declaring type, name, instance flag, generic arity and signature. Require a resolved exception constructor or a typed runtime raise in that body. Do not infer intent from an untyped throw helper or a sibling method.
 
+Use open signatures for nested types and generic methods. Identify type parameters by `!n` and method parameters by `!!n`, not by their declared names.
+
+With B and without `--strict-third-party`, check for defensive throws in reachable third-party methods absent from native metadata. A matching row counts as present even if it has no entry pointer. Never apply this rule to a game assembly. Keep all call edges.
+
+Follow CIL blocks from entry. Skip this exemption for bodies with exception regions. Require each detected site to construct `System.NotImplementedException` with `newobj` immediately before a reachable `throw`. Require a separate path to a normal `ret`. After the last conditional branch or switch, that path must call a method, construct an object, read or write a field, read an array length, or perform arithmetic or bit operations. Two reachable returns with distinct numeric or string literals directly before `ret` also qualify. A guard check, a single constant return or work only on the throw path does not suffice.
+
+Print the shortest path with `[third-party-defensive]` on stdout. Omit it from stub counts, JSON and TSV. This is not evidence of native intent. In strict mode, report the same path as `game_reachable_unrecovered`.
+
 JSON v1 has `schemaVersion`, `counts` and `items`. Each item has a `bucket`, a `method` and a `path` array from root through method. Use an empty path for a disconnected site. TSV uses the same columns and separates path elements with ` => `. Count `game_reachable_unrecovered`, `native_intentional` and `third_party_uncalled_roots` separately. The last bucket includes disconnected sites. Strict mode never fails on native intent alone.
 
 ### Mechanical shader recovery

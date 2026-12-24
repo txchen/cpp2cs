@@ -13,7 +13,9 @@ static class Reachability
         public string Signature => $"{Owner}::{Name}({Parameters})->{Result}";
         public override string ToString() => Arity == 0 ? Signature : $"{Owner}::{Name}``{Arity}({Parameters})->{Result}";
     }
-    record Node(MethodAttributes Flags, bool Root, bool Stub, (Method Target, bool Dispatch)[] Edges);
+    enum Site { None, Stub, DefensiveThrow }
+    enum NativeMatch { Absent, Present, Throws }
+    record Node(MethodAttributes Flags, bool Root, Site Site, (Method Target, bool Dispatch)[] Edges);
     record TypeInfo(string? Base, string[] Interfaces, Method[] Methods);
 
     sealed class Graph
@@ -28,6 +30,52 @@ static class Reachability
             if (!overrides.TryGetValue(slot, out var targets)) overrides[slot] = targets = [];
             targets.Add(body);
         }
+
+        static bool HasImplementedReturn(CilBody body, List<int> sites)
+        {
+            var il = body.Instructions;
+            if (body.Regions.Length != 0 || !il.Any(i => i.Op.Name == "ret")) return false;
+            HashSet<ulong> pendingThrows = [];
+            foreach (int site in sites)
+            {
+                if (il[site].Op.Name != "newobj" || site + 1 >= il.Length || il[site + 1].Op.Name != "throw") return false;
+                pendingThrows.Add((ulong)il[site + 1].Offset);
+            }
+
+            var blocks = body.Blocks().ToDictionary(b => b.Start);
+            var ops = il.ToDictionary(i => (ulong)i.Offset);
+            HashSet<(ulong Start, bool Work)> seen = [];
+            Stack<(ulong Start, bool Work)> pending = new([(0, false)]);
+            HashSet<(string Type, long Value, string? Text)> literals = [];
+            bool implemented = false;
+            while (pending.TryPop(out var state))
+            {
+                if (!seen.Add(state)) continue;
+                if (!blocks.TryGetValue(state.Start, out var block)) return false;
+                ulong last = block.Sites[^1];
+                pendingThrows.Remove(last);
+                // A guard and its setup do not implement the return arm.
+                bool work = block.Edges.Length <= 1 && (state.Work || block.Sites.Any(s => IsWork(ops[s].Op.Name)));
+                if (ops[last].Op.Name == "ret")
+                {
+                    implemented |= work;
+                    if (block.Sites is [.., var load, _])
+                    {
+                        var value = ops[load];
+                        if (value.Int32Constant is int number) literals.Add(("ldc.i4", number, null));
+                        else if (value.Op.Name == "ldstr") literals.Add((value.Op.Name, 0, value.Text));
+                        else if (value.Op.Name is "ldc.i8" or "ldc.r4" or "ldc.r8") literals.Add((value.Op.Name, value.Bits, null));
+                    }
+                }
+                foreach (var edge in block.Edges) pending.Push((edge.Target, work));
+            }
+            return pendingThrows.Count == 0 && (implemented || literals.Count >= 2);
+        }
+
+        static bool IsWork(string? op) => op is
+            "call" or "callvirt" or "newobj" or "ldfld" or "ldsfld" or "stfld" or "stsfld" or "ldlen" or
+            "add" or "sub" or "mul" or "div" or "div.un" or "rem" or "rem.un" or "neg" or
+            "and" or "or" or "xor" or "not" or "shl" or "shr" or "shr.un";
 
         public void Load(string file)
         {
@@ -82,16 +130,17 @@ static class Reachability
                     var key = Resolve(h);
                     bool root = def.Attributes.HasFlag(MethodAttributes.Virtual) || Callback(key.Name) ||
                         def.GetCustomAttributes().Any(a => Resolve(reader.GetCustomAttribute(a).Constructor).Owner.EndsWith("!UnityEngine.RuntimeInitializeOnLoadMethodAttribute", StringComparison.Ordinal));
-                    bool stub = false;
+                    Site site = Site.None;
                     List<(Method, bool)> edges = [];
                     if (def.RelativeVirtualAddress != 0 && (def.ImplAttributes & MethodImplAttributes.CodeTypeMask) == MethodImplAttributes.IL)
                     {
                         var body = CilBody.Read(pe.GetMethodBody(def.RelativeVirtualAddress), reader);
+                        List<int>? sites = null;
                         for (int n = 0; n < body.Instructions.Length; n++)
                         {
                             var op = body.Instructions[n];
                             if (op.Op.Name == "throw" && n > 0 && body.LoadedType(body.Instructions[n - 1], reader, names, h) == "System.NotImplementedException")
-                                stub = true;
+                                (sites ??= []).Add(n);
                             if (op.Op.Name is "ldsfld" or "stsfld" or "ldsflda")
                             {
                                 var parent = op.Member.Kind == HandleKind.FieldDefinition ? reader.GetFieldDefinition((FieldDefinitionHandle)op.Member).GetDeclaringType() : reader.GetMemberReference((MemberReferenceHandle)op.Member).Parent;
@@ -99,11 +148,13 @@ static class Reachability
                             }
                             if (op.Op.Name is not ("call" or "callvirt" or "jmp" or "newobj" or "ldftn" or "ldvirtftn")) continue;
                             var target = Resolve(op.Member);
-                            if (op.Op.Name is "newobj" or "call" && target.Name == ".ctor" && target.Owner.EndsWith("!System.NotImplementedException", StringComparison.Ordinal)) stub = true;
+                            if (op.Op.Name is "newobj" or "call" && target.Name == ".ctor" && target.Owner.EndsWith("!System.NotImplementedException", StringComparison.Ordinal))
+                                (sites ??= []).Add(n);
                             edges.Add((target, op.Op.Name is "callvirt" or "ldvirtftn"));
                         }
+                        if (sites != null) site = HasImplementedReturn(body, sites) ? Site.DefensiveThrow : Site.Stub;
                     }
-                    Methods.Add(key, new(def.Attributes, root, stub, [.. edges.Distinct()]));
+                    Methods.Add(key, new(def.Attributes, root, site, [.. edges.Distinct()]));
                 }
             }
         }
@@ -220,7 +271,7 @@ static class Reachability
         }
     }
 
-    static HashSet<Method> NativeIntent(IEnumerable<Method> stubs, string binary, string metadata)
+    static Dictionary<Method, NativeMatch> NativeEvidence(IEnumerable<Method> stubs, string binary, string metadata)
     {
         using var native = new MappedFile(binary);
         using var data = new MappedFile(metadata);
@@ -231,18 +282,20 @@ static class Reachability
         var wanted = stubs.ToLookup(m => m.Signature);
         var names = stubs.Select(m => m.Name).ToHashSet();
         var slices = new Lazy<Slice>(() => new(image, catalog, registration, runtime));
-        HashSet<Method> matches = [];
+        Dictionary<Method, NativeMatch> matches = [];
         foreach (int i in Enumerable.Range(0, catalog.Methods.Length))
         {
             var row = catalog.Methods[i];
-            if (!names.Contains(row.Name) || registration.Entries[i] == 0) continue;
-            foreach (var stub in wanted[runtime.Method(i)])
+            if (!names.Contains(row.Name)) continue;
+            foreach (var stub in wanted[runtime.OpenMethod(i)])
             {
                 if (stub.Instance == ((row.Flags & 16) != 0) || stub.Arity != (row.Container < 0 ? 0 : catalog.Containers[row.Container].Parameters.Count)) continue;
+                matches.TryAdd(stub, NativeMatch.Present);
+                if (registration.Entries[i] == 0) continue;
                 string key = $"{catalog.Images[catalog.TypeImages[row.Owner]].Name}!0x{row.Token:X8}";
                 var contract = slices.Value.Extract(key)[0];
                 if (contract.Calls.Any(c => c.RuntimeHelper == "helper il2cpp_raise_exception(System.NotImplementedException)" ||
-                    c.Candidates is [var target] && target.Contains("!System.NotImplementedException::.ctor(", StringComparison.Ordinal))) matches.Add(stub);
+                    c.Candidates is [var target] && target.Contains("!System.NotImplementedException::.ctor(", StringComparison.Ordinal))) matches[stub] = NativeMatch.Throws;
             }
         }
         return matches;
@@ -266,10 +319,11 @@ static class Reachability
             if (!graph.Images.Contains(name)) throw new InvalidDataException($"Missing game assembly: {name}. Use --game-assemblies.");
         graph.IndexDispatch();
         Dictionary<Method, string> mounts = project == null ? [] : graph.AssetRoots(project);
-        var game = graph.Walk(mounts.Keys.Concat(graph.Methods.Keys.Where(k => images.Contains(k.Owner[..k.Owner.IndexOf('!')]))));
+        bool IsGame(Method method) => images.Contains(method.Owner[..method.Owner.IndexOf('!')]);
+        var game = graph.Walk(mounts.Keys.Concat(graph.Methods.Keys.Where(IsGame)));
         var other = graph.Walk(graph.Methods.Where(p => p.Value.Root).Select(p => p.Key));
-        var stubs = graph.Methods.Where(p => p.Value.Stub).Select(p => p.Key).OrderBy(m => m.ToString(), StringComparer.Ordinal).ToArray();
-        HashSet<Method> intentional = binary == null ? [] : NativeIntent(stubs, binary, metadata!);
+        var stubs = graph.Methods.Where(p => p.Value.Site != Site.None).Select(p => p.Key).OrderBy(m => m.ToString(), StringComparer.Ordinal).ToArray();
+        var native = binary == null ? null : NativeEvidence(stubs, binary, metadata!);
         List<Item> items = [];
         foreach (var stub in stubs)
         {
@@ -281,7 +335,13 @@ static class Reachability
                 path.Push(node.Value.ToString());
                 if (parent == null && mounts.TryGetValue(node.Value, out string? asset)) path.Push("asset:" + asset);
             }
-            string bucket = intentional.Contains(stub) ? Intentional : reachable ? Game : Other;
+            var match = native?.GetValueOrDefault(stub);
+            if (match == NativeMatch.Absent && reachable && !strict && !IsGame(stub) && graph.Methods[stub].Site == Site.DefensiveThrow)
+            {
+                Console.WriteLine($"[third-party-defensive] {string.Join(" => ", path)}");
+                continue;
+            }
+            string bucket = match == NativeMatch.Throws ? Intentional : reachable ? Game : Other;
             items.Add(new(bucket, stub.ToString(), [.. path]));
             Console.WriteLine($"[{(bucket == Intentional ? "native-intentional" : bucket)}] {(path.Count == 0 ? stub + " (no root path)" : string.Join(" => ", path))}");
         }
