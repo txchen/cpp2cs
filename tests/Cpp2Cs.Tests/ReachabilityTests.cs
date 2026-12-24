@@ -235,20 +235,46 @@ public sealed class ReachabilityTests : IDisposable
         Assert.Equal(1, Program.Main(["check-reachability", "--dll-dir", dir, "--json", "--tsv", Tsv]));
     }
 
-    [Fact]
-    public void ExcludeOnlyImplementedThirdPartyFallbacksWithNativeInputs()
+    [Theory]
+    [InlineData("""
+        switch (kind) {
+            case 0: return value + 1;
+            case 1: return value * 2;
+            case 2: return value - 1;
+            case 3: return -value;
+            default: throw new System.NotImplementedException("unknown kind");
+        }
+        """)]
+    [InlineData("""
+        IEnumerable<int> values = new[] { value, kind };
+        foreach (int item in values)
+            if (item > 0) return item * 2;
+        throw new System.NotImplementedException();
+        """)]
+    [InlineData("""
+        IEnumerable<int> values = new[] { value, kind };
+        int sum = 0;
+        foreach (int item in values) {
+            if (item < 0) throw new System.NotImplementedException();
+            sum += item;
+        }
+        return sum;
+        """)]
+    [InlineData("""
+        using (var stream = new System.IO.MemoryStream()) {
+            if (kind != 0) throw new System.NotImplementedException();
+            stream.WriteByte((byte)value);
+            return (int)stream.Length;
+        }
+        """)]
+    public void ExcludeOnlyImplementedThirdPartyFallbacksWithNativeInputs(string body)
     {
-        Build("ThirdParty", """
+        Build("ThirdParty", $$"""
+            using System.Collections.Generic;
             namespace Vendor;
             public static class Emitter {
                 public static int Emit(int kind, int value) {
-                    switch (kind) {
-                        case 0: return value + 1;
-                        case 1: return value * 2;
-                        case 2: return value - 1;
-                        case 3: return -value;
-                        default: throw new System.NotImplementedException("unknown kind");
-                    }
+                    {{body}}
                 }
             }
             """);
@@ -308,10 +334,21 @@ public sealed class ReachabilityTests : IDisposable
     [InlineData("if (value == null) return; throw new System.NotImplementedException();")]
     [InlineData("if (string.IsNullOrEmpty(value)) return; throw new System.NotImplementedException(value.Trim());")]
     [InlineData("if (value == null) throw new System.NotImplementedException(); if (value.Length > 0) { value.Trim(); return; } " +
-        "try { value.ToString(); } finally { value.GetHashCode(); } return;")]
+        "try { value.ToString(); } catch (System.Exception) { return; }")]
+    [InlineData("try { if (value == null) return; throw new System.NotImplementedException(); } finally { Cleanup(); }")]
+    [InlineData("try { if (value == null) throw new System.NotImplementedException(); value.Trim(); } " +
+        "finally { if (value == null) throw new System.NotImplementedException(); }")]
+    [InlineData("try { if (value == null) throw new System.NotImplementedException(); value.Trim(); } " +
+        "finally { throw new System.InvalidOperationException(); }")]
+    [InlineData("foreach (var item in (System.Collections.Generic.IEnumerable<char>)value) throw new System.NotImplementedException();")]
     public void KeepThirdPartyStubsWithoutAnImplementedReturn(string body)
     {
-        Build("ThirdParty", $"public class Emitter {{ public static void Emit(string value) {{ {body} }} }}");
+        Build("ThirdParty", $$"""
+            public class Emitter {
+                static void Cleanup() {}
+                public static void Emit(string value) { {{body}} }
+            }
+            """);
         Build("Assembly-CSharp", "class Entry { void Run(string value) => Emitter.Emit(value); }");
         Assert.Equal(2, new BinarySample().Files((binary, metadata) => Run("--binary", binary, "--metadata", metadata)));
         Assert.Equal("game_reachable_unrecovered", Assert.Single(Report().GetProperty("items").EnumerateArray()).GetProperty("bucket").GetString());

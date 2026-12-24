@@ -31,10 +31,10 @@ static class Reachability
             targets.Add(body);
         }
 
-        static bool HasImplementedReturn(CilBody body, List<int> sites)
+        static bool HasImplementedReturn(CilBody body, List<int> sites, Func<EntityHandle, Method> resolve)
         {
             var il = body.Instructions;
-            if (body.Regions.Length != 0 || !il.Any(i => i.Op.Name == "ret")) return false;
+            if (body.Regions.Any(r => r.Kind != ExceptionRegionKind.Finally) || !il.Any(i => i.Op.Name == "ret")) return false;
             HashSet<ulong> pendingThrows = [];
             foreach (int site in sites)
             {
@@ -42,8 +42,46 @@ static class Reachability
                 pendingThrows.Add((ulong)il[site + 1].Offset);
             }
 
-            var blocks = body.Blocks().ToDictionary(b => b.Start);
             var ops = il.ToDictionary(i => (ulong)i.Offset);
+            var blocks = body.Blocks().ToDictionary(b => b.Start);
+            IEnumerable<ulong> Targets(ContractBlock block)
+            {
+                var last = ops[block.Sites[^1]];
+                if (last.Op.Name is "leave" or "leave.s" && last.Targets is [int target])
+                    yield return (ulong)target;
+                else
+                    foreach (var edge in block.Edges) yield return edge.Target;
+            }
+
+            static bool InHandler(ExceptionRegion region, ulong start) =>
+                start >= (ulong)region.HandlerOffset && start < (ulong)region.HandlerOffset + (ulong)region.HandlerLength;
+
+            bool CanComplete(ExceptionRegion region)
+            {
+                HashSet<ulong> visited = [];
+                Stack<ulong> remaining = new([(ulong)region.HandlerOffset]);
+                while (remaining.TryPop(out ulong start))
+                {
+                    if (!visited.Add(start) || !InHandler(region, start) || !blocks.TryGetValue(start, out var block)) continue;
+                    if (ops[block.Sites[^1]].Op.Name == "endfinally") return true;
+                    foreach (ulong target in Targets(block)) remaining.Push(target);
+                }
+                return false;
+            }
+
+            // A leave resumes at its target only if the cleanup can finish.
+            if (!body.Regions.All(CanComplete)) return false;
+
+            bool FromLoopBody(ulong source, ContractBlock test)
+            {
+                if (test.Start <= source || test.Edges is not [var taken, _] || taken.Target > source ||
+                    test.Sites is not [.., var call, var branch] || ops[branch].Op.Name is not ("brtrue" or "brtrue.s")) return false;
+                var op = ops[call];
+                return op.Op.Name is "call" or "callvirt" &&
+                    resolve(op.Member) is { Name: "MoveNext", Instance: true, ParameterCount: 0, Result: "System.Boolean" } &&
+                    body.Regions.Any(r => taken.Target >= (ulong)r.TryOffset && test.Start < (ulong)r.TryOffset + (ulong)r.TryLength);
+            }
+
             HashSet<(ulong Start, bool Work)> seen = [];
             Stack<(ulong Start, bool Work)> pending = new([(0, false)]);
             HashSet<(string Type, long Value, string? Text)> literals = [];
@@ -51,11 +89,12 @@ static class Reachability
             while (pending.TryPop(out var state))
             {
                 if (!seen.Add(state)) continue;
-                if (!blocks.TryGetValue(state.Start, out var block)) return false;
+                if (body.Regions.Any(r => InHandler(r, state.Start))) return false;
+                var block = blocks[state.Start];
                 ulong last = block.Sites[^1];
                 pendingThrows.Remove(last);
                 // A guard and its setup do not implement the return arm.
-                bool work = block.Edges.Length <= 1 && (state.Work || block.Sites.Any(s => IsWork(ops[s].Op.Name)));
+                bool work = state.Work || block.Edges.Length <= 1 && block.Sites.Any(s => IsWork(ops[s].Op.Name));
                 if (ops[last].Op.Name == "ret")
                 {
                     implemented |= work;
@@ -67,7 +106,12 @@ static class Reachability
                         else if (value.Op.Name is "ldc.i8" or "ldc.r4" or "ldc.r8") literals.Add((value.Op.Name, value.Bits, null));
                     }
                 }
-                foreach (var edge in block.Edges) pending.Push((edge.Target, work));
+                foreach (ulong target in Targets(block))
+                {
+                    if (!blocks.TryGetValue(target, out var next)) return false;
+                    bool keep = work && (next.Edges.Length <= 1 || FromLoopBody(block.Start, next));
+                    pending.Push((target, keep));
+                }
             }
             return pendingThrows.Count == 0 && (implemented || literals.Count >= 2);
         }
@@ -152,7 +196,7 @@ static class Reachability
                                 (sites ??= []).Add(n);
                             edges.Add((target, op.Op.Name is "callvirt" or "ldvirtftn"));
                         }
-                        if (sites != null) site = HasImplementedReturn(body, sites) ? Site.DefensiveThrow : Site.Stub;
+                        if (sites != null) site = HasImplementedReturn(body, sites, Resolve) ? Site.DefensiveThrow : Site.Stub;
                     }
                     Methods.Add(key, new(def.Attributes, root, site, [.. edges.Distinct()]));
                 }
