@@ -184,7 +184,7 @@ public partial class ParityTests
         const string target = "Example.dll!PileContainerBase::InsertItem(System.Int32,System.String)->System.Int32";
         var instance = new FrameValue("receiver", "PileContainerBase", Origin: "this.<>4__this");
         var nativeCall = new CallSite(128, [target + " slot 7"]) { Slot = 7, Dispatch = new("PileContainerBase", 7, instance, 256, null, null), Arguments = [new(0, "receiver", "PileContainerBase", instance), new(1, "index", "System.Int32", null), new(2, "item", "System.String", null)] };
-        var expected = Body(1) with { Signature = "Example.dll!PileContainerBase+<Items>d__99::MoveNext()->System.Boolean", Calls = [nativeCall] };
+        var expected = Body(1) with { Identity = Body(1).Identity with { DeclaringType = "PileContainerBase+<Items>d__99" }, Signature = "Example.dll!PileContainerBase+<Items>d__99::MoveNext()->System.Boolean", Calls = [nativeCall] };
         var original = CilFamilies.Describe(expected, family.Owner, "state", "MoveNext", 0);
         var child = Assert.Single(GeneratedPairing.Match([original], family.Generated)).Candidate;
         var moveNext = family.Bodies.Single(b => b.Key == child.Key);
@@ -1053,6 +1053,19 @@ public partial class ParityTests
     }
 
     [Fact]
+    public void IgnoreBoilerplateSinglesAndBitMasks()
+    {
+        float[] excluded = [0f, -0f, 1f, -1f, 0.5f, 2f, MathF.PI, float.Epsilon, float.NaN, float.PositiveInfinity,
+            BitConverter.UInt32BitsToSingle(0x7fffffff)];
+        var native = Body(1) with
+        {
+            Literals = [.. excluded.Append(90f).Select((v, n) => new LiteralUse((ulong)n, 4, BitConverter.SingleToUInt32Bits(v), FormattableString.Invariant($"{v:R}f")))]
+        };
+        var finding = Assert.Single(LiteralParity.Floats(native, Body(1), 0, false));
+        Assert.StartsWith("90f:", finding.Expected);
+    }
+
+    [Fact]
     public void OpaqueHandlerChecksDirectCallsFloatLiteralsAndChainedFieldReads()
     {
         const string source = """
@@ -1075,7 +1088,7 @@ public partial class ParityTests
                     using (var e = items.GetEnumerator())
                     {
                         Notify();
-                        return x * 0.5f + _data.Limit;
+                        return x * 0.2f + _data.Limit;
                     }
                 }
             }
@@ -1093,7 +1106,7 @@ public partial class ParityTests
             ],
             Literals =
             [
-                new LiteralUse(0x130, 4, BitConverter.SingleToUInt32Bits(0.5f), "0.5f")
+                new LiteralUse(0x130, 4, BitConverter.SingleToUInt32Bits(0.2f), "0.2f")
             ],
             Fields =
             [
@@ -1240,7 +1253,7 @@ public partial class ParityTests
             struct UserScope : IDisposable
             {
                 public float Scale;
-                public void Dispose() { Scale *= 0.5f; }
+                public void Dispose() { Scale *= 0.25f; }
             }
             class Sink { public static void Record() {} }
             class Caller
@@ -1293,13 +1306,13 @@ public partial class ParityTests
         };
         Assert.DoesNotContain(IlCalls.Compare(externalDisposeNative, 0, pe, Token(pe, "DisposeExternalResource")), f => f.Code == "CALLEE_MISSING");
 
-        // User Dispose() inlining 0.5f must NOT emit false CONST_FLOAT_MISSING
+        // User Dispose() inlining 0.25f must NOT emit false CONST_FLOAT_MISSING
         var disposeFloatNative = Body(Token(pe, "UseUserDispose")) with
         {
             OpaqueHandler = true,
             Literals =
             [
-                new LiteralUse(0x130, 4, BitConverter.SingleToUInt32Bits(0.5f), "0.5f")
+                new LiteralUse(0x130, 4, BitConverter.SingleToUInt32Bits(0.25f), "0.25f")
             ]
         };
         Assert.Empty(LiteralParity.Floats(disposeFloatNative, Read("UseUserDispose"), 0, false));

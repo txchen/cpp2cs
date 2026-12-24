@@ -971,6 +971,130 @@ public sealed class ShaderVerificationTests : IDisposable
     }
 
     [Fact]
+    public void DistinguishAnEmptyKeywordSetFromMissingOrInvalidIndices()
+    {
+        string[]? Read(string field)
+        {
+            var parameters = ShaderParameters.Parse($$"""
+                progFragment:
+                  m_SubPrograms:
+                  - m_BlobIndex: 0
+                    {{field}}
+                """)!;
+            List<ShaderProgram> programs = [new(0, 0, "ps_5_0", [], [], [], [], ["ret"])];
+            parameters.Apply(4, "DXBC"u8, programs);
+            return programs[0].Keywords;
+        }
+        Assert.Empty(Read("m_KeywordIndices: []")!);
+        Assert.Null(Read(""));
+        Assert.Null(Read("m_KeywordIndices: 0100"));
+    }
+
+    [Theory]
+    [InlineData("clip(c.a);")]
+    [InlineData("discard;")]
+    public void ReportExtraFragmentDiscardOnlyWithPixelEvidence(string statement)
+    {
+        Shader(statement + " return c;");
+        Programs(new { model = "ps_5_0", instructions = new[] { "ret" } });
+        Codes("SHADER_EXTRA_DISCARD");
+        Programs(new { model = "ps_5_0", instructions = new[] { "discard_nz r0.x", "ret" } });
+        Codes();
+        Programs(new { model = "ps_5_0", instructions = new[] { "0x0100000D" } });
+        Codes();
+    }
+
+    [Theory]
+    [InlineData("#ifdef CUTOUT")]
+    [InlineData("#if defined(CUTOUT)")]
+    public void CompareOnlyActiveFragmentVariants(string guard)
+    {
+        Shader("Mask(); /* discard; */ return c;", header: $$"""
+            #pragma shader_feature_local_fragment _ CUTOUT
+            void Mask() {
+                // clip(-1);
+                {{guard}}
+                clip(c.a);
+                #endif
+            }
+            """, vertex: "discard; return 0;");
+        object Pixel(bool enabled, bool discard) => new
+        {
+            model = "ps_5_0", keywords = enabled ? new[] { "CUTOUT" } : Array.Empty<string>(),
+            instructions = discard ? new[] { "discard_z r0.x", "ret" } : new[] { "ret" }
+        };
+        Programs(Pixel(false, false), Pixel(true, true));
+        Codes();
+        Programs(Pixel(false, true), Pixel(true, false));
+        var items = Check().Items;
+        Assert.Contains(items, f => f.Code == Discard && f.Detail.Contains("no keywords"));
+        Assert.Contains(items, f => f.Code == "SHADER_EXTRA_DISCARD" && f.Detail.Contains("CUTOUT"));
+        Programs(Pixel(true, true), Pixel(true, false));
+        Codes();
+        Evidence("ps_5_0", [], ["ret"]);
+        Codes();
+    }
+
+    [Fact]
+    public void DoNotGuessAnUnknownKeywordOrShadowedClip()
+    {
+        Shader("Mask(); return c;", header: "void Mask() {\n#ifdef CUTOUT\nclip(c.a);\n#endif\n}");
+        Evidence("ps_5_0", [], ["discard_nz r0.x", "ret"]);
+        Codes();
+        Shader("clip(c.a); return c;", header: "#define clip(x)");
+        Evidence("ps_5_0", [], ["ret"]);
+        Codes();
+    }
+
+    [Fact]
+    public void UseAlphaTestFallbackOnlyWhenNoPixelVariantCanBeCompared()
+    {
+        Shader("return c;", Cutout);
+        Evidence("ps_5_0", [], ["ret"]);
+        Codes();
+        Evidence("ps_5_0", [], ["0x0100000D"]);
+        Codes(Discard);
+    }
+
+    [Fact]
+    public void CheckAlphaTestForwardPassWhenPixelProgramsCannotIdentifyThePass()
+    {
+        Asset("Example.shader", """
+            Shader "ExampleCutout" {
+                SubShader { Tags { "Queue"="AlphaTest" }
+                    Pass { Tags { "LightMode"="UniversalForward" }
+                        CGPROGRAM half4 frag() { return c; } ENDCG
+                    }
+                    Pass { Tags { "LightMode"="ShadowCaster" }
+                        CGPROGRAM half4 frag() { clip(c.a); return c; } ENDCG
+                    }
+                }
+            }
+            """);
+        Evidence("ps_5_0", [], ["discard_z r0.x", "ret"]);
+        var report = Check();
+        Assert.Equal(1, report.MatchedDxbc);
+        var item = Assert.Single(report.Items);
+        Assert.Equal((Discard, "HIGH"), (item.Code, item.Severity));
+        Assert.StartsWith("Pass 1", item.Detail);
+    }
+
+    [Theory]
+    [InlineData("ShadowCaster")]
+    [InlineData("DepthOnly")]
+    public void DoNotAssignUntaggedForwardPixelProgramsToAuxiliaryPasses(string mode)
+    {
+        Shader("clip(c.a); return c;", mode: mode);
+        File.WriteAllText(Dxbc, """
+            {"shaders":[{"name":"ExampleCutout","subShaders":[{"passes":[{"name":""}]}],
+              "programs":[{"model":"ps_5_0","keywords":[],"instructions":["ret"]}]}]}
+            """);
+        var report = Check();
+        Assert.Equal(1, report.MatchedDxbc);
+        Assert.Empty(report.Items);
+    }
+
+    [Fact]
     public void DoNotAssignShadowDiscardToForwardPass()
     {
         Shader("return c;");

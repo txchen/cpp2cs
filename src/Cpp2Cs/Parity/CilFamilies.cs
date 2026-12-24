@@ -35,7 +35,7 @@ static class CilFamilies
             string typeName = metadata.GetString(declaration.Name);
             string name = metadata.GetString(method.Name);
             string pattern = name == "MoveNext" ? typeName : name;
-            string? kind = name == "MoveNext" && typeName.Contains(">d__", StringComparison.Ordinal) ? "state" : name.Contains(">b__", StringComparison.Ordinal) ? "lambda" : name.Contains(">g__", StringComparison.Ordinal) ? "local" : null;
+            string? kind = name == "MoveNext" && GeneratedAliases.TryParseStateMachineTypeName(names.Owner(type), out _, out _, out _) ? "state" : name.Contains(">b__", StringComparison.Ordinal) ? "lambda" : name.Contains(">g__", StringComparison.Ordinal) ? "local" : null;
             string owner = OwnerKey(metadata, handle);
             if (kind != null && pattern.StartsWith('<') && pattern.IndexOf('>') is > 1 and var end)
             {
@@ -105,6 +105,8 @@ static class CilFamilies
         witnesses.Add("parameters:" + parameterCount);
         if (kind == "local") witnesses.Add("local:" + name.Split(">g__")[1].Split('|')[0]);
         string signature = System.Text.RegularExpressions.Regex.Replace(contract.Signature[contract.Signature.IndexOf('(')..], @"(<>c__DisplayClass|>d__)\d+(?:_\d+)?", "$1");
+        if (kind == "state" && GeneratedAliases.TryParseStateMachineTypeName(contract.Identity.DeclaringType, out var enclosing, out var prefix, out var arity))
+            signature = enclosing + "+" + prefix + arity + "::MoveNext" + signature;
         return new(contract.Key, owner, kind, signature, callees, witnesses) { Captures = [.. captures.Distinct()] };
     }
 

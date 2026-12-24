@@ -10,7 +10,8 @@ readonly record struct ShaderStage(string Code, bool Complete)
 }
 
 sealed record ShaderSourcePass(string Name, string LightMode, string Queue, string RenderType, string Blend, string ZWrite, string Cull,
-    HashSet<string> Keywords, bool ClusterVariant, ShaderStage Pixel, ShaderStage Inputs, ShaderStage Tessellation, bool UsesVertexColor)
+    HashSet<string> Keywords, bool ClusterVariant, ShaderStage Pixel, ShaderStage Inputs, ShaderStage Tessellation, bool UsesVertexColor,
+    Func<string[]?, bool?> Discards)
 {
     public bool Complete => Pixel.Complete && Inputs.Complete && Tessellation.Complete &&
         (Pixel.Available || Inputs.Available || Tessellation.Available);
@@ -51,9 +52,9 @@ sealed class ShaderSource(string root)
             var sources = parts.Select(part => JoinLines(part.Text)).ToArray();
             var hintKeywords = sources.SelectMany(text => VariantPragma.Matches(text))
                 .SelectMany(match => Identifier.Matches(match.Groups[1].Value)).Select(token => token.Value).ToHashSet(StringComparer.Ordinal);
-            PassSource Expand(string stage, bool requireKnown = false)
+            PassSource Expand(string stage, bool requireKnown = false, string[]? variant = null)
             {
-                var source = new PassSource(this, stage, hintKeywords, requireKnown);
+                var source = new PassSource(this, stage, hintKeywords, requireKnown, variant);
                 foreach (string text in sources) source.Process(text, shader.Path, 0);
                 source.IndexFunctions(checkConstants);
                 return source;
@@ -71,8 +72,14 @@ sealed class ShaderSource(string root)
             // A possible branch can supply a missing resource, but cannot prove a color read.
             bool usesColor = checkVertexColor && fragment.Complete && vertexCode.Available && inputs.Complete && tessellation.Complete && ShaderVertexColor.Consumed(
                 vertex.UnknownGuards ? Expand("VERTEX", true) : vertex, pixel.UnknownGuards ? Expand("FRAGMENT", true) : pixel);
+            bool? Discards(string[]? variant)
+            {
+                var source = variant != null && (pixel.UnknownGuards || pixel.NeedsKeywords)
+                    ? Expand("FRAGMENT", variant: variant) : pixel;
+                return source.FragmentDiscard();
+            }
             yield return new(Get("Name"), Get("LightMode"), Get("Queue"), Get("RenderType"), Get("Blend"), Get("ZWrite"), Get("Cull"),
-                keywords, pixel.ClusterVariant, fragment, inputs, tessellation, usesColor);
+                keywords, pixel.ClusterVariant, fragment, inputs, tessellation, usesColor, Discards);
         }
     }
 
@@ -116,7 +123,7 @@ sealed class ShaderSource(string root)
 
     internal sealed record FunctionBody(string Result, string Parameters, string Body);
 
-    internal sealed class PassSource(ShaderSource project, string stage, HashSet<string> hintKeywords, bool requireKnown)
+    internal sealed class PassSource(ShaderSource project, string stage, HashSet<string> hintKeywords, bool requireKnown, string[]? variant = null)
     {
         readonly Dictionary<string, string> defines = [];
         readonly HashSet<string> undefined = [], visiting = [];
@@ -125,6 +132,7 @@ sealed class ShaderSource(string root)
         readonly HashSet<string> instanceSetup = [];
         readonly StringBuilder code = new();
         public string Text { get; private set; } = "";
+        public bool NeedsKeywords { get; private set; }
         public bool UnknownGuards { get; private set; }
         public bool Complete { get; private set; } = true;
         public bool StageGuard { get; private set; }
@@ -143,10 +151,16 @@ sealed class ShaderSource(string root)
             if (name is "0" or "1") result = name == "1";
             else if (defines.TryGetValue(name, out var value)) result = test.Groups[2].Success || value.Trim('(', ')', ' ') != "0";
             else if (name.StartsWith("SHADER_STAGE_", StringComparison.Ordinal)) result = name == "SHADER_STAGE_" + stage;
-            else if (undefined.Contains(name) || Regex.IsMatch(name, @"(?i)depth_?only|shadow_?caster|depth_?normals")) result = false;
+            else if (undefined.Contains(name)) result = false;
+            else if (variant != null && (variant.Contains(name) || Keywords.Contains(name) || hintKeywords.Contains(name))) result = variant.Contains(name);
+            else if (Regex.IsMatch(name, @"(?i)depth_?only|shadow_?caster|depth_?normals")) result = false;
             else if (name is "INSTANCING_ON" or "PROCEDURAL_INSTANCING_ON" or "DOTS_INSTANCING_ON" ||
                 Keywords.Contains(name) || hintKeywords.Contains(name) || Regex.IsMatch(name, @"^(?:_|UNITY_|SHADER_|USE_)")) result = null;
-            else result = false;
+            else
+            {
+                NeedsKeywords = variant == null;
+                result = false;
+            }
             return test.Groups[1].Length > 0 ? !result : result;
         }
 
@@ -270,7 +284,16 @@ sealed class ShaderSource(string root)
         public FunctionBody? Entry(string entry) =>
             EntryNames(entry).Where(bodies.ContainsKey).ToArray() is [var name] ? SingleFunction(name) : null;
 
-        public ShaderStage Reachable(string entry)
+        public bool? FragmentDiscard()
+        {
+            if (UnknownGuards || NeedsKeywords || Entry("fragment") == null || defines.ContainsKey("clip") || defines.ContainsKey("discard")) return null;
+            var stage = Reachable("fragment", requireUnique: true);
+            if (!stage.Available) return null;
+            if (Regex.IsMatch(stage.Code, @"\b(?:clip\s*\(|discard\b)")) return true;
+            return Regex.IsMatch(stage.Code, @"\bAlphaDiscard\s*\(") ? null : false;
+        }
+
+        public ShaderStage Reachable(string entry, bool requireUnique = false)
         {
             var names = EntryNames(entry).ToArray();
             bool complete = Complete && (!entries.ContainsKey(entry) || names.All(name =>
@@ -291,7 +314,11 @@ sealed class ShaderSource(string root)
             {
                 if (!seen.Add(id)) continue;
                 if (defines.TryGetValue(id, out var macro)) Add(macro);
-                if (bodies.TryGetValue(id, out var functions)) foreach (var function in functions) Add(function.Body);
+                if (bodies.TryGetValue(id, out var functions))
+                {
+                    if (requireUnique && functions.Count != 1) complete = false;
+                    foreach (var function in functions) Add(function.Body);
+                }
             }
             return new(result.ToString(), complete);
         }

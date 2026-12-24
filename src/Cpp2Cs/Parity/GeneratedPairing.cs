@@ -20,7 +20,7 @@ static class GeneratedPairing
     {
         var aliases = CaptureAliases(originals, candidates);
         IEnumerable<string> Witnesses(GeneratedBody body) => body.Callees.Concat(body.Witnesses).Concat(body.Captures.Where(c => aliases.ContainsKey((body.Owner, c.Scope, c.Name))).Select(c => $"capture:{c.Scope}:{c.Name}"));
-        static (string, string, string) Group(GeneratedBody b) => (b.Owner, b.Kind, b.Signature);
+        static (string Owner, string Kind, string Signature) Group(GeneratedBody b) => (b.Owner, b.Kind, b.Signature);
         var groups = candidates.ToLookup(Group);
         List<GeneratedPair> result = [];
         foreach (var family in originals.GroupBy(Group))
@@ -30,6 +30,11 @@ static class GeneratedPairing
             void Accept(GeneratedPair pair)
             {
                 result.Add(pair); left.Remove(pair.Original); right.Remove(pair.Candidate);
+            }
+            if (family.Key.Kind == "state")
+            {
+                if (left.Count == 1 && right.Count == 1) Accept(new(left.Single(), right.Single()));
+                continue;
             }
             var comparer = HashSet<string>.CreateSetComparer();
             var exact = right.ToLookup(b => b.Callees, comparer);

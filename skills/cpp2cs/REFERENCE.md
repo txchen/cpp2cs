@@ -2,7 +2,7 @@
 
 ## Source provenance
 
-Use one header on line 1. Keep `// cpp2cs: Example.dll!0x02000002 | method=lift-t0 | tool=0.27.0` for a Tier 0 lift. Use `scaffold` for declarations and `lift-t1` for offline Tier 1. Keep `// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.27.0` above shader metadata when no GUID is available. Preserve the actual tool version. Add optional fields such as `| upstream=ExampleMiddleware`. Put `// mod: <concise reason>` above intentional deviations only. A recovery correction is not a mod.
+Use one header on line 1. Keep `// cpp2cs: Example.dll!0x02000002 | method=lift-t0 | tool=0.28.0` for a Tier 0 lift. Use `scaffold` for declarations and `lift-t1` for offline Tier 1. Keep `// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.28.0` above shader metadata when no GUID is available. Preserve the actual tool version. Add optional fields such as `| upstream=ExampleMiddleware`. Put `// mod: <concise reason>` above intentional deviations only. A recovery correction is not a mod.
 
 ```sh
 cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --json manifests/provenance.json --fail-on-missing
@@ -42,7 +42,7 @@ Compare program indices, keywords when present, and pass states. Follow each pac
 
 ## Shader Recovery Verification Gate
 
-After each reconstruction, check the nine default rules. Run `cpp2cs verify-shaders --project DIR [--dxbc FILE] [--check-constants] [--json FILE] [--tsv FILE] [--strict]`. **Zero Metal or Vulkan compile errors do not prove visual fidelity.**
+After each reconstruction, check the ten default rules. Run `cpp2cs verify-shaders --project DIR [--dxbc FILE] [--check-constants] [--json FILE] [--tsv FILE] [--strict]`. **Zero Metal or Vulkan compile errors do not prove visual fidelity.**
 
 ```sh
 cpp2cs inspect-shaders --in raw-project/Assets --disasm --out shaders.json
@@ -57,7 +57,8 @@ Read `incompletePasses` as a coverage warning, not a count of skipped passes. If
 |---|---|
 | `SHADER_CONST_MISMATCH` | Opt in with `--dxbc shaders.json --check-constants`. MEDIUM, or HIGH with `--strict`. Compare missing distinctive literals with the original `l(...)` operands. Check reachable includes on complete stages. Check arithmetic on numeric literals, including referenced constant arrays. The check folds parentheses, signs, `+`, `-`, `*` and `/`. |
 | `SHADER_LINEAR_CONTRAST_MIDPOINT` | HIGH. Pixel DXBC uses ±0.21763764. In the reachable fragment, use `(rgb - 0.21763764) * _Contrast + 0.21763764`. The Linear midpoint is `0.5^2.2`. Check dark tones on the GPU. |
-| `SHADER_MISSING_DISCARD` | HIGH. Compare pixel `discard_nz` and `discard_z` with the forward fragment. Follow local includes and the active pass defines. A depth-only `clip()` cannot fix an opaque AlphaTest quad. |
+| `SHADER_MISSING_DISCARD` | HIGH. Restore `clip()` or `discard` for the indicated pixel variant. If the gate cannot compare any pixel variant of an opaque AlphaTest forward pass, it checks the fragment for clipping. |
+| `SHADER_EXTRA_DISCARD` | HIGH. Check the extra `clip()` or `discard` under the reported keywords. Review multiple passes and unresolved guards manually. |
 | `SHADER_VFX_BUFFER_MISSING` | HIGH. Restore structured and byte-address buffer reads before computing vertex positions. Check the live effect. |
 | `SHADER_UNUSED_DXBC_TEXTURE` | HIGH. Trace each RDEF or YAML texture slot to a sample, gather or load. A ShaderLab property or sampler declaration is insufficient. |
 | `SHADER_UNUSED_DXBC_UNIFORM` | HIGH. Trace each custom `used: true` variable into a reachable expression. Restore missing factors such as `_GlobalWindScale` and `_MinWind`. Declarations do not count. Ignore the ShaderGraph engine flag `_AlphaToMaskAvailable`. |
@@ -216,7 +217,9 @@ The gate replaces a scene-only count. It cannot see all reflection, dynamically 
 
 ## Scoped verification and slice idioms
 
-Start with a **full-assembly convergence sweep** across every recovered game and middleware assembly. Select each original image with `--assembly NAME`. Use `--assembly-alias ExampleMiddleware=Game.Middleware --assembly-alias ExampleTools=Game.Middleware` for a merge. Supply the final DLLs in `--assemblies DIR` or add their directory as `--reference DIR` for source. Use direct original-to-final mappings, not chains. Recheck baselines when the map or policy changes. Under policy `cpp2cs.m4.18`, clear all `HIGH` findings first and then inspect the sharpened `MEDIUM CALLEE_MISSING` queue; devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` struct/math wrappers are already normalized.
+Start with a **full-assembly convergence sweep** across every recovered game and middleware assembly. Select each original image with `--assembly NAME`. Use `--assembly-alias ExampleMiddleware=Game.Middleware --assembly-alias ExampleTools=Game.Middleware` for a merge. Supply the final DLLs in `--assemblies DIR` or add their directory as `--reference DIR` for source. Use direct original-to-final mappings, not chains. Recheck baselines when the map or policy changes. Under policy `cpp2cs.m4.19`, clear all `HIGH` findings first and then inspect the sharpened `MEDIUM CALLEE_MISSING` queue; devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` struct/math wrappers are already normalized.
+
+Compare the native and candidate `MoveNext()` type names in each finding. A changed `d__` ordinal alone is not a defect. Check the declaring type and owner signature before you assign an ambiguous overload.
 
 For `verify --assemblies`, try the target references first. The verifier can supply a `netstandard` facade for 2.0 and 2.1. Check `compile` entries even if other assemblies have findings. Fix the proof diagnostics and rerun before you write a baseline.
 
@@ -316,7 +319,7 @@ The tables list 80 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 |---|---|---|
 | `CONST_STRING_MISSING` | H | A functional literal is missing after classifying all proven sinks. |
 | `LOG_STRING_MISSING` | L | A diagnostic-only literal, exception message or caller-path literal is missing. |
-| `CONST_FLOAT_MISSING` | M | A non-trivial scalar literal is missing after sign-use normalization and relative tolerance 0.0001. |
+| `CONST_FLOAT_MISSING` | M | Trace the missing scalar to `ldc.r4` or a direct readonly field initializer for `Single`. Allow relative error 0.0001. Skip common scales and masks. |
 | `CONST_FLOAT_MULTIPLICITY` | M | An opted-in compact math body uses a proven non-trivial literal fewer times. |
 | `VECTOR_COMPONENT_MISMATCH` | H | A getter's single proven vector component differs. |
 | `VECTOR_AXIS_COMPARE_MISMATCH` | H | Tracked Vector2/Vector3 axis comparisons swap components (.x/.y/.z) on the same source pair or strictly invert canonical comparison polarity on a single-comparison return or guard. |

@@ -3,7 +3,7 @@ name: cpp2cs
 description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, track source provenance and manual recovery risk, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity metadata drift, silent degradation and portability, restore texture compression, inspect serialized shaders, lift DXBC to named HLSL with lift-shader, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Check for `0.27.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
+Run `cpp2cs --version`. Check for `0.28.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
 ## Choose the starting point
 
@@ -28,7 +28,7 @@ Keep a single line 1 header: `// cpp2cs: <origin> | method=<method> | tool=<vers
 
 ## Verify early
 
-Run a **full-assembly convergence sweep** with `verify --out work` across all recovered assemblies (including middleware) after tool upgrades, middleware recovery and each major milestone. Use `work/src` or add `--assemblies DLL_DIR` for compiled candidates. Repeat `--assembly-alias ExampleMiddleware=Game.Middleware` for renamed or merged dependencies. Review findings under policy `cpp2cs.m4.18`; do not carry over an older baseline. After closing `HIGH` items, triage the sharpened `MEDIUM CALLEE_MISSING` queue (devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers are already reconciled).
+Run a **full-assembly convergence sweep** with `verify --out work` across all recovered assemblies (including middleware) after tool upgrades, middleware recovery and each major milestone. Use `work/src` or add `--assemblies DLL_DIR` for compiled candidates. Repeat `--assembly-alias ExampleMiddleware=Game.Middleware` for renamed or merged dependencies. Review findings under policy `cpp2cs.m4.19`; do not carry over an older baseline. After closing `HIGH` items, triage the sharpened `MEDIUM CALLEE_MISSING` queue (devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers are already reconciled).
 
 Use `--type NAME` or `--type-prefix PREFIX` for fast iterations. Add `--check-extra-game-calls` to investigate fabricated calls. Report the exact scope, passed count and open items. Only a clean, whole-selection source run publishes `work/verified`. For baselines and report fields see [data contracts](REFERENCE.md#version-1-data-contracts).
 
@@ -37,6 +37,7 @@ Use `--type NAME` or `--type-prefix PREFIX` for fast iterations. Add `--check-ex
 - `UNITY_OBJECT_NULL_COALESCING`: never use `??`, `??=` or `?.` on a `UnityEngine.Object` subclass. Use Unity equality or its bool conversion where native code tests object lifetime. Preserve a native null trap rather than adding a fallback.
 - `CTOR_MISSING_INIT`: check `.ctor` and `.cctor`, including non-serialized collections, arrays and nonzero defaults. Check the owning instance, not a new child.
 - `RETURN_VALUE_IGNORED`: follow both arms of each bool or integer status check. Restore the branch, not just the call.
+- Inspect the paired `MoveNext()` types for async and iterator methods. Review unpaired overloads manually. For `CONST_FLOAT_MISSING`, compare the native scalar load with the candidate literal or readonly initializer.
 - `FIELD_MISSING`: check the parameter and backing field for inlined getter chains. Follow non-`this` writes through field loads and getters. A read is not a write. Check the receiver and setter.
 - `BRANCH_POLARITY_MISMATCH`: compare boolean getter and field guards (`!flag && cond` vs `flag || cond`, `if (flag)` vs `if (!flag)`) against their native short-circuit outcome and guarded landmark.
 - `COMPARE_DIRECTION_MISMATCH`: check relational (`<`/`<=` vs `>`/`>=`) and equality (`==` vs `!=`) numeric comparisons on matched constants or fields against their guarded landmark or boolean outcome.
@@ -75,7 +76,7 @@ Review stage coverage. An incomplete URP `Blit.hlsl` vertex entry does not suppr
 
 For hand-translated HLSL, add `--check-constants` with `--dxbc`. Trace each `SHADER_CONST_MISMATCH` to the original operand. It is MEDIUM, or HIGH with `--strict`.
 
-Check all nine default rules. Require zero HIGH findings: `SHADER_LINEAR_CONTRAST_MIDPOINT` (Linear contrast uses 0.21763764, not 0.5), `SHADER_MISSING_DISCARD`, `SHADER_VFX_BUFFER_MISSING`, `SHADER_UNUSED_DXBC_TEXTURE`, `SHADER_UNUSED_DXBC_UNIFORM`, `SHADER_VERTEX_INPUT_MISMATCH`, `SHADER_MISSING_FORWARD_PLUS`. Review MEDIUM findings: `SHADER_PREMULTIPLY_ALPHA_MISSING`, `SHADER_UNDECLARED_MATERIAL_KEYWORD`. Exit 2 blocks on HIGH or, with `--strict`, any finding. Otherwise the check exits 0. [Triage each code](REFERENCE.md#shader-recovery-verification-gate), check DXBC matches and incomplete passes, then compare output on the target GPU.
+Check all ten default rules. Require zero HIGH findings: `SHADER_LINEAR_CONTRAST_MIDPOINT` (Linear contrast uses 0.21763764, not 0.5), `SHADER_MISSING_DISCARD`, `SHADER_EXTRA_DISCARD`, `SHADER_VFX_BUFFER_MISSING`, `SHADER_UNUSED_DXBC_TEXTURE`, `SHADER_UNUSED_DXBC_UNIFORM`, `SHADER_VERTEX_INPUT_MISMATCH`, `SHADER_MISSING_FORWARD_PLUS`. Review MEDIUM findings: `SHADER_PREMULTIPLY_ALPHA_MISSING`, `SHADER_UNDECLARED_MATERIAL_KEYWORD`. Exit 2 blocks on HIGH or, with `--strict`, any finding. Otherwise the check exits 0. [Triage each code](REFERENCE.md#shader-recovery-verification-gate), check DXBC matches and incomplete passes, then compare output on the target GPU.
 
 ## Runtime and release
 

@@ -14,7 +14,7 @@ sealed class ShaderParameters
     }
 
     sealed record Layout(List<ShaderBuffer> Buffers, List<ShaderBinding> Bindings);
-    sealed record Variant(string Stage, Layout Common, Layout Local, string[] Keywords);
+    sealed record Variant(string Stage, Layout Common, Layout Local, string[]? Keywords);
     string[] keywordNames = [];
     readonly Dictionary<int, List<Variant>> variants = [];
     readonly Dictionary<int, List<(int Start, int Length, int Blob)>> segments = [];
@@ -84,11 +84,13 @@ sealed class ShaderParameters
         return [.. field.Items(key).SelectMany(item => item.Children).Select(f => f.Value)];
     }
 
-    string[] Keywords(Field row)
+    string[]? Keywords(Field row)
     {
         string[] names = Values(row, "m_Keywords");
-        if (names.Length != 0 || keywordNames.Length == 0) return names;
+        if (names.Length != 0) return names;
         string packed = row.Get("m_KeywordIndices");
+        if (packed.Length == 0 && !row.Items("m_KeywordIndices").Any())
+            return row.Children.Any(f => (f.Key is "m_Keywords" or "m_KeywordIndices") && (f.Value is "" or "[]")) ? [] : null;
         List<int> indices = [];
         if (packed.Length > 0 && packed.Length % 4 == 0 && packed.All(char.IsAsciiHexDigit))
         {
@@ -97,10 +99,11 @@ sealed class ShaderParameters
         }
         else foreach (string item in Values(row, "m_KeywordIndices"))
         {
-            if (!int.TryParse(item, out int index)) return [];
+            if (!int.TryParse(item, out int index)) return null;
             indices.Add(index);
         }
-        return indices.All(i => i >= 0 && i < keywordNames.Length) ? [.. indices.Select(i => keywordNames[i])] : [];
+        if (indices.Count == 0 && packed != "[]") return null;
+        return indices.All(i => i >= 0 && i < keywordNames.Length) ? [.. indices.Select(i => keywordNames[i])] : null;
     }
 
     static void AddPairs(Field parent, string map)
@@ -242,7 +245,7 @@ sealed class ShaderParameters
             var candidates = choices.Where(c => c.Stage == "" || c.Stage == stage).ToArray();
             if (candidates.Length == 0) continue;
             var variant = candidates[0];
-            if (variant.Keywords.Length > 0 && candidates.All(c => c.Keywords.SequenceEqual(variant.Keywords)))
+            if (variant.Keywords != null && candidates.All(c => c.Keywords?.SequenceEqual(variant.Keywords) == true))
                 programs[ordinal] = program = program with { Keywords = variant.Keywords };
             if (candidates.Skip(1).All(c => Same(c.Common, variant.Common) && Same(c.Local, variant.Local)))
                 Recover(program, variant);

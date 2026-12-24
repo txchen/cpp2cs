@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.27.0-$rid.tar.gz"
+archive="cpp2cs-v0.28.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.27.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.28.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.27.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.28.0 --source ./packages
 ```
 
 ### Agent skill
@@ -134,7 +134,9 @@ See the [silent-degradation recovery playbook](skills/cpp2cs/SKILL.md#silent-deg
 
 `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
 
-`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. Policy `cpp2cs.m4.18` matches inlined reads through trivial getters on method parameters. It sharpens `MEDIUM CALLEE_MISSING` by reconciling devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers, and invalidates earlier baselines. Review the findings before you write a new baseline.
+`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. Policy `cpp2cs.m4.19` matches inlined reads through trivial getters on method parameters. It sharpens `MEDIUM CALLEE_MISSING` by reconciling devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers, and invalidates earlier baselines. Review the findings before you write a new baseline.
+
+`verify` pairs async and iterator `MoveNext()` bodies even when the compiler changes the `d__` number. Check both type names in the finding. Review ambiguous overloads manually. `CONST_FLOAT_MISSING` reports a missing non-trivial scalar literal. Check the native load against `ldc.r4` or a direct `static readonly float` initializer.
 
 For integer calls, `verify` compares a direct value with the same value plus or minus one. It checks aligned `int` arguments and `Int32.ToString` receivers. It skips loops and unknown sources.
 
@@ -149,8 +151,8 @@ Review raw Unity object null tests (`UNITY_OBJECT_NULL_COALESCING`), discarded s
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.27.0
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.27.0
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.28.0
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.28.0
 ```
 
 Use `// mod: <concise reason>` only above an intentional post-recovery behavior change. Do not mark unmodified recovery. Keep the headers as the source of truth. Regenerate the ledger instead of editing it:
@@ -224,7 +226,8 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 |---|---|
 | `SHADER_CONST_MISMATCH` | Opt in with `--dxbc shaders.json --check-constants`. Compare distinctive DXBC literals with reachable HLSL on complete stages. Review missing values against the instructions. MEDIUM by default, HIGH with `--strict`. |
 | `SHADER_LINEAR_CONTRAST_MIDPOINT` | HIGH: Pixel DXBC uses ±0.21763764. Restore the Linear contrast midpoint on both sides of the multiply instead of 0.5. |
-| `SHADER_MISSING_DISCARD` | HIGH: Restore forward fragment clipping. A depth-only clip does not remove solid squares. |
+| `SHADER_MISSING_DISCARD` | HIGH: Restore clipping in the indicated fragment variant. If the gate cannot compare any pixel variant of an opaque AlphaTest forward pass, it checks the fragment for clipping. |
+| `SHADER_EXTRA_DISCARD` | HIGH: Remove the extra `clip()` or `discard` from the indicated variant. The DXBC comparison requires a single pass and a resolved fragment. |
 | `SHADER_VFX_BUFFER_MISSING` | HIGH: Restore vertex or geometry reads of structured or byte-address buffers. |
 | `SHADER_UNUSED_DXBC_TEXTURE` | HIGH: Sample the bound texture. A property is not a sample. |
 | `SHADER_UNUSED_DXBC_UNIFORM` | HIGH: Read each custom uniform marked as used by RDEF or by a matching YAML binding and DXBC read. A property or constant buffer declaration is not a read. |

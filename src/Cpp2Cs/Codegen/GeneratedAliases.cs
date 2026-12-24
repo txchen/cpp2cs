@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using static Cpp2Cs.DeclarationJoin;
 
@@ -6,22 +7,29 @@ namespace Cpp2Cs;
 sealed record GeneratedAliases(
     Dictionary<string, string> Types,
     Dictionary<int, IMethodSymbol> LambdaMethods,
-    Dictionary<string, string>? ResolvedTypes,
-    System.Text.RegularExpressions.Regex? TypePattern,
+    HashSet<string> ResolvedTypes,
+    Regex? TypePattern,
     Dictionary<(string Owner, string Method), (string Owner, string Method)>? LambdaMembers)
 {
-    public MethodContract Align(MethodContract contract)
+    public MethodContract Align(MethodContract contract, FamilyComparison? comparison = null)
     {
         if (LambdaMembers != null) contract = FamilyComparison.AlignMembers(contract, LambdaMembers);
-        return ResolvedTypes == null ? contract : FamilyComparison.AlignTypes(contract, ResolvedTypes, TypePattern);
+        if (comparison != null && comparison.Types.Any(pair => Types.GetValueOrDefault(pair.Key) != pair.Value))
+        {
+            // A family can resolve a type that has conflicting aliases across families.
+            var local = new Dictionary<string, string>(Types);
+            foreach (var (key, value) in comparison.Types) local[key] = value;
+            return FamilyComparison.AlignTypes(contract, local, members: comparison.Members);
+        }
+        return FamilyComparison.AlignTypes(contract, Types, TypePattern, comparison?.Members);
     }
 
     public static GeneratedAliases Resolve(
-        ImageRow image, Metadata catalog, RuntimeTypes runtime, IAssemblySymbol candidate,
+        ImageRow image, Metadata catalog, RuntimeTypes runtime, IAssemblySymbol original, IAssemblySymbol candidate,
         IEnumerable<FamilyComparison> comparisons, IEnumerable<(int Index, IMethodSymbol Method)> methods)
     {
         var aliases = comparisons.Distinct().SelectMany(c => c.Types).Distinct().GroupBy(p => p.Key).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().Value);
-        var resolvedTypeAliases = ResolveStateMachineAliases(Enumerable.Range(image.Types.Start, image.Types.Count).Select(runtime.Name), candidate, aliases);
+        var resolvedTypeAliases = ResolveStateMachineAliases(Enumerable.Range(image.Types.Start, image.Types.Count).Select(runtime.Name), candidate, aliases, original);
         var displayClassAliases = ResolveDisplayClassAliases(
             Enumerable.Range(image.Types.Start, image.Types.Count).Select(i => (
                 runtime.Name(i),
@@ -29,8 +37,7 @@ sealed record GeneratedAliases(
             candidate,
             aliases);
         resolvedTypeAliases.UnionWith(displayClassAliases);
-        var resolvedTypeMap = resolvedTypeAliases.Count == 0 ? null : resolvedTypeAliases.ToDictionary(n => n, n => aliases[n], StringComparer.Ordinal);
-        var typePattern = resolvedTypeMap == null ? null : FamilyComparison.CompileTypePattern(resolvedTypeMap);
+        var typePattern = FamilyComparison.CompileTypePattern(aliases);
         var lambdaMethodAliases = ResolveLambdaMethodAliases(
             methods.Select(m => (m.Index, runtime.Name(catalog.Methods[m.Index].Owner), m.Method, runtime.Signature(m.Index))),
             candidate,
@@ -41,16 +48,14 @@ sealed record GeneratedAliases(
             lambdaMemberMap = [];
             foreach (var (methodIndex, candMethod) in lambdaMethodAliases)
             {
-                string nativeOwner = runtime.Name(catalog.Methods[methodIndex].Owner);
-                string candidateOwner = aliases.GetValueOrDefault(nativeOwner, nativeOwner);
-                lambdaMemberMap[($"{image.Name}!{nativeOwner}", catalog.Methods[methodIndex].Name)] =
-                    ($"{image.Name}!{candidateOwner}", candMethod.MetadataName);
+                string owner = $"{image.Name}!{runtime.Name(catalog.Methods[methodIndex].Owner)}";
+                lambdaMemberMap[(owner, catalog.Methods[methodIndex].Name)] = (owner, candMethod.MetadataName);
             }
         }
-        return new(aliases, lambdaMethodAliases, resolvedTypeMap, typePattern, lambdaMemberMap);
+        return new(aliases, lambdaMethodAliases, resolvedTypeAliases, typePattern, lambdaMemberMap);
     }
 
-    static bool TryParseStateMachineTypeName(string fullMetadataName, out string enclosing, out string prefix, out string aritySuffix)
+    internal static bool TryParseStateMachineTypeName(string fullMetadataName, out string enclosing, out string prefix, out string aritySuffix)
     {
         enclosing = "";
         prefix = "";
@@ -86,7 +91,16 @@ sealed record GeneratedAliases(
         return true;
     }
 
-    internal static HashSet<string> ResolveStateMachineAliases(IEnumerable<string> nativeTypeNames, IAssemblySymbol candidate, Dictionary<string, string> aliases)
+    static IMethodSymbol[] StateMachineOwners(INamedTypeSymbol? type, string method) =>
+        type == null ? [] : [.. type.GetMembers().OfType<IMethodSymbol>().Where(m => m.MetadataName == method ||
+            !m.ExplicitInterfaceImplementations.IsEmpty && Regex.Replace(m.MetadataName, @"\W", "-") == method).Take(2)];
+
+    static bool SameOwnerSignature(IMethodSymbol original, IMethodSymbol candidate) =>
+        original.IsStatic == candidate.IsStatic && original.Arity == candidate.Arity && original.RefKind == candidate.RefKind &&
+        NativeName(original.ReturnType) == NativeName(candidate.ReturnType) &&
+        original.Parameters.Select(p => (p.RefKind, NativeName(p.Type))).SequenceEqual(candidate.Parameters.Select(p => (p.RefKind, NativeName(p.Type))));
+
+    internal static HashSet<string> ResolveStateMachineAliases(IEnumerable<string> nativeTypeNames, IAssemblySymbol candidate, Dictionary<string, string> aliases, IAssemblySymbol? original = null)
     {
         HashSet<string> resolved = new(StringComparer.Ordinal);
         string[] allNative = [.. nativeTypeNames];
@@ -108,6 +122,12 @@ sealed record GeneratedAliases(
             string enclosingName = aliases.GetValueOrDefault(entry.Enclosing, entry.Enclosing);
             var enclosingType = candidate.GetTypeByMetadataName(enclosingName);
             if (enclosingType == null) continue;
+            string method = entry.Prefix[1..^4];
+            var candidates = StateMachineOwners(enclosingType, method);
+            var originals = StateMachineOwners(original?.GetTypeByMetadataName(entry.Enclosing), method);
+            if (candidates.Length > 1 || candidates.Length == 0 && method.IndexOfAny(['-', '<', '>', '[', ']']) >= 0) continue;
+            if (original != null && (originals.Length != 0 || candidates.Length != 0) &&
+                (originals is not [var before] || candidates is not [var after] || !SameOwnerSignature(before, after))) continue;
             var candidateMatches = enclosingType.GetTypeMembers()
                 .Where(nt => TryParseStateMachineNestedName(nt.MetadataName, out string p, out string a) && p == entry.Prefix && a == entry.Arity)
                 .ToArray();

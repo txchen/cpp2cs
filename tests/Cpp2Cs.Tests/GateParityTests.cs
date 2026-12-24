@@ -35,6 +35,175 @@ public class GateParityTests
         return MethodParity.Compare(native, 0, pe, member, null, options ?? Reports.Policy(null), null, (_, _) => false);
     }
 
+    [Theory]
+    [InlineData("async System.Threading.Tasks.Task", "await System.Threading.Tasks.Task.Yield();", "System.Void")]
+    [InlineData("System.Collections.IEnumerator", "yield return null;", "System.Boolean")]
+    public void VerifyRenumberedMoveNextIndependentlyOfKickoff(string result, string suspend, string moveResult)
+    {
+        var native = Body() with
+        {
+            Identity = Body().Identity with { DeclaringType = "Sample+<Run>d__42" },
+            Signature = $"Sample.dll!Sample+<Run>d__42::MoveNext()->{moveResult}",
+            Calls = [new(128, ["Sample.dll!Sample::Notify(System.Single)->System.Void"]) { Result = new("System.Void", Register.None, false, null) }],
+            Literals = [new(134, 4, BitConverter.SingleToUInt32Bits(0.2f), "0.2f")]
+        };
+        Finding[] Check(string action)
+        {
+            var bytes = Emit("Sample", $$"""
+                class Sample {
+                    static void Notify(float scale) {}
+                    public static {{result}} Run() { {{suspend}} {{action}} }
+                }
+                """);
+            using var pe = new PEReader(new MemoryStream(bytes));
+            var family = CilFamilies.Read(pe).Single(f => f.Owner.Contains("::Run("));
+            var kickoff = family.Bodies.Single(b => b.Identity.OwnerKey == null);
+            var expected = CilFamilies.Describe(native, family.Owner, "state", "MoveNext", 0);
+            var comparison = FamilyParity.Compare(kickoff, [native], [expected], family);
+            var paired = comparison.Pairs[native.Key];
+            Assert.NotEqual(native.Identity.DeclaringType, paired.Identity.DeclaringType);
+            var type = Type(bytes).ContainingAssembly.GetTypeByMetadataName(paired.Identity.DeclaringType)!;
+            var member = type.GetMembers("MoveNext").OfType<IMethodSymbol>().Single();
+            return MethodParity.Compare(comparison.AlignCalls(native), 0, pe, member, null, Reports.Policy(null), comparison, (_, _) => false);
+        }
+        Assert.Empty(Check("Notify(0.2f);"));
+        Assert.Contains(Check(""), f => f.Code == "CALLEE_MISSING" && f.Expected.Contains("::Notify("));
+        Assert.Contains(Check("Notify(1f);"), f => f.Code == "CONST_FLOAT_MISSING");
+    }
+
+    [Fact]
+    public void AlignIteratorSiblingCallsWithThePairedMoveNext()
+    {
+        static byte[] Iterator(string extra) => Emit("Sample", $$"""
+            class Sample {
+                {{extra}}
+                public static System.Collections.Generic.IEnumerable<int> Items() {
+                    try { yield return 1; } finally { Close(); }
+                }
+                public static System.Collections.Generic.IEnumerable<int> Items(int n) { yield return n; }
+                static void Close() {}
+            }
+            """);
+        var before = Iterator("");
+        var after = Iterator("static void Extra() {}");
+        using var originalPe = new PEReader(new MemoryStream(before));
+        using var candidatePe = new PEReader(new MemoryStream(after));
+        var original = CilFamilies.Read(originalPe);
+        var candidates = CilFamilies.Read(candidatePe).ToDictionary(f => f.Owner);
+        var comparisons = original.Where(f => f.Owner.Contains("::Items(")).ToDictionary(f => f.Owner, f =>
+            FamilyParity.Compare(f.Bodies.Single(b => b.Identity.OwnerKey == null),
+                [f.Bodies.Single(b => b.Identity.OwnerKey != null)], f.Generated, candidates[f.Owner]));
+        var source = Type(before).ContainingAssembly;
+        var assembly = Type(after).ContainingAssembly;
+        var aliases = new BinarySample().Read((pe, metadata) => GeneratedAliases.Resolve(metadata.Images[0], metadata,
+            new(pe, metadata, Registrations.Find(pe, metadata)), source, assembly, comparisons.Values, []));
+        var family = original.Single(f => f.Owner.Contains("::Items()"));
+        var kickoff = family.Bodies.Single(b => b.Identity.OwnerKey == null);
+        var moveNext = family.Bodies.Single(b => b.Identity.OwnerKey != null);
+        string owner = moveNext.Identity.DeclaringType;
+        string targetName = aliases.Types[owner];
+        var target = assembly.GetTypeByMetadataName(targetName)!;
+        Assert.Contains(targetName, aliases.Types.Keys);
+        var aligned = aliases.Align(kickoff, comparisons[family.Owner]);
+        Assert.Contains(aligned.Calls, c => c.Candidates.Any(s => s.Contains($"{targetName}::.ctor(")));
+        var methods = source.GetTypeByMetadataName(owner)!.GetMembers().OfType<IMethodSymbol>();
+        foreach (string callee in new[] { ".ctor", "<>m__Finally1" })
+        {
+            var sibling = original.SelectMany(f => f.Bodies).Single(b => b.Identity.DeclaringType == owner &&
+                b.Key != moveNext.Key && b.Calls.Any(c => c.Candidates.Any(s => s.Contains($"{owner}::{callee}("))));
+            string name = methods.Single(m => m.MetadataToken == sibling.Identity.Token).MetadataName;
+            var member = target.GetMembers(name).OfType<IMethodSymbol>().Single();
+            var native = sibling with { CompleteExtent = true };
+            var findings = MethodParity.Compare(aliases.Align(native), 0, candidatePe, member, null, Reports.Policy(null), null, (_, _) => false);
+            Assert.DoesNotContain(findings, f => f.Code == "CALLEE_MISSING");
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RequireOneExplicitInterfaceStateMachineOwner(bool overloaded)
+    {
+        IAssemblySymbol Assembly(string extra) => Type(Emit("Sample", $$"""
+            using System.Threading.Tasks;
+            interface IRunner { Task Run(int n); {{(overloaded ? "Task Run(string s);" : "")}} }
+            class Sample : IRunner {
+                {{extra}}
+                async Task IRunner.Run(int n) { await Task.Yield(); }
+                {{(overloaded ? "Task IRunner.Run(string s) => Task.CompletedTask;" : "")}}
+            }
+            """)).ContainingAssembly;
+        Dictionary<string, string> aliases = [];
+        const string owner = "Sample+<IRunner-Run>d__0";
+        GeneratedAliases.ResolveStateMachineAliases([owner], Assembly("static void Extra() {}"), aliases, Assembly(""));
+        if (overloaded) Assert.Empty(aliases);
+        else Assert.Equal("Sample+<IRunner-Run>d__1", aliases[owner]);
+    }
+
+    [Fact]
+    public void RejectRenumberedMoveNextWhenTheOwnerParameterChanges()
+    {
+        static IAssemblySymbol Assembly(string parameter) => Type(Emit("Sample", $$"""
+            using System.Threading.Tasks;
+            class Sample {
+                public static async Task Run({{parameter}}) { await Task.Yield(); }
+            }
+            """)).ContainingAssembly;
+        Dictionary<string, string> aliases = [];
+        GeneratedAliases.ResolveStateMachineAliases(["Sample+<Run>d__42"], Assembly("string s"), aliases, Assembly("int n"));
+        Assert.Empty(aliases);
+    }
+
+    [Fact]
+    public void DoNotAssignDriftedAsyncOverloadsByBodySimilarity()
+    {
+        var bytes = Emit("Sample", """
+            using System.Threading.Tasks;
+            class Sample {
+                public static async Task Run(int n) { await Task.Yield(); }
+                public static async Task Run(string s) { await Task.Yield(); }
+            }
+            """);
+        Dictionary<string, string> aliases = [];
+        var partial = Emit("Sample", """
+            using System.Threading.Tasks;
+            class Sample {
+                public static Task Run(int n) => Task.CompletedTask;
+                public static async Task Run(string s) { await Task.Yield(); }
+            }
+            """);
+        GeneratedAliases.ResolveStateMachineAliases(["Sample+<Run>d__42"], Type(partial).ContainingAssembly, aliases, Type(bytes).ContainingAssembly);
+        Assert.Empty(aliases);
+        using var pe = new PEReader(new MemoryStream(bytes));
+        var states = CilFamilies.Read(pe).SelectMany(f => f.Generated).Where(b => b.Kind == "state").ToArray();
+        Assert.Equal(2, states.Length);
+        var first = states[0];
+        var other = states[1] with { Owner = first.Owner, Witnesses = ["field:other"] };
+        Assert.Empty(GeneratedPairing.Match([first, other], [first with { Key = "candidate" }]));
+    }
+
+    [Fact]
+    public void CompareScalarLoadsWithInlineAndReadonlySingles()
+    {
+        var sample = new BinarySample();
+        sample.Image[512] = 0xf3;
+        sample.Data(272, 12 << 16);
+        sample.Data(0, BitConverter.SingleToInt32Bits(0.2f));
+        var native = sample.Root();
+        var bytes = Emit("Sample", """
+            class Sample {
+                static readonly float Scale = 0.2f;
+                static readonly float Angle = 90f;
+                public static float Read() => Scale;
+                public static float Wrong() => Angle;
+                public static float Near() => 0.20001f;
+            }
+            """);
+        Assert.Empty(Compare(native, bytes, "Read"));
+        Assert.Empty(Compare(native, bytes, "Near"));
+        Assert.Contains(Compare(native, bytes, "Wrong"), f => f.Code == "CONST_FLOAT_MISSING" && f.Expected.Contains("0.2f"));
+    }
+
     [Fact]
     public void VerifyRenamedDllWithRepeatedAliasesAndKeepOriginalKeys()
     {

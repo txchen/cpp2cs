@@ -11,6 +11,18 @@ public class AlignedCallTests
 {
     static MethodContract Body() => new("Sample", "", 0, new("Sample.dll", "View", 1, 0, null)) { CompleteExtent = true };
 
+    [Fact]
+    public void AllowRoundingAtASingleArgument()
+    {
+        MethodContract Call(float value) => Body() with
+        {
+            Calls = [new(10, ["Scale"]) { Result = new("System.Void", default, false, null),
+                Arguments = [new(0, "value", "System.Single", new("scalar", FormattableString.Invariant($"{value:R}f"), BitConverter.SingleToUInt32Bits(value)))] }]
+        };
+        Assert.Empty(AlignedCallParity.Compare(Call(0.2f), Call(0.20001f), 0));
+        Assert.Equal("CALL_FLOAT_ARG_MISMATCH", Assert.Single(AlignedCallParity.Compare(Call(0.2f), Call(1f), 0)).Code);
+    }
+
     [CatalogTheory]
     [InlineData("System.Int32", "integer", 20, 0, "CALL_SMALL_INT_ARG_MISMATCH")]
     [InlineData("System.Int32", "integer", 200, 0, "CALL_INT_ID_MISSING")]

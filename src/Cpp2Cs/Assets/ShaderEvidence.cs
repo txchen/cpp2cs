@@ -10,7 +10,7 @@ sealed record ShaderResources
     public HashSet<float> Constants { get; } = [];
 }
 
-sealed record ShaderEvidence(bool Discard, bool LinearMidpoint, bool AdditionalLights, string Alpha, ShaderResources Pixel, ShaderResources Inputs,
+sealed record ShaderEvidence(ShaderPass[] Passes, ShaderProgram[] Pixels, bool LinearMidpoint, bool AdditionalLights, string Alpha, ShaderResources Pixel, ShaderResources Inputs,
     ShaderResources Tessellation, HashSet<string> Buffers, bool NoVertexColor)
 {
     sealed record Report(ShaderInspection.Shader[] Shaders);
@@ -54,7 +54,7 @@ sealed record ShaderEvidence(bool Discard, bool LinearMidpoint, bool AdditionalL
         ShaderResources pixel = new(), inputs = new(), tessellation = new();
         HashSet<string> buffers = [];
         bool lights = false, linearMidpoint = false;
-        List<bool> discards = [];
+        List<ShaderProgram> pixels = [];
         HashSet<string> alpha = [];
         foreach (var program in shader.Programs)
         {
@@ -64,7 +64,7 @@ sealed record ShaderEvidence(bool Discard, bool LinearMidpoint, bool AdditionalL
             var lines = program.Instructions;
             if (stage == "ps")
             {
-                discards.Add(lines?.Any(line => Regex.IsMatch(line, @"^discard_(?:nz|z)\b")) == true);
+                pixels.Add(program);
                 alpha.Add(AlphaOutput(lines));
                 linearMidpoint |= lines?.Any(line => Regex.IsMatch(line, @"\bl\((?:[^()]*,)?\s*-?0\.21763764\s*[,)]")) == true;
             }
@@ -108,13 +108,12 @@ sealed record ShaderEvidence(bool Discard, bool LinearMidpoint, bool AdditionalL
         bool onlyAuxiliary = passes.Length > 0 && passes.All(p => Regex.IsMatch(
             p.Tags?.FirstOrDefault(t => t.Key.Equals("LightMode", StringComparison.OrdinalIgnoreCase)).Value ?? p.Name ?? "",
             @"(?i)depth|shadow|meta|motionvectors|gbuffer"));
-        bool covered = !onlyAuxiliary && discards.Count >= passes.Length;
-        bool discard = covered && discards.Contains(true) && (passes.Length == 1 || discards.All(d => d));
+        bool covered = !onlyAuxiliary && pixels.Count >= passes.Length;
         var vertices = shader.Programs.Where(p => p.Model == "vs_5_0").ToArray();
         // An empty list can mean the input signature was stripped.
         bool noVertexColor = vertices.Length > 0 && vertices.All(p => p.Inputs is { Count: > 0 } &&
             !p.Inputs.Any(i => Regex.IsMatch(i.Name, @"^(?i:COLOR)\d*$") && i.UsedMask != 0));
-        return new(discard, linearMidpoint, !onlyAuxiliary && lights, covered && alpha.Count == 1 ? alpha.Single() : "unknown",
+        return new(passes, [.. pixels], linearMidpoint, !onlyAuxiliary && lights, covered && alpha.Count == 1 ? alpha.Single() : "unknown",
             pixel, inputs, tessellation, buffers, noVertexColor);
     }
 

@@ -9,16 +9,18 @@ record FamilyComparison(Dictionary<string, MethodContract> Pairs, ILookup<string
                 @"(?<![\w.+`])(?:" + string.Join('|', types.Keys.OrderByDescending(k => k.Length).Select(System.Text.RegularExpressions.Regex.Escape)) + @")(?![\w+`])",
                 System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
-    public static MethodContract AlignTypes(MethodContract body, IReadOnlyDictionary<string, string> types, System.Text.RegularExpressions.Regex? compiled = null)
+    public static MethodContract AlignTypes(MethodContract body, IReadOnlyDictionary<string, string> types,
+        System.Text.RegularExpressions.Regex? compiled = null, IReadOnlyDictionary<string, string>? members = null)
     {
-        if (types.Count == 0) return body;
-        var regex = compiled ?? CompileTypePattern(types)!;
-        bool requireNestedGenerated = types.Keys.All(k => k.Contains("+<", StringComparison.Ordinal));
+        if (types.Count == 0 && members is not { Count: > 0 }) return body;
+        var regex = compiled ?? CompileTypePattern(types);
+        bool requireNestedGenerated = members is not { Count: > 0 } && types.Keys.All(k => k.Contains("+<", StringComparison.Ordinal));
         string Align(string signature)
         {
             if (requireNestedGenerated && !signature.Contains("+<", StringComparison.Ordinal)) return signature;
             string[] parts = signature.Split(" slot ", 2);
-            parts[0] = regex.Replace(parts[0], m => types[m.Value]);
+            if (members != null && members.TryGetValue(parts[0], out var member)) parts[0] = member;
+            else if (regex != null) parts[0] = regex.Replace(parts[0], m => types[m.Value]);
             return string.Join(" slot ", parts);
         }
         string AlignCapture(string owner)
@@ -78,20 +80,7 @@ record FamilyComparison(Dictionary<string, MethodContract> Pairs, ILookup<string
         return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })], GuardReturnChoices = [.. body.GuardReturnChoices.Select(g => g with { Callee = Align(g.Callee) })], ConsumedQueryCalls = [.. body.ConsumedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })], DiscardedQueryCalls = [.. body.DiscardedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })] };
     }
 
-    public MethodContract AlignCalls(MethodContract body)
-    {
-        if (Members.Count == 0 && Types.Count == 0) return body;
-        string? pattern = Types.Count == 0 ? null : @"(?<![\w.+`])(?:" + string.Join('|', Types.Keys.Select(System.Text.RegularExpressions.Regex.Escape)) + @")(?![\w+`])";
-        string Align(string signature)
-        {
-            string[] parts = signature.Split(" slot ", 2);
-            if (Members.TryGetValue(parts[0], out var member)) parts[0] = member;
-            else if (pattern != null)
-                parts[0] = System.Text.RegularExpressions.Regex.Replace(parts[0], pattern, m => Types[m.Value]);
-            return string.Join(" slot ", parts);
-        }
-        return body with { Calls = [.. body.Calls.Select(c => c with { Candidates = [.. c.Candidates.Select(Align)] })], Delegates = [.. body.Delegates.Select(d => d with { Method = Align(d.Method) })], TailMergeCallArgs = [.. body.TailMergeCallArgs.Select(t => t with { Callee = Align(t.Callee) })], GuardReturnChoices = [.. body.GuardReturnChoices.Select(g => g with { Callee = Align(g.Callee) })], ConsumedQueryCalls = [.. body.ConsumedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })], DiscardedQueryCalls = [.. body.DiscardedQueryCalls.Select(q => q with { Callee = Align(q.Callee) })] };
-    }
+    public MethodContract AlignCalls(MethodContract body) => AlignTypes(body, Types, members: Members);
 }
 
 static class FamilyParity

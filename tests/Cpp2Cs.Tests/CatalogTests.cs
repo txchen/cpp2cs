@@ -3145,7 +3145,7 @@ public partial class ParityTests
             {
                 public float GetDelay() => 1f;
                 public float SubDelay() => GetDelay() - 1.5f;
-                public float DivDelay() => GetDelay() / 2f;
+                public float DivDelay() => GetDelay() / 4f;
                 public float TwiceHelper() => GetDelay() + GetDelay();
             }
             """;
@@ -3172,7 +3172,7 @@ public partial class ParityTests
         };
         Assert.Empty(LiteralParity.Floats(addNegNative, subCil, 0, false));
 
-        // 2. Native compiles GetDelay() / 2f as mulss xmm0, [0.5f] (RIP-relative) -> must NOT FP
+        // 2. Native compiles GetDelay() / 4f as mulss xmm0, [0.25f] (RIP-relative) -> must NOT FP
         byte[] mulRecipCode = [0xf3, 0x0f, 0x59, 0x05, 0x00, 0x00, 0x00, 0x00, 0xc3]; // mulss xmm0, dword ptr [rip]
         var mulRecipBlocks = DecodeBlock(mulRecipCode);
         var divCil = ReadCil("DivDelay");
@@ -3180,7 +3180,7 @@ public partial class ParityTests
         {
             Blocks = mulRecipBlocks,
             Calls = divCil.Calls,
-            Literals = [new(0, 4, BitConverter.SingleToUInt32Bits(0.5f), "0.5f")]
+            Literals = [new(0, 4, BitConverter.SingleToUInt32Bits(0.25f), "0.25f")]
         };
         Assert.Empty(LiteralParity.Floats(mulRecipNative, divCil, 0, false));
 

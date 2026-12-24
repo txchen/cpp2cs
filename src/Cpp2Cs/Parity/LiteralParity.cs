@@ -16,6 +16,13 @@ static class LiteralParity
         name.Contains("!UnityEngine.Quaternion::.ctor(", StringComparison.Ordinal) ||
         name.Contains("!UnityEngine.Color::.ctor(", StringComparison.Ordinal));
 
+    static bool IsAsyncPlumbing(string key) =>
+        key == "mscorlib.dll!System.Threading.Tasks.Task::Yield()->System.Runtime.CompilerServices.YieldAwaitable" ||
+        key.StartsWith("mscorlib.dll!System.Threading.Tasks.Task", StringComparison.Ordinal) &&
+        key.Contains("::GetAwaiter()->System.Runtime.CompilerServices.TaskAwaiter", StringComparison.Ordinal) ||
+        key.StartsWith("mscorlib.dll!System.Runtime.CompilerServices.", StringComparison.Ordinal) &&
+        (key.Contains("MethodBuilder", StringComparison.Ordinal) || key.Contains("Awaiter", StringComparison.Ordinal));
+
     static bool IsOpaqueCollectionPlumbing(string key)
     {
         string normalized = CalleeEquivalence.NormalizeBcl(key);
@@ -413,9 +420,41 @@ static class LiteralParity
         return false;
     }
 
-    public static IEnumerable<Finding> Floats(MethodContract original, MethodContract candidate, ulong imageBase, bool multiplicity)
+    static bool DistinctiveSingle(ulong bits)
     {
+        float value = MathF.Abs(BitConverter.UInt32BitsToSingle((uint)bits));
+        return float.IsNormal(value) && value is not (0.5f or 1f or 2f or MathF.PI or MathF.Tau or MathF.E or float.MaxValue);
+    }
+
+    static IEnumerable<LiteralUse> ReadonlySingles(PEReader pe, CilBody body)
+    {
+        var reader = pe.GetMetadataReader();
+        var names = new CallNames(reader);
+        foreach (var load in body.Instructions)
+        {
+            if (load.Op.Name != "ldsfld" || load.Member.Kind != HandleKind.FieldDefinition) continue;
+            var field = reader.GetFieldDefinition((FieldDefinitionHandle)load.Member);
+            if (!field.Attributes.HasFlag(System.Reflection.FieldAttributes.InitOnly) || field.DecodeSignature(names, default) != "System.Single") continue;
+            var type = reader.GetTypeDefinition(field.GetDeclaringType());
+            var constructors = type.GetMethods().Select(reader.GetMethodDefinition).Where(m => reader.StringComparer.Equals(m.Name, ".cctor"));
+            if (constructors.ToArray() is not [{ RelativeVirtualAddress: > 0 } ctor]) continue;
+            var initializer = CilBody.Read(pe.GetMethodBody(ctor.RelativeVirtualAddress), reader);
+            var code = initializer.Instructions;
+            if (initializer.Regions.Length != 0 || code.Any(i => i.Targets.Length != 0)) continue;
+            var stores = code.Index().Where(p => p.Item.Member == load.Member && p.Item.Op.Name == "stsfld").ToArray();
+            if (stores is not [{ Index: > 0 and var index }] || code[index - 1].Op.Name != "ldc.r4") continue;
+            uint bits = unchecked((uint)code[index - 1].Bits);
+            yield return new((ulong)load.Offset, 4, bits, Slice.Immediate("System.Single", bits, 4)!);
+        }
+    }
+
+    public static IEnumerable<Finding> Floats(MethodContract original, MethodContract candidate, ulong imageBase, bool multiplicity,
+        PEReader? pe = null, CilBody? decoded = null)
+    {
+        if (original.Literals.Length == 0) yield break;
         bool opaque = original.OpaqueHandler || candidate.OpaqueHandler;
+        bool state = candidate.Signature.Contains("::MoveNext()", StringComparison.Ordinal) &&
+            GeneratedAliases.TryParseStateMachineTypeName(candidate.Identity.DeclaringType, out _, out _, out _);
         if (!candidate.CompleteExtent && (!candidate.OpaqueHandler || candidate.Unknowns.Any(u => u.Reason != "Check the exception handler paths."))) yield break;
         if (candidate.Calls.Length != 0)
         {
@@ -429,7 +468,7 @@ static class LiteralParity
                 if (IsPureFloatStructCtor(c)) continue;
                 if (c.Candidates is not [var name]) yield break;
                 string key = CalleeEquivalence.NormalizeBcl(CallSite.Signature(name));
-                if (opaque && IsOpaqueCollectionPlumbing(key)) continue;
+                if ((opaque && IsOpaqueCollectionPlumbing(key)) || (state && IsAsyncPlumbing(key))) continue;
                 int count = candidateCounts.GetValueOrDefault(key) + 1;
                 candidateCounts[key] = count;
                 if (count > originalCounts.GetValueOrDefault(key)) yield break;
@@ -445,9 +484,13 @@ static class LiteralParity
             .ToHashSet();
         var required = original.Literals
             .Where(l => l.Width is 4 or 8 && (l.Text.EndsWith('f') || l.Text.EndsWith('d')) && double.IsFinite(Value(l)) && Value(l) is not (0 or 1 or -1))
+            .Where(l => l.Width != 4 || DistinctiveSingle(l.Bits))
             .Where(l => !(candidate.HasDoubleToUInt64 && l.Width == 8 && l.Bits == DoubleTwoTo63Bits && IsDoubleToUInt64HelperSite(original.Blocks, l.Site, twoTo63Sites)))
             .Where(l => original.CompleteExtent || l.Site >= imageBase && original.Fragments.Any(f => l.Site - imageBase >= f.Begin && l.Site - imageBase < f.End))
             .ToArray();
+        if (required.Length == 0) yield break;
+        if (pe != null && decoded != null && candidate.Fields.Any(f => !f.IsWrite && f.Receiver == "static" && f.Type == "System.Single"))
+            available.AddRange(ReadonlySingles(pe, decoded));
         HashSet<ulong> matchedSites = [];
         void Match(Func<LiteralUse, LiteralUse, bool> agrees)
         {

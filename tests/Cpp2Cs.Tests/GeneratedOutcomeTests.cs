@@ -151,15 +151,39 @@ public class GeneratedOutcomeTests
             var alignedContract = FamilyComparison.AlignTypes(unalignedContract, new Dictionary<string, string>(StringComparer.Ordinal) { ["Runner+<Run>d__12"] = "Runner+<Run>d__15" });
             Assert.Equal("Sample.dll!Runner+<Run>d__15::<>m__Finally1()->System.Void", alignedContract.Calls[0].Candidates[0]);
             Assert.Equal("Sample.dll!Runner+<Run>d__12`1::MoveNext()->System.Boolean", alignedContract.Calls[1].Candidates[0]);
+        }
+        finally { Directory.Delete(root, true); }
+    }
 
-            // End-to-end verify check: original has Runner+<Run>d__12::MoveNext returning true (1),
-            // while candidate has drifted Runner+<Run>d__15::MoveNext returning false (0).
+    [Theory]
+    [InlineData("Runner")]
+    [InlineData("GenericRunner`1")]
+    public void VerifyRenumberedStateMachineUsesMetadataNamesForSiblingsAndFindings(string runnerName)
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string refs = Directory.CreateDirectory(Path.Combine(root, "refs")).FullName;
+            foreach (string path in new[] { typeof(object).Assembly.Location, Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location)!, "System.Runtime.dll") })
+                File.Copy(path, Path.Combine(refs, Path.GetFileName(path)));
+
             void EmitStateMachineAssembly(string outputPath, string nestedName, bool returnValue)
             {
                 var ab = new PersistedAssemblyBuilder(new AssemblyName("Sample"), typeof(object).Assembly);
                 var mod = ab.DefineDynamicModule("Sample.dll");
-                var runner = mod.DefineType("Runner", TypeAttributes.Public | TypeAttributes.Class | TypeAttributes.Abstract | TypeAttributes.Sealed);
+                var runner = mod.DefineType(runnerName, TypeAttributes.Public | TypeAttributes.Class | TypeAttributes.Abstract | TypeAttributes.Sealed);
                 var state = runner.DefineNestedType(nestedName, TypeAttributes.NestedPublic | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.Class);
+                if (runnerName.EndsWith("`1", StringComparison.Ordinal))
+                {
+                    runner.DefineGenericParameters("T");
+                    state.DefineGenericParameters("T");
+                    var run = runner.DefineMethod("Run", MethodAttributes.Public | MethodAttributes.Static, typeof(void), Type.EmptyTypes);
+                    run.GetILGenerator().Emit(OpCodes.Ret);
+                    var attribute = typeof(System.Runtime.CompilerServices.IteratorStateMachineAttribute).GetConstructor([typeof(Type)])!;
+                    run.SetCustomAttribute(new CustomAttributeBuilder(attribute, [state]));
+                    var dispose = state.DefineMethod("Dispose", MethodAttributes.Public | MethodAttributes.Static, typeof(void), Type.EmptyTypes);
+                    dispose.GetILGenerator().Emit(OpCodes.Ret);
+                }
                 var moveNext = state.DefineMethod("MoveNext", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig, typeof(bool), Type.EmptyTypes);
                 var il = moveNext.GetILGenerator();
                 il.Emit(returnValue ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
@@ -178,21 +202,18 @@ public class GeneratedOutcomeTests
 
             using var smallPe = new PEReader(File.OpenRead(Path.Combine(smallDummyDir, "Sample.dll")));
             var smr = smallPe.GetMetadataReader();
-            var sRunner = smr.TypeDefinitions.Single(h => smr.GetString(smr.GetTypeDefinition(h).Name) == "Runner");
+            var sRunner = smr.TypeDefinitions.Single(h => smr.GetString(smr.GetTypeDefinition(h).Name) == runnerName);
             var sState = smr.TypeDefinitions.Single(h => smr.GetString(smr.GetTypeDefinition(h).Name) == "<Run>d__12");
             var sMoveNext = smr.GetTypeDefinition(sState).GetMethods().Single(h => smr.GetString(smr.GetMethodDefinition(h).Name) == "MoveNext");
-            var moveNextDef = smr.GetMethodDefinition(sMoveNext);
             string sMoveNextKey = $"Sample.dll!0x{MetadataTokens.GetToken(sMoveNext):X8}";
 
             var s = new BinarySample();
-            // Type 0: Runner (0 methods)
-            s.Set(19, 0, s.Name("Runner"));
+            s.Set(19, 0, s.Name(runnerName));
             s.Set(19, 28, (int)smr.GetTypeDefinition(sRunner).Attributes);
             s.Set(19, 36, 0);
-            s.Tables[19][64] = 0;
+            s.Tables[19][64] = (byte)smr.GetTypeDefinition(sRunner).GetMethods().Count;
             s.Set(19, 84, MetadataTokens.GetToken(sRunner));
 
-            // Type 1: <Run>d__12 nested in Type 0 (1 method: MoveNext)
             byte[] stateRow = new byte[88];
             s.Tables[19].AddRange(stateRow);
             s.Set(19, 88, s.Name("<Run>d__12"));
@@ -203,8 +224,8 @@ public class GeneratedOutcomeTests
             s.Set(19, 88 + 20, -1);
             s.Set(19, 88 + 24, -1);
             s.Set(19, 88 + 28, (int)smr.GetTypeDefinition(sState).Attributes);
-            s.Set(19, 88 + 36, 0);
-            s.Tables[19][88 + 64] = 1;
+            s.Set(19, 88 + 36, smr.GetTypeDefinition(sRunner).GetMethods().Count);
+            s.Tables[19][88 + 64] = (byte)smr.GetTypeDefinition(sState).GetMethods().Count;
             s.Set(19, 88 + 84, MetadataTokens.GetToken(sState));
             s.Set(20, 12, 2);
 
@@ -220,30 +241,31 @@ public class GeneratedOutcomeTests
             s.Word(224, 2); s.Pointer(232, 2048);
             s.Pointer(2048, 2064); s.Pointer(2056, 2080);
 
-            // Method 0 on Type 1: bool MoveNext() -> mov eax, 1; ret
             s.Tables[5].Clear();
-            s.Tables[5].AddRange(BinarySample.Words(
-                s.Name("MoveNext"),
-                1,
-                3,
-                -1,
-                -1,
-                MetadataTokens.GetToken(sMoveNext),
-                (int)moveNextDef.Attributes,
-                65535));
-            int methodSlot = (MetadataTokens.GetToken(sMoveNext) & 0xffffff) - 1;
-            s.Word(48, (ulong)(methodSlot + 1)); s.Pointer(56, 2100);
-            for (int k = 0; k <= methodSlot; k++) s.Word(2100 + k * 8, BinarySample.Base + 0x1000);
-            new byte[] { 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3 }.CopyTo(s.Image, 512);
+            s.Word(48, (ulong)smr.MethodDefinitions.Count);
+            s.Pointer(56, 2100);
+            foreach (var (index, handle) in smr.MethodDefinitions.Index())
+            {
+                var method = smr.GetMethodDefinition(handle);
+                s.Tables[5].AddRange(BinarySample.Words(s.Name(smr.GetString(method.Name)), method.GetDeclaringType() == sRunner ? 0 : 1,
+                    handle == sMoveNext ? 3 : 4, -1, -1, MetadataTokens.GetToken(handle), (int)method.Attributes, 65535));
+                s.Word(2100 + index * 8, BinarySample.Base + 0x1000 + (uint)index * 16);
+                byte[] body = handle == sMoveNext ? [0xb8, 1, 0, 0, 0, 0xc3] : [0xc3];
+                body.CopyTo(s.Image, 512 + index * 16);
+            }
 
             s.Files((bin2, meta2) =>
             {
                 string workspace = Path.Combine(root, "work");
-                int exit = Program.Main(["verify", "--method", sMoveNextKey, "--binary", bin2, "--metadata", meta2, "--reference", refs, "--dummy", smallDummyDir, "--assemblies", driftedCandidateDir, "--out", workspace]);
+                int exit = Program.Main(["verify", "--method", Small.Key, "--binary", bin2, "--metadata", meta2, "--reference", refs, "--dummy", smallDummyDir, "--assemblies", driftedCandidateDir, "--out", workspace]);
                 Assert.Equal(2, exit);
                 var report = Reports.Load<Report>(Path.Combine(workspace, "needs-review.json"));
                 var item = Assert.Single(report.Items, i => i.Method == sMoveNextKey);
-                Assert.Contains(item.Findings, f => f.Code == "BOOL_RETURN_MISMATCH");
+                var finding = Assert.Single(item.Findings, f => f.Code == "BOOL_RETURN_MISMATCH");
+                Assert.Equal(smr.MethodDefinitions.Count, report.Checked);
+                Assert.DoesNotContain(report.Items.SelectMany(i => i.Unresolved), u => u.StartsWith("Pair the regenerated body"));
+                Assert.StartsWith($"{runnerName}+<Run>d__12::MoveNext():", finding.Expected);
+                Assert.StartsWith($"{runnerName}+<Run>d__15::MoveNext():", finding.Actual);
                 return 0;
             });
         }

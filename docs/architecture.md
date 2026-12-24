@@ -59,7 +59,7 @@ Use a single line at the start of each generated file: `// cpp2cs: <origin> | me
 
 Scan `.cs`, `.hlsl`, `.cginc`, `.shader` and `.compute`. Skip links and subdirectories named `bin`, `obj`, `.git`, `Library` or `Temp`. Accept a UTF-8 BOM and extra `key=value` fields. Count lines that start with `// mod:` after indentation. Missing or malformed line 1 gives method `missing`. Sort by ordinal relative path with forward slashes. Prefix paths with the input directory name for multiple roots. Reject path collisions. Regenerate `manifests/provenance.tsv` from source with columns `target_path`, `kind` (lowercase extension without dot), `source_origin`, `method`, `tool_version` and `mods`. JSON v1 holds `summary` and the same `rows` in camel case. Compare tool versions numerically with the running version. Write reports before returning 2 for enabled gates.
 
-**Minimize `hand-*`.** Track `hand-slice`, `hand-shader` and `hand-shim` until mechanical lifts or binary-table shims replace them. Provenance never grants ownership or changes policy `cpp2cs.m4.18`.
+**Minimize `hand-*`.** Track `hand-slice`, `hand-shader` and `hand-shim` until mechanical lifts or binary-table shims replace them. Provenance never grants ownership or changes policy `cpp2cs.m4.19`.
 
 ### Managed reachability
 
@@ -89,7 +89,9 @@ Read ShaderLab sources and material and renderer YAML under `Assets/`. Reuse the
 
 Track entry resolution separately from include and directive errors. Count a pass with an unresolved declared entry as incomplete. A missing `Vert` from the URP package include `Blit.hlsl` does not invalidate a nonempty local `Frag`. Check discard and premultiplication on the resolved fragment. Group DXBC resource evidence by pixel, vertex/geometry and hull/domain stages. Require nonempty, complete source for that group across all passes before reporting a missing read. Check VFX buffers only against vertex or geometry code. Skip negative resource checks for surface programs and `UsePass`. Require complete passes for material keyword checks.
 
-Read the `shaders` array from `inspect-shaders --disasm --out shaders.json`. Match a unique GUID first, then a unique exact name. Use `programs[].model`, `bindings`, `buffers`, `inputs` and `instructions`. Ignore compute programs. Resource checks cover the shader as a whole. The report has no program-to-pass index. Do not infer a forward discard from mixed multipass evidence. Missing reflection is not evidence that the original had no bindings.
+Read the `shaders` array from `inspect-shaders --disasm --out shaders.json`. Match a unique GUID first, then a unique exact name. Use `programs[].model`, `bindings`, `buffers`, `inputs` and `instructions`. Ignore compute programs. Resource checks cover the shader as a whole. The report has no program-to-pass index. Missing reflection is not evidence that the original had no bindings.
+
+Compare discard only for a single matching pass without `UsePass`. Group pixel programs by keyword set. An empty `keywords` array means no active keywords. An omitted array means unknown keywords. Require agreement within a group. Undecoded words cannot prove absence. Apply the known keywords to the fragment guards. Follow reachable helpers and macros. Skip unresolved guards, ambiguous helpers and incomplete fragments. Compare presence, not the discard condition.
 
 Inspection sets `buffers[].variables[].used` from RDEF `uFlags & D3D_SVF_USED` (bit value 2). Use Unity 6 YAML only when both reflected buffers and bindings are empty. Resolve `m_NameIndex` through the pass's `m_NameIndices`. Match `m_BlobIndex` to the platform directory entry (offset, length, segment) and shader stage. Combine `m_CommonParameters` with the matching subprogram's parameters. Do not merge unrelated variants.
 
@@ -103,7 +105,8 @@ Use ISGN `inputs[].usedMask`, not the declared `mask`. Skip missing signatures a
 |---|---|---|
 | `SHADER_CONST_MISMATCH` | MEDIUM (HIGH with `--strict`) | Only with `--check-constants` and `--dxbc`. A distinctive float in a covered stage group has no match in reachable HLSL. |
 | `SHADER_LINEAR_CONTRAST_MIDPOINT` | HIGH | A pixel instruction has the literal 0.21763764 or -0.21763764. A complete reachable fragment subtracts 0.5 or .5 in a `_Contrast` or `Contrast` multiply and lacks the Linear midpoint. Ignore unrelated half offsets. |
-| `SHADER_MISSING_DISCARD` | HIGH | Forward fragment lacks `clip` or `discard` despite pixel `discard_z` or `discard_nz` evidence or an opaque AlphaTest queue. |
+| `SHADER_MISSING_DISCARD` | HIGH | Pixel DXBC has `discard_z` or `discard_nz` but the matched fragment lacks `clip` or `discard`. If the gate cannot compare any pixel variant of an opaque AlphaTest forward pass, it checks the fragment for clipping. |
+| `SHADER_EXTRA_DISCARD` | HIGH | The matched fragment uses `clip` or `discard` but pixel DXBC has neither discard instruction. |
 | `SHADER_VFX_BUFFER_MISSING` | HIGH | Vertex or geometry buffer from RDEF or a matching YAML load lacks an indexed read or load. Exclude engine resources. |
 | `SHADER_UNUSED_DXBC_TEXTURE` | HIGH | A non-engine texture slot used by sample, gather or load has no source sample or load. With no instructions use the RDEF texture binding. |
 | `SHADER_UNUSED_DXBC_UNIFORM` | HIGH | RDEF or a matched YAML register read identifies a used custom uniform, but no reachable pass body references its exact name. Ignore engine uniforms (including ShaderGraph’s `_AlphaToMaskAvailable`), generated texture fields and VFX state. |
@@ -390,13 +393,17 @@ Build a bounded **CIL-side evidence closure** so an inlined native helper can ma
 
 For `MoveNext`, lambdas and local functions, group by enclosing type and original owner signature. Use state-machine attributes or structural ownership plus signatures. Retain individual bodies within that family.
 
+For a nested `<Owner>d__N` type, ignore only the ordinal. Keep the declaring type, owner name, generic arity and `MoveNext` signature. Require one body on each side of the owner match. Do not use body similarity to choose an overload. Run the method checks on the paired body. Show both state-machine names in findings. For other generated siblings:
+
 1. Pair reciprocal unique exact non-accessor callee sets, then reciprocal unique distinguishing non-accessor callees. Remove each accepted pair from its family.
 2. Repeatedly match remaining siblings on one-to-one distinguishing witnesses: callee, property (accessor and backing-field aliases), user field, functional string, non-trivial float rounded to four decimals for pairing only, local-function name or parameter count. Require compatible kind/signature and consistent witnesses. Ignore compiler ordinals. If candidates tie, abstain.
 3. For still-unpaired siblings, compare sorted argument-literal bags per callee and slot only with equal site counts and complete literal proof at every site. A bag mismatch can report a defect. Individual certification still requires body pairing. Alias captured fields across renamed display classes only when enclosing owner, scope and captured field identify a unique match.
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.18
+### Comparison evidence in policy cpp2cs.m4.19
+
+Compare scalar `Single` loads with `ldc.r4` and direct loads of local `static readonly float` fields. Require a single `ldc.r4` store in a straight-line type initializer for a field match. Use relative tolerance 0.0001 for literal presence and aligned `Single` arguments. For presence, skip non-normal values and magnitudes 0.5, 1, 2, `MathF.PI`, `MathF.Tau`, `MathF.E` and `float.MaxValue`. Do not interpret packed loads or sign masks as scalar evidence.
 
 - For a field read through a parameter, match a direct CIL getter result to the field it returns. Require a resolved getter that loads the field from its receiver. Match a second getter or field load only on that result. Do not apply this rule to writes.
 

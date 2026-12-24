@@ -102,8 +102,10 @@ static class ShaderVerification
             var passes = reader.Read(shader, evidence?.NoVertexColor == true, checkConstants && evidence != null).ToArray();
             incomplete += passes.Count(p => !p.Complete);
             void Add(string code, string detail, string severity) => findings.Add(new(code, severity, Relative(shader.Path), name, detail));
-            foreach (var (index, pass) in passes.Index()) CheckPass(pass, index, evidence, forwardPlus, Add);
-            if (Regex.IsMatch(shader.BodyText, @"\bUsePass\s+")) continue;
+            bool usePass = Regex.IsMatch(shader.BodyText, @"\bUsePass\s+");
+            foreach (var (index, pass) in passes.Index())
+                CheckPass(pass, index, evidence, !usePass && passes.Length == 1, forwardPlus, Add);
+            if (usePass) continue;
             if (uniqueGuid && passes.All(p => p.Complete)) keywords[shader.Guid] = passes.SelectMany(p => p.Keywords).ToHashSet();
             if (evidence != null && passes.Length > 0) CheckResources(passes, evidence, Add, strict);
         }
@@ -125,19 +127,52 @@ static class ShaderVerification
             .ThenBy(f => f.Path, StringComparer.Ordinal).ThenBy(f => f.Shader, StringComparer.Ordinal).ThenBy(f => f.Detail, StringComparer.Ordinal)]);
     }
 
-    static void CheckPass(ShaderSourcePass pass, int index, ShaderEvidence? evidence, bool forwardPlus, AddFinding add)
+    static bool CheckDiscard(ShaderSourcePass pass, string label, ShaderEvidence evidence, AddFinding add)
+    {
+        // The inspection format has no program-to-pass index.
+        if (evidence.Passes.Length > 1) return false;
+        if (evidence.Passes is [var original])
+        {
+            string? mode = original.Tags?.FirstOrDefault(t => t.Key.Equals("LightMode", StringComparison.OrdinalIgnoreCase)).Value;
+            if (!string.IsNullOrEmpty(mode) && !mode.Equals(pass.LightMode, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.IsNullOrEmpty(original.Name) && pass.Name.Length > 0 && !original.Name.Equals(pass.Name, StringComparison.OrdinalIgnoreCase)) return false;
+            if (string.IsNullOrEmpty(mode) && pass.Forward == Regex.IsMatch(original.Name ?? "", @"(?i)depth|shadow|meta|motionvectors|gbuffer")) return false;
+        }
+        static bool? Discard(ShaderProgram program)
+        {
+            if (program.Instructions is not { Count: > 0 } lines) return null;
+            if (lines.Any(line => Regex.IsMatch(line, @"^\s*discard_(?:nz|z)\b"))) return true;
+            return lines.Any(line => Regex.IsMatch(line, @"^\s*(?:0x|$)")) ? null : false;
+        }
+        bool covered = false;
+        foreach (var group in evidence.Pixels.GroupBy(p => p.Keywords == null ? null : string.Join(' ', p.Keywords.Order(StringComparer.Ordinal))))
+        {
+            if (group.Select(Discard).Distinct().ToArray() is not [bool expected] ||
+                pass.Discards(group.First().Keywords) is not bool actual) continue;
+            covered = true;
+            if (expected == actual) continue;
+            string variant = group.Key switch { null => "", "" => " (no keywords)", _ => $" ({group.Key})" };
+            if (expected) add("SHADER_MISSING_DISCARD", $"{label}{variant}: pixel DXBC discards, but the fragment has no clip or discard.");
+            else add("SHADER_EXTRA_DISCARD", $"{label}{variant}: the fragment clips or discards, but pixel DXBC has no discard.");
+        }
+        return covered;
+    }
+
+    static void CheckPass(ShaderSourcePass pass, int index, ShaderEvidence? evidence, bool singlePass, bool forwardPlus, AddFinding add)
     {
         string label = $"Pass {index + 1} {pass.Name} {pass.LightMode}".TrimEnd();
         if (pass.UsesVertexColor)
             add("SHADER_VERTEX_INPUT_MISMATCH", $"{label}: the pass consumes vertex COLOR, but no DXBC vs_5_0 input signature reads COLOR.");
+        bool pixelEvidence = evidence?.Pixels.Any(p => p.Instructions is { Count: > 0 }) == true;
+        bool coveredDiscard = singlePass && pixelEvidence && CheckDiscard(pass, label, evidence!, add);
         if (!pass.Pixel.Available) return;
         string fragment = pass.Pixel.Code;
         if (evidence?.LinearMidpoint == true && !Regex.IsMatch(fragment, @"(?<![\w.])0?\.217637640*[fhFH]?\b") &&
             HalfContrast.IsMatch(fragment))
             add("SHADER_LINEAR_CONTRAST_MIDPOINT", $"{label}: contrast subtracts 0.5. Pixel DXBC uses the linear midpoint 0.21763764.");
         bool cutout = Regex.IsMatch(pass.Queue, @"(?i)^AlphaTest(?:[+-]\d+)?$") && pass.Blend.ToUpperInvariant() is "" or "ONE ZERO" or "OFF";
-        if (pass.Forward && (cutout || evidence?.Discard == true) && !Regex.IsMatch(fragment, @"\b(?:(?:clip|AlphaDiscard)\s*\(|discard\b)"))
-            add("SHADER_MISSING_DISCARD", $"{label}: no clip or discard for {(cutout ? "opaque AlphaTest" : "DXBC pixel discard")}.");
+        if (!coveredDiscard && pass.Forward && cutout && !Regex.IsMatch(fragment, @"\b(?:(?:clip|AlphaDiscard)\s*\(|discard\b)"))
+            add("SHADER_MISSING_DISCARD", $"{label}: no clip or discard for opaque AlphaTest.");
         if (pass.Blend.Equals("One OneMinusSrcAlpha", StringComparison.OrdinalIgnoreCase) && !Premultiply.IsMatch(fragment) &&
             !Regex.IsMatch(fragment, @"\breturn\s+(?:half|fixed|float)4\([^;]*,\s*1(?:\.0*)?[fh]?\s*\)\s*;"))
             add("SHADER_PREMULTIPLY_ALPHA_MISSING", $"{label}: no RGB by alpha multiply. DXBC: {evidence?.Alpha ?? "unknown"}.", "MEDIUM");
