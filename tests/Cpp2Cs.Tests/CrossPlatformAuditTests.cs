@@ -1,6 +1,8 @@
 using System.Text;
 using System.Text.Json;
 using Cpp2Cs.Assets;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Xunit;
 
 namespace Cpp2Cs.Tests;
@@ -558,6 +560,107 @@ public sealed class CrossPlatformAuditTests : IDisposable
             """);
 
         Assert.DoesNotContain(AuditReport(portability: true).Items, i => i.Code == "UNITY_EVENT_SUBSCRIPTION_UNBALANCED");
+    }
+
+    [Fact]
+    public void InheritOnlyReachableTeardownForTheSameEventAndHandler()
+    {
+        Write("Project/Assets/Panel.cs", """
+            using UnityEngine;
+            static class Signals { public static event System.Action Changed, Reset; }
+            class Panel<T> : MonoBehaviour
+            {
+                protected void Refresh() { }
+                protected virtual void OnDisable() => Signals.Changed -= Refresh;
+                protected void OnDestroy() => Signals.Reset -= Refresh;
+            }
+            class Middle : Panel<int> { }
+            """);
+        Write("Project/Assets/Views.cs", """
+            class Inherited : Middle { void Awake() => Signals.Changed += Refresh; }
+            class Forwarded : Middle
+            {
+                void OnEnable() => Signals.Changed += Refresh;
+                protected override void OnDisable() => base.OnDisable();
+            }
+            class Blocked : Middle
+            {
+                void Start() { Signals.Changed += Refresh; Signals.Reset += Refresh; }
+                protected override void OnDisable() { }
+            }
+            class Different : Middle
+            {
+                void OnEnable() => Signals.Changed += Other;
+                void Other() { }
+            }
+            """);
+        var findings = AuditReport(portability: true).Items.Where(i => i.Code == "UNITY_EVENT_SUBSCRIPTION_UNBALANCED").ToArray();
+        Assert.Equal(2, findings.Length);
+        Assert.Contains(findings, i => i.Detail.Contains("Blocked"));
+        Assert.Contains(findings, i => i.Detail.Contains("Different"));
+    }
+
+    [Fact]
+    public void MatchOnlyResolvedHandlersForAnExternalEvent()
+    {
+        Write("Project/Assets/Views.cs", """
+            using UnityEngine;
+            using UnityEngine.SceneManagement;
+            class Panel : MonoBehaviour
+            {
+                private void Refresh(Scene scene, LoadSceneMode mode) { }
+                void OnDisable() => SceneManager.sceneLoaded -= Refresh;
+            }
+            class Hidden : Panel
+            {
+                private void Refresh(Scene scene, LoadSceneMode mode) { }
+                void OnEnable() => SceneManager.sceneLoaded += Refresh;
+            }
+            class View : MonoBehaviour
+            {
+                protected virtual void Refresh(Scene scene, LoadSceneMode mode) { }
+                void OnDisable() => SceneManager.sceneLoaded -= Refresh;
+            }
+            class Inherited : View
+            {
+                void OnEnable() => SceneManager.sceneLoaded += Refresh;
+            }
+            class ListView : MonoBehaviour
+            {
+                protected void Refresh(Scene scene, LoadSceneMode mode) { }
+                protected void Refresh() { }
+                void OnDisable() => SceneManager.sceneLoaded -= Refresh;
+            }
+            class Overloaded : ListView
+            {
+                void OnEnable() => SceneManager.sceneLoaded += Refresh;
+            }
+            """);
+        var findings = AuditReport(portability: true).Items.Where(i => i.Code == "UNITY_EVENT_SUBSCRIPTION_UNBALANCED").ToArray();
+        Assert.Equal(2, findings.Length);
+        Assert.Contains(findings, i => i.Detail.Contains("Hidden"));
+        Assert.Contains(findings, i => i.Detail.Contains("Overloaded"));
+    }
+
+    [Fact]
+    public void FindInheritedTeardownInTheImplementingPartialFile()
+    {
+        var declaration = CSharpSyntaxTree.ParseText("""
+            using UnityEngine;
+            static class Signals { public static event System.Action Changed; }
+            partial class Panel : MonoBehaviour
+            {
+                protected void Refresh() { }
+                partial void OnDisable();
+            }
+            class View : Panel { void OnEnable() => Signals.Changed += Refresh; }
+            """);
+        var implementation = CSharpSyntaxTree.ParseText("""
+            partial class Panel { partial void OnDisable() => Signals.Changed -= Refresh; }
+            """);
+        SyntaxTree[] trees = [declaration, implementation];
+        var player = CSharpCompilation.Create("Scripts", trees, [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]);
+        LifecycleAudit.Check(player, trees, (_, _, code, _) => Assert.NotEqual("UNITY_EVENT_SUBSCRIPTION_UNBALANCED", code));
     }
 
     [Fact]

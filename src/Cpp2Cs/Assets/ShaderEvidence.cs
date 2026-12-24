@@ -23,7 +23,7 @@ sealed record ShaderEvidence(bool Discard, bool LinearMidpoint, bool AdditionalL
             _ShadowPancaking|_AmbientOcclusionParam|_SubtractiveShadowColor|_LightShadowData|_LightSplitsNear|_LightSplitsFar|
             _AmbientEquatorColor|_AmbientGroundColor|_Surface|_Blend|_Cull|_ZWrite|_ZWriteControl|_ZTest|
             _SrcBlend|_DstBlend|_SrcBlendAlpha|_DstBlendAlpha|_QueueOffset|_QueueControl|_ReceiveShadows|_AlphaClip|
-            _AlphaToMask|_BlendModePreserveSpecular|nbMax|seed|deltaTime|systemSeed|totalTime|spawnCount|spawnIndex|
+            _AlphaToMask|_AlphaToMaskAvailable|_BlendModePreserveSpecular|nbMax|seed|deltaTime|systemSeed|totalTime|spawnCount|spawnIndex|
             particleIndex|deadCount|aliveCount|attributeBufferSize|maxParticleCount|systemBounds|systemTime|frameIndex)$ | _(?:ST|TexelSize|HDR)$
         """, RegexOptions.IgnorePatternWhitespace);
     static readonly Regex UniformType = new(@"^(?:bool|u?int|uint8|short|float|half|double|min(?:8|10|12|16)(?:float|u?int))(?:[1-4](?:x[1-4])?)?(?:\[\d+\])?$");

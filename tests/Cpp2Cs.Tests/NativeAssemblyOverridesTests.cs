@@ -8,6 +8,8 @@ namespace Cpp2Cs.Tests;
 public class NativeAssemblyOverridesTests
 {
     [Theory]
+    [InlineData(0, true, false)]
+    [InlineData(0, true, true)]
     [InlineData(0x60000003u, true, false)]
     [InlineData(0xc0000001u, true, true)]
     [InlineData(0x60000003u, false, false)]
@@ -71,6 +73,25 @@ public class NativeAssemblyOverridesTests
             s.Data(512, 0, 0, 0x130000);
         }
         s.Data(400, 1, 0, 0x120000);
+        if (entry == 0)
+        {
+            s.Tables[18].Clear();
+            for (int i = 1; i < s.Tables[19].Count / 88; i++)
+            {
+                s.Set(19, i * 88 + 16, -1);
+                s.Set(19, i * 88 + 28, 0xa1);
+                s.Set(19, i * 88 + 60, 0);
+                s.Set(19, i * 88 + 76, 1);
+                s.Set(5, i * 32, s.Name(constructed ? "IReader<T>.Read" : "IReader.Read"));
+                s.Set(5, i * 32 + 24, 0xe1);
+                if (!constructed) continue;
+                s.Set(19, i * 88 + 24, i);
+                s.Tables[14].AddRange(BinarySample.Words(i, 1, 0, i));
+                s.Tables[12].AddRange(BinarySample.Words(i, s.Name("T"), 65535, 0));
+                s.Set(5, i * 32 + 8, 5);
+                s.Pointer(504, 512);
+            }
+        }
         s.Read((pe, catalog) =>
         {
             var runtime = new RuntimeTypes(pe, catalog, new(0, 0, pe.Base + 8192 + 640, 6, 0, 0, [new(1, -1, -1)], [], [], [], 29, 0, 0));
@@ -93,10 +114,66 @@ public class NativeAssemblyOverridesTests
                     Assert.Equal("Read", reader.GetString(declaration.Name));
                     Assert.Equal(new byte[] { 0x20, 0, 0x13, 0 }, reader.GetBlobBytes(declaration.Signature));
                     var contractType = reader.GetTypeSpecification((TypeSpecificationHandle)declaration.Parent);
-                    Assert.Equal(new byte[] { 0x15, 0x12, 8, 1, 13 }, reader.GetBlobBytes(contractType.Signature));
+                    Assert.Equal(entry == 0 ? new byte[] { 0x15, 0x12, 8, 1, 0x13, 0 } : [0x15, 0x12, 8, 1, 13], reader.GetBlobBytes(contractType.Signature));
                 }
                 else Assert.Equal(reader.MethodDefinitions.First(), (MethodDefinitionHandle)row.MethodDeclaration);
             }
+            return 0;
+        });
+    }
+
+    [Theory]
+    [InlineData(false, "Outer.IReader.Read")]
+    [InlineData(true, "Outer<T>.IReader<U>.Read")]
+    public void JoinNestedInterfaceToItsDefaultImplementation(bool generic, string methodName)
+    {
+        var s = new BinarySample();
+        s.Tables[19].Clear();
+        s.Tables[19].AddRange(BinarySample.Words(s.Name(generic ? "Outer`1" : "Outer"), 0, 1, -1, -1, -1,
+            generic ? 0 : -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0x02000001));
+        s.Tables[19].AddRange(BinarySample.Words(s.Name(generic ? "IReader`1" : "IReader"), 0, 2, 1, -1, -1,
+            generic ? 1 : -1, 0xa2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x02000002));
+        s.Tables[19].AddRange(BinarySample.Words(s.Name(generic ? "IView`2" : "IView"), 0, 3, -1, -1, -1,
+            generic ? 2 : -1, 0xa1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0x02000003));
+        s.Set(20, 12, 3);
+        s.Tables[15].AddRange(BinarySample.Words(1));
+        s.Tables[16].AddRange(BinarySample.Words(generic ? 4 : 2));
+        s.Set(5, 4, 1);
+        s.Set(5, 24, 0x5c6);
+        s.Tables[5].AddRange(BinarySample.Words(s.Name(methodName), 2, 0, -1, -1, 0x06000002, 0xe1, 0xffff));
+        int[] descriptors = [264, 368, 384, 400, 416];
+        foreach (var (i, address) in descriptors.Index()) s.Pointer(640 + 8 * i, address);
+        s.Data(384, 1, 0, 0x120000);
+        s.Data(400, 2, 0, 0x120000);
+        if (generic)
+        {
+            s.Tables[14].AddRange(BinarySample.Words(0, 1, 0, 0, 1, 2, 0, 1, 2, 2, 0, 3));
+            for (int i = 0; i < 3; i++)
+            {
+                s.Tables[12].AddRange(BinarySample.Words(i, s.Name("T"), 65535, 0));
+                if (i != 0) s.Tables[12].AddRange(BinarySample.Words(i, s.Name("U"), 65535, 1));
+            }
+            s.Pointer(416, 448);
+            s.Data(424, 0x150000);
+            s.Pointer(448, 384);
+            s.Pointer(456, 480);
+            s.Word(480, 2);
+            s.Pointer(488, 504);
+            s.Pointer(504, 528);
+            s.Pointer(512, 544);
+            s.Data(528, 3, 0, 0x130000);
+            s.Data(544, 4, 0, 0x130000);
+        }
+        s.Read((pe, catalog) =>
+        {
+            var runtime = new RuntimeTypes(pe, catalog, new(0, 0, pe.Base + 8192 + 640, 5, 0, 0, [], [], [], [], 29, 0, 0));
+            using var output = new PEReader(new MemoryStream(NativeAssembly.Emit(catalog.Images[0], catalog, runtime)));
+            var reader = output.GetMetadataReader();
+            var owner = reader.GetTypeDefinition(reader.TypeDefinitions.Last());
+            var row = reader.GetMethodImplementation(Assert.Single(owner.GetMethodImplementations()));
+            Assert.Equal(reader.MethodDefinitions.Last(), (MethodDefinitionHandle)row.MethodBody);
+            if (generic) Assert.Equal("Read", reader.GetString(reader.GetMemberReference((MemberReferenceHandle)row.MethodDeclaration).Name));
+            else Assert.Equal(reader.MethodDefinitions.First(), (MethodDefinitionHandle)row.MethodDeclaration);
             return 0;
         });
     }

@@ -203,6 +203,63 @@ public class DeclarationTests
     }
 
     [Fact]
+    public void UseTheInterfaceTupleNamesAcrossNestedRestElements()
+    {
+        string tuple = string.Join(", ", Enumerable.Range(1, 16).Select(i => "int part" + i));
+        string plain = string.Join(", ", Enumerable.Repeat("int", 16));
+        var tree = CSharpSyntaxTree.ParseText($$"""
+            public interface IRow<T> { T Read(); }
+            public class Row : IRow<({{plain}})> { public ({{tuple}}) Read() => default; }
+            """);
+        var compilation = CSharpCompilation.Create("Rows", [tree], [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        Assert.Contains(compilation.GetDiagnostics(), d => d.Id == "CS8141");
+        var source = Declarations.Source(compilation.GetTypeByMetadataName("Row")!);
+        var proof = compilation.RemoveAllSyntaxTrees().AddSyntaxTrees(source, CSharpSyntaxTree.ParseText("public interface IRow<T> { T Read(); }"));
+        var emitted = proof.Emit(Stream.Null);
+        Assert.True(emitted.Success, string.Join('\n', emitted.Diagnostics));
+    }
+
+    [Fact]
+    public void RenderAnInheritedGetterBridgeAsAnExplicitProperty()
+    {
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, metadataImportOptions: MetadataImportOptions.All);
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        PortableExecutableReference Emit(string name, string source, params MetadataReference[] references)
+        {
+            using var bytes = new MemoryStream();
+            var result = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(source)], [core, .. references], options).Emit(bytes);
+            Assert.True(result.Success, string.Join('\n', result.Diagnostics));
+            return MetadataReference.CreateFromImage(bytes.ToArray());
+        }
+        var contract = Emit("Contract", "public class Base { public int Count => 0; } public interface ICount { int Count { get; } }");
+        var implementation = Emit("Implementation", "public class Counter : Base, ICount { }", contract);
+        var reader = CSharpCompilation.Create("Reader", references: [core, contract, implementation], options: options);
+        var source = Declarations.Source(reader.GetTypeByMetadataName("Counter")!);
+        Assert.Contains("ICount.@Count", source.ToString());
+        Emit("Proof", source.ToString(), contract);
+    }
+
+    [Fact]
+    public void RenderNonfiniteDefaultsWithoutCoreLibraryFields()
+    {
+        var tree = CSharpSyntaxTree.ParseText("""
+            public static class Limits
+            {
+                public static void Set(float high = float.PositiveInfinity, double low = double.NegativeInfinity, float invalid = float.NaN) { }
+            }
+            """);
+        var compilation = CSharpCompilation.Create("Limits", [tree], [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var source = Declarations.Source(compilation.GetTypeByMetadataName("Limits")!);
+        Assert.DoesNotContain("Infinity", source.ToString());
+        Assert.DoesNotContain("NaN", source.ToString());
+        var proof = compilation.ReplaceSyntaxTree(tree, source);
+        var parameters = proof.GetTypeByMetadataName("Limits")!.GetMembers("Set").OfType<IMethodSymbol>().Single().Parameters;
+        Assert.Equal(new object[] { float.PositiveInfinity, double.NegativeInfinity, float.NaN }, parameters.Select(p => p.ExplicitDefaultValue));
+    }
+
+    [Fact]
     public void PreserveExtensionReceiverAndNamedIndexer()
     {
         var tree = CSharpSyntaxTree.ParseText("public class Table { [System.Runtime.CompilerServices.IndexerName(\"Entry\")] public int this[int i] => i; } public static class Readers { public static int Read(this Table table) => table[0]; }");

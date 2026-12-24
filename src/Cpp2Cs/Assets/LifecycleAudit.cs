@@ -481,6 +481,7 @@ static class LifecycleAudit
                 }
             }
 
+            var inherited = InheritedTeardown(symbol).ToArray();
             foreach (var (tree, model, decl) in parts)
             {
                 foreach (var method in decl.Members.OfType<MethodDeclarationSyntax>())
@@ -506,6 +507,9 @@ static class LifecycleAudit
                         if (!IsDelegateHandlerRhs(model, assign.Right)) continue;
                         if (!IsExternalOrInputEventTarget(model, target, eventName)) continue;
                         if (IsOneShotCallback(model, target, eventName)) continue;
+                        if (handlerName != null && inherited.Any(remove =>
+                            SameMember(model, target, models[remove.SyntaxTree], remove.Left) &&
+                            SameMember(model, assign.Right, models[remove.SyntaxTree], remove.Right, requireSymbol: true))) continue;
 
                         report(tree, assign, "UNITY_EVENT_SUBSCRIPTION_UNBALANCED",
                             $"Event subscription {target} += ... has no matching -= in {symbol.Name}.");
@@ -513,6 +517,54 @@ static class LifecycleAudit
                 }
             }
         }
+
+        IEnumerable<AssignmentExpressionSyntax> InheritedTeardown(INamedTypeSymbol type)
+        {
+            var active = new HashSet<string>(TeardownMethods, StringComparer.Ordinal);
+            for (var current = type; current != null && active.Count != 0 &&
+                grouped.TryGetValue(current.OriginalDefinition, out var declarations); current = current.BaseType)
+            {
+                foreach (var (_, model, decl) in declarations)
+                foreach (var method in decl.Members.OfType<MethodDeclarationSyntax>())
+                {
+                    string name = method.Identifier.ValueText;
+                    if (!active.Contains(name) || method.ParameterList.Parameters.Count != 0 ||
+                        method.Modifiers.Any(SyntaxKind.StaticKeyword) || method.TypeParameterList != null) continue;
+                    if (method.Modifiers.Any(SyntaxKind.PartialKeyword) && method.Body == null && method.ExpressionBody == null) continue;
+                    var nodes = method.DescendantNodes(ShouldDescendInTeardown);
+                    if (!nodes.OfType<InvocationExpressionSyntax>().Any(call =>
+                        call.Expression is MemberAccessExpressionSyntax { Expression: BaseExpressionSyntax } member &&
+                        member.Name.Identifier.ValueText == name && call.ArgumentList.Arguments.Count == 0 &&
+                        model.GetSymbolInfo(call).Symbol is IMethodSymbol { Parameters.Length: 0 }))
+                        active.Remove(name);
+                    if (!SymbolEqualityComparer.Default.Equals(current, type))
+                        foreach (var remove in nodes.OfType<AssignmentExpressionSyntax>())
+                            if (remove.IsKind(SyntaxKind.SubtractAssignmentExpression)) yield return remove;
+                }
+            }
+        }
+    }
+
+    static bool SameMember(SemanticModel leftModel, ExpressionSyntax left, SemanticModel rightModel, ExpressionSyntax right, bool requireSymbol = false)
+    {
+        static ISymbol? Definition(SemanticModel model, ExpressionSyntax expression)
+        {
+            var info = model.GetSymbolInfo(expression);
+            var symbol = info.Symbol ?? (info.CandidateSymbols is [var single] ? single : null);
+            while (symbol is IMethodSymbol { OverriddenMethod: { } parent }) symbol = parent;
+            return symbol?.OriginalDefinition;
+        }
+
+        if (HandlerName(left) != HandlerName(right)) return false;
+        var definition = Definition(leftModel, left);
+        if (requireSymbol && definition == null) return false;
+        if (!SymbolEqualityComparer.Default.Equals(definition, Definition(rightModel, right))) return false;
+        static ExpressionSyntax? Receiver(ExpressionSyntax expression) =>
+            expression is MemberAccessExpressionSyntax { Expression: not (ThisExpressionSyntax or BaseExpressionSyntax) } member ? member.Expression : null;
+        var a = Receiver(left);
+        var b = Receiver(right);
+        return a == null || b == null ? a == b : SyntaxFactory.AreEquivalent(a, b) &&
+            SymbolEqualityComparer.Default.Equals(Definition(leftModel, a), Definition(rightModel, b));
     }
 
     static string ReceiverLeaf(ExpressionSyntax expr)

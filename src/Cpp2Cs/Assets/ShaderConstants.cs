@@ -6,8 +6,8 @@ namespace Cpp2Cs.Assets;
 static class ShaderConstants
 {
     static readonly Regex Immediate = new(@"\bl\(([^()]*)\)");
-    static readonly Regex Literal = new(@"(?<![\w.])(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[fFhHuU]?(?![\w.])");
-    static readonly Regex Global = new(@"[{}]|\bconst\s+(?:static\s+)?\w+\s+(\w+)\s*=\s*([^;{}]+);");
+    static readonly Regex Token = new(@"(?<![\w.])(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[fFhHuU]?(?![\w.])|\w+|\+\+|--|\S");
+    static readonly Regex Global = new(@"[{}]|\bconst\s+(?:static\s+)?\w+\s+(\w+)\s*(?:\[\s*\d*\s*\]\s*)?=\s*([^;{}]+|\{[^;{}]*\})\s*;");
 
     public static void IndexGlobals(string text, Dictionary<string, string> defines)
     {
@@ -41,20 +41,72 @@ static class ShaderConstants
         v is >= 0.2126f and < 0.2127f or >= 0.7152f and < 0.7153f or >= 0.0722f and < 0.0723f or
             >= 0.3333f and < 0.3334f or >= 0.6666f and < 0.6667f;
 
+    static void CollectExpressions(string body, List<double> values)
+    {
+        var tokens = Token.Matches(body);
+        int index = 0;
+        string Current() => index < tokens.Count ? tokens[index].Value : "";
+        static int Precedence(string op) => op switch { "+" or "-" => 1, "*" or "/" or "%" => 2, _ => 0 };
+
+        (double Value, bool Integer) Expression(int minimum, int depth)
+        {
+            if (depth > 64 || index == tokens.Count) return (double.NaN, false);
+            string token = tokens[index++].Value;
+            if (token is "return" or "," or ";" or "{" or "}" or "=") return (double.NaN, false);
+            double value;
+            bool integer;
+            if (token is "+" or "-")
+            {
+                (value, integer) = Expression(3, depth + 1);
+                if (token == "-") value = -value;
+            }
+            else if (token == "(")
+            {
+                bool call = index >= 2 && tokens[index - 2].Value is var previous && previous != "return" && char.IsLetterOrDigit(previous[^1]);
+                (value, integer) = Expression(1, depth + 1);
+                if (Current() != ")") return (double.NaN, false);
+                index++;
+                if (call) value = double.NaN;
+            }
+            else
+            {
+                integer = int.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out int whole);
+                if (integer) value = whole;
+                else if (!double.TryParse(token.AsSpan().TrimEnd("fFhHuU"), NumberStyles.Float, CultureInfo.InvariantCulture, out value) ||
+                    !double.IsFinite(value)) value = double.NaN;
+                if (double.IsFinite(value)) values.Add(value);
+                if (token[^1] is 'u' or 'U') value = double.NaN;
+            }
+
+            while (Precedence(Current()) >= minimum)
+            {
+                string op = tokens[index++].Value;
+                var right = Expression(Precedence(op) + 1, depth + 1);
+                if (op == "/" && double.IsNaN(value) && double.IsFinite(right.Value) && right.Value != 0)
+                    values.Add(Math.Abs(1 / right.Value));
+                integer &= right.Integer;
+                value = op switch
+                {
+                    "+" => value + right.Value,
+                    "-" => value - right.Value,
+                    "*" => value * right.Value,
+                    "/" when right.Value != 0 => value / right.Value,
+                    _ => double.NaN
+                };
+                value = integer ? Math.Truncate(value) : (float)value;
+                if (!double.IsFinite(value) || integer && (value < int.MinValue || value > int.MaxValue)) value = double.NaN;
+                else values.Add(Math.Abs(value));
+            }
+            return (value, integer);
+        }
+
+        while (index < tokens.Count) Expression(1, 0);
+    }
+
     public static IEnumerable<float> Missing(IEnumerable<float> expected, string[] code)
     {
         List<double> values = [];
-        foreach (string body in code)
-            foreach (var match in Literal.EnumerateMatches(body))
-            {
-                var token = body.AsSpan(match.Index, match.Length);
-                if (char.IsAsciiLetter(token[^1])) token = token[..^1];
-                if (!double.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || !double.IsFinite(value)) continue;
-                values.Add(value);
-                var before = body.AsSpan(0, match.Index).TrimEnd();
-                if (before.EndsWith('-') || before.EndsWith('+')) before = before[..^1].TrimEnd();
-                if (value != 0 && before.EndsWith('/')) values.Add(1 / value);
-            }
+        foreach (string body in code) CollectExpressions(body, values);
         values.Sort();
         foreach (float value in expected.Distinct())
         {

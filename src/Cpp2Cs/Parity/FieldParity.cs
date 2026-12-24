@@ -91,7 +91,8 @@ static class FieldParity
             var expanded = CilClosure.Read(pe, handle, nativeCalls).ToArray();
             if (expanded.All(b => b.Contract.CompleteExtent))
             {
-                foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r) && !ExplainedByStringLengthCall(expanded, r) && !ExplainedByEngineGetter(expanded, r)))
+                foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r) && !ExplainedByStringLengthCall(expanded, r) &&
+                    !ExplainedByEngineGetter(expanded, r) && !ExplainedByGetterChain(reader, expanded, r)))
                 {
                     string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
                     findings.Add(new("FIELD_MISSING", reads.Length > 1 || lifecycle || pe.GetMethodBody(method.RelativeVirtualAddress).GetILReader().Length <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM", $"0x{read.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }), false));
@@ -154,6 +155,29 @@ static class FieldParity
             findings.AddRange(BranchWrites.Compare(contract, CilContract.Read(pe, handle), imageBase));
         if (contract.Blocks.Length == 1) findings.AddRange(CompareStores(contract, imageBase, pe, token, defaults));
         return [.. findings];
+    }
+
+    static bool ExplainedByGetterChain(MetadataReader reader, ExpandedBody[] bodies, FieldAccess read)
+    {
+        if (!read.Receiver.StartsWith("arg", StringComparison.Ordinal) || !read.Receiver.Contains('.')) return false;
+        bool Getter(ExpandedBody body)
+        {
+            if (body.Path is not [var site] || body.Decoded.Regions.Length != 0 ||
+                body.Decoded.Instructions is not [{ Op.Name: "ldarg.0" }, { Op.Name: "ldfld" }, { Op.Name: "ret" }]) return false;
+            var method = reader.GetMethodDefinition(site.Callee);
+            return reader.GetTypeDefinition(method.GetDeclaringType()).GetProperties()
+                .Any(p => reader.GetPropertyDefinition(p).GetAccessors().Getter == site.Callee);
+        }
+        foreach (var first in bodies)
+        {
+            if (first.Contract.Fields is not [var source] || source.Receiver + "." + source.Field != read.Receiver ||
+                source.Type != read.DeclaringType || !Getter(first)) continue;
+            string result = $"call:{first.Path[0].Offset}";
+            foreach (var next in bodies)
+                if (next.Contract.Fields.Any(f => !f.IsWrite && f.Receiver == result && f.Field == read.Field &&
+                    f.DeclaringType == read.DeclaringType && f.Type == read.Type) && (next.Path.Length == 0 || Getter(next))) return true;
+        }
+        return false;
     }
 
     public static IEnumerable<Finding> MissingConstructor(MethodContract contract, ulong imageBase, bool isStatic)

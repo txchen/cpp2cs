@@ -6,6 +6,85 @@ namespace Cpp2Cs.Tests;
 
 public class ImageScaffoldTests
 {
+    [Theory]
+    [InlineData("2.0.0.0", "missing")]
+    [InlineData("2.1.0.0", "contract")]
+    [InlineData("2.1.0.0", "older")]
+    [InlineData("2.1.0.0", "empty")]
+    public void BindNetStandardPeersToTheSelectedCore(string version, string referenceKind)
+    {
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
+        PortableExecutableReference Emit(string name, string source, params MetadataReference[] references)
+        {
+            using var bytes = new MemoryStream();
+            var settings = name == "netstandard" ? options.WithCryptoPublicKey(ProofReferences.PublicKey).WithDelaySign(true) : options;
+            var result = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(source)], references, settings).Emit(bytes);
+            Assert.True(result.Success, string.Join('\n', result.Diagnostics));
+            return MetadataReference.CreateFromImage(bytes.ToArray());
+        }
+
+        PortableExecutableReference Standard(string revision) => Emit("netstandard", $$"""
+            [assembly: System.Reflection.AssemblyVersion("{{revision}}")]
+            namespace System
+            {
+                public class Object { }
+                public class ValueType { }
+                public struct Void { }
+                public struct Int32 { }
+                public class String { }
+                public class Attribute { }
+                public struct Boolean { }
+                public class Enum : ValueType { }
+                public enum AttributeTargets { All = 32767 }
+                public class AttributeUsageAttribute : Attribute
+                {
+                    public AttributeUsageAttribute(AttributeTargets targets) { }
+                    public bool AllowMultiple { get; set; }
+                    public bool Inherited { get; set; }
+                }
+            }
+            namespace System.Reflection
+            {
+                public class AssemblyVersionAttribute : Attribute { public AssemblyVersionAttribute(string version) { } }
+            }
+            """);
+        static void CheckFacade(MetadataReference reference, string expectedVersion)
+        {
+            using var metadata = (AssemblyMetadata)((PortableExecutableReference)reference).GetMetadata();
+            var reader = metadata.GetModules()[0].GetMetadataReader();
+            Assert.Equal(new Version(expectedVersion), reader.GetAssemblyDefinition().Version);
+            Assert.NotEmpty(reader.ExportedTypes);
+        }
+
+        var standard = Standard(version);
+        var peer = Emit("Peer", "public class Base { }", standard);
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        List<MetadataReference> references = [core];
+        if (referenceKind == "contract") references.Add(standard);
+        if (referenceKind == "empty")
+        {
+            var empty = Emit("netstandard", $"[assembly: System.Reflection.AssemblyVersion(\"{version}\")]", core);
+            using var metadata = (AssemblyMetadata)empty.GetMetadata();
+            var reader = metadata.GetModules()[0].GetMetadataReader();
+            Assert.Single(reader.TypeDefinitions);
+            Assert.Empty(reader.ExportedTypes);
+            references.Add(empty);
+        }
+        if (referenceKind == "older")
+        {
+            references.Add(Standard("2.0.0.0"));
+            ProofReferences.ResolveNetStandard(references);
+            CheckFacade(references.Last(), "2.0.0.0");
+        }
+        references.Add(peer);
+        ProofReferences.ResolveNetStandard(references);
+        Emit("Proof", "class Derived : Base { public System.Object Read() => this; }", [.. references]);
+        var facade = references.Last();
+        CheckFacade(facade, version);
+        ProofReferences.ResolveNetStandard(references);
+        Assert.Same(facade, references.Last());
+    }
+
     [Fact]
     public void ResolveMethodInItsOwnImage()
     {
@@ -98,8 +177,7 @@ public class ImageScaffoldTests
         });
     }
 
-    [Fact]
-    public void CompileDependencyBeforeImageWithSameMethodToken()
+    static BinarySample DependencySample()
     {
         var sample = new BinarySample();
         sample.Tables[5].AddRange(sample.Tables[5].ToArray()); sample.Set(5, 36, 1);
@@ -115,6 +193,52 @@ public class ImageScaffoldTests
         sample.Pointer(920, 1000); sample.Word(928, 1); sample.Pointer(936, 72);
         sample.Pointer(952, 1024); sample.Word(960, 1); sample.Pointer(968, 72);
         "Dependent.dll\0"u8.CopyTo(sample.Image.AsSpan(2024)); "Provider.dll\0"u8.CopyTo(sample.Image.AsSpan(2048));
+        return sample;
+    }
+
+    [Fact]
+    public void KeepPeerFindingsWhenOneExpressionProofFails()
+    {
+        var sample = DependencySample();
+        sample.Data(264, 0, 0, 8 << 16);
+        sample.Set(5, 12, 0);
+        sample.Set(5, 28, 0x1ffff);
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("value"), 0x08000001, 0));
+        new byte[] { 0x8d, 0x41, 1, 0xc3 }.CopyTo(sample.Image, 512);
+        sample.Pointer(968, 80);
+        sample.Word(80, BinarySample.Base + 0x1020);
+        new byte[] { 0xb8, 42, 0, 0, 0, 0xc3 }.CopyTo(sample.Image, 544);
+        sample.Tables[16].AddRange(BinarySample.Words(3));
+        sample.Set(19, 76, 1);
+        sample.Files((binary, metadata) =>
+        {
+            string root = Path.GetDirectoryName(binary)!;
+            string refs = Path.Combine(AppContext.BaseDirectory, "reference");
+            string dir = Directory.CreateDirectory(Path.Combine(root, "candidate")).FullName;
+            foreach (string name in new[] { "Dependent", "Provider" })
+            {
+                string parameter = name == "Dependent" ? "int value" : "";
+                var tree = CSharpSyntaxTree.ParseText($"public static class {name} {{ public static int Read({parameter}) => 7; }}");
+                var compilation = CSharpCompilation.Create(name, [tree], [MetadataReference.CreateFromFile(Path.Combine(refs, "System.Runtime.dll"))],
+                    new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+                using var file = File.Create(Path.Combine(dir, name + ".dll"));
+                Assert.True(compilation.Emit(file).Success);
+            }
+            string work = Path.Combine(root, "work");
+            Assert.Equal(2, Program.Main(["verify", "--binary", binary, "--metadata", metadata, "--assemblies", dir, "--reference", refs, "--out", work]));
+            var report = Reports.Load<Report>(Path.Combine(work, "needs-review.json"));
+            Assert.Equal(2, report.Checked);
+            Assert.Contains(report.Items, i => i.Method == "Dependent.dll!0x06000001" && i.Reason == "compile" &&
+                i.Diagnostics.Any(d => d.StartsWith("Expression proof:")));
+            Assert.Contains(report.Items, i => i.Method == "Provider.dll!0x06000001" && i.Findings.Any(f => f.Code == "CONST_INT_RETURN_MISMATCH"));
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void CompileDependencyBeforeImageWithSameMethodToken()
+    {
+        var sample = DependencySample();
         sample.Files((binary, metadata) =>
         {
             string root = Path.GetDirectoryName(binary)!;

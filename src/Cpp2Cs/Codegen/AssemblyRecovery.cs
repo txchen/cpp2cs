@@ -82,7 +82,9 @@ static class AssemblyRecovery
             return seen;
         }
         var closures = targets.Keys.ToDictionary(n => n, Closure, StringComparer.OrdinalIgnoreCase);
-        var context = CSharpCompilation.Create("DeclarationReader", references: files.Values, options: options);
+        List<MetadataReference> declarationReferences = [.. files.Values];
+        if (supplied != null) ProofReferences.ResolveNetStandard(declarationReferences);
+        var context = CSharpCompilation.Create("DeclarationReader", references: declarationReferences, options: options);
         string ownershipPath = Path.Combine(dir, "accepted-bodies.json");
         bool editSource = verb == "apply" || (verb == "lift" && !fillStubs);
         var recorded = editSource && File.Exists(ownershipPath) ? Reports.Load<Dictionary<string, string[]>>(ownershipPath) : [];
@@ -245,7 +247,8 @@ static class AssemblyRecovery
             if (compiled.ContainsKey(name) || compileErrors != null) return;
             if (!visiting.Add(name)) throw new InvalidDataException("Assembly dependency cycle.");
             var image = targets[name];
-            if (!files.TryGetValue(name, out var file) || context.GetAssemblyOrModuleSymbol(file) is not IAssemblySymbol original) throw new InvalidDataException($"Supply declaration metadata for {image.Name}.");
+            var declarations = name == "netstandard" && supplied != null ? context.WithReferences(files.Values) : context;
+            if (!files.TryGetValue(name, out var file) || declarations.GetAssemblyOrModuleSymbol(file) is not IAssemblySymbol original) throw new InvalidDataException($"Supply declaration metadata for {image.Name}.");
             var identity = catalog.Assemblies[image.Assembly];
             using var originalPe = new PEReader(nativeDeclarations.TryGetValue(name, out var declarationBytes) ? new MemoryStream(declarationBytes) : File.OpenRead(file.FilePath!));
             var originalMetadata = originalPe.GetMetadataReader();
@@ -285,6 +288,7 @@ static class AssemblyRecovery
                             deps.Add(MetadataReference.CreateFromFile(path));
                     }
             }
+            if (supplied != null) ProofReferences.ResolveNetStandard(deps);
             string folder = SourcePaths.Escape(image.Name);
             HashSet<string> used = new(StringComparer.OrdinalIgnoreCase);
             List<SyntaxTree> trees = [], originals = [], generatedTrees = [];
@@ -723,6 +727,8 @@ static class AssemblyRecovery
                 return changed.Count != 0;
             }
 
+            string[]? proofErrors = null;
+            int failedProof = -1;
             using var expressionBytes = new MemoryStream();
             while (expressions.Count != 0)
             {
@@ -734,8 +740,14 @@ static class AssemblyRecovery
                     expressionBytes.SetLength(0);
                     continue;
                 }
-                compileErrors = [.. emission.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)
+                proofErrors = [.. emission.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)
                     .Select(d => "Expression proof: " + d)];
+                if (supplied != null)
+                {
+                    failedProof = expressions.Min();
+                    break;
+                }
+                compileErrors = proofErrors;
                 failedImage = image.Name;
                 return;
             }
@@ -782,7 +794,7 @@ static class AssemblyRecovery
                 edits = AssemblyEdits.Emit(baselineCompilation, trees);
                 if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
             }
-            using var expressionPe = expressions.Count != 0 ? new System.Reflection.PortableExecutable.PEReader(new MemoryStream(expressionBytes.ToArray())) : null;
+            using var expressionPe = proofErrors == null && expressions.Count != 0 ? new System.Reflection.PortableExecutable.PEReader(new MemoryStream(expressionBytes.ToArray())) : null;
             var expressionRef = expressionPe == null ? null : MetadataReference.CreateFromImage(expressionBytes.ToArray());
             var expressionReader = expressionRef == null ? null : CSharpCompilation.Create("ExpressionReader", references: deps.Append(expressionRef), options: options);
             var expressionAssembly = expressionReader?.GetAssemblyOrModuleSymbol(expressionRef!) as IAssemblySymbol;
@@ -1187,6 +1199,12 @@ static class AssemblyRecovery
                         && SimpleScope.IndependentMethod(originalPe, method.MetadataToken, managedPe, actual.MetadataToken, catalog, runtime, image, j, fieldLeaves.Contains(j), ResolveStorage);
                     var review = BodyParity.Compare(key, method, actual, managedPe, runtime.Type(catalog.Methods[j].Result), scalars.TryGetValue(j, out double value) ? value : null, empty.Contains(j), equalExpression, draft, findings, independent || exactDeclarations || simple && generatedMatches.GetValueOrDefault(key) != null);
 
+                    if (proofErrors != null && expressions.Contains(j))
+                    {
+                        review ??= new(key, "compile", 0, draft, [], [], []);
+                        review = review with { Reason = "compile", Diagnostics = j == failedProof ? proofErrors : [],
+                            Unresolved = [.. review.Unresolved, $"Compile the expression proof for {image.Name}."] };
+                    }
                     if (!probe && failures.TryGetValue(key, out var rejectedBody)) review = rejectedBody with { Draft = draft };
                     bool matchedBody = actual != null && (simpleBody || equalExpression) && findings.Length == 0 &&
                         (review == null || DeclarationOnly(review));
@@ -1286,6 +1304,9 @@ static class AssemblyRecovery
             Reports.Save(report, new Report(1, input, policy, reportScope, items.Count, 0, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()));
             return 2;
         }
+        if (supplied != null)
+            foreach (var item in items.Where(i => i.Reason == "compile" && i.Diagnostics.Length != 0))
+                Console.Error.WriteLine($"{item.Method}: {string.Join('\n', item.Diagnostics)}");
         if (scope != null && count == 0) throw new InvalidDataException("Unknown method key.");
         string sourceRoot = Path.Combine(dir, "src");
         if (supplied == null && Directory.Exists(sourceRoot) && EnumerateVerifiedSourceFiles(dir, sourceRoot).Any(p => !snapshot.ContainsKey(Path.GetRelativePath(dir, p)))) throw new InvalidDataException("Unexpected source file.");

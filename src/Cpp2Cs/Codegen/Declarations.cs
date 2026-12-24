@@ -91,8 +91,8 @@ static class Declarations
         {
             float f when float.IsFinite(f) => ScalarReturn.Expression("System.Single", f),
             double d when double.IsFinite(d) => ScalarReturn.Expression("System.Double", d),
-            float f => "float." + (float.IsNaN(f) ? "NaN" : f > 0 ? "PositiveInfinity" : "NegativeInfinity"),
-            double d => "double." + (double.IsNaN(d) ? "NaN" : d > 0 ? "PositiveInfinity" : "NegativeInfinity"),
+            float f => float.IsNaN(f) ? "(0f / 0f)" : f > 0 ? "(1f / 0f)" : "(-1f / 0f)",
+            double d => double.IsNaN(d) ? "(0d / 0d)" : d > 0 ? "(1d / 0d)" : "(-1d / 0d)",
             decimal d => d.ToString(System.Globalization.CultureInfo.InvariantCulture) + "m",
             _ => SymbolDisplay.FormatPrimitive(value, true, false)!
         };
@@ -222,6 +222,17 @@ static class Declarations
         return prefix + kind + " " + name + (bases.Count == 0 ? "" : " : " + string.Join(", ", bases)) + Constraints(t.TypeParameters) + " {\n" + body + "\n}";
     }
 
+    static ITypeSymbol ReturnType(IMethodSymbol method)
+    {
+        if (method.ReturnType.IsTupleType && method.Arity == 0)
+            foreach (var contract in method.ContainingType.AllInterfaces)
+                foreach (var member in contract.GetMembers(method.Name).OfType<IMethodSymbol>())
+                    if (member.ReturnType.IsTupleType && SymbolEqualityComparer.Default.Equals(
+                        method.ContainingType.FindImplementationForInterfaceMember(member), method))
+                        return member.ReturnType;
+        return method.ReturnType;
+    }
+
     static IFieldSymbol? Backing(IPropertySymbol property) => property.ContainingType.GetMembers("<" + property.Name + ">k__BackingField").OfType<IFieldSymbol>().SingleOrDefault(f => f.IsStatic == property.IsStatic && SymbolEqualityComparer.Default.Equals(f.Type, property.Type) && f.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.CompilerGeneratedAttribute"));
 
     static string Member(ISymbol member, IReadOnlyDictionary<int, string>? bodies,
@@ -276,7 +287,10 @@ static class Declarations
                 }
                 bool external = overrideImport ? recovered != null : m.IsExtern;
                 var explicitMethod = m.ExplicitInterfaceImplementations.SingleOrDefault();
-                return AttributeList(m.GetReturnTypeAttributes(), "return: ", m) + Attributes(m) + import + (explicitMethod == null ? MemberAccess(m) + Flags(m) : m.IsStatic ? "static " : "") + (external ? "extern " : "") + ByRef(m.RefKind) + Type(m.ReturnType) + " " + (explicitMethod == null ? Id(m.Name) : Type(explicitMethod.ContainingType) + "." + Id(explicitMethod.Name)) + Generics(m.TypeParameters) + "(" + Parameters(m.Parameters) + ")" + (m.IsOverride || explicitMethod != null ? "" : Constraints(m.TypeParameters)) + (m.IsAbstract || external ? ";" : bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
+                if (explicitMethod is { MethodKind: MethodKind.PropertyGet, AssociatedSymbol: IPropertySymbol { SetMethod: null, Parameters.Length: 0 } property })
+                    return ByRef(m.RefKind) + Type(m.ReturnType) + " " + Type(property.ContainingType) + "." + Id(property.Name) +
+                        " { get" + (bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw) + " }";
+                return AttributeList(m.GetReturnTypeAttributes(), "return: ", m) + Attributes(m) + import + (explicitMethod == null ? MemberAccess(m) + Flags(m) : m.IsStatic ? "static " : "") + (external ? "extern " : "") + ByRef(m.RefKind) + Type(ReturnType(m)) + " " + (explicitMethod == null ? Id(m.Name) : Type(explicitMethod.ContainingType) + "." + Id(explicitMethod.Name)) + Generics(m.TypeParameters) + "(" + Parameters(m.Parameters) + ")" + (m.IsOverride || explicitMethod != null ? "" : Constraints(m.TypeParameters)) + (m.IsAbstract || external ? ";" : bodies?.GetValueOrDefault(m.MetadataToken) ?? Throw);
             default: throw new InvalidDataException($"Unsupported declaration: {member.MetadataName}.");
         }
     }

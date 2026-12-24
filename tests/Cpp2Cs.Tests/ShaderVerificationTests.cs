@@ -88,12 +88,41 @@ public sealed class ShaderVerificationTests : IDisposable
     [InlineData("0.21763764", "2.1764e-1F")]
     [InlineData("0.16666667", "1.0 / 6.0")]
     [InlineData("0.16666667", "c / 6")]
+    [InlineData("0.05882353", "1.0 / 17.0")]
+    [InlineData("-0.29411766", "-(1.0 + 2.0 * +2) / (20 - 3)")]
+    [InlineData("9.424778", "3.0f * 3.14159265")]
     public void MatchReachableIncludeAndMacroLiterals(string dxbc, string expression)
     {
         Asset("Math.hlsl", $"#define SCALE ({expression})\nfloat Shade() {{ return SCALE; }}");
         Shader("return Shade();", header: "#include \"Math.hlsl\"");
         Evidence("ps_5_0", [], [$"mov r0.x, l({dxbc})"]);
         Assert.Empty(ShaderVerification.Check(Project, Dxbc, checkConstants: true).Items);
+    }
+
+    [Fact]
+    public void DoNotFoldIntegerFractionsOrExpressionsAcrossUnknownOperands()
+    {
+        Shader("return float4(5 / 17, 5.0 / 0.0, 5.0 * gain + 17.0, 5.0 + 2.0 * 3.0);");
+        Evidence("ps_5_0", [], ["mov r0, l(0.29411766, 22, 21, 85)"]);
+        Assert.Equal(4, ShaderVerification.Check(Project, Dxbc, checkConstants: true).Items.Length);
+    }
+
+    [Theory]
+    [InlineData("5.0 % 2.0", 1)]
+    [InlineData("1.0 + 5.0 % 2.0", 6)]
+    [InlineData("5.0 % 2.0 * 9.0", 18)]
+    public void DoNotFoldAcrossModulo(string expression, float fabricated)
+    {
+        Assert.Equal(fabricated, Assert.Single(ShaderConstants.Missing([fabricated], [expression])));
+    }
+
+    [Fact]
+    public void FoldOnlyReferencedGlobalArrayInitializers()
+    {
+        Shader("return Weights[i];", header: "static const float Weights[2] = {1.0 / 17.0, 9.0 / 17.0}; static const float Other[1] = {5.0 / 17.0};");
+        Evidence("ps_5_0", [], ["mov r0, l(0.05882353, 0.5294118, 0.29411766)"]);
+        var missing = Assert.Single(ShaderVerification.Check(Project, Dxbc, checkConstants: true).Items);
+        Assert.Contains("0.29411766", missing.Detail);
     }
 
     [Fact]
@@ -492,7 +521,7 @@ public sealed class ShaderVerificationTests : IDisposable
             "_CascadeShadowSplitSpheres0", "_CascadeShadowSplitSpheres1", "_CascadeShadowSplitSpheres2", "_CascadeShadowSplitSpheres3",
             "_CascadeShadowSplitSphereRadii", "_ShadowPancaking", "_AmbientOcclusionParam", "_SubtractiveShadowColor",
             "_LightShadowData", "_LightSplitsNear", "_LightSplitsFar",
-            "_TimeParameters", "_ShaderGraphTime", "_VFX_State", "_TMP_Settings", "_Shapes_Params", "_SSU_Time",
+            "_TimeParameters", "_AlphaToMaskAvailable", "_ShaderGraphTime", "_VFX_State", "_TMP_Settings", "_Shapes_Params", "_SSU_Time",
             "_AdditionalLightsCount", "_GlossyEnvironmentColor", "_CameraDepthTexture", "_BlitScaleBias", "_Surface", "_Blend", "_Cull",
             "_ZWrite", "_SrcBlend", "_DstBlend", "_QueueOffset", "_ReceiveShadows", "_MainTex_ST", "_MainTex_TexelSize", "_Sky_HDR",
             "hlslcc_mtx4x4unity_ObjectToWorld", "CBUFFER_TEST", "nbMax", "seed", "deltaTime", "systemSeed", "_GlobalWindScale"];

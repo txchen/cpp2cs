@@ -363,6 +363,38 @@ public partial class ParityTests
     }
 
     [Fact]
+    public void MatchInlinedGetterResultsOnlyOnTheSameParameterAndField()
+    {
+        using var pe = Compile("""
+            class Meter
+            {
+                int value, limit;
+                public int Value => value;
+                public int Limit => limit;
+            }
+            class Rack
+            {
+                Meter meter, spare;
+                public Meter Meter => meter;
+                public Meter Spare => spare;
+                static int Read(Rack a, Rack b) => a.Meter.Value;
+                static int Other(Rack a, Rack b) => b.Meter.Value;
+                static int Changed(Rack a, Rack b) => a.Meter.Limit;
+                static int Split(Rack a, Rack b) => a.Meter.Limit + a.Spare.Value;
+                static int Missing(Rack a, Rack b) => 0;
+            }
+            """);
+        var native = Body(1) with { Fields = [
+            new(128, "arg0", "meter", "Meter", OpAccess.Read, null) { DeclaringType = "Rack" },
+            new(129, "arg0.meter", "value", "System.Int32", OpAccess.Read, null) { DeclaringType = "Meter" }
+        ] };
+        Finding[] Compare(string method) => FieldParity.Compare(native, 128, pe, Token(pe, method));
+        Assert.Empty(Compare("Read"));
+        foreach (string method in new[] { "Other", "Changed", "Split", "Missing" })
+            Assert.Contains(Compare(method), f => f.Code == "FIELD_MISSING" && f.Expected == "arg0.meter: Meter::value");
+    }
+
+    [Fact]
     public void ExpandConstructorsAndCopiedStructFieldsButStopCycles()
     {
         using var pe = Compile("struct Pair { public int A, B; public static int Count; } class Base { protected Base(Pair pair) {} } class Sample : Base { Sample(Pair pair) : base(pair) {} static Pair Blank() => default; static Pair Ignore(Pair pair) => Blank(); static Pair Copy(Pair pair) => pair; static Pair Load(ref Pair pair) => pair; static Sample Build(Pair pair) => new Sample(pair); static int Loop(int n) => n == 0 ? 0 : Loop(n - 1); }");
