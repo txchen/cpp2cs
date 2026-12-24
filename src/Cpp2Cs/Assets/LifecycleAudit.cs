@@ -91,6 +91,10 @@ static class LifecycleAudit
         CheckUnbalancedEventSubscriptions(trees, models, report);
     }
 
+    static bool IsTeardown(MethodDeclarationSyntax method) =>
+        TeardownMethods.Contains(method.Identifier.ValueText) && method.ParameterList.Parameters.Count == 0 &&
+        method.TypeParameterList == null && !method.Modifiers.Any(SyntaxKind.StaticKeyword);
+
     static void CheckTeardownSingletons(
         SyntaxTree[] trees,
         Dictionary<SyntaxTree, SemanticModel> models,
@@ -105,10 +109,8 @@ static class LifecycleAudit
                 if (classDecl.Modifiers.Any(SyntaxKind.StaticKeyword)) continue;
                 foreach (var method in classDecl.Members.OfType<MethodDeclarationSyntax>())
                 {
+                    if (!IsTeardown(method)) continue;
                     string methodName = method.Identifier.ValueText;
-                    if (!TeardownMethods.Contains(methodName)) continue;
-                    if (method.Modifiers.Any(SyntaxKind.StaticKeyword)) continue;
-                    if (method.ParameterList.Parameters.Count != 0) continue;
                     SyntaxNode? body = (SyntaxNode?)method.Body ?? method.ExpressionBody;
                     if (body == null) continue;
 
@@ -449,10 +451,49 @@ static class LifecycleAudit
             return result;
         }
 
-        foreach (var (symbol, parts) in grouped)
+        var behaviours = grouped.Where(p => IsMonoBehaviour(p.Key) && !CallsDontDestroyOnLoad(p.Key)).ToArray();
+        var clearedByOwner = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        var clears = new Dictionary<INamedTypeSymbol, List<ExpressionSyntax>>(SymbolEqualityComparer.Default);
+        foreach (var (owner, declarations) in behaviours)
         {
-            if (!IsMonoBehaviour(symbol)) continue;
-            if (CallsDontDestroyOnLoad(symbol)) continue;
+            foreach (var (_, model, decl) in declarations)
+            foreach (var method in decl.Members.OfType<MethodDeclarationSyntax>())
+            {
+                if (!IsTeardown(method)) continue;
+                foreach (var node in method.DescendantNodes(ShouldDescendInTeardown))
+                {
+                    ExpressionSyntax? target = node switch
+                    {
+                        AssignmentExpressionSyntax a when a.IsKind(SyntaxKind.SimpleAssignmentExpression) &&
+                            a.Right.IsKind(SyntaxKind.NullLiteralExpression) => a.Left,
+                        InvocationExpressionSyntax { ArgumentList.Arguments.Count: 0, Expression: MemberAccessExpressionSyntax
+                            { Name.Identifier.ValueText: "RemoveAllListeners" } remove } => remove.Expression,
+                        _ => null
+                    };
+                    if (target == null) continue;
+                    if (!clears.TryGetValue(owner, out var list)) clears[owner] = list = [];
+                    list.Add(target);
+                    if (method.Identifier.ValueText is "OnDisable" or "OnDestroy" &&
+                        target is IdentifierNameSyntax or MemberAccessExpressionSyntax { Expression: ThisExpressionSyntax } &&
+                        model.GetSymbolInfo(target).Symbol is { IsStatic: false } member &&
+                        member is IEventSymbol or IFieldSymbol or IPropertySymbol &&
+                        SymbolEqualityComparer.Default.Equals(member.ContainingType, owner))
+                        clearedByOwner.Add(member);
+                }
+            }
+        }
+
+        foreach (var (symbol, parts) in behaviours)
+        {
+            bool Cleared(SemanticModel model, ExpressionSyntax target)
+            {
+                if (clears.TryGetValue(symbol, out var cleanup) && cleanup.Any(other =>
+                    SameMember(model, target, models[other.SyntaxTree], other))) return true;
+                if (target is MemberAccessExpressionSyntax { Expression: MemberAccessExpressionSyntax ownerAccess } &&
+                    IsMutableStaticSingletonRoot(model, ownerAccess)) return false;
+                return model.GetSymbolInfo(target).Symbol is { } member && !InputActionEvents.Contains(member.Name) &&
+                    clearedByOwner.Contains(member.OriginalDefinition);
+            }
 
             var unsubscribedTargets = new HashSet<(string ReceiverLeaf, string EventName)>();
             var unsubscribedHandlers = new HashSet<(string EventName, string HandlerName)>();
@@ -481,15 +522,30 @@ static class LifecycleAudit
                 }
             }
 
+            var removals = parts.SelectMany(part => OwnDescendantNodes(part.Decl)).OfType<InvocationExpressionSyntax>()
+                .Where(i => i is { ArgumentList.Arguments.Count: 1, Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "RemoveListener" } }).ToArray();
             var inherited = InheritedTeardown(symbol).ToArray();
             foreach (var (tree, model, decl) in parts)
             {
                 foreach (var method in decl.Members.OfType<MethodDeclarationSyntax>())
                 {
                     if (method.Modifiers.Any(SyntaxKind.StaticKeyword)) continue;
-                    if (TeardownMethods.Contains(method.Identifier.ValueText)) continue;
+                    if (IsTeardown(method)) continue;
                     SyntaxNode? body = (SyntaxNode?)method.Body ?? method.ExpressionBody;
                     if (body == null) continue;
+
+                    foreach (var call in body.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                    {
+                        if (call.Expression is not MemberAccessExpressionSyntax { Name.Identifier.ValueText: "AddListener" } add ||
+                            call.ArgumentList.Arguments is not [var handler] ||
+                            model.GetSymbolInfo(call).Symbol is not IMethodSymbol { ContainingType.Name: "UnityEvent" } listener ||
+                            listener.ContainingNamespace.ToDisplayString() != "UnityEngine.Events" || Cleared(model, add.Expression)) continue;
+                        if (removals.Any(remove => SameMember(model, add.Expression, models[remove.SyntaxTree],
+                            ((MemberAccessExpressionSyntax)remove.Expression).Expression) &&
+                            SameMember(model, handler.Expression, models[remove.SyntaxTree], remove.ArgumentList.Arguments[0].Expression, requireSymbol: true))) continue;
+                        report(tree, call, "UNITY_EVENT_SUBSCRIPTION_UNBALANCED",
+                            $"Listener on {add.Expression} has no matching cleanup in {symbol.Name}.");
+                    }
 
                     foreach (var assign in body.DescendantNodes().OfType<AssignmentExpressionSyntax>())
                     {
@@ -507,6 +563,7 @@ static class LifecycleAudit
                         if (!IsDelegateHandlerRhs(model, assign.Right)) continue;
                         if (!IsExternalOrInputEventTarget(model, target, eventName)) continue;
                         if (IsOneShotCallback(model, target, eventName)) continue;
+                        if (Cleared(model, target)) continue;
                         if (handlerName != null && inherited.Any(remove =>
                             SameMember(model, target, models[remove.SyntaxTree], remove.Left) &&
                             SameMember(model, assign.Right, models[remove.SyntaxTree], remove.Right, requireSymbol: true))) continue;
@@ -528,8 +585,7 @@ static class LifecycleAudit
                 foreach (var method in decl.Members.OfType<MethodDeclarationSyntax>())
                 {
                     string name = method.Identifier.ValueText;
-                    if (!active.Contains(name) || method.ParameterList.Parameters.Count != 0 ||
-                        method.Modifiers.Any(SyntaxKind.StaticKeyword) || method.TypeParameterList != null) continue;
+                    if (!active.Contains(name) || !IsTeardown(method)) continue;
                     if (method.Modifiers.Any(SyntaxKind.PartialKeyword) && method.Body == null && method.ExpressionBody == null) continue;
                     var nodes = method.DescendantNodes(ShouldDescendInTeardown);
                     if (!nodes.OfType<InvocationExpressionSyntax>().Any(call =>

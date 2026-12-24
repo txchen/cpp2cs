@@ -274,9 +274,10 @@ static class IlCalls
 
     static bool MatchesFieldHelper(string target, MethodContract native, MethodContract caller, PEReader pe, CilBody body, MetadataReader reader, Func<FieldAccess[]> staticFields)
     {
-        FieldAccess? SimpleField(CallSite site)
+        FieldAccess? SimpleField(CallSite site, CilBody source, int depth)
         {
-            var instruction = body.Instructions.FirstOrDefault(i => (ulong)i.Offset == site.Site);
+            if (depth > 4) return null;
+            var instruction = source.Instructions.FirstOrDefault(i => (ulong)i.Offset == site.Site);
             if (instruction is not { Op.Name: "call" or "callvirt", Member.Kind: HandleKind.MethodDefinition }) return null;
             var handle = (MethodDefinitionHandle)instruction.Member;
             var method = reader.GetMethodDefinition(handle);
@@ -286,11 +287,23 @@ static class IlCalls
                 !reader.GetTypeDefinition(method.GetDeclaringType()).Attributes.HasFlag(System.Reflection.TypeAttributes.Sealed)) return null;
             var helper = CilBody.Read(pe.GetMethodBody(method.RelativeVirtualAddress), reader);
             if (helper.Regions.Length != 0 || helper.Instructions.Length > 12) return null;
-            var ops = helper.Instructions.Where(i => i.Op != OpCodes.Nop).Select(i => i.Op.Name).ToArray();
-            if (ops is not (["ldarg.0", "ldfld", "ret"] or ["ldarg.0", "ldarg.1", "stfld", "ret"] or
-                ["ldsfld", "ret"] or ["ldarg.0", "stsfld", "ret"])) return null;
+            var instructions = helper.Instructions.Where(i => i.Op != OpCodes.Nop).ToArray();
+            if (instructions is [.., { StoredLocal: 0 }, { Op.Name: "br.s", Targets: [var jump] },
+                { LoadedLocal: 0, Offset: var reload }, { Op.Name: "ret" }] && jump == reload)
+                instructions = [.. instructions[..^4], instructions[^1]];
+            var ops = instructions.Select(i => i.Op.Name).ToArray();
+            bool load = ops is ["ldarg.0" or "ldsfld", .., "ldfld", "ret"] && ops[1..^2].All(op => op == "ldfld");
+            if (!load && ops is not (["ldsfld", "ret"] or ["ldarg.0", "ldarg.1", "stfld", "ret"] or
+                ["ldarg.0", "stsfld", "ret"] or ["ldarg.0", "call" or "callvirt", "ret"] or ["call", "ret"] or
+                ["ldarg.0", "ldarg.1", "call" or "callvirt", "ret"])) return null;
             var bound = CilContract.Read(pe, handle, arguments: site.Arguments, decoded: helper);
-            return bound.Fields is [var field] && field.Receiver is not ("?" or "") ? field : null;
+            if (bound.Calls is [var nested] && bound.Fields.Length == 0 &&
+                nested.Candidates is [var accessor] && (accessor.Contains("::get_") || accessor.Contains("::set_")))
+                return SimpleField(nested, helper, depth + 1);
+            if (bound.Calls.Length != 0 || bound.Fields.Length == 0) return null;
+            foreach (var parent in bound.Fields.SkipLast(1))
+                if (parent.IsWrite || !Present(parent)) return null;
+            return bound.Fields[^1].Receiver is not ("?" or "") ? bound.Fields[^1] : null;
         }
 
         bool Present(FieldAccess field)
@@ -301,20 +314,17 @@ static class IlCalls
                 staticFields().Any(Matches);
         }
 
-        var sites = caller.Calls.Where(c => c.Candidates is [var name] && name == target).ToArray();
-        foreach (var site in sites)
+        FieldAccess? Resolve(CallSite site, int depth)
         {
-            if (SimpleField(site) is not { } field) return false;
-            if (field.Receiver.StartsWith("call:", StringComparison.Ordinal))
-            {
-                var source = caller.Calls.FirstOrDefault(c => $"call:{c.Site}" == field.Receiver);
-                if (source?.Candidates is not [var name] || name == target || name == caller.Signature ||
-                    SimpleField(source) is not { IsWrite: false } parent || !Present(parent)) return false;
-                field = field with { Receiver = parent.Receiver + "." + parent.Field };
-            }
-            if (!Present(field)) return false;
+            if (SimpleField(site, body, depth) is not { } field) return null;
+            if (!field.Receiver.StartsWith("call:", StringComparison.Ordinal)) return field;
+            var source = caller.Calls.FirstOrDefault(c => $"call:{c.Site}" == field.Receiver);
+            if (source == null || Resolve(source, depth + 1) is not { IsWrite: false } parent || !Present(parent)) return null;
+            return field with { Receiver = parent.Receiver + "." + parent.Field };
         }
-        return sites.Length != 0;
+
+        var sites = caller.Calls.Where(c => c.Candidates is [var name] && name == target).ToArray();
+        return sites.Length != 0 && sites.All(site => Resolve(site, 0) is { } field && Present(field));
     }
 
     static bool WasInlined(string helperName, MethodContract caller, HashSet<string> callerCalls, HashSet<string> callerBclCalls, ref HashSet<(string? DeclaringType, string Field)>? callerFields, Func<string, MethodContract?>? resolveOriginal)

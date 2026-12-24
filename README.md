@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.28.2-$rid.tar.gz"
+archive="cpp2cs-v0.29.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.28.2`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.29.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.28.2 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.29.0 --source ./packages
 ```
 
 ### Agent skill
@@ -134,7 +134,9 @@ See the [silent-degradation recovery playbook](skills/cpp2cs/SKILL.md#silent-deg
 
 `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
 
-`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. Policy `cpp2cs.m4.19` matches inlined reads through trivial getters on method parameters. It sharpens `MEDIUM CALLEE_MISSING` by reconciling devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers, and invalidates earlier baselines. Review the findings before you write a new baseline.
+Policy `cpp2cs.m4.20` compares field signatures without assembly qualifications. Check the owner and field in the expected value. A missing field still fails. A matched native raw null test no longer requires Unity equality. Review unmatched receivers, dropped Unity operators and nullable dictionary keys. Rebuild older baselines after review.
+
+`verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. It follows trivial getter chains and recognizes static and inherited backing storage. It excludes integer constant construction from arithmetic comparisons. It sharpens `MEDIUM CALLEE_MISSING` by reconciling devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers.
 
 `verify` pairs async and iterator `MoveNext()` bodies even when the compiler changes the `d__` number. Check both type names in the finding. Review ambiguous overloads manually. `CONST_FLOAT_MISSING` reports a missing non-trivial scalar literal. Check the native load against `ldc.r4` or a direct `static readonly float` initializer.
 
@@ -151,8 +153,8 @@ Review raw Unity object null tests (`UNITY_OBJECT_NULL_COALESCING`), discarded s
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.28.2
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.28.2
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.29.0
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.29.0
 ```
 
 Use `// mod: <concise reason>` only above an intentional post-recovery behavior change. Do not mark unmodified recovery. Keep the headers as the source of truth. Regenerate the ledger instead of editing it:
@@ -177,6 +179,8 @@ Use compiled implementations, not dummy DLLs. Omit both native files for an IL-o
 - `game_reachable_unrecovered`: exit 2. Recover these bodies first.
 - `native_intentional`: the paired native method also constructs or raises `System.NotImplementedException`. Informational even in strict mode.
 - `third_party_uncalled_roots`: no game path. Check the secondary root path, if any. Add `--strict-third-party` to fail on these sites too.
+
+The `[editor/test-framework]` label identifies Editor and test targets on stdout. It never exempts a reachable stub.
 
 With both native files, the gate prints `[third-party-defensive]` for a reachable third-party method that has an implemented return path and a defensive throw but no match in native metadata. Check the path on stdout. These methods do not count as stubs or native evidence. The gate follows normal returns through `finally` regions in `foreach` and `using` statements. Cleanup alone does not count as an implementation. Game methods, unconditional throws and simple guard returns do not qualify. Use `--strict-third-party` to count these defensive throws as reachable stubs. See the [return path rule](docs/architecture.md#managed-reachability).
 
@@ -220,7 +224,7 @@ cpp2cs inspect-shaders --in raw-project/Assets --disasm --out shaders.json
 cpp2cs verify-shaders --project repaired-project --dxbc shaders.json --json findings.json --tsv findings.tsv
 ```
 
-Only `--project DIR` is required. Without `--dxbc FILE`, the check has no original resource or instruction evidence. Keep optional `--json FILE` and `--tsv FILE` outside the project. Exit **2** means at least one HIGH finding, or any finding with `--strict`. Otherwise the check exits **0**. Check the DXBC match count and incomplete passes before accepting a clean report.
+Only `--project DIR` is required. Without `--dxbc FILE`, the check has no original resource or instruction evidence. Keep optional `--json FILE` and `--tsv FILE` outside the project. Exit **2** means at least one HIGH finding, or any finding with `--strict`. Otherwise the check exits **0**. Check the DXBC match count and incomplete passes before accepting a clean report. `matchedDxbc` counts source shaders. `matchedGroups` counts distinct retail program sets across those matches. Check each numbered group when a name repeats. The verifier follows texture arguments through helpers and macros. Constant checks skip integer operands and proven unused lanes.
 
 The gate checks stages independently. A missing package vertex entry such as `Vert` in URP `Blit.hlsl` still counts as incomplete. A resolved local fragment can still report missing discard, premultiplication, texture samples and uniform reads. For instanced VFX, the gate follows nested local includes, entry aliases and possible instancing branches. Empty stages and generated surface programs do not establish missing reads.
 

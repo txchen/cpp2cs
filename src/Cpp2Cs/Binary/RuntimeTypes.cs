@@ -549,6 +549,21 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
         return (type.Bits & 1) != 0 && !IsStaticField(metadata.Fields[type.Fields.Start + member].Type) ? checked(offset - 16) : offset;
     }
 
+    public (int Owner, MemberRow Field)? ReferenceFieldAt(int owner, ulong offset, bool isStatic)
+    {
+        for (int depth = 0; depth < 32 && metadata.Types[owner].Container < 0; depth++)
+        {
+            if (FieldAt(owner, offset, isStatic) is { } field)
+                return IsReference(field.Type) ? (owner, field) : null;
+            int parent = metadata.Types[owner].Parent;
+            if (isStatic || parent < 0 || (metadata.Types[owner].Bits & 1) != 0) break;
+            var descriptor = Descriptor(parent);
+            if (((Integer(descriptor + 8) >> 16) & 255) != 0x12) break;
+            owner = Definition(descriptor);
+        }
+        return null;
+    }
+
     public MemberRow? FieldAt(int owner, ulong offset, bool isStatic)
     {
         var type = metadata.Types[owner];
@@ -559,6 +574,7 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
             if (FieldOffset(owner, i) != (int)offset) continue;
             var field = metadata.Fields[type.Fields.Start + i];
             if (IsStaticField(field.Type) != isStatic) continue;
+            if (isStatic && (Attributes(field.Type) & 0x40) != 0) continue;
             if (match != null) return null;
             match = field;
         }

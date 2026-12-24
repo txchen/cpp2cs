@@ -3,10 +3,10 @@ using System.Text.RegularExpressions;
 
 namespace Cpp2Cs.Assets;
 
-readonly record struct ShaderStage(string Code, bool Complete)
+readonly record struct ShaderStage(string Code, bool Complete, string[] Sampled)
 {
     public bool Available => Complete && Code.Length > 0;
-    public ShaderStage Combine(ShaderStage other) => new(Code + other.Code, Complete && other.Complete);
+    public ShaderStage Combine(ShaderStage other) => new(Code + other.Code, Complete && other.Complete, [.. Sampled, .. other.Sampled]);
 }
 
 sealed record ShaderSourcePass(string Name, string LightMode, string Queue, string RenderType, string Blend, string ZWrite, string Cull,
@@ -125,7 +125,7 @@ sealed class ShaderSource(string root)
 
     internal sealed class PassSource(ShaderSource project, string stage, HashSet<string> hintKeywords, bool requireKnown, string[]? variant = null)
     {
-        readonly Dictionary<string, string> defines = [];
+        readonly Dictionary<string, string> defines = [], parameters = [];
         readonly HashSet<string> undefined = [], visiting = [];
         readonly Dictionary<string, List<FunctionBody>> bodies = [];
         readonly Dictionary<string, HashSet<string>> entries = [];
@@ -219,10 +219,14 @@ sealed class ShaderSource(string root)
             }
             else if (op is "define" or "undef")
             {
-                var define = Regex.Match(argument, @"^(\w+)(?:\([^)]*\))?\s*(.*)");
+                var define = Regex.Match(argument, @"^(\w+)(?:\(([^)]*)\))?\s*(.*)");
                 string name = define.Groups[1].Value;
                 if (op == "undef") { defines.Remove(name); undefined.Add(name); }
-                else defines[name] = define.Groups[2].Value;
+                else
+                {
+                    defines[name] = define.Groups[3].Value;
+                    parameters[name] = define.Groups[2].Value;
+                }
             }
             else if (op == "pragma")
             {
@@ -303,24 +307,26 @@ sealed class ShaderSource(string root)
                 foreach (string setup in instanceSetup) pending.Enqueue(Alias(setup));
             HashSet<string> seen = [];
             StringBuilder result = new();
-            void Add(string body)
+            List<(string Name, string Parameters, string Body)> reachable = [];
+            void Add(string name, string args, string body)
             {
                 if (string.IsNullOrWhiteSpace(body)) return;
                 result.AppendLine(body);
+                reachable.Add((name, args, body));
                 foreach (Match token in Identifier.Matches(body))
                     if (defines.ContainsKey(token.Value) || bodies.ContainsKey(token.Value)) pending.Enqueue(token.Value);
             }
             while (pending.TryDequeue(out string? id))
             {
                 if (!seen.Add(id)) continue;
-                if (defines.TryGetValue(id, out var macro)) Add(macro);
+                if (defines.TryGetValue(id, out var macro)) Add(id, parameters.GetValueOrDefault(id, ""), macro);
                 if (bodies.TryGetValue(id, out var functions))
                 {
                     if (requireUnique && functions.Count != 1) complete = false;
-                    foreach (var function in functions) Add(function.Body);
+                    foreach (var function in functions) Add(id, function.Parameters, function.Body);
                 }
             }
-            return new(result.ToString(), complete);
+            return new(result.ToString(), complete, requireUnique ? [] : [.. ShaderTextures.Sampled(reachable).Select(Alias)]);
         }
     }
 }

@@ -36,6 +36,25 @@ public sealed class ReachabilityTests : IDisposable
     }
 
     [Fact]
+    public void LabelEditorAndTestTargetsWithoutChangingTheGate()
+    {
+        Build("UnityEditor.Tools", "public class Tool { public static void Run() => throw new System.NotImplementedException(); }");
+        Build("Framework", "namespace UnityEngine.TestTools { public class Test { public static void Run() => throw new System.NotImplementedException(); } }");
+        Build("Assembly-CSharp", "class Sample { void Start() { Tool.Run(); UnityEngine.TestTools.Test.Run(); } }");
+        var previous = Console.Out;
+        using var output = new StringWriter();
+        try
+        {
+            Console.SetOut(output);
+            Assert.Equal(2, Run());
+        }
+        finally { Console.SetOut(previous); }
+        Assert.Equal(2, output.ToString().Split("[editor/test-framework]").Length - 1);
+        Assert.Equal(2, Report().GetProperty("counts").GetProperty("game_reachable_unrecovered").GetInt32());
+        Assert.DoesNotContain("editor/test-framework", File.ReadAllText(Tsv));
+    }
+
+    [Fact]
     public void PromoteOnlyMountedMiddlewareAndFollowInheritedCallbacks()
     {
         Build("Assembly-CSharp", "public class GameCore {}");

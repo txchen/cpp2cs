@@ -503,6 +503,7 @@ public partial class ParityTests
         // 0f: cc             int3
         var withoutCheck = BuildNativeNullSample(Convert.FromHexString("488b41104885c07401c3e821000000cc"), 0x1030).Root();
         Assert.Equal("this.Config", Assert.Single(withoutCheck.NullTraps).Origin);
+        Assert.Empty(withoutCheck.NullBranches);
 
         // With dominating memory-operand user null check (cmp qword ptr [rcx+10h], 0; je ret):
         // 00: 48 83 79 10 00 cmp qword ptr [rcx+10h], 0
@@ -515,6 +516,7 @@ public partial class ParityTests
         // 16: cc             int3
         var withDominatingCheck = BuildNativeNullSample(Convert.FromHexString("48837910007409488b41104885c07401c3e81a000000cc"), 0x1030).Root();
         Assert.Empty(withDominatingCheck.NullTraps);
+        Assert.Equal("this.Config", Assert.Single(withDominatingCheck.NullBranches).Origin);
 
         // With memory-operand null check on an unrelated branch (does NOT dominate the trap):
         // 00: 85 d2          test edx, edx

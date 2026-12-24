@@ -12,7 +12,14 @@ static class TypeParity
         void Check(string code, string subject, string before, string after)
         {
             compared?.Invoke(code);
-            if (before != after) findings.Add(new(code, code == "META_FORMERLY_SERIALIZED" ? "LOW" : "HIGH", null, before, after, Reports.Fingerprint(new[] { key, code, subject, before, after }), false));
+            if (before == after) return;
+            string context = code switch
+            {
+                "META_SERIALIZABLE" => $"{expected}: ",
+                "META_FIELD_TYPE" or "META_SERIALIZE_FIELD" => $"{expected}::{subject}: ",
+                _ => ""
+            };
+            findings.Add(new(code, code == "META_FORMERLY_SERIALIZED" ? "LOW" : "HIGH", null, context + before, after, Reports.Fingerprint(new[] { key, code, subject, before, after }), false));
         }
         if (expected.TypeKind != TypeKind.Enum && expected.IsSerializable)
             Check("META_SERIALIZABLE", expected.MetadataName, "True", actual.IsSerializable.ToString());
@@ -29,7 +36,7 @@ static class TypeParity
                 ? caches.GetValueOrDefault(field.MetadataName, field.MetadataName) : field.MetadataName;
             fields.TryGetValue(name, out var found);
             if (name != field.MetadataName && found is not { IsStatic: true, Type.TypeKind: TypeKind.Delegate }) found = null;
-            Check("META_FIELD_TYPE", field.Name, Signature(field, aliases, ExpectedIdentity), found == null ? "absent" : Signature(found, null, ActualIdentity));
+            Check("META_FIELD_TYPE", field.Name, Signature(field, aliases), found == null ? "absent" : Signature(found, null));
             if (expected.TypeKind == TypeKind.Enum && field.HasConstantValue)
                 Check("META_ENUM_VALUE", field.Name, Constant(field), found == null ? "absent" : Constant(found));
             foreach (var (attribute, code) in new[] { ("UnityEngine.SerializeField", "META_SERIALIZE_FIELD"), ("UnityEngine.SerializeReference", "META_SERIALIZE_FIELD"), (OdinSerializeAttribute, "META_ODIN_SERIALIZE"), ("UnityEngine.Serialization.FormerlySerializedAsAttribute", "META_FORMERLY_SERIALIZED") })
@@ -92,8 +99,10 @@ static class TypeParity
         return "!" + (offset + p.Ordinal);
     }
 
-    static string TypeSignature(ITypeSymbol type, IAssemblySymbol containingAssembly, IReadOnlyDictionary<string, string>? aliases, Func<AssemblyIdentity, string> identity)
+    static string TypeSignature(ITypeSymbol type, IAssemblySymbol containingAssembly, IReadOnlyDictionary<string, string>? aliases, Func<AssemblyIdentity, string>? identity)
     {
+        string Qualifier(INamedTypeSymbol type) => (identity == null ? "" : identity(type.ContainingAssembly.Identity) + "!") +
+            (type.ContainingNamespace.IsGlobalNamespace ? "" : type.ContainingNamespace.ToDisplayString() + ".");
         string Name(INamedTypeSymbol n)
         {
             if (aliases == null || !SymbolEqualityComparer.Default.Equals(n.ContainingAssembly, containingAssembly)) return n.MetadataName;
@@ -106,16 +115,16 @@ static class TypeParity
         {
             IArrayTypeSymbol a => Type(a.ElementType) + (a.IsSZArray ? "[]" : "[" + (a.Rank == 1 ? "*" : new string(',', a.Rank - 1)) + "]"),
             IPointerTypeSymbol p => Type(p.PointedAtType) + "*",
-            INamedTypeSymbol n => (n.ContainingType == null ? identity(n.ContainingAssembly.Identity) + "!" + n.ContainingNamespace.ToDisplayString() : Type(n.ContainingType)) + "." + Name(n) + (n.TypeArguments.Length == 0 ? "" : "<" + string.Join(',', n.TypeArguments.Select(Type)) + ">"),
+            INamedTypeSymbol n => (n.ContainingType == null ? Qualifier(n) : Type(n.ContainingType) + "+") + Name(n) + (n.TypeArguments.Length == 0 ? "" : "<" + string.Join(',', n.TypeArguments.Select(Type)) + ">"),
             ITypeParameterSymbol p => TypeParameter(p),
-            _ => t.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
+            _ => t.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat).Replace("global::", "", StringComparison.Ordinal)
         };
         return Type(type);
     }
 
-    static string Signature(IFieldSymbol field, IReadOnlyDictionary<string, string>? aliases, Func<AssemblyIdentity, string> identity)
+    static string Signature(IFieldSymbol field, IReadOnlyDictionary<string, string>? aliases)
     {
-        string Type(ITypeSymbol type) => TypeSignature(type, field.ContainingAssembly, aliases, identity);
+        string Type(ITypeSymbol type) => TypeSignature(type, field.ContainingAssembly, aliases, null);
         string Modifiers(IEnumerable<CustomModifier> modifiers) => string.Concat(modifiers.Select(m => (m.IsOptional ? " modopt(" : " modreq(") + Type(m.Modifier) + ")"));
         return Type(field.Type) + Modifiers(field.CustomModifiers) + (field.RefKind == RefKind.None ? "" : " &" + Modifiers(field.RefCustomModifiers));
     }

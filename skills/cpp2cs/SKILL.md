@@ -3,7 +3,7 @@ name: cpp2cs
 description: Recover C# and managed assemblies from Unity IL2CPP, inspect native slices, lift offline or with model repair, verify CIL parity, track source provenance and manual recovery risk, or trace cross-assembly NotImplementedException paths with check-reachability. Repair AssetRipper exports, audit Unity metadata drift, silent degradation and portability, restore texture compression, inspect serialized shaders, lift DXBC to named HLSL with lift-shader, or verify reconstructed HLSL and material keyword coverage with verify-shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Check for `0.28.2` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
+Run `cpp2cs --version`. Check for `0.29.0` and exit 0. Work outside the checkout. Keep the original inputs unchanged.
 
 ## Choose the starting point
 
@@ -28,13 +28,13 @@ Keep a single line 1 header: `// cpp2cs: <origin> | method=<method> | tool=<vers
 
 ## Verify early
 
-Run a **full-assembly convergence sweep** with `verify --out work` across all recovered assemblies (including middleware) after tool upgrades, middleware recovery and each major milestone. Use `work/src` or add `--assemblies DLL_DIR` for compiled candidates. Repeat `--assembly-alias ExampleMiddleware=Game.Middleware` for renamed or merged dependencies. Review findings under policy `cpp2cs.m4.19`; do not carry over an older baseline. After closing `HIGH` items, triage the sharpened `MEDIUM CALLEE_MISSING` queue (devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers are already reconciled).
+Run a **full-assembly convergence sweep** with `verify --out work` across all recovered assemblies (including middleware) after tool upgrades, middleware recovery and each major milestone. Use `work/src` or add `--assemblies DLL_DIR` for compiled candidates. Repeat `--assembly-alias ExampleMiddleware=Game.Middleware` for renamed or merged dependencies. Review findings under policy `cpp2cs.m4.20`; do not carry over an older baseline. After closing `HIGH` items, triage the sharpened `MEDIUM CALLEE_MISSING` queue (devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers are already reconciled).
 
 Use `--type NAME` or `--type-prefix PREFIX` for fast iterations. Add `--check-extra-game-calls` to investigate fabricated calls. Report the exact scope, passed count and open items. Only a clean, whole-selection source run publishes `work/verified`. For baselines and report fields see [data contracts](REFERENCE.md#version-1-data-contracts).
 
 **Silent-bug checklist** — compare each suspect body to its native slice:
 
-- `UNITY_OBJECT_NULL_COALESCING`: never use `??`, `??=` or `?.` on a `UnityEngine.Object` subclass. Use Unity equality or its bool conversion where native code tests object lifetime. Preserve a native null trap rather than adding a fallback.
+- `UNITY_OBJECT_NULL_COALESCING`: compare `??`, `??=` and `?.` with the native test. Check nullable keys even when native code also uses a raw pointer. Use Unity equality or its bool conversion where native code tests object lifetime. Preserve a native null trap rather than adding a fallback.
 - `CTOR_MISSING_INIT`: check `.ctor` and `.cctor`, including non-serialized collections, arrays and nonzero defaults. Check the owning instance, not a new child.
 - `RETURN_VALUE_IGNORED`: follow both arms of each bool or integer status check. Restore the branch, not just the call.
 - Inspect the paired `MoveNext()` types for async and iterator methods. Review unpaired overloads manually. For `CONST_FLOAT_MISSING`, compare the native scalar load with the candidate literal or readonly initializer.
@@ -50,7 +50,7 @@ Run `cpp2cs check-reachability --dll-dir Managed --project repaired-project --ga
 
 **Require `--project` to catch asset-mounted middleware.** Without it, label the result DLL-only. A prefab can invoke `Awake` or `OnDestroy` with no C# caller. Follow `asset:Assets/...` to the exact scene, prefab or serialized asset. Check inherited callbacks and persistent listeners.
 
-Require zero `game_reachable_unrecovered`. Follow each shortest game path to the first broken body. Review `native_intentional` separately. With both native files, check `[third-party-defensive]` paths on stdout for JIT-only code. For `foreach` and `using`, check the work on the return path, not the `finally` cleanup. Inspect `third_party_uncalled_roots` for engine, reflection and asset entry points. Use `--strict-third-party` to block on both defensive throws and uncalled stubs. See [gate scope and reports](REFERENCE.md#zero-stub-gate). A scene-only ledger cannot replace this gate.
+Require zero `game_reachable_unrecovered`. The `[editor/test-framework]` label does not change the gate. Follow each shortest game path to the first broken body. Review `native_intentional` separately. With both native files, check `[third-party-defensive]` paths on stdout for JIT-only code. For `foreach` and `using`, check the work on the return path, not the `finally` cleanup. Inspect `third_party_uncalled_roots` for engine, reflection and asset entry points. Use `--strict-third-party` to block on both defensive throws and uncalled stubs. See [gate scope and reports](REFERENCE.md#zero-stub-gate). A scene-only ledger cannot replace this gate.
 
 ## Silent-Degradation Recovery Playbook
 
@@ -72,7 +72,7 @@ Start with the [Non-Code Visual/Audio/Engine Parity Checklist](REFERENCE.md#non-
 
 **Required after shader recovery.** Zero Metal or Vulkan compile errors do not prove visual fidelity. Run `cpp2cs inspect-shaders --in raw-project/Assets --disasm --out shaders.json`, then `cpp2cs verify-shaders --project repaired-project --dxbc shaders.json`. Add `--json FILE` or `--tsv FILE` outside the project. Without `--dxbc`, report source-only coverage.
 
-Review stage coverage. An incomplete URP `Blit.hlsl` vertex entry does not suppress checks on a complete local fragment. For instanced VFX, inspect nested includes, instancing guards and vertex or geometry buffer reads.
+Compare `matchedDxbc` with the expected source count. Review each distinct program group in `matchedGroups`. Review stage coverage. An incomplete URP `Blit.hlsl` vertex entry does not suppress checks on a complete local fragment. For instanced VFX, inspect nested includes, instancing guards and vertex or geometry buffer reads.
 
 For hand-translated HLSL, add `--check-constants` with `--dxbc`. Trace each `SHADER_CONST_MISMATCH` to the original operand. It is MEDIUM, or HIGH with `--strict`.
 

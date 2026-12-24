@@ -367,6 +367,36 @@ public class BinaryReaderTests
     }
 
     [Fact]
+    public void ResolveStaticStorageAndInheritedReferenceOffsets()
+    {
+        var sample = new BinarySample();
+        sample.Set(19, 16, -1);
+        sample.Set(19, 68, 3);
+        sample.Tables[11].AddRange(BinarySample.Words(sample.Name("Constant"), 0, 0x04000001,
+            sample.Name("Current"), 1, 0x04000002, sample.Name("Child"), 2, 0x04000003,
+            sample.Name("Label"), 4, 0x04000004));
+        sample.Tables[19].AddRange(BinarySample.Words(sample.Name("Derived"), 0, 3, -1, 2, -1, -1, 1,
+            3, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x02000002));
+        sample.Set(20, 12, 2);
+        foreach (var (i, bits) in new[] { 0x080050, 0x120010, 0x120000, 0x120000, 0x0e0050 }.Index())
+        {
+            sample.Pointer(1840 + i * 8, 1904 + i * 16);
+            sample.Data(1904 + i * 16, i == 3 ? 1 : 0, 0, bits);
+        }
+        sample.Read((pe, metadata) =>
+        {
+            var types = new RuntimeTypes(pe, metadata, new(0, 0, pe.Base + 8192 + 1840, 5, 0, 0, [], [], [],
+                [[0, 0, 16], [0]], 30, 0, 0));
+            Assert.Equal("Current", types.FieldAt(0, 0, true)?.Name);
+            Assert.Equal("Current", types.ReferenceFieldAt(0, 0, true)?.Field.Name);
+            Assert.Equal("Child", types.ReferenceFieldAt(1, 16, false)?.Field.Name);
+            Assert.Null(types.ReferenceFieldAt(1, 0, true));
+            Assert.Null(types.ReferenceFieldAt(1, 24, false));
+            return 0;
+        });
+    }
+
+    [Fact]
     public void ReadZeroInitializedBssFieldOffsetsForV271Registration()
     {
         var sample = new BinarySample(27, 32);

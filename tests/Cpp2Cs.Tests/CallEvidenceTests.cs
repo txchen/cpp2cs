@@ -145,6 +145,38 @@ public partial class ParityTests
     }
 
     [Fact]
+    public void RequireEveryLinkInInlinedStaticGetterAndSetterChains()
+    {
+        using var pe = Compile("""
+            class Sample {
+                static Sample current;
+                static Sample Current => current;
+                Sample child;
+                Sample Child => child;
+                public int Count { get; set; }
+                void Store(int value) => Count = value;
+                static void Work() => Current.Child.Store(4);
+                static int total;
+                static int Load() => total;
+                static int ReadTotal() => Load();
+            }
+            """);
+        FieldAccess Field(string receiver, string name, string type, OpAccess access = OpAccess.Read) =>
+            new(128, receiver, name, type, access, null) { DeclaringType = "Sample" };
+        var root = Field("static", "current", "Sample");
+        var child = Field("static.current", "child", "Sample");
+        var count = Field("static.current.child", "<Count>k__BackingField", "System.Int32", OpAccess.Write);
+        Finding[] Check(string method, params FieldAccess[] fields) => IlCalls.Compare(Body(1), 128, pe, Token(pe, method),
+            options: Reports.Policy(null, extraGameCalls: true), originalMethod: _ => true, staticRootedFields: _ => fields);
+        Assert.Empty(Check("Work", root, child, count));
+        Assert.Single(Check("Work", root, count));
+        Assert.Single(Check("Work", root, child, count with { Access = OpAccess.Read }));
+        Assert.Single(Check("Work", root, child, count with { Receiver = "static.current.other" }));
+        Assert.Empty(Check("ReadTotal", Field("static", "total", "System.Int32")));
+        Assert.Single(Check("ReadTotal", Field("this", "total", "System.Int32")));
+    }
+
+    [Fact]
     public void IntegerCallOffsetsFollowThePassedRegisterAndStackReceiver()
     {
         using var pe = Compile("""

@@ -66,11 +66,42 @@ static class PortabilityAudit
             return false;
         }
 
+        Dictionary<(IMethodSymbol, string), bool> guarded = [];
+        bool GuardedCallers(SemanticModel current, ExpressionSyntax site, ExpressionSyntax device, int depth = 0)
+        {
+            var method = current.GetEnclosingSymbol(site.SpanStart) as IMethodSymbol;
+            if (depth > 8 || method is not { DeclaredAccessibility: Accessibility.Private, MethodKind: MethodKind.Ordinary } ||
+                method.Name is "Update" or "Awake" or "Start" or "LateUpdate" or "FixedUpdate" or "OnGUI" ||
+                method.Name.StartsWith("On", StringComparison.Ordinal) || method.IsAsync || method.IsGenericMethod) return false;
+            if (method.DeclaringSyntaxReferences.Any(d => d.GetSyntax().DescendantNodes().Any(n => n is YieldStatementSyntax))) return false;
+            var key = (method, device.ToString());
+            if (guarded.TryGetValue(key, out bool known)) return known;
+            guarded[key] = false;
+            bool found = false;
+            foreach (var part in method.ContainingType.DeclaringSyntaxReferences)
+            {
+                var caller = current.Compilation.GetSemanticModel(part.SyntaxTree);
+                foreach (var id in part.GetSyntax().DescendantNodes().OfType<IdentifierNameSyntax>())
+                {
+                    if (id.Identifier.ValueText != method.Name) continue;
+                    var info = caller.GetSymbolInfo(id);
+                    if (info.CandidateSymbols.Contains(method, SymbolEqualityComparer.Default)) return false;
+                    if (!SymbolEqualityComparer.Default.Equals(info.Symbol, method)) continue;
+                    ExpressionSyntax use = id.Parent is MemberAccessExpressionSyntax member && member.Name == id ? member : id;
+                    if (use.Parent is not InvocationExpressionSyntax call || call.Expression != use ||
+                        !Guarded(call, device) && !GuardedCallers(caller, call, device, depth + 1)) return false;
+                    found = true;
+                }
+            }
+            return guarded[key] = found;
+        }
+
         foreach (var node in model.SyntaxTree.GetRoot().DescendantNodes(n => n is not InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } }))
         {
             if (!web && node is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "current" } device &&
-                (Api(device.Expression, "UnityEngine.InputSystem.Keyboard") || Api(device.Expression, "UnityEngine.InputSystem.Mouse")) &&
-                IsDereferenced(device) && !Guarded(device))
+                (Api(device.Expression, "UnityEngine.InputSystem.Keyboard") || Api(device.Expression, "UnityEngine.InputSystem.Mouse") ||
+                 Api(device.Expression, "UnityEngine.InputSystem.Touchscreen")) &&
+                IsDereferenced(device) && !Guarded(device, device) && !GuardedCallers(model, device, device))
                 report(device, "TOUCH_DEVICE_NULL", $"{device} can be null on a touch-only device.");
 
             if (web && node is ObjectCreationExpressionSyntax creation)
@@ -199,7 +230,7 @@ static class PortabilityAudit
         return device.Parent is MemberAccessExpressionSyntax or ElementAccessExpressionSyntax;
     }
 
-    static bool Guarded(ExpressionSyntax device)
+    static bool Guarded(ExpressionSyntax site, ExpressionSyntax device)
     {
         bool Proves(ExpressionSyntax condition, bool truth)
         {
@@ -223,7 +254,7 @@ static class PortabilityAudit
             return false;
         }
 
-        foreach (var child in device.AncestorsAndSelf())
+        foreach (var child in site.AncestorsAndSelf())
         {
             if (child is AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax) break;
             switch (child.Parent)

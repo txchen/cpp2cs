@@ -664,6 +664,131 @@ public sealed class CrossPlatformAuditTests : IDisposable
     }
 
     [Fact]
+    public void RequireEveryPrivateCallerToGuardTheSameDevice()
+    {
+        Write("Project/Assets/Devices.cs", """
+            using UnityEngine.InputSystem;
+            class Devices {
+                void Update() {
+                    if (Touchscreen.current == null) return;
+                    First(); Mixed(); Wrong(); Escapes();
+                }
+                void First() => Second();
+                void Second() => Touchscreen.current.Read();
+                void Mixed() => Touchscreen.current.Read();
+                void Wrong() => Mouse.current.Read();
+                void Escapes() => Touchscreen.current.Read();
+                void Other() { Mixed(); System.Action callback = Escapes; }
+                public void Public() => Touchscreen.current.Read();
+            }
+            """);
+        var items = AuditReport(portability: true).Items.Where(i => i.Code == "TOUCH_DEVICE_NULL").ToArray();
+        Assert.Equal(4, items.Length);
+        Assert.DoesNotContain(items, i => i.Detail.StartsWith("Line 8:"));
+    }
+
+    [Fact]
+    public void RejectCleanupOutsideTheListenerLifetime()
+    {
+        var tree = CSharpSyntaxTree.ParseText("""
+            using System;
+            using UnityEngine;
+            namespace UnityEngine { class MonoBehaviour { protected void DontDestroyOnLoad(object o) {} } }
+            class Service : IDisposable {
+                public Action Changed, Updated;
+                public void Dispose() => Changed = null;
+                void OnDestroy() => Updated = null;
+            }
+            class Persistent : MonoBehaviour {
+                public Action Changed;
+                void Awake() => DontDestroyOnLoad(this);
+                void OnDestroy() => Changed = null;
+            }
+            class Source : MonoBehaviour {
+                public static Source Instance;
+                public Action Changed, Closing, Other, Reset, Opened;
+                void OnDisable() => Changed = null;
+                void OnApplicationQuit() => Closing = null;
+            }
+            class Listener : MonoBehaviour, IDisposable {
+                Service service;
+                Persistent persistent;
+                Source source;
+                static Action shared;
+                void Start() {
+                    service.Changed += Tick;
+                    service.Updated += Tick;
+                    persistent.Changed += Tick;
+                    Source.Instance.Changed += Tick;
+                    source.Closing += Tick;
+                    source.Other += Tick;
+                    source.Reset += Tick;
+                    source.Opened += Tick;
+                    Listener.shared += Tick;
+                }
+                public void Dispose() => source.Other = null;
+                void OnDisable(bool reset) => source.Reset = null;
+                void OnDisable<T>() => source.Opened = null;
+                static void OnDestroy() => Listener.shared = null;
+                void Tick() {}
+            }
+            """);
+        var player = CSharpCompilation.Create("Scripts", [tree], [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)]);
+        int findings = 0;
+        LifecycleAudit.Check(player, [tree], (_, _, code, _) =>
+        {
+            if (code == "UNITY_EVENT_SUBSCRIPTION_UNBALANCED") findings++;
+        });
+        Assert.Equal(9, findings);
+    }
+
+    [Fact]
+    public void MatchLifecycleClearsOnlyOnTheSubscribedEvent()
+    {
+        Write("Project/Assets/Listeners.cs", """
+            using System;
+            using UnityEngine;
+            class Source : MonoBehaviour {
+                public Action Changed, Shared, performed;
+                void OnDestroy() { Changed = null; performed = null; }
+            }
+            class Listener : MonoBehaviour {
+                Source first, second;
+                UnityEngine.Events.UnityEvent local;
+                void Start() {
+                    first.Changed += Tick;
+                    first.Shared += Tick;
+                    second.Shared += Tick;
+                    first.performed += Tick;
+                    input.Click.AddListener(Tick);
+                    other.Click.AddListener(Tick);
+                    local.AddListener(Tick);
+                }
+                void OnDisable() {
+                    first.Shared = null;
+                    input.Click.RemoveAllListeners();
+                    local.RemoveListener(Tick);
+                }
+                void Tick() {}
+                Device input, other;
+            }
+            class Device { public UnityEngine.Events.UnityEvent Click; }
+            namespace UnityEngine.Events {
+                public class UnityEvent {
+                    public void AddListener(Action handler) {}
+                    public void RemoveListener(Action handler) {}
+                    public void RemoveAllListeners() {}
+                }
+            }
+            """);
+        var items = AuditReport(portability: true).Items.Where(i => i.Code == "UNITY_EVENT_SUBSCRIPTION_UNBALANCED").ToArray();
+        Assert.Equal(3, items.Length);
+        Assert.Contains(items, i => i.Detail.Contains("second.Shared"));
+        Assert.Contains(items, i => i.Detail.Contains("first.performed"));
+        Assert.Contains(items, i => i.Detail.Contains("other.Click"));
+    }
+
+    [Fact]
     public void TrackEventUnsubscriptionByTargetAndHandlerWithoutCrossActionSuppression()
     {
         Write("Project/Assets/InputRig.cs", """

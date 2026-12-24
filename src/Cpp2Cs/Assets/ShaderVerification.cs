@@ -6,7 +6,7 @@ namespace Cpp2Cs.Assets;
 static class ShaderVerification
 {
     internal sealed record Finding(string Code, string Severity, string Path, string Shader, string Detail);
-    internal sealed record Report(int SchemaVersion, int Shaders, int MatchedDxbc, int IncompletePasses, bool ForwardPlus, Finding[] Items);
+    internal sealed record Report(int SchemaVersion, int Shaders, int MatchedDxbc, int IncompletePasses, bool ForwardPlus, Finding[] Items, int MatchedGroups = 0);
     delegate void AddFinding(string code, string detail, string severity = "HIGH");
 
     static readonly Regex GlobalKeyword = new("""
@@ -14,11 +14,6 @@ static class ShaderVerification
             _SHADOWS_SOFT|_REFLECTION_PROBE_|_DBUFFER_MRT|_?PROBE_VOLUMES_|_LIGHT_COOKIES$|_LIGHT_LAYERS$|
             _CLUSTER_LIGHT_LOOP$|_FORWARD_PLUS$|_SCREEN_SPACE_OCCLUSION$|_WRITE_RENDERING_LAYERS$|
             _RENDER_PASS_ENABLED$|_MIXED_LIGHTING_SUBTRACTIVE$)
-        """, RegexOptions.IgnorePatternWhitespace);
-    static readonly Regex Sample = new("""
-        \b(?:(?:UNITY_)?(?:SAMPLE|LOAD|GATHER)_\w+|tex(?:1D|2D|3D|CUBE)\w*|
-            TEXTURE(?:2D|2D_ARRAY|3D|CUBE)_ARGS|UNITY_PASS_TEX\w*)\s*\(\s*(\w+)\b |
-        \b(\w+)\s*\.\s*(?:Sample\w*|Gather\w*|Load)\s*\(
         """, RegexOptions.IgnorePatternWhitespace);
     static readonly Regex BufferRead = new(@"\b(\w+)\s*(?:\[|\.\s*Load\d?\s*\()");
     static readonly Regex HalfContrast = new("""
@@ -61,7 +56,7 @@ static class ShaderVerification
             foreach (var item in report.Items)
                 writer.WriteLine($"{item.Code}\t{item.Severity}\t{Cell(item.Path)}\t{Cell(item.Shader)}\t{Cell(item.Detail)}");
         }
-        Console.WriteLine($"Shaders: {report.Shaders}. DXBC matches: {report.MatchedDxbc}. Incomplete passes: {report.IncompletePasses}. Findings: {report.Items.Length}.");
+        Console.WriteLine($"Shaders: {report.Shaders}. DXBC matches: {report.MatchedDxbc}. Groups: {report.MatchedGroups}. Incomplete passes: {report.IncompletePasses}. Findings: {report.Items.Length}.");
         foreach (var item in report.Items) Console.WriteLine($"{item.Severity} {item.Code} {item.Path} ({item.Shader}): {item.Detail}");
         return report.Items.Any(item => strict || item.Severity == "HIGH") ? 2 : 0;
     }
@@ -85,29 +80,34 @@ static class ShaderVerification
         var guids = shaders.ToLookup(s => s.Guid, StringComparer.OrdinalIgnoreCase);
         Dictionary<string, HashSet<string>> keywords = new(StringComparer.OrdinalIgnoreCase);
         List<Finding> findings = [];
-        int matched = 0, incomplete = 0;
+        int matched = 0, groups = 0, incomplete = 0;
         ShaderSource reader = new(project);
         string Relative(string path) => Path.GetRelativePath(project, path).Replace(Path.DirectorySeparatorChar, '/');
         foreach (var shader in shaders)
         {
             string name = shader.Name!;
-            ShaderEvidence? evidence = null;
             bool uniqueGuid = shader.Guid.Length > 0 && guids[shader.Guid].Count() == 1;
-            var candidates = uniqueGuid && byGuid.Contains(shader.Guid) ? byGuid[shader.Guid] : names[name].Count() == 1 ? byName[name] : [];
-            if (candidates.ToArray() is [var original] && original.Programs.Any(p => p.Model.Split('_')[0] is "ps" or "vs" or "gs" or "hs" or "ds"))
-            {
-                evidence = ShaderEvidence.Collect(original, checkConstants);
-                matched++;
-            }
-            var passes = reader.Read(shader, evidence?.NoVertexColor == true, checkConstants && evidence != null).ToArray();
+            var matches = uniqueGuid && byGuid.Contains(shader.Guid) ? byGuid[shader.Guid] : [];
+            var candidates = names[name].Count() == 1 && matches.All(s => s.Name == name) ? byName[name] : matches;
+            var records = candidates.Where(s => s.Programs.Any(p => p.Model.Split('_')[0] is "ps" or "vs" or "gs" or "hs" or "ds")).ToArray();
+            if (records.Length > 1) records = [.. records.DistinctBy(ProgramSet)];
+            var variants = records.Select(s => ShaderEvidence.Collect(s, checkConstants)).ToArray();
+            if (variants.Length > 0) matched++;
+            groups += variants.Length;
+            var passes = reader.Read(shader, variants.Any(v => v.NoVertexColor), checkConstants && variants.Length > 0).ToArray();
             incomplete += passes.Count(p => !p.Complete);
-            void Add(string code, string detail, string severity) => findings.Add(new(code, severity, Relative(shader.Path), name, detail));
             bool usePass = Regex.IsMatch(shader.BodyText, @"\bUsePass\s+");
-            foreach (var (index, pass) in passes.Index())
-                CheckPass(pass, index, evidence, !usePass && passes.Length == 1, forwardPlus, Add);
-            if (usePass) continue;
-            if (uniqueGuid && passes.All(p => p.Complete)) keywords[shader.Guid] = passes.SelectMany(p => p.Keywords).ToHashSet();
-            if (evidence != null && passes.Length > 0) CheckResources(passes, evidence, Add, strict);
+            for (int group = 0; group < Math.Max(1, variants.Length); group++)
+            {
+                var evidence = variants.ElementAtOrDefault(group);
+                string prefix = variants.Length > 1 ? $"Group {group + 1}/{variants.Length}: " : "";
+                void Add(string code, string detail, string severity) => findings.Add(new(code, severity, Relative(shader.Path), name,
+                    code == "SHADER_PREMULTIPLY_ALPHA_MISSING" ? detail : prefix + detail));
+                foreach (var (index, pass) in passes.Index())
+                    CheckPass(pass, index, evidence, !usePass && passes.Length == 1, forwardPlus, Add);
+                if (!usePass && evidence != null && passes.Length > 0) CheckResources(passes, evidence, Add, strict);
+            }
+            if (!usePass && uniqueGuid && passes.All(p => p.Complete)) keywords[shader.Guid] = passes.SelectMany(p => p.Keywords).ToHashSet();
         }
         foreach (string path in Files(".mat"))
         {
@@ -124,7 +124,15 @@ static class ShaderVerification
             }
         }
         return new(1, shaders.Length, matched, incomplete, forwardPlus, [.. findings.Distinct().OrderBy(f => f.Code, StringComparer.Ordinal)
-            .ThenBy(f => f.Path, StringComparer.Ordinal).ThenBy(f => f.Shader, StringComparer.Ordinal).ThenBy(f => f.Detail, StringComparer.Ordinal)]);
+            .ThenBy(f => f.Path, StringComparer.Ordinal).ThenBy(f => f.Shader, StringComparer.Ordinal).ThenBy(f => f.Detail, StringComparer.Ordinal)], groups);
+    }
+
+    static string ProgramSet(ShaderInspection.Shader shader)
+    {
+        return string.Join('\n', shader.Programs.Select(p => JsonSerializer.Serialize(p with
+        {
+            Block = 0, Offset = 0, Keywords = p.Keywords?.Order(StringComparer.Ordinal).ToArray()
+        })).Distinct().Order(StringComparer.Ordinal));
     }
 
     static bool CheckDiscard(ShaderSourcePass pass, string label, ShaderEvidence evidence, AddFinding add)
@@ -161,7 +169,7 @@ static class ShaderVerification
     static void CheckPass(ShaderSourcePass pass, int index, ShaderEvidence? evidence, bool singlePass, bool forwardPlus, AddFinding add)
     {
         string label = $"Pass {index + 1} {pass.Name} {pass.LightMode}".TrimEnd();
-        if (pass.UsesVertexColor)
+        if (pass.UsesVertexColor && evidence?.NoVertexColor == true)
             add("SHADER_VERTEX_INPUT_MISMATCH", $"{label}: the pass consumes vertex COLOR, but no DXBC vs_5_0 input signature reads COLOR.");
         bool pixelEvidence = evidence?.Pixels.Any(p => p.Instructions is { Count: > 0 }) == true;
         bool coveredDiscard = singlePass && pixelEvidence && CheckDiscard(pass, label, evidence!, add);
@@ -193,9 +201,9 @@ static class ShaderVerification
         if (passes.All(p => p.Pixel.Available)) resources.Add(evidence.Pixel);
         if (passes.All(p => p.Tessellation.Available)) resources.Add(evidence.Tessellation);
         if (resources.Count == 0) return;
-        var code = passes.SelectMany(p => new[] { p.Pixel, p.Inputs, p.Tessellation })
-            .Where(stage => stage.Available).Select(stage => stage.Code).ToArray();
-        var sampled = code.SelectMany(body => Sample.Matches(body)).Select(m => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value);
+        var stages = passes.SelectMany(p => new[] { p.Pixel, p.Inputs, p.Tessellation }).Where(s => s.Available).ToArray();
+        var code = stages.Select(s => s.Code).ToArray();
+        var sampled = stages.SelectMany(s => s.Sampled);
         foreach (string texture in resources.SelectMany(r => r.Textures).Except(sampled))
             add("SHADER_UNUSED_DXBC_TEXTURE", $"No sample or load of {texture}.");
         if (resources.Any(r => r.Uniforms.Count > 0))

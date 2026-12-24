@@ -1109,6 +1109,87 @@ public sealed class ShaderVerificationTests : IDisposable
     }
 
     [Fact]
+    public void CheckEachDistinctRetailProgramSetOnce()
+    {
+        Shader("return 0;");
+        ShaderProgram Program(string texture) => new(0, 0, "ps_5_0", [], [new(texture, "texture", 0, 1, 4)], [], [], null);
+        ShaderInspection.Shader Record(params ShaderProgram[] programs) => new("Sample.shader", "ExampleCutout", "", [], [], [], [.. programs], []);
+        var a = Program("_A");
+        var b = Program("_B");
+        var shaders = new[] { Record(a, b) with { Guid = Guid }, Record(b, a with { Block = 3, Offset = 45 }), Record(Program("_C")) };
+        File.WriteAllText(Dxbc, JsonSerializer.Serialize(new { shaders }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+        var report = Check();
+        Assert.Equal((1, 2), (report.MatchedDxbc, report.MatchedGroups));
+        Assert.Equal(3, report.Items.Length);
+        Assert.Contains(report.Items, f => f.Detail == "Group 2/2: No sample or load of _C.");
+    }
+
+    [Theory]
+    [InlineData("uv, flag ? _Left : _Right")]
+    [InlineData("uv")]
+    public void IgnoreUnboundTextureParameters(string argument)
+    {
+        var sampled = ShaderTextures.Sampled([
+            ("Frag", "", $"return Read({argument});"),
+            ("Read", "float2 uv", "return 0;"),
+            ("Read", "float2 uv, Texture2D _Detail", "return _Detail.Load(0);")
+        ]);
+        Assert.Empty(sampled);
+    }
+
+    [Fact]
+    public void KeepGlobalTextureReadsSeparateFromOverloadParameters()
+    {
+        var sampled = ShaderTextures.Sampled([
+            ("Frag", "", "return Fetch(uv);"),
+            ("Fetch", "float2 uv", "return _Map.Sample(s, uv);"),
+            ("Fetch", "Texture2D _Map", "return 0;")
+        ]);
+        Assert.Equal("_Map", Assert.Single(sampled));
+    }
+
+    [Fact]
+    public void FollowSampledArgumentsAcrossIncludesAndIgnoreDiscardedArguments()
+    {
+        Asset("Read.hlsl", """
+            #define FETCH(t, uv) SAMPLE_TEXTURE2D(t, sampler_Foo, uv)
+            float4 Read(float2 uv, Texture2D t, SamplerState s) { return FETCH((t), uv); }
+            float4 Shade(Texture2D used, Texture2D unused) { return Read(float2(0, 1), used, sampler_Foo); }
+            """);
+        Shader("return Shade(INPUT, _Other);", header: """
+            #define INPUT _Foo
+            TEXTURE2D(_Foo); SAMPLER(sampler_Foo); TEXTURE2D(_Other);
+            #include "Read.hlsl"
+            """);
+        Evidence("ps_5_0", [new("_Foo", "texture", 0, 1, 4), new("_Other", "texture", 1, 1, 4)]);
+        Assert.Equal("No sample or load of _Other.", Assert.Single(Check().Items).Detail);
+    }
+
+    [Fact]
+    public void IgnoreIntegerOperandsButKeepFloatInputsToConversions()
+    {
+        Shader("return 0;");
+        string[] integer = ["xor", "and", "or", "iadd", "imul", "ishl", "ishr", "ushr", "utof", "itof", "imad", "udiv", "bfi", "ieq"];
+        Evidence("ps_5_0", [], [.. integer.Select(op => $"{op} r1.x, l(123.456)"), "ftoi r0.x, l(23.125)", "movc r0.x, l(123.456), r1.x, r2.x"]);
+        Assert.Contains("23.125", Assert.Single(ShaderVerification.Check(Project, Dxbc, checkConstants: true).Items).Detail);
+    }
+
+    [Fact]
+    public void TraceLiveConstantLanesAcrossVertexOutputsAndPixelInputs()
+    {
+        Shader("return 0;");
+        ShaderProgram vertex = new(0, 0, "vs_5_0", [], [], [], [
+            new("SV_POSITION", 0, 0, 15, 0), new("TEXCOORD", 0, 1, 3, 12), new("COLOR", 0, 2, 15, 0)],
+            ["mov r0.xy, l(23, 24, 25, 26)", "mov o1.xy, r0.yxxx", "mov o2, l(29)", "mov o0, l(30)"]);
+        ShaderProgram pixel = new(0, 0, "ps_5_0", [], [], [new("TEXCOORD", 0, 1, 3, 1)], [],
+            ["mov r0.x, l(34)", "mov r0.x, l(35)", "mov r1, l(36)", "add o0.x, v1.x, r0.x"]);
+        ShaderInspection.Shader[] shaders = [new("Sample.shader", "ExampleCutout", "", [], [], [], [vertex, pixel], [])];
+        File.WriteAllText(Dxbc, JsonSerializer.Serialize(new { shaders }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+        var report = ShaderVerification.Check(Project, Dxbc, checkConstants: true);
+        Assert.Equal(["24", "30", "35"], report.Items.Select(i => i.Detail.Split(' ')[^1].TrimEnd('.')));
+    }
+
+    [Fact]
     public void DuplicateNamesDoNotShareEvidence()
     {
         Shader("return 0;");

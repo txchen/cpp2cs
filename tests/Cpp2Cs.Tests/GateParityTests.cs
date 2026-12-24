@@ -246,13 +246,43 @@ public class GateParityTests
 
         var changed = MetadataReference.CreateFromImage(Emit("B", "public class Second {}"));
         var unaliased = Type(Emit("Sample", source, a, changed), a, changed);
-        var finding = Assert.Single(TypeParity.Compare("key", before, unaliased, assemblyAliases: AssemblyAliases.Parse(["Other=Merged"])));
-        Assert.Equal("META_FIELD_TYPE", finding.Code);
-        Assert.Contains("Version=2.4.0.0", finding.Expected);
+        Assert.Empty(TypeParity.Compare("key", before, unaliased));
     }
 
     [Fact]
-    public void MapOnlyConfiguredAssemblyIdentitiesInFieldsAndCalls()
+    public void ReportOwnerAndFieldWithoutAssemblyQualifications()
+    {
+        const string attribute = "namespace UnityEngine { public class SerializeField : System.Attribute {} }";
+        var before = Type(Emit("Sample", attribute + """
+            [System.Serializable] public class Sample {
+                [UnityEngine.SerializeField] public global::System.Collections.Generic.List<int[,]> Values;
+                public string Title;
+            }
+            """));
+        var after = Type(Emit("Sample", attribute + """
+            public class Sample { public System.Collections.Generic.List<int[]> Values; }
+            """));
+        var findings = TypeParity.Compare("key", before, after);
+        Assert.Contains(findings, f => f.Code == "META_FIELD_TYPE" && f.Expected == "Sample::Values: System.Collections.Generic.List`1<System.Int32[,]>");
+        Assert.Contains(findings, f => f.Code == "META_FIELD_TYPE" && f.Expected == "Sample::Title: System.String" && f.Actual == "absent");
+        Assert.Contains(findings, f => f.Code == "META_SERIALIZE_FIELD" && f.Expected.StartsWith("Sample::Values: "));
+        Assert.Contains(findings, f => f.Code == "META_SERIALIZABLE" && f.Expected == "Sample: True");
+    }
+
+    [Fact]
+    public void DistinguishNestedTypesFromNamespaceQualifiedTypes()
+    {
+        const string field = "public class Sample { public Group.Item Value; }";
+        var nested = Type(Emit("Sample", "public class Group { public class Item {} }" + field));
+        var qualified = Type(Emit("Sample", "namespace Group { public class Item {} }" + field));
+        var finding = Assert.Single(TypeParity.Compare("key", nested, qualified));
+        Assert.Equal("META_FIELD_TYPE", finding.Code);
+        Assert.Equal("Sample::Value: Group+Item", finding.Expected);
+        Assert.Equal("Group.Item", finding.Actual);
+    }
+
+    [Fact]
+    public void IgnoreAssemblyQualificationsOnlyForFieldTypesNotCalls()
     {
         const string api = "public class State { public static void Tick() {} }";
         const string source = "public class Sample { public State[] States; public void Run() => State.Tick(); }";
@@ -266,7 +296,7 @@ public class GateParityTests
         Assert.NotEqual(Reports.Policy(null).Hash, options.Hash);
         Assert.Throws<InvalidDataException>(() => AssemblyAliases.Parse(["A=B", "A=C"]));
         Assert.Throws<InvalidDataException>(() => AssemblyAliases.Parse(["A="]));
-        Assert.Equal("META_FIELD_TYPE", Assert.Single(TypeParity.Compare("key", before, after)).Code);
+        Assert.Empty(TypeParity.Compare("key", before, after));
         Assert.Empty(TypeParity.Compare("key", before, after, assemblyAliases: aliases));
         var native = Body() with { Calls = [new(128, ["ExampleMiddleware.dll!State::Tick()->System.Void"]) { Result = new("System.Void", Register.None, false, null) }] };
         Assert.Contains(Compare(native, bytes, "Run", null, merged), f => f.Code == "CALLEE_MISSING");
@@ -367,6 +397,49 @@ public class GateParityTests
             Assert.Contains(Compare(Body(), bytes, method, null, engine), f => f.Code == code && f.Severity == "HIGH");
         foreach (var method in new[] { "Equal", "Clean", "Try", "Plain", "TypeTest" })
             Assert.Empty(Compare(Body(), bytes, method, null, engine));
+    }
+
+    [Fact]
+    public void RequireMatchingRawNullEvidenceAndKeepUnsafeKeysHigh()
+    {
+        var bytes = Emit("Sample", """
+            using System.Collections.Generic;
+            namespace UnityEngine { public class Object { public string Key; } }
+            public class Sample {
+                Dictionary<string, int> map;
+                HashSet<string> set;
+                string Read(UnityEngine.Object item) => item?.Key;
+                bool Contains(UnityEngine.Object item) => map.ContainsKey(item?.Key);
+                int Lookup(UnityEngine.Object item) => map[item?.Key];
+                void Write(UnityEngine.Object item) => map[item?.Key] = 1;
+                string SaveKey(UnityEngine.Object item) { string key; map.TryGetValue(key = item?.Key, out _); return key; }
+                int SaveValue(UnityEngine.Object item) { int last; map[item?.Key] = (last = 1); return last; }
+                int Value() => 1;
+                void Computed(UnityEngine.Object item) => map[item?.Key] = Value();
+                bool Test(UnityEngine.Object item) => set.Contains(item?.Key);
+                object Parse(UnityEngine.Object item) => System.Enum.Parse(typeof(System.DayOfWeek), item?.Key);
+                bool Fallback(UnityEngine.Object item) => map.ContainsKey(item?.Key ?? "");
+                bool Guarded(UnityEngine.Object item) { string key = item?.Key; return key != null && map.ContainsKey(key); }
+                bool Other(UnityEngine.Object item) => map.ContainsValue(item?.Key == null ? 1 : 0);
+            }
+            """);
+        const string code = "UNITY_OBJECT_NULL_COALESCING";
+        var raw = Body() with { NullBranches = [new(128, "arg0", 130, 132)] };
+        foreach (string name in new[] { "Read", "Fallback", "Guarded", "Other" })
+            Assert.DoesNotContain(Compare(raw, bytes, name), f => f.Code == code);
+        foreach (string name in new[] { "Contains", "Lookup", "Write", "Computed", "Test", "Parse", "SaveKey", "SaveValue" })
+            Assert.Contains(Compare(raw, bytes, name), f => f.Code == code && f.Severity == "HIGH" && f.Expected.StartsWith("Non-null"));
+        foreach (var op in new[] { "op_Equality", "op_Inequality", "op_Implicit" })
+        {
+            var aware = raw with { Calls = [new(129, [$"UnityEngine.CoreModule.dll!UnityEngine.Object::{op}(UnityEngine.Object)->System.Boolean"])] };
+            Assert.Contains(Compare(aware, bytes, "Read"), f => f.Code == code && f.Severity == "HIGH");
+        }
+        var different = raw with { NullBranches = [new(128, "arg1", 130, 132)] };
+        Assert.Contains(Compare(different, bytes, "Read"), f => f.Code == code && f.Severity == "HIGH");
+        var test = new Amd64().Decode(Convert.FromHexString("4885D2"), 128);
+        var uncertain = Body() with { Predicates = [new(131, test, Mnemonic.Je, 140, 133, [])] };
+        Assert.Contains(Compare(uncertain, bytes, "Read"), f => f.Code == code && f.Severity == "MEDIUM");
+        Assert.Contains(Compare(uncertain, bytes, "Contains"), f => f.Code == code && f.Severity == "HIGH");
     }
 
     static BinarySample Native(string method, string code)

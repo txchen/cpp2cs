@@ -84,11 +84,11 @@ sealed record ShaderEvidence(ShaderPass[] Passes, ShaderProgram[] Pixels, bool L
                     if (Regex.IsMatch(name, @"^[A-Za-z_]\w*$")) resources.Uniforms.Add(name);
                 }
             }
+            if (checkConstants && lines != null) ShaderConstants.Collect(program, shader.Programs, resources.Constants);
             HashSet<int> sampled = [];
             if (lines != null)
                 foreach (string line in lines)
                 {
-                    if (checkConstants) ShaderConstants.Collect(line, resources.Constants);
                     if (int.TryParse(ShaderDisassembly.TextureRead.Match(line).Groups[1].Value, out int slot)) sampled.Add(slot);
                 }
             foreach (var binding in program.Bindings ?? [])

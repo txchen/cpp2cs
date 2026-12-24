@@ -380,14 +380,18 @@ static class Reachability
                 if (parent == null && mounts.TryGetValue(node.Value, out string? asset)) path.Push("asset:" + asset);
             }
             var match = native?.GetValueOrDefault(stub);
+            string label = stub.Owner.Split('!').Any(part =>
+                part is "UnityEditor" or "UnityEngine.TestTools" or "UnityEngine.TestRunner" or "nunit.framework" ||
+                part.StartsWith("UnityEditor.", StringComparison.Ordinal) || part.StartsWith("UnityEngine.TestTools.", StringComparison.Ordinal) ||
+                part.StartsWith("NUnit.Framework.", StringComparison.Ordinal)) ? " [editor/test-framework]" : "";
             if (match == NativeMatch.Absent && reachable && !strict && !IsGame(stub) && graph.Methods[stub].Site == Site.DefensiveThrow)
             {
-                Console.WriteLine($"[third-party-defensive] {string.Join(" => ", path)}");
+                Console.WriteLine($"[third-party-defensive]{label} {string.Join(" => ", path)}");
                 continue;
             }
             string bucket = match == NativeMatch.Throws ? Intentional : reachable ? Game : Other;
             items.Add(new(bucket, stub.ToString(), [.. path]));
-            Console.WriteLine($"[{(bucket == Intentional ? "native-intentional" : bucket)}] {(path.Count == 0 ? stub + " (no root path)" : string.Join(" => ", path))}");
+            Console.WriteLine($"[{(bucket == Intentional ? "native-intentional" : bucket)}]{label} {(path.Count == 0 ? stub + " (no root path)" : string.Join(" => ", path))}");
         }
         var counts = new[] { Game, Intentional, Other }.ToDictionary(b => b, b => items.Count(i => i.Bucket == b));
         foreach (var (bucket, count) in counts) Console.WriteLine($"{bucket}: {count}");

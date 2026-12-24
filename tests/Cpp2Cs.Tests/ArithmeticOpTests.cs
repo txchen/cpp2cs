@@ -44,6 +44,24 @@ public class ArithmeticOpTests
         return ms.ToArray();
     }
 
+    [Fact]
+    public void ExcludeMaterializedConstantsButKeepArithmeticAfterOverwrite()
+    {
+        var sample = new BinarySample();
+        Assemble(BinarySample.Base + 4096, a =>
+        {
+            a.xor(edx, edx);
+            a.lea(r8d, __[rdx + 7]);
+            a.add(edx, 5);
+            a.xor(eax, eax);
+            a.mov(eax, ecx);
+            a.sub(eax, 9);
+            a.ret();
+        }).CopyTo(sample.Image, 512);
+        var op = Assert.Single(sample.Root().ArithmeticOps);
+        Assert.Equal(("sub", 9L), (op.Operator, op.IntConstant));
+    }
+
     [CatalogTheory]
     [InlineData("ARITHMETIC_OP_MISMATCH")]
     public void DetectArithmeticOperatorFlipsAndAllowAlgebraicEquivalences(string code)

@@ -1315,6 +1315,9 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         _ => null
     };
 
+    internal static NullBranch[] LiveNullBranches(List<NullBranch> branches, HashSet<ulong> live) =>
+        [.. branches.Where(b => live.Contains(b.Site)).Distinct()];
+
     public static MethodContract[] Extract(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, string key, bool resolveGenericSpecialization = false) =>
         new Slice(image, metadata, reg, types).Extract(key, resolveGenericSpecialization);
 
@@ -1480,6 +1483,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             Dictionary<ulong, string?> memoryNullTestOrigins = [];
             List<(ulong BranchSite, ulong NonNullTarget, string Origin)> memoryNullChecks = [];
             List<NullTrapCheck> nullTraps = [];
+            List<NullBranch> nullBranches = [];
             HashSet<string> userNullChecks = new(StringComparer.Ordinal);
             static bool TrackedNullOrigin(string origin) => origin.StartsWith("arg", StringComparison.Ordinal) || origin.StartsWith("this.", StringComparison.Ordinal);
             var literalBySite = literals.ToDictionary(l => l.Site);
@@ -1686,14 +1690,22 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                             if (nullTestOrigins.TryGetValue(nf.IP, out var testedOrigin) && testedOrigin != null)
                             {
                                 if (isNullTrap) nullTraps.Add(new(i.IP, testedOrigin));
-                                else userNullChecks.Add(testedOrigin);
+                                else
+                                {
+                                    userNullChecks.Add(testedOrigin);
+                                    nullBranches.Add(new(i.IP, testedOrigin, nullTarget, nonNullTarget));
+                                }
                             }
                         }
                         else if (memoryNullTestOrigins.TryGetValue(nf.IP, out var memOrigin) && memOrigin != null)
                         {
                             isNullTrap = nullTrapBlocks.Contains(nullTarget);
                             if (isNullTrap) nullTraps.Add(new(i.IP, memOrigin));
-                            else memoryNullChecks.Add((i.IP, nonNullTarget, memOrigin));
+                            else
+                            {
+                                memoryNullChecks.Add((i.IP, nonNullTarget, memOrigin));
+                                nullBranches.Add(new(i.IP, memOrigin, nullTarget, nonNullTarget));
+                            }
                         }
                     }
                     predicates.Add(new(i.IP, flags, i.Mnemonic, i.NearBranchTarget, i.NextIP, edges) { IsNullTrap = isNullTrap });
@@ -2171,6 +2183,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     ArithmeticOp? built = null;
                     if (ins.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32 or OpKind.Immediate32to64)
                     {
+                        if (val0?.Kind == "integer") return;
                         long imm = w == 4 ? unchecked((int)ins.GetImmediate(1)) : unchecked((long)ins.GetImmediate(1));
                         built = ArithmeticOpParity.BuildIntConst(ins.IP, "addsub", rawOp, lhs.Kind is "field" or "param" ? lhs.Key : "", imm, constOnLeft: false, operandNegated: lhsNeg);
                     }
@@ -2180,6 +2193,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                         if (val1?.Kind is "receiver" or "class" or "type" or "buffer" or "static fields" or "member") return;
                         if (val1 is { Kind: "integer" })
                         {
+                            if (val0?.Kind == "integer") return;
                             long imm = w == 4 ? unchecked((int)val1.Bits) : unchecked((long)val1.Bits);
                             built = ArithmeticOpParity.BuildIntConst(ins.IP, "addsub", rawOp, lhs.Kind is "field" or "param" ? lhs.Key : "", imm, constOnLeft: false, operandNegated: lhsNeg);
                         }
@@ -2221,7 +2235,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     var fullBase = ins.MemoryBase.GetFullRegister();
                     if (fullBase is Register.RSP or Register.RBP) return;
                     var baseVal = curFrame.Value(ins.MemoryBase);
-                    if (baseVal?.Kind is "receiver" or "class" or "type" or "buffer" or "static fields" or "member" or "negated") return;
+                    if (baseVal?.Kind is "receiver" or "class" or "type" or "buffer" or "static fields" or "member" or "negated" or "integer") return;
                     long disp = unchecked((int)ins.MemoryDisplacement64);
                     var baseOp = ToNativeIntOperand(baseVal, null);
                     if (ArithmeticOpParity.BuildIntConst(ins.IP, "addsub", "add", baseOp.Kind is "field" or "param" ? baseOp.Key : "", disp, constOnLeft: false, operandNegated: false) is { } leaBuilt)
@@ -2720,6 +2734,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 NumericCompares = numericCompares,
                 ArithmeticOps = arithmeticOps,
                 NullTraps = unresolvedNullTraps,
+                NullBranches = LiveNullBranches(nullBranches, live),
                 FieldTests = [.. tests.Where(t => live.Contains(t.Site) && live.Contains(t.Read))],
                 FloatThresholdCompares = [.. thresholdCompares.Where(c => live.Contains(c.Site) && live.Contains(c.Read))],
                 ArrayIndexLoads = [.. arrayIndexLoads.Where(a => live.Contains(a.Site))],

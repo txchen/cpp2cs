@@ -415,16 +415,16 @@ static class CallAnalysis
             else if (op.Mnemonic == Mnemonic.Lea && op.Op0Kind == OpKind.Register && op.Op1Kind == OpKind.Memory &&
                 op.MemoryIndex == Register.None && op.SegmentPrefix == Register.None &&
                 frame.Value(op.MemoryBase) is { Kind: "receiver" or "static fields" } leaRecv &&
-                typeNames.TryGetValue(leaRecv.Text, out int leaDecl) && metadata.Types[leaDecl].Container < 0 &&
-                types.FieldAt(leaDecl, op.MemoryDisplacement64, leaRecv.Kind == "static fields") is { } leaField && types.IsReference(leaField.Type))
+                typeNames.TryGetValue(leaRecv.Text, out int leaOwner) &&
+                types.ReferenceFieldAt(leaOwner, op.MemoryDisplacement64, leaRecv.Kind == "static fields") is (var leaDecl, var leaField))
             {
                 bool isStatic = leaRecv.Kind == "static fields";
                 fieldReceiver = new("field address", leaField.Name, (ulong)(uint)leaDecl | (isStatic ? 1UL << 32 : 0UL), leaRecv.Origin);
             }
             else if (Amd64.FieldOffset(op) is ulong displacement &&
                 frame.Value(op.Op0Register) is { Kind: "receiver" or "static fields" } addRecv &&
-                typeNames.TryGetValue(addRecv.Text, out int addDecl) && metadata.Types[addDecl].Container < 0 &&
-                types.FieldAt(addDecl, displacement, addRecv.Kind == "static fields") is { } addField && types.IsReference(addField.Type))
+                typeNames.TryGetValue(addRecv.Text, out int addOwner) &&
+                types.ReferenceFieldAt(addOwner, displacement, addRecv.Kind == "static fields") is (var addDecl, var addField))
             {
                 bool isStatic = addRecv.Kind == "static fields";
                 fieldReceiver = new("field address", addField.Name, (ulong)(uint)addDecl | (isStatic ? 1UL << 32 : 0UL), addRecv.Origin);

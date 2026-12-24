@@ -202,6 +202,14 @@ public class LiftTests
     }
 
     [Fact]
+    public void KeepOnlyDistinctNullBranchesAtLiveSites()
+    {
+        NullBranch guard = new(3, "arg0", 16, 5);
+        NullBranch user = new(8, "arg1", 14, 10);
+        Assert.Equal(user, Assert.Single(Slice.LiveNullBranches([guard, user, user], [5, 8, 10, 14])));
+    }
+
+    [Fact]
     public void NullFaultProjectionPreservesUserAndHandlerPaths()
     {
         var ops = Decode(0x48, 0x85, 0xc9, 0x74, 4, 0x8b, 0x41, 16, 0xc3, 0xe8, 0x20, 0, 0, 0, 0x0f, 0x0b);

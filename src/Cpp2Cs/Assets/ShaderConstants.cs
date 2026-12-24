@@ -20,13 +20,85 @@ static class ShaderConstants
         }
     }
 
-    public static void Collect(string instruction, HashSet<float> constants)
+    static readonly Regex Destination = new(@"^\w+\s+([ro]\d+)(?:\.([xyzw]+))?,");
+    static readonly Regex Source = new(@"\b(r\d+)(?:\.([xyzw]+))?");
+    static readonly Regex Control = new(@"^\s*(?:0x|if_|switch|loop|call|retc|emit|imul|umul|udiv|sincos|swapc)");
+    static readonly Regex Integer = new(@"^(?:and|or|xor|not|i(?:add|eq|ge|lt|mad|max|min|mul|ne|neg|shl|shr|tof|bfe)|u(?:div|lt|ge|mul|mad|max|min|shr|tof|bfe)|f16tof32|countbits|firstbit_\w+|bfi|bfrev|ld\w*|resinfo|case|switch|if_\w+|discard_\w+|(?:imm_)?atomic_\w+)(?:_sat)?\b");
+
+    public static void Collect(ShaderProgram program, IEnumerable<ShaderProgram> programs, HashSet<float> constants)
+    {
+        var lines = program.Instructions!;
+        var pixels = programs.Where(p => p.Model.StartsWith("ps_", StringComparison.Ordinal)).ToArray();
+        bool link = program.Model.StartsWith("vs_", StringComparison.Ordinal) && pixels.Length > 0 &&
+            pixels.All(p => p.Inputs is { Count: > 0 }) && !programs.Any(p => p.Model.Split('_')[0] is "gs" or "hs" or "ds");
+        int Output(string register)
+        {
+            if (!link || program.Outputs == null) return 15;
+            int used = 0, known = 0;
+            foreach (var output in program.Outputs.Where(o => "o" + o.Register == register))
+            {
+                known |= output.Mask;
+                if (output.Name.StartsWith("SV_", StringComparison.OrdinalIgnoreCase) || output.Name == "POSITION")
+                    used |= output.Mask;
+                foreach (var input in pixels.SelectMany(p => p.Inputs))
+                    if (input.Name.Equals(output.Name, StringComparison.OrdinalIgnoreCase) && input.Index == output.Index)
+                        used |= input.UsedMask ?? input.Mask;
+            }
+            return used | (15 & ~known);
+        }
+
+        // Without a complete straight-line output chain, retain all possible producers.
+        bool trace = lines.Any(l => Regex.IsMatch(l, @"^\s*\w+\s+o\d+\b")) && !lines.Any(Control.IsMatch);
+        Dictionary<string, int> live = [];
+        for (int n = lines.Count - 1; n >= 0; n--)
+        {
+            string line = lines[n].Trim();
+            if (line.StartsWith("dcl_", StringComparison.Ordinal)) continue;
+            int mask = 15, start = 0;
+            if (trace && Destination.Match(line) is { Success: true } dest)
+            {
+                string register = dest.Groups[1].Value;
+                int needed = live.GetValueOrDefault(register, register[0] == 'o' ? Output(register) : 0);
+                int written = dest.Groups[2].Success ? Mask(dest.Groups[2].Value) : 15;
+                live[register] = needed & ~written;
+                mask = written & needed;
+                if (mask == 0) continue;
+                if (line.StartsWith("dp", StringComparison.Ordinal) && line[2] is '2' or '3' or '4')
+                    mask = (1 << (line[2] - '0')) - 1;
+                else if (line.StartsWith("sample", StringComparison.Ordinal) || line.StartsWith("gather", StringComparison.Ordinal) ||
+                    line.StartsWith("ld", StringComparison.Ordinal)) mask = 15;
+                start = dest.Length;
+            }
+            if (trace)
+                foreach (Match source in Source.Matches(line, start))
+                {
+                    string temp = source.Groups[1].Value, lanes = source.Groups[2].Value;
+                    int read = lanes.Length switch
+                    {
+                        0 => mask,
+                        4 => Mask(lanes.Where((_, i) => (mask & 1 << i) != 0)),
+                        _ => Mask(lanes)
+                    };
+                    live[temp] = live.GetValueOrDefault(temp) | read;
+                }
+            if (!Integer.IsMatch(line)) Collect(line, mask, constants);
+        }
+    }
+
+    static int Mask(IEnumerable<char> lanes) => lanes.Aggregate(0, (bits, c) => bits | 1 << "xyzw".IndexOf(c));
+
+    static void Collect(string instruction, int mask, HashSet<float> constants)
     {
         foreach (Match operand in Immediate.Matches(instruction))
         {
+            if (instruction.StartsWith("movc", StringComparison.Ordinal) &&
+                instruction.AsSpan(0, operand.Index).Count(',') == 1) continue;
             var lanes = operand.Groups[1].ValueSpan;
+            int index = 0;
+            bool vector = lanes.Count(',') == 3;
             foreach (var lane in lanes.Split(','))
             {
+                if (vector && (mask & 1 << index++) == 0) continue;
                 var text = lanes[lane].Trim();
                 if (!float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out float value) || !float.IsFinite(value)) continue;
                 value = MathF.Abs(value);

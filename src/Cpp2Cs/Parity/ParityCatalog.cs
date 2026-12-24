@@ -21,7 +21,7 @@ static class ParityCatalog
         new("FIELD_MISSING", "HIGH/MEDIUM", "A proven user field access vanishes. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field."),
         new("CTOR_MISSING_INIT", "HIGH", "A constructor omits a nonzero default or an allocation stored in its own field."),
         new("RETURN_VALUE_IGNORED", "HIGH", "CIL discards a status result that controls a native branch."),
-        new("UNITY_OBJECT_NULL_COALESCING", "HIGH", "A raw CIL null test bypasses UnityEngine.Object equality."),
+        new("UNITY_OBJECT_NULL_COALESCING", "HIGH/MEDIUM", "A raw Unity null test lacks matching native evidence or supplies a nullable key."),
         new("FIELD_WRITE_MISSING", "HIGH", "A non-constructor bounded native method writes a user field (direct, RMW, coalesced or write-barrier store) and candidate CIL never writes it."),
         new("FIELD_RMW_SIGN_MISMATCH", "HIGH", "A bounded non-opaque method applies a unique numeric read-modify-write direction (+= vs -=) to a field on native and the strictly opposite unique direction in candidate CIL."),
         new("FIELD_MULTIPLICITY_MISMATCH", "HIGH", "Repeated foreign component/object dereferences collapse to one with no explained local reuse."),
