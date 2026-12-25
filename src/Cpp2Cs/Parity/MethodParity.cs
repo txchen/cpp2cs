@@ -24,7 +24,7 @@ static class MethodParity
         findings.AddRange(UnityNullParity.Compare(original, candidate, reader, method, decoded));
         findings.AddRange(NumericTestParity.Compare(original, candidate, imageBase));
         if (method.Parameters is [{ Type.SpecialType: SpecialType.System_Int32 }]) findings.AddRange(DispatchParity.Compare(original, decoded, !method.IsStatic));
-        if (original.Calls.Length != 0 || candidate.Calls.Length != 0) findings.AddRange(IlCalls.Compare(original, imageBase, pe, token, table, options, decoded, candidate, diagnosticSlot, compared, originalMethod, originalPe, sameVirtualSlot, resolveOriginal, staticRootedFields, isDevirtualized, method.ContainingAssembly));
+        if (original.Calls.Length != 0 || candidate.Calls.Length != 0 || LiteralParity.NeedsStrings(original, false)) findings.AddRange(IlCalls.Compare(original, imageBase, pe, token, table, options, decoded, candidate, diagnosticSlot, compared, originalMethod, originalPe, sameVirtualSlot, resolveOriginal, staticRootedFields, isDevirtualized, method.ContainingAssembly));
         if (method.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>().Skip(1).Any()) findings.AddRange(OverloadCoverage.Compare(pe, token, original));
         if (original.Fields.Length != 0) findings.AddRange(FieldParity.Compare(original, imageBase, pe, token, family?.CaptureTypes, resolveOriginal));
         if (original.NumericCompares.Length != 0 && candidate.NumericCompares.Length != 0)

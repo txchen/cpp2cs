@@ -560,6 +560,16 @@ static class LiteralParity
             return Alternatives(value).Where(v => v.Kind == "formal").Select(v => (int)v.Bits);
         }
 
+        public FrameValue? MergeArms(FrameValue? left, FrameValue? right)
+        {
+            if (Merge([left, right]) is { } exact) return exact;
+            var arms = Alternatives(left).Concat(Alternatives(right)).ToHashSet();
+            if (!arms.Any(a => a.Kind == "usage")) return null;
+            arms.Remove(Unknown);
+            arms.Add(new("unknown arm", ""));
+            return Choice(arms);
+        }
+
         public FrameValue? MergePartial(FrameValue? left, FrameValue? right)
         {
             if (Merge([left, right]) is { } exact) return exact;
@@ -595,7 +605,7 @@ static class LiteralParity
         public IEnumerable<FrameValue> Alternatives(FrameValue? value) => value?.Kind switch
         {
             "string choice" => choices[(int)value.Bits],
-            "formal" or "call term" => [value],
+            "formal" or "call term" or "unknown arm" => [value],
             "string" or "usage" => [new("usage", value.Text)],
             _ => [Unknown]
         };
@@ -608,6 +618,11 @@ static class LiteralParity
             var set = values.SelectMany(Alternatives).ToHashSet();
             if (set.Count == 0 || set.Contains(Unknown)) return null;
             if (set.Count == 1) return set.First();
+            return Choice(set);
+        }
+
+        FrameValue Choice(HashSet<FrameValue> set)
+        {
             if (!ids.TryGetValue(set, out var id))
             {
                 id = new("string choice", "", (ulong)choices.Count);
@@ -636,6 +651,7 @@ static class LiteralParity
 
     public static bool NeedsStrings(MethodContract body, bool hasReference) =>
         body.DiagnosticReloads.Length != 0 || body.StringReads.Length != 0 || body.StringSinks.Length != 0 ||
+        body.Returns.Any(r => r.StringValue?.Kind is "usage" or "string") ||
         body.Calls.Any(c => hasReference ? CarriesStrings(c) : c.Candidates.Length == 1 && c.Arguments.Any(a => a.Value?.Kind is "usage" or "string"));
 
     static BoundArgument[] Parameters(CallSite call) => [.. call.Arguments.Where(a => a.Role is not ("receiver" or "result")).OrderBy(a => a.Position)];
@@ -775,7 +791,7 @@ static class LiteralParity
             bool isCallee = !caller || part.Path.Length != 0;
             Func<FrameValue?, FrameValue?, FrameValue?> join = isCallee
                 ? sources.MergePartial
-                : (left, right) => sources.Merge([left, right]);
+                : sources.MergeArms;
             var body = CilContract.Read(pe, method, arguments: bound, methodArguments: part.MethodArguments, typeArguments: part.TypeArguments, decoded: part.Decoded,
                 stringResult: Result, stringJoin: join, stops: Stops);
             var summary = Summarize(body, sources, Callee, nativeTargets, log, caller && part.Path.Length == 0, referenceFormals: caller ? null : bound);
@@ -861,11 +877,29 @@ static class LiteralParity
         Summary? OriginalUses(CallSite call) => OriginalCallee(call) is { Complete: true } child ? child : null;
         HashSet<Sink> sinks = [];
         var consumed = ConsumedResults(expanded[0].Contract);
+        bool RecordSink(Sink sink)
+        {
+            if (sink.Expression.Kind == "string choice" && HasBranches(original))
+                foreach (var arm in sources.Alternatives(sink.Expression).Where(a => a.Kind == "usage"))
+                    sinks.Add(sink with { Expression = arm });
+            return sinks.Add(sink);
+        }
         void ReadSinks(Func<CallSite, FrameValue?> result)
         {
-            var direct = CilContract.Read(pe, root, decoded: expanded[0].Decoded, stringResult: result, stringJoin: (a, b) => sources.Merge([a, b]),
+            var direct = CilContract.Read(pe, root, decoded: expanded[0].Decoded, stringResult: result, stringJoin: sources.MergeArms,
                 stops: c => candidates.GetValueOrDefault(c.Site) is { DoesNotReturn: true });
-            Summarize(direct, sources, _ => null, nativeTargets, Log, true, terminal: sinks.Add, consumed: consumed);
+            Summarize(direct, sources, _ => null, nativeTargets, Log, true, terminal: RecordSink, consumed: consumed);
+            foreach (var part in expanded.Where(b => b.SmallHelper && !nativeTargets.Contains(ParentingCall.Normalize(b.Path[0].Target))))
+            {
+                if (!direct.Calls.Any(c => c.Site == (ulong)part.Path[0].Offset)) continue;
+                foreach (var call in part.Contract.Calls)
+                {
+                    if (call.Result?.Type != "System.Void" || call.Candidates.Length != 1) continue;
+                    foreach (var (index, arg) in Parameters(call).Index())
+                        if (arg.Value is { Kind: "usage" } literal)
+                            sinks.Add(new(Target(call), index, false, new("usage", literal.Text)));
+                }
+            }
         }
         ReadSinks(c => Result(c, Parameters(c), candidates.GetValueOrDefault(c.Site), OriginalCallee(c) == null));
         // Compare the call expression itself when the original implementation is unknown.
@@ -898,10 +932,26 @@ static class LiteralParity
         return Differences(original, expected, actual, sources, imageBase);
     }
 
+    static bool HasBranches(MethodContract body) =>
+        body.Predicates.Length != 0 || body.Flow.Any(b => b.Edges.Length > 1);
+
     static IEnumerable<Finding> Differences(MethodContract original, Summary expected, Summary actual, Sources sources, ulong imageBase)
     {
         if (!actual.Complete || original.OpaqueHandler) yield break;
         foreach (var reload in original.DiagnosticReloads) expected.Diagnostic.TryAdd(new("usage", reload.Text), reload.Reload);
+        // A conditional choice must not replace an unconditional literal.
+        bool conditional = HasBranches(original);
+        void IncludeArms(Dictionary<FrameValue, ulong> uses, Dictionary<FrameValue, ulong> required)
+        {
+            foreach (var (choice, at) in uses.Where(p => p.Key.Kind == "string choice").ToArray())
+            {
+                var arms = sources.Alternatives(choice);
+                if (!conditional && !arms.All(required.ContainsKey)) continue;
+                foreach (var arm in arms.Where(a => a.Kind == "usage")) uses.TryAdd(arm, at);
+            }
+        }
+        IncludeArms(actual.Functional, expected.Functional);
+        IncludeArms(actual.Diagnostic, expected.Diagnostic);
         foreach (var (expression, site) in expected.Functional.Concat(expected.Diagnostic).DistinctBy(p => p.Key))
         {
             bool diagnostic = !expected.Functional.ContainsKey(expression);

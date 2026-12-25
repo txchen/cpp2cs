@@ -13,9 +13,10 @@ static class Reachability
         public string Signature => $"{Owner}::{Name}({Parameters})->{Result}";
         public override string ToString() => Arity == 0 ? Signature : $"{Owner}::{Name}``{Arity}({Parameters})->{Result}";
     }
-    enum Site { None, Stub, DefensiveThrow }
+    enum Site { None, Stub, DefensiveThrow, PackageEnumerator }
     enum NativeMatch { Absent, Present, Throws }
-    record Node(MethodAttributes Flags, bool Root, Site Site, (Method Target, bool Dispatch)[] Edges);
+    record Edge(Method Target, bool Dispatch = false, Method? Factory = null);
+    record Node(MethodAttributes Flags, bool Root, Site Site, Edge[] Edges);
     record TypeInfo(string? Base, string[] Interfaces, Method[] Methods);
 
     sealed class Graph
@@ -24,6 +25,8 @@ static class Reachability
         public readonly Dictionary<Method, Node> Methods = [];
         readonly Dictionary<string, TypeInfo> types = [];
         readonly Dictionary<Method, HashSet<Method>> overrides = [];
+        readonly Dictionary<Method, string[]> concreteReturns = [];
+        readonly HashSet<string> interfaces = [];
 
         void Bind(Method slot, Method body)
         {
@@ -121,6 +124,37 @@ static class Reachability
             "add" or "sub" or "mul" or "div" or "div.un" or "rem" or "rem.un" or "neg" or
             "and" or "or" or "xor" or "not" or "shl" or "shr" or "shr.un";
 
+        static string[] ConcreteReturns(CilBody body, Func<EntityHandle, Method> resolve)
+        {
+            var ops = body.Instructions;
+            if (body.Regions.Length != 0 || !ops.Any(i => i.Op.Name == "newobj") || ops.Any(i => i.Op.Name == "jmp")) return [];
+            var targets = ops.SelectMany(i => i.Targets).ToHashSet();
+            HashSet<string> owners = [];
+            for (int i = 0; i < ops.Length; i++)
+            {
+                if (ops[i].Op.Name != "ret") continue;
+                int n = i - 1;
+                // Iterator factories can copy captured arguments into the new state machine.
+                while (n >= 2 && ops[n].Op.Name == "stfld" && ops[n - 1].Op.Name!.StartsWith("ldarg", StringComparison.Ordinal) &&
+                    ops[n - 2].Op.Name == "dup") n -= 3;
+                if (n < 0 || ops[n].Op.Name != "newobj") return [];
+                for (int j = n + 1; j <= i; j++)
+                    if (targets.Contains(ops[j].Offset)) return [];
+                owners.Add(resolve(ops[n].Member).Owner);
+            }
+            return [.. owners];
+        }
+
+        static bool PackageEnumerator(Method method, TypeInfo type, CilBody body, MetadataReader reader) =>
+            method.Instance && method.Arity == 0 && method.ParameterCount == 0 &&
+            method.Name is "GetEnumerator" or "System.Collections.IEnumerable.GetEnumerator" &&
+            (method.Result == "System.Collections.IEnumerator" || method.Result.StartsWith("System.Collections.Generic.IEnumerator`1<", StringComparison.Ordinal)) &&
+            (method.Owner == "UnityEngine.UI.dll!UnityEngine.UI.Collections.IndexedSet`1" ||
+             method.Owner.StartsWith("Unity.TextMeshPro.dll!TMPro.", StringComparison.Ordinal)) &&
+            type.Interfaces.Any(i => i.EndsWith("!System.Collections.IEnumerable", StringComparison.Ordinal) ||
+                i.EndsWith("!System.Collections.Generic.IEnumerable`1", StringComparison.Ordinal)) &&
+            body.Instructions is [{ Op.Name: "newobj" }, { Op.Name: "throw" }] && body.IsNotImplementedStub(reader);
+
         public void Load(string file)
         {
             using var pe = new PEReader(File.OpenRead(file));
@@ -160,6 +194,7 @@ static class Reachability
             {
                 var type = reader.GetTypeDefinition(handle);
                 string owner = Owner(handle);
+                if (type.Attributes.HasFlag(TypeAttributes.Interface)) interfaces.Add(owner);
                 types.Add(owner, new(type.BaseType.IsNil ? null : Owner(type.BaseType),
                     [.. type.GetInterfaceImplementations().Select(i => Owner(reader.GetInterfaceImplementation(i).Interface))],
                     [.. type.GetMethods().Select(h => Resolve(h))]));
@@ -175,10 +210,14 @@ static class Reachability
                     bool root = def.Attributes.HasFlag(MethodAttributes.Virtual) || Callback(key.Name) ||
                         def.GetCustomAttributes().Any(a => Resolve(reader.GetCustomAttribute(a).Constructor).Owner.EndsWith("!UnityEngine.RuntimeInitializeOnLoadMethodAttribute", StringComparison.Ordinal));
                     Site site = Site.None;
-                    List<(Method, bool)> edges = [];
+                    List<Edge> edges = [];
                     if (def.RelativeVirtualAddress != 0 && (def.ImplAttributes & MethodImplAttributes.CodeTypeMask) == MethodImplAttributes.IL)
                     {
                         var body = CilBody.Read(pe.GetMethodBody(def.RelativeVirtualAddress), reader);
+                        if (key.Result != "System.Void" && (!def.Attributes.HasFlag(MethodAttributes.Virtual) ||
+                            def.Attributes.HasFlag(MethodAttributes.Final) || type.Attributes.HasFlag(TypeAttributes.Sealed)) &&
+                            ConcreteReturns(body, Resolve) is { Length: > 0 } returns) concreteReturns[key] = returns;
+                        HashSet<int>? branchTargets = null;
                         List<int>? sites = null;
                         for (int n = 0; n < body.Instructions.Length; n++)
                         {
@@ -188,15 +227,22 @@ static class Reachability
                             if (op.Op.Name is "ldsfld" or "stsfld" or "ldsflda")
                             {
                                 var parent = op.Member.Kind == HandleKind.FieldDefinition ? reader.GetFieldDefinition((FieldDefinitionHandle)op.Member).GetDeclaringType() : reader.GetMemberReference((MemberReferenceHandle)op.Member).Parent;
-                                edges.Add((Initializer(Owner(parent)), false));
+                                edges.Add(new(Initializer(Owner(parent))));
                             }
                             if (op.Op.Name is not ("call" or "callvirt" or "jmp" or "newobj" or "ldftn" or "ldvirtftn")) continue;
                             var target = Resolve(op.Member);
                             if (op.Op.Name is "newobj" or "call" && target.Name == ".ctor" && target.Owner.EndsWith("!System.NotImplementedException", StringComparison.Ordinal))
                                 (sites ??= []).Add(n);
-                            edges.Add((target, op.Op.Name is "callvirt" or "ldvirtftn"));
+                            Method? factory = null;
+                            if (op.Op.Name == "callvirt" && target.ParameterCount == 0 && n > 0 &&
+                                body.Instructions[n - 1] is { Op.Name: "call" or "callvirt" } producer &&
+                                Resolve(producer.Member) is { Result: not "System.Void" } source &&
+                                !(branchTargets ??= body.Instructions.SelectMany(i => i.Targets).ToHashSet()).Contains(op.Offset))
+                                factory = source;
+                            edges.Add(new(target, op.Op.Name is "callvirt" or "ldvirtftn", factory));
                         }
-                        if (sites != null) site = HasImplementedReturn(body, sites, Resolve) ? Site.DefensiveThrow : Site.Stub;
+                        if (sites != null) site = PackageEnumerator(key, types[owner], body, reader) ? Site.PackageEnumerator :
+                            HasImplementedReturn(body, sites, Resolve) ? Site.DefensiveThrow : Site.Stub;
                     }
                     Methods.Add(key, new(def.Attributes, root, site, [.. edges.Distinct()]));
                 }
@@ -262,6 +308,8 @@ static class Reachability
 
         public void IndexDispatch()
         {
+            var externalSlots = Methods.Values.SelectMany(m => m.Edges).Where(e => e.Dispatch && !types.ContainsKey(e.Target.Owner))
+                .Select(e => e.Target).Distinct().ToLookup(m => m.Owner);
             foreach (var (owner, type) in types)
             {
                 var chain = Hierarchy(owner).ToArray();
@@ -279,9 +327,10 @@ static class Reachability
                 Queue<string> pending = new(chain.SelectMany(t => t.Interfaces));
                 while (pending.TryDequeue(out var name))
                 {
-                    if (!seen.Add(name) || !types.TryGetValue(name, out var contract)) continue;
-                    foreach (var parent in contract.Interfaces) pending.Enqueue(parent);
-                    foreach (var slot in contract.Methods)
+                    if (!seen.Add(name)) continue;
+                    if (types.TryGetValue(name, out var contract))
+                        foreach (var parent in contract.Interfaces) pending.Enqueue(parent);
+                    foreach (var slot in contract?.Methods ?? externalSlots[name])
                         foreach (var body in chain.SelectMany(t => t.Methods))
                             if (Compatible(slot, body) && (Methods[body].Flags & MethodAttributes.MemberAccessMask) == MethodAttributes.Public) Bind(slot, body);
                 }
@@ -300,15 +349,23 @@ static class Reachability
                 if (Methods.ContainsKey(target) && parents.TryAdd(target, from)) queue.Enqueue(target);
             }
             foreach (var root in roots) Visit(root, null);
-            HashSet<Method> dispatched = [];
+            HashSet<(Method Slot, Method? Factory)> dispatched = [];
             while (queue.TryDequeue(out var current))
             {
                 if (!current.Instance || current.Name == ".ctor") Visit(Initializer(current.Owner), current);
-                foreach (var (target, dispatch) in Methods[current].Edges)
+                foreach (var (target, dispatch, factory) in Methods[current].Edges)
                 {
                     Visit(target, current);
-                    if (dispatch && dispatched.Add(target) && overrides.TryGetValue(target, out var implementations))
-                        foreach (var body in implementations) Visit(body, current);
+                    if (!dispatch || !overrides.TryGetValue(target, out var implementations)) continue;
+                    var receivers = factory is Method source ? concreteReturns.GetValueOrDefault(source) : null;
+                    if (!dispatched.Add((target, receivers == null ? null : factory))) continue;
+                    if (receivers != null && receivers.All(types.ContainsKey))
+                    {
+                        var possible = receivers.SelectMany(Hierarchy).SelectMany(t => t.Methods).ToHashSet();
+                        foreach (var body in implementations)
+                            if (possible.Contains(body) || interfaces.Contains(body.Owner)) Visit(body, current);
+                    }
+                    else foreach (var body in implementations) Visit(body, current);
                 }
             }
             return parents;
@@ -384,7 +441,7 @@ static class Reachability
                 part is "UnityEditor" or "UnityEngine.TestTools" or "UnityEngine.TestRunner" or "nunit.framework" ||
                 part.StartsWith("UnityEditor.", StringComparison.Ordinal) || part.StartsWith("UnityEngine.TestTools.", StringComparison.Ordinal) ||
                 part.StartsWith("NUnit.Framework.", StringComparison.Ordinal)) ? " [editor/test-framework]" : "";
-            if (match == NativeMatch.Absent && reachable && !strict && !IsGame(stub) && graph.Methods[stub].Site == Site.DefensiveThrow)
+            if (match == NativeMatch.Absent && reachable && !strict && !IsGame(stub) && graph.Methods[stub].Site is Site.DefensiveThrow or Site.PackageEnumerator)
             {
                 Console.WriteLine($"[third-party-defensive]{label} {string.Join(" => ", path)}");
                 continue;

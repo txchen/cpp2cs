@@ -52,7 +52,8 @@ static class FieldParity
         }
         if (contract.OpaqueHandler)
             return method.RelativeVirtualAddress == 0 ? [] : CompareOpaqueReads(contract, imageBase, pe, handle, reader, names, lifecycle, CandidateFields(), resolveOriginal);
-        var reads = CandidateFields().Where(f => f.Access == Iced.Intel.OpAccess.Read && f.DeclaringType != null && (f.Receiver is "this" or "static" || f.Receiver.StartsWith("arg", StringComparison.Ordinal))).DistinctBy(f => (f.Field, f.DeclaringType, f.Receiver)).ToArray();
+        var reads = CandidateFields().Where(f => f.Access == Iced.Intel.OpAccess.Read && f.DeclaringType != null && (f.Receiver is "this" or "static" || f.Receiver.StartsWith("arg", StringComparison.Ordinal) ||
+            f.Receiver.StartsWith("this.", StringComparison.Ordinal) || f.Receiver.StartsWith("static.", StringComparison.Ordinal))).DistinctBy(f => (f.Field, f.DeclaringType, f.Receiver)).ToArray();
         bool ForeignWrite(FieldAccess field)
         {
             if (field.DeclaringType == null || field.DeclaringType.StartsWith("System.", StringComparison.Ordinal) ||
@@ -92,7 +93,7 @@ static class FieldParity
             if (expanded.All(b => b.Contract.CompleteExtent))
             {
                 foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r) && !ExplainedByStringLengthCall(expanded, r) &&
-                    !ExplainedByEngineGetter(expanded, r) && !ExplainedByGetterChain(reader, expanded, r)))
+                    !ExplainedByEngineGetter(expanded, r) && !ExplainedByGetterChain(expanded, r)))
                 {
                     string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
                     findings.Add(new("FIELD_MISSING", reads.Length > 1 || lifecycle || pe.GetMethodBody(method.RelativeVirtualAddress).GetILReader().Length <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM", $"0x{read.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }), false));
@@ -157,17 +158,13 @@ static class FieldParity
         return [.. findings];
     }
 
-    static bool ExplainedByGetterChain(MetadataReader reader, ExpandedBody[] bodies, FieldAccess read)
+    static bool ExplainedByGetterChain(ExpandedBody[] bodies, FieldAccess read)
     {
-        if (!read.Receiver.StartsWith("arg", StringComparison.Ordinal) || !read.Receiver.Contains('.')) return false;
-        bool Getter(ExpandedBody body)
-        {
-            if (body.Path is not [var site] || body.Decoded.Regions.Length != 0 ||
-                body.Decoded.Instructions is not [{ Op.Name: "ldarg.0" }, { Op.Name: "ldfld" }, { Op.Name: "ret" }]) return false;
-            var method = reader.GetMethodDefinition(site.Callee);
-            return reader.GetTypeDefinition(method.GetDeclaringType()).GetProperties()
-                .Any(p => reader.GetPropertyDefinition(p).GetAccessors().Getter == site.Callee);
-        }
+        if (!read.Receiver.Contains('.')) return false;
+        static bool Getter(ExpandedBody body) =>
+            body.Path.Length == 1 && body.Decoded.Regions.Length == 0 &&
+            body.Decoded.Instructions is [{ Op.Name: "ldarg.0" }, { Op.Name: "ldfld" }, { Op.Name: "ret" }] or
+                [{ Op.Name: "ldsfld" }, { Op.Name: "ret" }];
         foreach (var first in bodies)
         {
             if (first.Contract.Fields is not [var source] || source.Receiver + "." + source.Field != read.Receiver ||

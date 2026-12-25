@@ -1315,6 +1315,30 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         _ => null
     };
 
+    internal static bool GuardProtectsTrap(ulong entry, (ulong From, ulong To) guard, BasicBlock trapBlock, ulong trapSite,
+        ILookup<ulong, BasicBlock> predecessors, Func<Instruction, bool> mayMutate)
+    {
+        if (trapBlock.Instructions.TakeWhile(i => i.IP != trapSite).Any(mayMutate)) return false;
+        // Only the first visit stops at the trap. A back-edge crosses the entire previous iteration.
+        HashSet<ulong> seen = [];
+        Stack<ulong> pending = new([trapBlock.Start]);
+        bool crossed = false;
+        while (pending.TryPop(out ulong start))
+        {
+            if (start == entry) return false;
+            foreach (var parent in predecessors[start])
+            {
+                if ((parent.Start, start) == guard) crossed = true;
+                else if (seen.Add(parent.Start))
+                {
+                    if (parent.Instructions.Any(mayMutate)) return false;
+                    pending.Push(parent.Start);
+                }
+            }
+        }
+        return crossed;
+    }
+
     internal static NullBranch[] LiveNullBranches(List<NullBranch> branches, HashSet<ulong> live) =>
         [.. branches.Where(b => live.Contains(b.Site)).Distinct()];
 
@@ -1481,10 +1505,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             var nullTrapBlocks = blocks.Where(b => RuntimeGuards.IsNullTrapBlock(b, a => !entries.Contains(a), firstArgReg, forwardsToNullThrow: a => (exceptions ??= new(image, sorted)).NullThrow(a))).Select(b => b.Start).ToHashSet();
             Dictionary<ulong, string?> nullTestOrigins = [];
             Dictionary<ulong, string?> memoryNullTestOrigins = [];
-            List<(ulong BranchSite, ulong NonNullTarget, string Origin)> memoryNullChecks = [];
             List<NullTrapCheck> nullTraps = [];
             List<NullBranch> nullBranches = [];
-            HashSet<string> userNullChecks = new(StringComparer.Ordinal);
             static bool TrackedNullOrigin(string origin) => origin.StartsWith("arg", StringComparison.Ordinal) || origin.StartsWith("this.", StringComparison.Ordinal);
             var literalBySite = literals.ToDictionary(l => l.Site);
             var literalSites = literals.Select(l => l.Site).ToHashSet();
@@ -1690,22 +1712,14 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                             if (nullTestOrigins.TryGetValue(nf.IP, out var testedOrigin) && testedOrigin != null)
                             {
                                 if (isNullTrap) nullTraps.Add(new(i.IP, testedOrigin));
-                                else
-                                {
-                                    userNullChecks.Add(testedOrigin);
-                                    nullBranches.Add(new(i.IP, testedOrigin, nullTarget, nonNullTarget));
-                                }
+                                else nullBranches.Add(new(i.IP, testedOrigin, nullTarget, nonNullTarget));
                             }
                         }
                         else if (memoryNullTestOrigins.TryGetValue(nf.IP, out var memOrigin) && memOrigin != null)
                         {
                             isNullTrap = nullTrapBlocks.Contains(nullTarget);
                             if (isNullTrap) nullTraps.Add(new(i.IP, memOrigin));
-                            else
-                            {
-                                memoryNullChecks.Add((i.IP, nonNullTarget, memOrigin));
-                                nullBranches.Add(new(i.IP, memOrigin, nullTarget, nonNullTarget));
-                            }
+                            else nullBranches.Add(new(i.IP, memOrigin, nullTarget, nonNullTarget));
                         }
                     }
                     predicates.Add(new(i.IP, flags, i.Mnemonic, i.NearBranchTarget, i.NextIP, edges) { IsNullTrap = isNullTrap });
@@ -1793,7 +1807,9 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                         "integer" => Immediate(storage, returned.Bits, storage switch { "System.Int64" or "System.UInt64" => 8, "System.Int16" or "System.UInt16" => 2, "System.SByte" or "System.Byte" => 1, _ => 4 }),
                         _ => null
                     };
-                    returns.Add(new(i.IP, result, expression) { StorageType = storage, SourceCall = returned is { Kind: "native result" } && returned.Origin.StartsWith("result:", StringComparison.Ordinal) && ulong.TryParse(returned.Origin.AsSpan(7), System.Globalization.NumberStyles.HexNumber, null, out ulong source) ? source : null });
+                    returns.Add(new(i.IP, result, expression) { StorageType = storage,
+                        StringValue = result == "System.String" && returned?.Kind == "usage" ? returned : null,
+                        SourceCall = returned is { Kind: "native result" } && returned.Origin.StartsWith("result:", StringComparison.Ordinal) && ulong.TryParse(returned.Origin.AsSpan(7), System.Globalization.NumberStyles.HexNumber, null, out ulong source) ? source : null });
                     if (expression == null) unknowns.Add(new(i.IP, "return value"));
                 }
                 if (i.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch && IsWriteBarrierTarget(i.NearBranchTarget) &&
@@ -2497,6 +2513,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 }
                 return true;
             }
+            var liveNullBranches = LiveNullBranches(nullBranches, live);
+            List<NullBranch> semanticGuards = [.. liveNullBranches];
             static bool IsNullArg(BoundArgument arg) => arg.Value is { Kind: "integer", Bits: 0 } or { Kind: "null" };
             foreach (var call in calls)
             {
@@ -2519,20 +2537,26 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                             checkedOrigin = recv.Origin;
                     }
                 }
-                if (checkedOrigin != null) userNullChecks.Add(checkedOrigin);
+                if (checkedOrigin == null) continue;
+                var branch = blockBySite[call.Site].Instructions[^1];
+                if (branch.Mnemonic is not (Mnemonic.Je or Mnemonic.Jne)) continue;
+                bool onNull = (branch.Mnemonic == Mnemonic.Jne) == callee.Contains("::op_Equality(", StringComparison.Ordinal);
+                semanticGuards.Add(new(branch.IP, checkedOrigin, onNull ? branch.NearBranchTarget : branch.NextIP,
+                    onNull ? branch.NextIP : branch.NearBranchTarget));
             }
-            bool ProtectedByMemoryNullCheck(NullTrapCheck trap)
+            bool ProtectedByNullCheck(NullTrapCheck trap)
             {
-                if (memoryNullChecks.Count == 0 || !blockBySite.TryGetValue(trap.Site, out var trapBlock)) return false;
-                var projectedByStart = projected.ToDictionary(b => b.Start);
-                HashSet<string> affectedPaths = new(StringComparer.Ordinal) { trap.Origin };
-                for (int dot = trap.Origin.IndexOf('.'); dot >= 0; dot = trap.Origin.IndexOf('.', dot + 1))
-                    affectedPaths.Add(trap.Origin[..dot]);
-                var writeSites = fields.Where(f => f.Access == OpAccess.Write && affectedPaths.Contains(f.Receiver + "." + f.Field)).Select(f => f.Site).ToHashSet();
+                if (semanticGuards.Count == 0 || !blockBySite.TryGetValue(trap.Site, out var trapBlock)) return false;
+                var affectedFields = trap.Origin.Split('.').Skip(1).ToHashSet(StringComparer.Ordinal);
+                var resolvedFieldSites = fields.Select(f => f.Site).ToHashSet();
+                var writeSites = fields.Where(f => f.IsWrite && affectedFields.Contains(f.Field)).Select(f => f.Site).ToHashSet();
                 var callsByIp = calls.ToDictionary(c => c.Site);
                 bool MayMutate(Instruction ins)
                 {
                     if (writeSites.Contains(ins.IP)) return true;
+                    if (affectedFields.Count != 0 && !resolvedFieldSites.Contains(ins.IP) &&
+                        info.GetInfo(ins).GetUsedMemory().Any(m => m.Access is not (OpAccess.Read or OpAccess.CondRead) &&
+                            m.Base is not (Register.RSP or Register.RBP or Register.RIP) && m.Index == Register.None)) return true;
                     if (!callsByIp.TryGetValue(ins.IP, out var c)) return false;
                     if (ins.FlowControl == FlowControl.Call && classInit.Value is ulong ci && RuntimeExports.ForwardsTo(image, ins.NearBranchTarget, ci, sorted))
                         return false;
@@ -2543,48 +2567,16 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     }
                     return true;
                 }
-                foreach (var (branchSite, nonNullTarget, origin) in memoryNullChecks)
+                var predecessors = projected.SelectMany(b => b.Edges.Select(e => (Block: b, e.Target))).ToLookup(e => e.Target, e => e.Block);
+                foreach (var guard in semanticGuards)
                 {
-                    if (origin != trap.Origin || !live.Contains(branchSite) || !blockBySite.TryGetValue(branchSite, out var guardBlock) || !projectedByStart.ContainsKey(nonNullTarget)) continue;
-                    // Verify trapBlock.Start is unreachable from entry when removing ONLY the guard's non-null edge (guardBlock.Start -> nonNullTarget).
-                    HashSet<ulong> withoutGuardEdge = [];
-                    Queue<ulong> q = new([entry]);
-                    while (q.TryDequeue(out ulong cur))
-                    {
-                        if (!projectedByStart.TryGetValue(cur, out var blk) || !withoutGuardEdge.Add(cur)) continue;
-                        foreach (var e in blk.Edges)
-                        {
-                            if (cur == guardBlock.Start && e.Target == nonNullTarget) continue;
-                            if (projectedByStart.ContainsKey(e.Target)) q.Enqueue(e.Target);
-                        }
-                    }
-                    if (withoutGuardEdge.Contains(trapBlock.Start)) continue;
-                    // Verify no path from nonNullTarget to trap.Site mutates trap.Origin.
-                    HashSet<ulong> canReachTrap = [];
-                    var preds = projected.SelectMany(b => b.Edges.Select(e => (From: b.Start, To: e.Target))).ToLookup(p => p.To, p => p.From);
-                    Queue<ulong> back = new([trapBlock.Start]);
-                    while (back.TryDequeue(out ulong cur))
-                    {
-                        if (!canReachTrap.Add(cur) || cur == nonNullTarget) continue;
-                        foreach (ulong p in preds[cur]) back.Enqueue(p);
-                    }
-                    if (!canReachTrap.Contains(nonNullTarget)) continue;
-                    bool mutated = false;
-                    foreach (ulong bStart in canReachTrap)
-                    {
-                        var blk = projectedByStart[bStart];
-                        foreach (var ins in blk.Instructions)
-                        {
-                            if (bStart == trapBlock.Start && ins.IP == trap.Site) break;
-                            if (MayMutate(ins)) { mutated = true; break; }
-                        }
-                        if (mutated) break;
-                    }
-                    if (!mutated) return true;
+                    if (guard.Origin != trap.Origin || guard.Site >= trap.Site || guard.NullTarget == guard.NonNullTarget ||
+                        !blockBySite.TryGetValue(guard.Site, out var guardBlock)) continue;
+                    if (GuardProtectsTrap(entry, (guardBlock.Start, guard.NonNullTarget), trapBlock, trap.Site, predecessors, MayMutate)) return true;
                 }
                 return false;
             }
-            var unresolvedNullTraps = nullTraps.Where(t => !userNullChecks.Contains(t.Origin) && !ProtectedByMemoryNullCheck(t)).GroupBy(t => t.Origin, StringComparer.Ordinal).Select(g => g.First()).ToArray();
+            var unresolvedNullTraps = nullTraps.Where(t => !ProtectedByNullCheck(t)).GroupBy(t => t.Origin, StringComparer.Ordinal).Select(g => g.First()).ToArray();
             var contractFlow = projected.Select(b => new ContractBlock(b.Start, [.. b.Instructions.Select(i => i.IP)], b.Edges)).ToArray();
             var contractFields = fields.ToArray();
             var contractReturns = returns.ToArray();
@@ -2734,7 +2726,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 NumericCompares = numericCompares,
                 ArithmeticOps = arithmeticOps,
                 NullTraps = unresolvedNullTraps,
-                NullBranches = LiveNullBranches(nullBranches, live),
+                NullBranches = liveNullBranches,
                 FieldTests = [.. tests.Where(t => live.Contains(t.Site) && live.Contains(t.Read))],
                 FloatThresholdCompares = [.. thresholdCompares.Where(c => live.Contains(c.Site) && live.Contains(c.Read))],
                 ArrayIndexLoads = [.. arrayIndexLoads.Where(a => live.Contains(a.Site))],

@@ -10,12 +10,11 @@ static class CalleeEquivalence
 {
     public static string NormalizeBcl(string name)
     {
-        if (name.StartsWith("netstandard.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[16..];
-        if (name.StartsWith("System.Core.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[16..];
-        if (name.StartsWith("System.IO.FileSystem.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[25..];
-        if (name.StartsWith("System.Private.CoreLib.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[27..];
-        if (name.StartsWith("System.Runtime.dll!System.", StringComparison.Ordinal)) return "mscorlib.dll!" + name[19..];
-        return name;
+        int bang = name.IndexOf('!');
+        if (bang < 0 || !name.AsSpan(bang + 1).StartsWith("System.", StringComparison.Ordinal)) return name;
+        return name.AsSpan(0, bang) is "System.dll" or "System.Core.dll" or "System.Runtime.dll" or "netstandard.dll" or
+            "System.Private.CoreLib.dll" or "System.Collections.dll" or "System.IO.FileSystem.dll"
+            ? "mscorlib.dll" + name[bang..] : name;
     }
 
     internal static bool CanCompareTailMergeCalls(MethodContract original, MethodContract candidate, Func<string, string, bool>? sameVirtualSlot)
@@ -211,6 +210,50 @@ static class CalleeEquivalence
         return false;
     }
 
+    public static bool Inherited(string expected, IEnumerable<string> calls, MetadataReader reader, CallNames names, IAssemblySymbol? assembly)
+    {
+        int sep = expected.IndexOf("::", StringComparison.Ordinal);
+        if (sep < 0 || !calls.Any(c => c != expected && c.EndsWith(expected[sep..], StringComparison.Ordinal)) ||
+            !TryParseFullCallee(expected, out string image, out _, out string owner, out string member, out _, out _) ||
+            member is ".ctor" or ".cctor") return false;
+        string open = StripTopLevelGenericArgs(owner, out var args);
+        string method = StripTopLevelGenericArgs(member, out var methodArgs);
+        bool Matches(string scope, string type) => calls.Any(c => NormalizeBcl(c) == NormalizeBcl(scope + "!" + type + expected[sep..]));
+
+        if (assembly != null)
+        {
+            var scope = assembly.Modules.SelectMany(m => m.ReferencedAssemblySymbols).Prepend(assembly)
+                .FirstOrDefault(a => a.Name + ".dll" == image);
+            var type = scope?.GetTypeByMetadataName(open);
+            if (type == null || args.Length != 0 && type.Arity != args.Length) return false;
+            Dictionary<ITypeParameterSymbol, string> map = new(SymbolEqualityComparer.Default);
+            for (int i = 0; i < args.Length; i++) map[type.TypeParameters[i]] = args[i];
+            for (int depth = 0; depth < 32 && type != null && type.TypeKind == TypeKind.Class; depth++, type = type.BaseType)
+            {
+                if (depth != 0 && Matches(type.ContainingAssembly.Name + ".dll", FormatNamedMetadataType(type, map))) return true;
+                if (type.GetMembers(method).OfType<IMethodSymbol>().Any(m => m.Arity == methodArgs.Length)) return false;
+            }
+            return false;
+        }
+
+        if (image != reader.GetString(reader.GetModuleDefinition().Name)) return false;
+        var handle = reader.TypeDefinitions.FirstOrDefault(h => names.Owner(h) == open);
+        for (int depth = 0; depth < 32 && !handle.IsNil; depth++)
+        {
+            var type = reader.GetTypeDefinition(handle);
+            if (type.BaseType.IsNil || args.Length != 0 && type.GetGenericParameters().Count != args.Length ||
+                type.GetMethods().Select(reader.GetMethodDefinition).Any(m => reader.StringComparer.Equals(m.Name, method) &&
+                    m.GetGenericParameters().Count == methodArgs.Length)) return false;
+            var bound = new CallNames(reader, typeArguments: [.. args]);
+            if (Matches(bound.TypeImage(type.BaseType), bound.Owner(type.BaseType))) return true;
+            var parent = bound.TypeInstance(type.BaseType);
+            if (parent.Type.Kind != HandleKind.TypeDefinition) break;
+            handle = (TypeDefinitionHandle)parent.Type;
+            args = [.. parent.Arguments];
+        }
+        return false;
+    }
+
     static bool LocalTrailingParametersAreOptional(
         MetadataReader reader,
         CallNames names,
@@ -297,7 +340,7 @@ static class CalleeEquivalence
         {
             string asmName = asm.Name;
             bool asmMatches = string.Equals(asmName, targetAsmName, StringComparison.OrdinalIgnoreCase) ||
-                isBcl && asmName is "mscorlib" or "netstandard" or "System.Private.CoreLib" or "System.Runtime" or "System.Core";
+                isBcl && NormalizeBcl(asmName + ".dll!System.Object") == "mscorlib.dll!System.Object";
             if (!asmMatches) continue;
             var typeSymbol = asm.GetTypeByMetadataName(openType);
             if (typeSymbol == null) continue;

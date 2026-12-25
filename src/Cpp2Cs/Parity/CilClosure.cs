@@ -9,11 +9,22 @@ record ExpansionSite(MethodContract Caller, int Offset, MethodDefinitionHandle C
     public bool InEntry => Caller.Flow.FirstOrDefault()?.Sites.Contains((ulong)Offset) == true;
 }
 record CopiedField(string Parameter, string StructType, string Field);
-record ExpandedBody(ExpansionSite[] Path, MethodContract Contract, CopiedField[] CopiedFields, CilBody Decoded, string[] MethodArguments, string[] TypeArguments);
+record ExpandedBody(ExpansionSite[] Path, MethodContract Contract, CopiedField[] CopiedFields, CilBody Decoded, string[] MethodArguments, string[] TypeArguments)
+{
+    public bool SmallHelper => Path.Length == 1 && Contract.CompleteExtent && Decoded.Instructions.Length <= 24 &&
+        Decoded.Instructions is [.., { Op.Name: "ret" }] &&
+        Decoded.Instructions.SkipLast(1).All(i => i.Op.Name is "nop" or "ldarg.0" or "ldarg.1" or "ldarg.2" or "ldarg.3" or
+            "ldarg.s" or "ldarg" or "ldstr" or "ldfld" or "ldsfld" or "call" or "callvirt");
+}
 
 static class CilClosure
 {
-    public static bool ExplainsRead(IEnumerable<ExpandedBody> bodies, FieldAccess field) => bodies.Any(b => b.Contract.Fields.Any(f => f.Access is Iced.Intel.OpAccess.Read or Iced.Intel.OpAccess.ReadWrite && f.Receiver == field.Receiver && f.Field == field.Field && (field.DeclaringType == null || f.DeclaringType == field.DeclaringType)) || b.CopiedFields.Any(f => f.Field == field.Field && f.StructType == field.DeclaringType && f.Parameter == field.Receiver && f.Parameter != "?"));
+    public static bool ExplainsRead(IEnumerable<ExpandedBody> bodies, FieldAccess field) => bodies.Any(b =>
+        b.Contract.Fields.Any(f => f.Access is Iced.Intel.OpAccess.Read or Iced.Intel.OpAccess.ReadWrite &&
+            f.Receiver == field.Receiver && f.Field == field.Field && f.Type == field.Type &&
+            (field.DeclaringType == null || f.DeclaringType == field.DeclaringType)) ||
+        b.CopiedFields.Any(f => f.Field == field.Field && f.StructType == field.DeclaringType &&
+            f.Parameter == field.Receiver && f.Parameter != "?"));
 
     public static bool ExplainsWrite(IEnumerable<ExpandedBody> bodies, FieldAccess field)
     {

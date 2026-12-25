@@ -182,6 +182,130 @@ public sealed class ReachabilityTests : IDisposable
         Assert.Equal(1, Run("--project", Path.Combine(Project, "Assets")));
     }
 
+    [Theory]
+    [InlineData("Items(3)", 0)]
+    [InlineData("other", 2)]
+    [InlineData("flag ? other : Items(3)", 2)]
+    [InlineData("Maybe(flag, other)", 2)]
+    public void NarrowOnlyProvenIteratorReceivers(string expression, int status)
+    {
+        Build("Collections", """
+            using System.Collections;
+            public class FakeCollection : IEnumerable {
+                public IEnumerator GetEnumerator() => throw new System.NotImplementedException();
+            }
+            """);
+        Build("GameCore", $$"""
+            using System.Collections;
+            class Runner {
+                static IEnumerable Items(int count) { yield return count; }
+                static IEnumerable Maybe(bool flag, IEnumerable other) => flag ? new object[0] : other;
+                void Run(bool flag, IEnumerable other) {
+                    foreach (object item in Items(1)) {}
+                    foreach (object item in ({{expression}})) {}
+                }
+            }
+            """);
+        Assert.Equal(status, Run("--game-assemblies", "GameCore"));
+        var stub = Assert.Single(Report().GetProperty("items").EnumerateArray());
+        Assert.Equal(status == 0 ? "third_party_uncalled_roots" : "game_reachable_unrecovered", stub.GetProperty("bucket").GetString());
+        Assert.Contains("FakeCollection::GetEnumerator", stub.GetProperty("method").GetString());
+        Assert.Equal(2, Run("--game-assemblies", "GameCore,Collections"));
+    }
+
+    [Fact]
+    public void KeepUnknownGameEnumerationAndOverridableFactories()
+    {
+        Build("Collections", """
+            using System.Collections;
+            public class FakeCollection : IEnumerable {
+                public IEnumerator GetEnumerator() => throw new System.NotImplementedException();
+            }
+            public class Factory {
+                public virtual IEnumerable Make() { yield return 0; }
+            }
+            """);
+        Build("GameCore", """
+            using System.Collections;
+            class Runner : IEnumerable {
+                public IEnumerator GetEnumerator() => throw new System.NotImplementedException();
+                void Run(IEnumerable items) => items.GetEnumerator();
+            }
+            """);
+        Build("Other", "class Worker { void Run(Factory f) => f.Make().GetEnumerator(); }");
+        foreach (string game in new[] { "GameCore", "Other" })
+        {
+            Assert.Equal(2, Run("--game-assemblies", game));
+            Assert.Equal(2, Report().GetProperty("counts").GetProperty("game_reachable_unrecovered").GetInt32());
+        }
+    }
+
+    [Fact]
+    public void KeepAllConcreteReturnTargetsIncludingExplicitImplementations()
+    {
+        Build("Collections", """
+            public interface IWorker { void Run(); }
+            class First : IWorker { public void Run() {} }
+            class Second : IWorker { void IWorker.Run() => throw new System.NotImplementedException(); }
+            class Other : IWorker { public void Run() => throw new System.NotImplementedException(); }
+            public class Factory {
+                public static IWorker Make(bool flag) {
+                    if (flag) return new First();
+                    return new Second();
+                }
+            }
+            """);
+        Build("GameCore", "class Runner { void Start(bool flag) => Factory.Make(flag).Run(); }");
+        Assert.Equal(2, Run("--game-assemblies", "GameCore"));
+        var item = Assert.Single(Report().GetProperty("items").EnumerateArray(), i => i.GetProperty("bucket").GetString() == "game_reachable_unrecovered");
+        Assert.Contains("Second::IWorker.Run", item.GetProperty("method").GetString());
+    }
+
+    [Theory]
+    [InlineData("UnityEngine.UI", "UnityEngine.UI.Collections", 0)]
+    [InlineData("Unity.TextMeshPro", "TMPro", 0)]
+    [InlineData("UnityEngine.UI", "Example", 2)]
+    [InlineData("Collections", "UnityEngine.UI.Collections", 2)]
+    public void RequireNativeAbsenceAndPackageIdentityForStockEnumerator(string assembly, string space, int status)
+    {
+        Build(assembly, $$"""
+            using System.Collections;
+            namespace {{space}};
+            public class IndexedSet<T> : IEnumerable {
+                public IEnumerator GetEnumerator() => throw new System.NotImplementedException();
+            }
+            """);
+        Build("GameCore", "class Runner { void Run(System.Collections.IEnumerable items) => items.GetEnumerator(); }");
+        Assert.Equal(2, Run("--game-assemblies", "GameCore"));
+        new BinarySample().Files((binary, metadata) =>
+        {
+            string[] pair = ["--binary", binary, "--metadata", metadata];
+            Assert.Equal(status, Run(["--game-assemblies", "GameCore", .. pair]));
+            Assert.Equal(status == 0 ? 0 : 1, Report().GetProperty("items").GetArrayLength());
+            Assert.Equal(2, Run(["--game-assemblies", "GameCore", "--strict-third-party", .. pair]));
+            Assert.Equal(2, Run(["--game-assemblies", "GameCore," + assembly, .. pair]));
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void KeepModifiedPackageEnumerator()
+    {
+        Build("UnityEngine.UI", """
+            using System.Collections;
+            namespace UnityEngine.UI.Collections;
+            public class IndexedSet<T> : IEnumerable {
+                public IEnumerator GetEnumerator() => throw new System.NotImplementedException("modified");
+            }
+            """);
+        Build("GameCore", "class Runner { void Run(System.Collections.IEnumerable items) => items.GetEnumerator(); }");
+        new BinarySample().Files((binary, metadata) =>
+        {
+            Assert.Equal(2, Run("--game-assemblies", "GameCore", "--binary", binary, "--metadata", metadata));
+            return 0;
+        });
+    }
+
     [Fact]
     public void TraverseCrossAssemblyCallsAndDispatchWithoutMergingOverloads()
     {

@@ -59,11 +59,11 @@ Use a single line at the start of each generated file: `// cpp2cs: <origin> | me
 
 Scan `.cs`, `.hlsl`, `.cginc`, `.shader` and `.compute`. Skip links and subdirectories named `bin`, `obj`, `.git`, `Library` or `Temp`. Accept a UTF-8 BOM and extra `key=value` fields. Count lines that start with `// mod:` after indentation. Missing or malformed line 1 gives method `missing`. Sort by ordinal relative path with forward slashes. Prefix paths with the input directory name for multiple roots. Reject path collisions. Regenerate `manifests/provenance.tsv` from source with columns `target_path`, `kind` (lowercase extension without dot), `source_origin`, `method`, `tool_version` and `mods`. JSON v1 holds `summary` and the same `rows` in camel case. Compare tool versions numerically with the running version. Write reports before returning 2 for enabled gates.
 
-**Minimize `hand-*`.** Track `hand-slice`, `hand-shader` and `hand-shim` until mechanical lifts or binary-table shims replace them. Provenance never grants ownership or changes policy `cpp2cs.m4.20`.
+**Minimize `hand-*`.** Track `hand-slice`, `hand-shader` and `hand-shim` until mechanical lifts or binary-table shims replace them. Provenance never grants ownership or changes policy `cpp2cs.m4.21`.
 
 ### Managed reachability
 
-Index top-level managed DLLs by assembly name. Reject duplicate identities and absent game assemblies. Default to `Assembly-CSharp`. Resolve methods by open signature. Follow calls, jumps, construction, function pointers and static initialization. Expand virtual calls and virtual function pointers across loaded overrides and interface implementations. Dispatch is conservative. Reflection, dynamic loading and missing DLLs remain outside this graph.
+Index top-level managed DLLs by assembly name. Reject duplicate identities and absent game assemblies. Default to `Assembly-CSharp`. Resolve methods by open signature. Follow calls, jumps, construction, function pointers and static initialization. Expand virtual calls and virtual function pointers across loaded overrides and interface implementations. For a parameterless virtual call immediately after a non-overridable factory call, narrow dispatch to the constructed types and their bases. Require an unambiguous `newobj` for every return. Allow iterator capture stores. Keep full dispatch for unknown receivers and branch entries at the call. Index implicit implementations of referenced interface slots even without the interface DLL. Reflection, dynamic loading and missing DLLs remain outside this graph.
 
 Without `--project`, use only the DLLs for root selection. With it, scan text `.unity`, `.prefab` and `.asset` files under `Assets/` in ordinal path order. Ignore null `m_Script` references. Match a unique metadata GUID. For a source script, prefer a top-level class or struct with the file name. Match its namespace and name to a loaded type. Use the nearest `.asmdef` to select the assembly. Without one, require a unique match. For a DLL, require its assembly name and the Unity script file ID. Do not seed an entire plugin from its GUID.
 
@@ -75,7 +75,9 @@ Use open signatures for nested types and generic methods. Identify type paramete
 
 With B and without `--strict-third-party`, check for defensive throws in reachable third-party methods absent from native metadata. A matching row counts as present even if it has no entry pointer. Never apply this rule to a game assembly. Keep all call edges.
 
-Follow CIL blocks from entry. Require each detected site to construct `System.NotImplementedException` with `newobj` immediately before a reachable `throw`. Require a separate path to a normal `ret`. After the last conditional branch or switch, that path must call a method, construct an object, read or write a field, read an array length, or perform arithmetic or bit operations. Two reachable returns with distinct numeric or string literals directly before `ret` also qualify. A guard check, a single constant return or work only on the throw path does not suffice.
+The gate also labels a stripped package `GetEnumerator` with only `newobj System.NotImplementedException()` and `throw`. Match the UI collection type or a TextMeshPro enumerator by assembly, namespace and signature. Apply the same native absence, game assembly and strict mode checks. This exception does not require a normal return.
+
+For other defensive throws, follow CIL blocks from entry. Require each detected site to construct `System.NotImplementedException` with `newobj` immediately before a reachable `throw`. Require a separate path to a normal `ret`. After the last conditional branch or switch, that path must call a method, construct an object, read or write a field, read an array length, or perform arithmetic or bit operations. Two reachable returns with distinct numeric or string literals directly before `ret` also qualify. A guard check, a single constant return or work only on the throw path does not suffice.
 
 Allow only `finally` regions. Reject catch, filter and fault regions. Require a path from each handler entry to `endfinally`. Follow `leave` and `leave.s` to their targets on the normal path. Never count handler instructions as work. A detected site in a handler prevents the exemption. For a `foreach` loop, keep evidence from the loop body across the final `MoveNext()` test. Do not count the test or loop setup as work.
 
@@ -413,18 +415,21 @@ For a nested `<Owner>d__N` type, ignore only the ordinal. Keep the declaring typ
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.20
+### Comparison evidence in policy cpp2cs.m4.21
 
 Compare scalar `Single` loads with `ldc.r4` and direct loads of local `static readonly float` fields. Require a single `ldc.r4` store in a straight-line type initializer for a field match. Use relative tolerance 0.0001 for literal presence and aligned `Single` arguments. For presence, skip non-normal values and magnitudes 0.5, 1, 2, `MathF.PI`, `MathF.Tau`, `MathF.E` and `float.MaxValue`. Do not interpret packed loads or sign masks as scalar evidence.
 
-- For a field read through a parameter, match a direct CIL getter result to the field it returns. Require a resolved getter that loads the field from its receiver. Match a second getter or field load only on that result. Do not apply this rule to writes.
+- Match an instance or static getter or trivial method to its field load. Bind the receiver through each call. Match a second getter or field load only on that result. Do not apply this rule to writes.
+- For a direct straight-line helper of at most 24 instructions, check the bound field reads, callees and string operands before accepting an inline. Keep functional and diagnostic string uses separate across branch merges. A conditional choice cannot replace an unconditional literal.
+- Compare core library scopes only for `System.*` types. Match an inherited call to the exact member signature on a proven base type. Stop at a hiding declaration.
 
 - Reconcile devirtualized native calls (`Derived::M`) with candidate `callvirt Base::M` or `callvirt Interface::M` when metadata proves `Derived` inherits from or implements `Base` on the matching virtual slot. Reconcile trailing optional-parameter overload growth when every extra candidate parameter has `HasDefault` or `Optional` in candidate metadata. Normalize Unity 6 `Internal_*` struct and engine wrappers (`Bounds`, `Quaternion`, `GeometryUtility`, `Vector2` and `Vector3` normalization).
 
 - Map each configured original assembly name to its final candidate name for calls. Construct field signatures from type symbols without assembly qualifications or `global::`. Preserve namespaces, nesting, generic arguments, array ranks, pointers and modifiers. Identify the owner and field in the expected value. Include the sorted map in the policy hash. Keep native keys and selectors unchanged.
 - Match Unity static value fields only to their corresponding parameterless getter on the same value type.
 - Ignore constant construction from known integer registers in arithmetic comparisons. Require a matching receiver, declaring type, field, type and access direction for an inlined field helper. A literal field does not occupy static storage.
-- Suppress a raw Unity null check only when the same origin has a non-trapping native null branch. Keep HIGH for native Unity equality, inequality or bool conversion and for direct nullable keys. Use MEDIUM for unresolved receivers with non-trapping native pointer evidence.
+- Ignore a cold null trap only when an earlier non-null edge for the same origin dominates it and no intervening operation can invalidate the guard.
+- Match each raw Unity null check to a distinct non-trapping native branch on the same origin. Keep HIGH for native Unity operators with matching or unknown operands and for direct nullable keys. Use MEDIUM for unresolved receivers with non-trapping native pointer evidence.
 - Resolve a direct CIL producer and its base chain for Unity object lifetime checks. Exclude branches on bool results of overloaded operators. Treat `isinst` followed by a store and reload of the same local as a type test only if no branch enters that sequence after `isinst`.
 - Match a unique status call, register test and conditional branch to the corresponding CIL call followed by `pop`. Prefer the status finding to a duplicate query finding.
 - Check constructor defaults against bounded CIL constructor chains. Check foreign writes resolved in the same native block against stores and setters.

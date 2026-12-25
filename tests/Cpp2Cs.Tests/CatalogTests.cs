@@ -413,6 +413,28 @@ public partial class ParityTests
         Assert.Empty(Check(pe, nativeArgTrap, "PostIfContinuation"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CheckPostTrapMutationsOnlyOnBackEdges(bool indirect)
+    {
+        var decoder = new Amd64();
+        var branch = decoder.Decode([0x74, 0x20], 20);
+        var store = decoder.Decode(Convert.FromHexString("48895110"), 22);
+        var guard = new BasicBlock(10, [], [new("next", 20, [])]);
+        var loop = new BasicBlock(20, [branch, store], [new("next", indirect ? 30UL : 20UL, [])]);
+        var tail = new BasicBlock(30, [], [new("goto", 20, [])]);
+        bool Protected(BasicBlock block)
+        {
+            var predecessors = new[] { guard, block, tail }.SelectMany(b => b.Edges.Select(e => (Block: b, e.Target)))
+                .ToLookup(e => e.Target, e => e.Block);
+            return Slice.GuardProtectsTrap(10, (10, 20), block, branch.IP, predecessors, i => i.IP == store.IP);
+        }
+        Assert.False(Protected(loop));
+        Assert.True(Protected(loop with { Instructions = [branch] }));
+        Assert.True(Protected(loop with { Edges = [] }));
+    }
+
     [Fact]
     public void SuppressNullElseFallthroughOnCallvirtDerefCalleeFaultAndNativeMemoryNullCheck()
     {
@@ -423,7 +445,9 @@ public partial class ParityTests
             {
                 List<int> _items;
                 ChildNode _child;
+                ChildNode Config;
                 int _state;
+                void Guard() { if (Config != null && Config.Flag) _state = 1; else _state = 2; }
                 void ClearFirst()
                 {
                     _items.Clear();
@@ -461,13 +485,13 @@ public partial class ParityTests
             }
             """;
         using var pe = Compile(source);
-        Finding[] Check(string name, string origin)
+        Finding[] Check(string name, string origin, MethodContract? original = null)
         {
             var reader = pe.GetMetadataReader();
             var handle = MetadataTokens.MethodDefinitionHandle(Token(pe, name) & 0xffffff);
             var decoded = CilBody.Read(pe.GetMethodBody(reader.GetMethodDefinition(handle).RelativeVirtualAddress), reader);
             var candidate = CilContract.Read(pe, handle, decoded: decoded);
-            var native = Body(1) with { CompleteExtent = true, NullTraps = [new(0x1000, origin)] };
+            var native = original ?? Body(1) with { CompleteExtent = true, NullTraps = [new(0x1000, origin)] };
             return NullFallthroughParity.Compare(native, candidate, decoded, 0, pe);
         }
 
@@ -504,6 +528,39 @@ public partial class ParityTests
         var withoutCheck = BuildNativeNullSample(Convert.FromHexString("488b41104885c07401c3e821000000cc"), 0x1030).Root();
         Assert.Equal("this.Config", Assert.Single(withoutCheck.NullTraps).Origin);
         Assert.Empty(withoutCheck.NullBranches);
+
+        var guarded = BuildNativeNullSample(Convert.FromHexString("488b41104885c074054885c07401c3e81c000000cc"), 0x1030).Root();
+        Assert.Contains(guarded.Predicates, p => p.IsNullTrap);
+        Assert.Equal("this.Config", Assert.Single(guarded.NullBranches).Origin);
+        Assert.Empty(guarded.NullTraps);
+        Assert.Empty(Check("Guard", "this.Config", guarded));
+        var failure = Assert.Single(Check("Guard", "this.Config", withoutCheck));
+        Assert.Equal(("NULL_ELSE_FALLTHROUGH", "HIGH"), (failure.Code, failure.Severity));
+
+        var bypass = BuildNativeNullSample(Convert.FromHexString("85d27409488b41104885c07409488b41104885c07401c3e814000000cc"), 0x1030).Root();
+        Assert.Equal("this.Config", Assert.Single(bypass.NullBranches).Origin);
+        Assert.Equal("this.Config", Assert.Single(bypass.NullTraps).Origin);
+
+        var replaced = BuildNativeNullSample(Convert.FromHexString("488b41104885c0740d48895110488b41104885c07401c3e814000000cc"), 0x1030).Root();
+        Assert.Equal("this.Config", Assert.Single(replaced.NullTraps).Origin);
+
+        var alias = BuildNativeNullSample(Convert.FromHexString("488b41104885c0741148c7421000000000488b41104885c07401c3e810000000cc"), 0x1030);
+        alias.Set(5, 12, 0);
+        alias.Tables[5][30] = 1;
+        alias.Tables[10].AddRange(BinarySample.Words(alias.Name("other"), 0x08000001, 1));
+        var aliased = alias.Root();
+        Assert.Contains(aliased.Fields, f => f.IsWrite && f.Receiver == "arg0" && f.Field == "Config");
+
+        var unknown = BuildNativeNullSample(Convert.FromHexString("488b41104885c0741149c7401000000000488b41104885c07401c3e810000000cc"), 0x1030).Root();
+        Assert.DoesNotContain(unknown.Fields, f => f.IsWrite);
+        foreach (var mutated in new[] { aliased, unknown })
+        {
+            Assert.Equal("this.Config", Assert.Single(mutated.NullTraps).Origin);
+            Assert.Contains(Check("Guard", "this.Config", mutated), f => f.Code == "NULL_ELSE_FALLTHROUGH" && f.Severity == "HIGH");
+        }
+        var spill = BuildNativeNullSample(Convert.FromHexString("488b41104885c0740e4889542420488b41104885c07401c3e813000000cc"), 0x1030).Root();
+        Assert.Contains(spill.Predicates, p => p.IsNullTrap);
+        Assert.Empty(spill.NullTraps);
 
         // With dominating memory-operand user null check (cmp qword ptr [rcx+10h], 0; je ret):
         // 00: 48 83 79 10 00 cmp qword ptr [rcx+10h], 0

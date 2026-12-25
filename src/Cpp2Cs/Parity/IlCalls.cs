@@ -86,15 +86,18 @@ static class IlCalls
         IEnumerable<Finding> stringFindings = [];
         var nativeTargets = required.Select(g => g.Key).ToHashSet();
         bool CandidateOnly(string name) => name.StartsWith(direct.Identity.Image + "!", StringComparison.Ordinal) && !IsArrayIntrinsic(name) && !nativeTargets.Contains(ParentingCall.Normalize(name)) && originalMethod?.Invoke(name) != true;
+        ExpandedBody[]? expanded = null;
         bool checkStrings = LiteralParity.NeedsStrings(contract, originalPe != null);
         bool completeCoverage = true;
         bool hasEmptyArrayAlloc = CalleeEquivalence.HasEmptyArrayAllocation(decoded);
         bool Local(string name) => name.StartsWith(direct.Identity.Image + "!", StringComparison.Ordinal);
         if (checkStrings && !calls.Any(Local) && !nativeTargets.Any(Local))
-            stringFindings = LiteralParity.Strings(contract, direct, imageBase, options, diagnosticSlot);
+            stringFindings = direct.Flow.Length > 1 && direct.Usages.Any(u => u.Usage.Kind == 5)
+                ? LiteralParity.Strings(contract, pe, handle, [new([], direct, [], decoded, [], [])], imageBase, options, diagnosticSlot, originalPe)
+                : LiteralParity.Strings(contract, direct, imageBase, options, diagnosticSlot);
         else if (checkStrings || calls.Any(Local) && (calls.Any(CandidateOnly) || nativeTargets.Except(calls).Any()))
         {
-            var expanded = CilClosure.Read(pe, handle, nativeTargets).ToArray();
+            expanded = CilClosure.Read(pe, handle, nativeTargets).ToArray();
             static bool Complete(ExpandedBody b) => b.Contract.CompleteExtent && b.Contract.Calls.All(c => c.Candidates.Length == 1);
             bool IsStubThrowCtor(ExpandedBody b, CallSite c) =>
                 b.Path.Length != 0 && b.Decoded.IsNotImplementedStub(reader) &&
@@ -141,6 +144,7 @@ static class IlCalls
         {
             string expectedBcl = NormalizeBcl(group.Key);
             return calls.Contains(group.Key) || bclCalls.Contains(expectedBcl) ||
+                CalleeEquivalence.Inherited(group.Key, calls, reader, names, candidateAssembly) ||
                 group.All(c => c.EquivalentGetter != null && calls.Contains(c.EquivalentGetter)) ||
                 CalleeEquivalence.Matches(group.Key, expectedBcl, calls, hasEmptyArrayAlloc) ||
                 CalleeEquivalence.MatchesTrailingOptionalParameters(group.Key, calls, reader, names, candidateAssembly) ||
@@ -178,6 +182,7 @@ static class IlCalls
             bool KnownCall(string name, bool isBaseCall) =>
                 knownCalls.Contains(name) ||
                 knownBcl.Contains(NormalizeBcl(name)) ||
+                knownCalls.Any(n => CalleeEquivalence.Inherited(n, [name], reader, names, candidateAssembly)) ||
                 (!isBaseCall && virtualKnown.Count != 0 && MatchesVirtualOverride(name, virtualKnown, reader, names, sameVirtualSlot));
             HashSet<(string? DeclaringType, string Field)>? callerFields = null;
             HashSet<string> emitted = new(StringComparer.Ordinal);
@@ -191,7 +196,12 @@ static class IlCalls
                 if (!core && !game) continue;
                 string extra = ParentingCall.Normalize(raw);
                 if (!emitted.Add(extra) || KnownCall(extra, baseCalls.Contains(raw))) continue;
-                if (game && MatchesFieldHelper(extra, contract, direct, pe, decoded, reader, StaticFields)) continue;
+                if (Local(raw))
+                {
+                    if (MatchesFieldHelper(extra, contract, direct, pe, decoded, reader, StaticFields)) continue;
+                    expanded ??= CilClosure.Read(pe, handle, nativeTargets).ToArray();
+                    if (MatchesSmallHelper(raw, contract, direct, expanded)) continue;
+                }
                 if (game && WasInlined(extra, contract, knownCalls, knownBcl, ref callerFields, resolveOriginal)) continue;
                 Add(ParentingCall.IsMutation(extra) && knownCalls.Any(ParentingCall.IsMutation) ? "UNITY_LIFECYCLE_OVERLOAD_MISMATCH" : "EXTRA_CRITICAL_CALL", "HIGH", contract.Entry, "absent", extra);
             }
@@ -270,6 +280,51 @@ static class IlCalls
             else if (c == '>' && depth > 0) depth--;
         }
         return false;
+    }
+
+    static bool MatchesSmallHelper(string target, MethodContract native, MethodContract caller, ExpandedBody[] bodies)
+    {
+        if (caller.Calls.Where(c => c.Candidates is [var name] && name == target).ToArray() is not [var site]) return false;
+        var child = bodies.FirstOrDefault(b => b.Path is [var step] && step.Offset == (int)site.Site);
+        if (child is not { SmallHelper: true }) return false;
+        var helper = child.Contract;
+        foreach (var field in helper.Fields)
+            if (field.Receiver is "" or "?" || !native.Fields.Any(f => f.Access == field.Access && f.Type == field.Type &&
+                f.Field == field.Field && f.DeclaringType == field.DeclaringType && f.Receiver == field.Receiver)) return false;
+
+        static string Key(string name) => NormalizeBcl(ParentingCall.Normalize(CallSite.Signature(name)));
+        var available = native.Calls.Where(c => c.Result != null && c.Candidates.Length == 1).ToList();
+        foreach (var call in helper.Calls)
+        {
+            if (call.Candidates is not [var name] || caller.Calls.Any(c => c.Candidates.Any(n => Key(n) == Key(name)))) return false;
+            bool Matches(CallSite candidate)
+            {
+                if (Key(candidate.Candidates[0]) != Key(name)) return false;
+                var arguments = candidate.Arguments.Where(a => !(a.IsImplicit && a.Role == "result")).ToArray();
+                foreach (var argument in call.Arguments)
+                {
+                    var value = arguments.ElementAtOrDefault(argument.Position)?.Value;
+                    bool literal = argument.Value?.Kind == "usage";
+                    if (literal != (value?.Kind is "usage" or "string") || literal && argument.Value!.Text != value!.Text) return false;
+                    string? origin = argument.Value?.Origin;
+                    if (argument.Role == "receiver" && (string.IsNullOrEmpty(origin) || origin != value?.Origin)) return false;
+                    if (origin is { Length: > 0 } && value?.Origin is { Length: > 0 } other && origin != other &&
+                        (origin == "this" || origin.StartsWith("this.", StringComparison.Ordinal) ||
+                         origin.StartsWith("arg", StringComparison.Ordinal) || origin.StartsWith("static.", StringComparison.Ordinal))) return false;
+                }
+                return true;
+            }
+            int index = available.FindIndex(Matches);
+            if (index < 0) return false;
+            available.RemoveAt(index);
+        }
+        var literals = child.Decoded.Instructions.Where(i => i.Op.Name == "ldstr").ToArray();
+        foreach (var literal in literals)
+            if (caller.Usages.Any(u => u.Usage.Kind == 5 && u.Usage.Value == literal.Text) ||
+                !native.StringReads.Concat(native.Returns.Select(r => r.StringValue)).Concat(native.StringSinks.Select(s => s.Value))
+                    .Concat(native.Calls.SelectMany(c => c.Arguments).Select(a => a.Value))
+                    .Any(v => v?.Kind is "usage" or "string" && v.Text == literal.Text)) return false;
+        return helper.Calls.Length != 0 || helper.Fields.Length != 0 || literals.Length != 0;
     }
 
     static bool MatchesFieldHelper(string target, MethodContract native, MethodContract caller, PEReader pe, CilBody body, MetadataReader reader, Func<FieldAccess[]> staticFields)
@@ -486,6 +541,7 @@ static class IlCalls
         {
             string expectedBcl = NormalizeBcl(group.Key);
             return calls.Contains(group.Key) || bclSet.Contains(expectedBcl) ||
+                CalleeEquivalence.Inherited(group.Key, calls, reader, names, candidateAssembly) ||
                 group.All(c => c.EquivalentGetter != null && calls.Contains(c.EquivalentGetter)) ||
                 CalleeEquivalence.Matches(group.Key, expectedBcl, calls, hasEmptyArrayAlloc) ||
                 CalleeEquivalence.MatchesTrailingOptionalParameters(group.Key, calls, reader, names, candidateAssembly) ||

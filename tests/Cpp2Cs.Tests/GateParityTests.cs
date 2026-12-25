@@ -442,6 +442,86 @@ public class GateParityTests
         Assert.Contains(Compare(uncertain, bytes, "Contains"), f => f.Code == code && f.Severity == "HIGH");
     }
 
+    [Fact]
+    public void ResolveInheritedMembersInReferencedAssemblies()
+    {
+        var library = MetadataReference.CreateFromImage(Emit("Operations", """
+            public class BaseOp { public void Cancel() {} }
+            public class DerivedOp<T> : BaseOp {}
+            """));
+        var bytes = Emit("Sample", "class Sample { void Run(DerivedOp<int> op) => op.Cancel(); }", library);
+        var native = Body() with { Calls = [new(128, ["Operations.dll!DerivedOp`1<System.Int32>::Cancel()->System.Void"]) {
+            Result = new("System.Void", Register.None, false, null)
+        }] };
+        var options = Reports.Policy(null) with { CriticalCalls = ["Operations.dll!BaseOp::Cancel()->System.Void"] };
+        Assert.DoesNotContain(Compare(native, bytes, "Run", options, library), f => f.Code is "CALLEE_MISSING" or "EXTRA_CRITICAL_CALL");
+    }
+
+    [Theory]
+    [InlineData("Called", "cgt.un")]
+    [InlineData("Merged", "ceq")]
+    public void KeepUnityLifetimeChecksHighForUntrackedFieldReceivers(string method, string comparison)
+    {
+        var bytes = Emit("Sample", """
+            namespace UnityEngine { public class Object {} }
+            public class Sample {
+                UnityEngine.Object left;
+                Sample GetSelf() => this;
+                bool Called() => (object)GetSelf().left != null;
+                bool Merged(bool flag, Sample other) => (object)(flag ? this : other).left == null;
+            }
+            """);
+        var test = new Amd64().Decode(Convert.FromHexString("4885D2"), 128);
+        var raw = Body() with { Predicates = [new(131, test, Mnemonic.Je, 140, 133, [])] };
+        var lifetime = raw with { Calls = [new(134, ["Sample.dll!UnityEngine.Object::op_Implicit(UnityEngine.Object)->System.Boolean"]) {
+            Arguments = [new(0, "arg0", "UnityEngine.Object", new("receiver", "UnityEngine.Object", Origin: "this.left"))]
+        }] };
+        foreach (var native in new[] { lifetime, raw with { NullTraps = [new(134, "this.left")] } })
+        {
+            var finding = Assert.Single(Compare(native, bytes, method), f => f.Code == "UNITY_OBJECT_NULL_COALESCING");
+            Assert.Equal("HIGH", finding.Severity);
+            Assert.EndsWith(comparison, finding.Actual);
+        }
+        Assert.Contains(Compare(raw, bytes, method), f => f.Code == "UNITY_OBJECT_NULL_COALESCING" && f.Severity == "MEDIUM");
+    }
+
+    [Fact]
+    public void MatchRawUnityBranchesByReceiverAndConsumeEachSiteOnce()
+    {
+        var bytes = Emit("Sample", """
+            namespace UnityEngine { public class Object {
+                public static implicit operator bool(Object value) => true;
+            } }
+            public class Sample {
+                UnityEngine.Object left, up;
+                UnityEngine.Object Pick() => up ? left ?? up : null;
+                UnityEngine.Object Twice() => left ?? left ?? up;
+                UnityEngine.Object RawOnly() => left ?? up;
+                bool NotNull() => (object)left != null;
+            }
+            """);
+        const string code = "UNITY_OBJECT_NULL_COALESCING";
+        MethodContract Native(string field) => Body() with {
+            NullBranches = [new(128, "this.left", 130, 132)],
+            Calls = [new(134, ["Sample.dll!UnityEngine.Object::op_Implicit(UnityEngine.Object)->System.Boolean"]) {
+                Arguments = [new(0, "arg0", "UnityEngine.Object", new("receiver", "UnityEngine.Object", Origin: "this." + field))]
+            }]
+        };
+        Assert.DoesNotContain(Compare(Native("up"), bytes, "Pick"), f => f.Code == code);
+        Assert.Contains(Compare(Native("left"), bytes, "Pick"), f => f.Code == code && f.Severity == "HIGH");
+        Assert.DoesNotContain(Compare(Native("up"), bytes, "NotNull"), f => f.Code == code);
+        var equality = Native("up") with { Calls = [new(134, ["Sample.dll!UnityEngine.Object::op_Equality(UnityEngine.Object,UnityEngine.Object)->System.Boolean"]) {
+            Arguments = [new(0, "lhs", "UnityEngine.Object", new("receiver", "UnityEngine.Object", Origin: "this.up")),
+                new(1, "rhs", "UnityEngine.Object", new("integer", "0"))]
+        }] };
+        Assert.DoesNotContain(Compare(equality, bytes, "RawOnly"), f => f.Code == code);
+        var replaced = equality with { Calls = [equality.Calls[0] with { Arguments = [
+            equality.Calls[0].Arguments[0] with { Value = new("receiver", "UnityEngine.Object", Origin: "this.left") },
+            equality.Calls[0].Arguments[1]] }] };
+        Assert.Contains(Compare(replaced, bytes, "RawOnly"), f => f.Code == code && f.Severity == "HIGH");
+        Assert.Single(Compare(Native("up"), bytes, "Twice"), f => f.Code == code && f.Severity == "HIGH");
+    }
+
     static BinarySample Native(string method, string code)
     {
         var s = new BinarySample();

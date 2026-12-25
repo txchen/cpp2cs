@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.29.0-$rid.tar.gz"
+archive="cpp2cs-v0.30.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.29.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.30.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.29.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.30.0 --source ./packages
 ```
 
 ### Agent skill
@@ -134,7 +134,7 @@ See the [silent-degradation recovery playbook](skills/cpp2cs/SKILL.md#silent-deg
 
 `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
 
-Policy `cpp2cs.m4.20` compares field signatures without assembly qualifications. Check the owner and field in the expected value. A missing field still fails. A matched native raw null test no longer requires Unity equality. Review unmatched receivers, dropped Unity operators and nullable dictionary keys. Rebuild older baselines after review.
+Policy `cpp2cs.m4.21` checks inlined field reads, literals on conditional paths and inherited calls. It matches raw Unity null checks by receiver and site. Review unmatched receivers, dropped Unity operators and nullable dictionary keys. Rebuild older baselines after review.
 
 `verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. It follows trivial getter chains and recognizes static and inherited backing storage. It excludes integer constant construction from arithmetic comparisons. It sharpens `MEDIUM CALLEE_MISSING` by reconciling devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers.
 
@@ -153,8 +153,8 @@ Review raw Unity object null tests (`UNITY_OBJECT_NULL_COALESCING`), discarded s
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.29.0
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.29.0
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.30.0
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.30.0
 ```
 
 Use `// mod: <concise reason>` only above an intentional post-recovery behavior change. Do not mark unmodified recovery. Keep the headers as the source of truth. Regenerate the ledger instead of editing it:
@@ -182,7 +182,7 @@ Use compiled implementations, not dummy DLLs. Omit both native files for an IL-o
 
 The `[editor/test-framework]` label identifies Editor and test targets on stdout. It never exempts a reachable stub.
 
-With both native files, the gate prints `[third-party-defensive]` for a reachable third-party method that has an implemented return path and a defensive throw but no match in native metadata. Check the path on stdout. These methods do not count as stubs or native evidence. The gate follows normal returns through `finally` regions in `foreach` and `using` statements. Cleanup alone does not count as an implementation. Game methods, unconditional throws and simple guard returns do not qualify. Use `--strict-third-party` to count these defensive throws as reachable stubs. See the [return path rule](docs/architecture.md#managed-reachability).
+With both native files, the gate prints `[third-party-defensive]` for a reachable third-party method that has an implemented return path and a defensive throw but no match in native metadata. Check the path on stdout. These methods do not count as stubs or native evidence. The gate follows normal returns through `finally` regions in `foreach` and `using` statements. Cleanup alone does not count as an implementation. Game methods and simple guard returns do not qualify. The gate also recognizes specific stripped Unity package enumerators. For direct iterator factories, it narrows dispatch only when it can identify every returned type. Use `--strict-third-party` to count these defensive throws as reachable stubs. See the [return path rule](docs/architecture.md#managed-reachability).
 
 A clean gate does not certify reflection, missing dependencies or runtime behavior. Start [scene and progression tests](skills/cpp2cs/REFERENCE.md#post-parity-verification) early. Audit Release assemblies separately for test code.
 

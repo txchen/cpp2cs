@@ -76,6 +76,182 @@ public partial class ParityTests
     }
 
     [Fact]
+    public void BindTrivialCrossTypeAndStaticReadsToTheCalledBody()
+    {
+        using var pe = Compile("""
+            class Widget {
+                int id, other;
+                public int Id => id;
+                public int Resolve() => id;
+                public int Different() => other;
+                public virtual int Virtual() => id;
+            }
+            class Holder {
+                static Widget current, spare;
+                public static Widget Current => current;
+                public static Widget Resolved() => current;
+                public static Widget Spare() => spare;
+            }
+            class Runner {
+                Widget item;
+                int Pick() => item.Resolve();
+                static int Instance(Widget x) => x.Id;
+                static int Wrong(Widget x) => x.Different();
+                static int VirtualCall(Widget x) => x.Virtual();
+                static int Property() => Holder.Current.Id;
+                static int Method() => Holder.Resolved().Resolve();
+                static int Other() => Holder.Spare().Resolve();
+                static int Missing() => 0;
+            }
+            """);
+        var root = new FieldAccess(128, "static", "current", "Widget", OpAccess.Read, null) { DeclaringType = "Holder" };
+        var id = new FieldAccess(132, "static.current", "id", "System.Int32", OpAccess.Read, null) { DeclaringType = "Widget" };
+        Finding[] Check(string method, params FieldAccess[] fields) =>
+            FieldParity.Compare(Body(1) with { Fields = fields }, 0, pe, Token(pe, method));
+        Assert.Empty(Check("Property", root, id));
+        Assert.Empty(Check("Method", root, id));
+        Assert.Empty(Check("Pick", id with { Receiver = "this.item" }));
+        Assert.Empty(Check("Instance", id with { Receiver = "arg0" }));
+        foreach (string name in new[] { "Wrong", "Missing", "VirtualCall" })
+            Assert.Contains(Check(name, id with { Receiver = "arg0" }), f => f.Code == "FIELD_MISSING");
+        Assert.Equal(2, Check("Other", root, id).Length);
+        Assert.Contains(Check("Method", root, id with { Type = "System.Single" }), f => f.Code == "FIELD_MISSING");
+    }
+
+    [Fact]
+    public void RequireAllWitnessesForOneHopManagedHelpers()
+    {
+        using var pe = Compile("""
+            struct Widget {
+                internal string Key() => "key";
+                internal string WrongKey() => "other";
+            }
+            class Holder {
+                protected string Label() => string.Concat("item", Name);
+                protected string Name;
+            }
+            class Runner : Holder {
+                static void Send(string value) {}
+                static void Helper() => Send("key");
+                static void Changed() => Send("other");
+                static void Branch(bool ok) { if (ok) Send("key"); }
+                static void Native() => Send("key");
+                static void Run() => Helper();
+                static void Wrong() => Changed();
+                static void Conditional(bool ok) => Branch(ok);
+                static void Missing() {}
+                static string Read(Widget w) => w.Key();
+                static string ChangedRead(Widget w) => w.WrongKey();
+                string Original() => string.Concat("item", Name);
+                string Derived() => Label();
+            }
+            """);
+        MethodContract Read(string method) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, method) & 0xffffff));
+        var policy = Reports.Policy(null, extraGameCalls: true) with { CriticalCalls = ["Example.dll!Holder::Label()->System.String"] };
+        Finding[] Check(string native, string method) =>
+            IlCalls.Compare(Read(native), 0, pe, Token(pe, method), options: policy, originalMethod: _ => true);
+        Assert.Empty(Check("Native", "Run"));
+        Assert.Contains(Check("Native", "Wrong"), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.Empty(Check("Key", "Read"));
+        Assert.Empty(Check("Original", "Derived"));
+        Assert.Contains(Check("Native", "Conditional"), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.Contains(Check("Missing", "Run"), f => f.Code == "EXTRA_CRITICAL_CALL");
+        Assert.Contains(Check("Missing", "Derived"), f => f.Code == "EXTRA_CRITICAL_CALL");
+        foreach (var (native, method) in new[] { ("Native", "Wrong"), ("Key", "ChangedRead"), ("Native", "Missing") })
+            Assert.Contains(Check(native, method), f => f.Code == "CONST_STRING_MISSING" && f.Expected == "key" && f.Severity == "HIGH");
+    }
+
+    [Fact]
+    public void MatchHelperArgumentsByOriginLiteralAndExplicitPosition()
+    {
+        using var pe = Compile("""
+            class Widget {
+                string name, other;
+                static void Activate(Widget value) {}
+                static void First(Widget a, Widget b) => Activate(a);
+                static void Second(Widget a, Widget b) => Activate(b);
+                static void Keep(Widget a, Widget b) => First(a, b);
+                static void Swap(Widget a, Widget b) => Second(a, b);
+                static void Send(string result, string label) {}
+                void Named() => Send(name, "label");
+                void Changed() => Send(other, "label");
+                void Constant() => Send("fixed", "label");
+                void Forward() => Named();
+                void Wrong() => Changed();
+                void Literal() => Constant();
+            }
+            """);
+        MethodContract Read(string method) => CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, method) & 0xffffff));
+        bool Extra(MethodContract native, string method) =>
+            IlCalls.Compare(native, 0, pe, Token(pe, method), options: Reports.Policy(null, extraGameCalls: true), originalMethod: _ => true)
+                .Any(f => f.Code == "EXTRA_CRITICAL_CALL" && f.Severity == "HIGH");
+        Assert.False(Extra(Read("First"), "Keep"));
+        Assert.True(Extra(Read("First"), "Swap"));
+
+        var named = Read("Named");
+        var both = named with { Fields = [.. named.Fields, .. Read("Changed").Fields] };
+        Assert.False(Extra(both, "Forward"));
+        Assert.True(Extra(both, "Wrong"));
+        var constant = Read("Constant") with { Fields = named.Fields };
+        Assert.True(Extra(constant, "Forward"));
+        Assert.True(Extra(named with { StringReads = [new("usage", "fixed")] }, "Literal"));
+
+        var send = Assert.Single(named.Calls);
+        var explicitResult = send.Arguments[0] with { Role = "result" };
+        var label = send.Arguments[1];
+        var buffer = new BoundArgument(0, "result", "Widget", null) { IsImplicit = true };
+        Assert.False(Extra(named with { Calls = [send with { Arguments = [explicitResult, label] }] }, "Forward"));
+        Assert.False(Extra(named with { Calls = [send with { Arguments = [buffer, explicitResult with { Position = 1 }, label with { Position = 2 }] }] }, "Forward"));
+    }
+
+    [Fact]
+    public void MatchSeparateNativeStringCallsToOneMergedArgument()
+    {
+        using var pe = Compile("""
+            class Runner {
+                static void Sink(string value) {}
+                static void Merged(bool a) => Sink(a ? "A" : "B");
+                static void Changed(bool a) => Sink(a ? "A" : "C");
+                static void Separate(bool a) { if (a) Sink("A"); else Sink("B"); }
+            }
+            """);
+        var native = CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, "Separate") & 0xffffff));
+        Assert.DoesNotContain(IlCalls.Compare(native, 0, pe, Token(pe, "Merged")), f => f.Code == "CONST_STRING_MISSING");
+        var missing = Assert.Single(IlCalls.Compare(native, 0, pe, Token(pe, "Changed")), f => f.Code == "CONST_STRING_MISSING");
+        Assert.Equal(("HIGH", "B"), (missing.Severity, missing.Expected));
+    }
+
+    [Theory]
+    [InlineData("Simple", "A", "B")]
+    [InlineData("Nested", "A", "B", "C")]
+    [InlineData("Concat", "A", ".json")]
+    [InlineData("Local", "A", "B")]
+    [InlineData("Returned", "A", "B")]
+    public void RetainFunctionalLiteralsAcrossConditionalJoins(string method, params string[] literals)
+    {
+        using var pe = Compile("""
+            class Runner {
+                static string field;
+                static void Simple(bool a) => field = a ? "A" : "B";
+                static void Nested(bool a, bool b) => field = a ? "A" : b ? "B" : "C";
+                static void Concat(bool a, string x) => field = a ? "A" : x + ".json";
+                static void Send(string s) => field = s;
+                static void Local(bool a) => Send(a ? "A" : "B");
+                static string Returned(bool a) => a ? "A" : "B";
+            }
+            """);
+        var native = Body(1) with {
+            Flow = [new(128, [128], [new("taken", 132, []), new("otherwise", 136, [])])],
+            StringReads = [.. literals.Select(text => new FrameValue("usage", text))]
+        };
+        Finding[] Compare(MethodContract input) => IlCalls.Compare(input, 0, pe, Token(pe, method));
+        Assert.DoesNotContain(Compare(native), f => f.Code == "CONST_STRING_MISSING");
+        var missing = Assert.Single(Compare(native with { StringReads = [.. native.StringReads, new("usage", "absent")] }),
+            f => f.Code == "CONST_STRING_MISSING");
+        Assert.Equal(("HIGH", "absent"), (missing.Severity, missing.Expected));
+    }
+
+    [Fact]
     public void InlineOnlyMatchingSimpleFieldAccesses()
     {
         using var pe = Compile("""

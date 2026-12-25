@@ -399,6 +399,45 @@ public class CalleeEquivalenceTests
     }
 
     [Fact]
+    public void NormalizeOnlyCoreLibrariesForSystemMembers()
+    {
+        using var pe = Compile("""
+            class Runner {
+                int Run(System.Collections.Generic.Stack<int> stack) => stack.Pop();
+            }
+            """);
+        const string suffix = "!System.Collections.Generic.Stack`1<System.Int32>::Pop()->System.Int32";
+        Finding[] Compare(string name) => IlCalls.Compare(NativeContract(name), BinarySample.Base, pe, Token(pe, "Run"));
+        foreach (string image in new[] { "System", "System.Core", "System.Runtime", "mscorlib", "netstandard", "System.Private.CoreLib", "System.Collections" })
+            Assert.DoesNotContain(Compare(image + ".dll" + suffix), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(Compare("Custom.dll" + suffix), f => f.Code == "CALLEE_MISSING");
+        Assert.Contains(Compare("System.dll" + suffix.Replace("Pop", "Peek")), f => f.Code == "CALLEE_MISSING");
+        Assert.Equal("System.dll!Widget::Run()", CalleeEquivalence.NormalizeBcl("System.dll!Widget::Run()"));
+    }
+
+    [Fact]
+    public void PromoteOnlyInheritedMembersWithExactSignatures()
+    {
+        using var pe = Compile("""
+            class BaseOp { public bool Done => true; public void Cancel() {} }
+            class DerivedOp<T> : BaseOp {}
+            class Hidden : BaseOp { public new void Cancel() {} }
+            class Other { public void Cancel() {} }
+            class Runner {
+                void Run(DerivedOp<int> op) => op.Cancel();
+                bool Read(DerivedOp<int> op) => op.Done;
+            }
+            """);
+        Finding[] Compare(string method, string name) => IlCalls.Compare(NativeContract("Sample.dll!" + name), BinarySample.Base,
+            pe, Token(pe, method), options: Reports.Policy(null, extraGameCalls: true), originalMethod: _ => true);
+        Assert.Empty(Compare("Run", "DerivedOp`1<System.Int32>::Cancel()->System.Void"));
+        Assert.Empty(Compare("Read", "DerivedOp`1<System.Int32>::get_Done()->System.Boolean"));
+        foreach (string name in new[] { "Hidden::Cancel()", "Other::Cancel()", "DerivedOp`1<System.Int32>::Pause()",
+            "DerivedOp`1<System.Int32>::Cancel(System.Int32)", "DerivedOp`1<System.Int32>::Cancel<System.Int32>()" })
+            Assert.Contains(Compare("Run", name + "->System.Void"), f => f.Code == "CALLEE_MISSING");
+    }
+
+    [Fact]
     public void ReconcilesDevirtualizedBaseAndInterfaceCallsOnlyWhenHierarchyProvesIt()
     {
         const string source = """
