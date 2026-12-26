@@ -38,7 +38,7 @@ sealed class ExceptionExports(IBinaryImage pe, ulong[] entries)
     {
         var ops = Read(entry);
         return ops is [var zero, var lo, var hi, var retVal, { Code: Code.Retnq }] &&
-            Zero(zero, Register.EAX) &&
+            Zero(zero, Register.EAX) && lo.SegmentPrefix == Register.None && hi.SegmentPrefix == Register.None &&
             lo is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory, MemoryBase: Register.RCX, MemoryIndex: Register.None, MemoryDisplacement64: 0, Op1Register: Register.RAX } &&
             hi is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Memory, MemoryBase: Register.RCX, MemoryIndex: Register.None, MemoryDisplacement64: 8, Op1Register: Register.RAX } &&
             retVal is { Mnemonic: Mnemonic.Mov, Op0Register: Register.RAX, Op1Register: Register.RCX };
@@ -80,7 +80,57 @@ sealed class ExceptionExports(IBinaryImage pe, ulong[] entries)
         if (ops is [var frame, .., { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 }, { Code: Code.Retnq }] &&
             Frame(frame) && Creates(ops.AsSpan(1, ops.Length - 3), bounds))
             return true;
-        return allowStringView && StringViewFactory(ops, bounds);
+        return allowStringView && (StringViewFactory(ops, bounds) || SharedViewFactory(ops, bounds));
+    }
+
+    bool SharedViewFactory(Instruction[] ops, bool bounds)
+    {
+        if (Abi.For(pe.Format) is not Win64 || core is not ulong corlib ||
+            ops is not [{ Mnemonic: Mnemonic.Mov, Op0Register: Register.R9, Op1Register: Register.RCX }, var name, var image, var space,
+                { Code: Code.Jmp_rel32_64 } tail] || Array.BinarySearch(entries, tail.NearBranchTarget) >= 0 ||
+            !Literal(name, Register.R8, bounds ? "IndexOutOfRangeException\0"u8 : "NullReferenceException\0"u8) ||
+            !Literal(space, Register.RDX, "System\0"u8) || !CoreLoad(image, Register.RCX) ||
+            Read(RuntimeExports.ResolveThunk(pe, corlib, entries)) is not [var load, { Code: Code.Retnq }] ||
+            !CoreLoad(load, Register.RAX) || image.IPRelativeMemoryAddress != load.IPRelativeMemoryAddress ||
+            RuntimeExports.Entry(pe, "il2cpp_get_exception_argument_null") is not ulong export) return false;
+
+        // The export has a cleanup handler. Use only its first call as the factory identity.
+        ulong entry = RuntimeExports.ResolveThunk(pe, export, entries);
+        int index = Array.BinarySearch(entries, entry);
+        if (index >= 0) return false;
+        try
+        {
+            ulong end = pe.Region(entry).End;
+            if (~index < entries.Length) end = Math.Min(end, entries[~index]);
+            if (end <= entry) return false;
+            pe.Read(tail.NearBranchTarget, 1, SectionCharacteristics.MemExecute);
+            var code = pe.Read(entry, (int)Math.Min(end - entry, 96), SectionCharacteristics.MemExecute);
+            var prefix = Decoder.Create(64, code.ToArray(), entry).Take(21).ToArray();
+            return prefix is [
+                { Mnemonic: Mnemonic.Mov, Op0Register: Register.R11, Op1Register: Register.RSP }, var saveBase, var saveSource,
+                { Code: Code.Push_r64, Op0Register: Register.RDI }, { Code: Code.Sub_rm64_imm8, Op0Register: Register.RSP, Immediate8: 80 },
+                { Mnemonic: Mnemonic.Mov, Op0Register: Register.RBX, Op1Register: Register.RCX },
+                { Mnemonic: Mnemonic.Xorps, Op0Register: Register.XMM0, Op1Register: Register.XMM0 }, var clear, var zero,
+                var size, var capacity, var terminator, var buffer, var pointer, var length, var view, var type, var ns, var owner,
+                { Code: Code.Call_rel32_64 } call, { Mnemonic: Mnemonic.Mov, Op0Register: Register.RDI, Op1Register: Register.RAX }] &&
+                prefix.All(i => i.SegmentPrefix == Register.None && !i.HasLockPrefix) &&
+                Save(saveBase, 8, Register.RBX) && Save(saveSource, 16, Register.RSI) &&
+                clear is { Mnemonic: Mnemonic.Movups, MemoryBase: Register.RSP, MemoryIndex: Register.None, MemoryDisplacement64: 48, Op1Register: Register.XMM0 } &&
+                Zero(zero, Register.ESI) && Save(size, -24, Register.RSI) &&
+                capacity.Code == Code.Mov_rm64_imm32 && Local(capacity, -16) && capacity.Immediate32 == 7 &&
+                terminator is { Code: Code.Mov_rm16_r16, MemoryBase: Register.RSP, MemoryIndex: Register.None, MemoryDisplacement64: 48, Op1Register: Register.SI } &&
+                buffer is { Code: Code.Lea_r64_m, Op0Register: Register.RAX } && Local(buffer, -40) &&
+                Save(pointer, -56, Register.RAX) && Save(length, -48, Register.RSI) &&
+                view is { Code: Code.Lea_r64_m, Op0Register: Register.R9 } && Local(view, -56) &&
+                Literal(type, Register.R8, "ArgumentNullException\0"u8) && Literal(ns, Register.RDX, "System\0"u8) &&
+                CoreLoad(owner, Register.RCX) && owner.IPRelativeMemoryAddress == load.IPRelativeMemoryAddress && call.NearBranchTarget == tail.NearBranchTarget;
+        }
+        catch (InvalidDataException) { return false; }
+
+        static bool CoreLoad(Instruction op, Register dest) => op.Code == Code.Mov_r64_rm64 && op.Op0Register == dest &&
+            op.MemoryBase == Register.RIP && op.SegmentPrefix == Register.None;
+        static bool Local(Instruction op, long offset) => op.MemoryBase == Register.R11 && op.MemoryIndex == Register.None && (long)op.MemoryDisplacement64 == offset;
+        static bool Save(Instruction op, long offset, Register source) => op.Code == Code.Mov_rm64_r64 && Local(op, offset) && op.Op1Register == source;
     }
 
     bool StringViewFactory(Instruction[] ops, bool bounds)
@@ -161,7 +211,7 @@ sealed class ExceptionExports(IBinaryImage pe, ulong[] entries)
             if (raise == null || core == null || create == null) return false;
             var ops = Read(address);
             if (remaining > 0 && ops is [var start, { Code: Code.Call_rel32_64 } next, var stop] && Frame(start) && Trap(stop)) return Check(next.NearBranchTarget, remaining - 1, emptyView);
-            if (remaining > 0 && ops is [{ Code: Code.Sub_rm64_imm8, Op0Register: Register.RSP, Immediate8: 56 }, { Code: Code.Lea_r64_m, Op0Register: Register.RCX, MemoryBase: Register.RSP }, { Code: Code.Call_rel32_64 } initView, var pass, { Code: Code.Call_rel32_64 } forward, var end] && IsEmptyStringViewInit(initView.NearBranchTarget) && Result(pass) && Trap(end))
+            if (remaining > 0 && ops is [{ Code: Code.Sub_rm64_imm8, Op0Register: Register.RSP, Immediate8: 56 }, { Code: Code.Lea_r64_m, Op0Register: Register.RCX, MemoryBase: Register.RSP, MemoryIndex: Register.None, MemoryDisplacement64: 32, SegmentPrefix: Register.None }, { Code: Code.Call_rel32_64 } initView, var pass, { Code: Code.Call_rel32_64 } forward, var end] && IsEmptyStringViewInit(initView.NearBranchTarget) && Result(pass) && Trap(end))
                 return Check(forward.NearBranchTarget, remaining - 1, true);
             if (ops is not [var frame, .., var exception, var zero, var call, var trap] || !Frame(frame) ||
                 !Result(exception) || !Zero(zero, Register.EDX) || !(Call(call, raise) || Call(call, InnerRaise())) || !Trap(trap)) return false;

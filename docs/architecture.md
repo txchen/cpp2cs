@@ -435,6 +435,13 @@ Apply the first **proved** Tier-0 shape below. Project out only proven runtime s
 
 Count operations in the projected typed IR before source rendering. The structural census of 60,043 methods estimated roughly **55%–73%** Tier-0 eligibility including declaration-only and regenerated methods. It did not measure this tool's verified-body rate. Report declarations, regenerated plumbing, verified concrete bodies and open drafts separately, with denominators. The offline output includes full compilable skeletons and enriched pseudo-C# for the rest.
 
+Both offline tiers use the same Win64 guard proofs before evaluating a call:
+
+- For metadata v27–31, a tagged resolver can also write the string literal cache. Require the string tag arm, the masked index scaled by eight, and the length and data offset from the same literal entry. Match the call to `il2cpp_string_new_len`. Require the same cache address on the hit and miss paths. Check the store to the input slot separately.
+- For a two-stage class check, preserve the class register across the initialization call only if the cold path reloads the same slot. Require the joined path to load static storage at the offset proved from the runtime export.
+- A cold throw can use an empty string view. Match the core image, namespace and exception name. Identify the shared factory by the first call in `il2cpp_get_exception_argument_null` with the same core image and an empty view. Require the raise and terminal trap. A tail epilogue can follow three register setup instructions if the tested reference still supplies the managed receiver.
+- A class slot load into RCX before a parameterless constructor tail call can be dead. Require a full restore from a nonvolatile register that holds `this`. Reject intervening uses.
+
 Offline Tier 1 tries the Tier-0 emitters first. On Win64 it extends straight-line evaluation to six calls and 80 instructions. For structured methods, require a complete extent without an opaque handler. Limit the projected graph to 32 blocks, 160 instructions, 12 non-barrier calls and six user branches. Join all returns at a synthetic exit. Intersect successor post-dominator sets in reverse topological order. Use the nearest common post-dominator as the join. Reject cycles, cross-arm jumps and incomplete block coverage. Only a terminal return block without calls or explicit stores can appear in more than one arm. Normalize a bounded four-instruction jump table or the five-instruction form with `cdqe` or an index copy. Invalidate the dispatch temporaries. For a shared null trap, retain each test as an obligation until the live path dereferences that receiver. Reject an outstanding check at a branch, merge or return.
 
 | Class | Offline Tier-1 result |

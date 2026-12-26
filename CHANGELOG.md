@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.33.0
+
+- Recover more Win64 calls behind tagged metadata initialization. For v27–31, check the string literal cache against the slot index and `il2cpp_string_new_len`.
+- Recognize a shared exception factory for cold null checks. Follow a saved receiver through argument setup and a tail epilogue.
+- Recover static access after a two-stage class check and a reload of the same class slot. Allow a dead class load before a parameterless constructor tail call.
+- Keep the existing CFG limits and `cpp2cs.m4.22` compile, CIL parity and evidence checks.
+
 ## 0.32.0
 
 - Generate native dummy DLLs, scaffolds and lifts for v27 and v27.1 without custom attribute blobs. Keep missing attribute evidence open. Preserve compiler contracts when reusing the generated DLLs.

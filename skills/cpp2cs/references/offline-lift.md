@@ -4,7 +4,7 @@
 
 `lift --tier 0 --out DIR` and `lift --tier 1 --out DIR` run offline without a model. Every lifted body must compile cleanly with Roslyn and pass all enabled parity checks with zero findings on that method; any body that fails either check is automatically reverted to its throwing placeholder.
 
-For a Unity 6 build without an exported metadata initializer, check the draft before treating a cold call as application code. On Win64, cpp2cs can identify the internal tagged-slot resolver. It keeps the guard open if it cannot prove the helper, the slots or the register widths on every continuation path. Keep any unresolved initialization call in review.
+Check the draft before treating a cold call as application code. On Win64, cpp2cs can identify the internal tagged-slot resolver without an exported metadata initializer. This includes a v27–31 resolver that caches string literals. A static access can follow a reload of the same class slot. A receiver guard can precede a tail call through a proven null-throw path. It keeps the guard open if it cannot prove the helper, the slots or the register widths on every continuation path. Keep any unresolved initialization call in review.
 
 Supported Tier-0 shapes include:
 - Scalar, 8-bit boolean, float/double zero, enum, string and `null` constant returns.

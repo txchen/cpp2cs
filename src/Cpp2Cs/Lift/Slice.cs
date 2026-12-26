@@ -317,6 +317,10 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
             op.FlowControl == FlowControl.IndirectCall || op.FlowControl == FlowControl.Call && entries.Contains(op.NearBranchTarget)))) return false;
         var resolverBlocks = ControlFlow.Split(trace, cur, entries);
         if (project && !bindsDl && !RuntimeGuards.MetadataContinuation(resolverBlocks, cur, "System.Void", abi, preserved: [arg0Reg])) return false;
+        ulong? literalStore = project && abi is Win64 && metadata.Version is >= 27 and <= 31 && trace.Tables.Length == 1 &&
+            RuntimeExports.Entry(image, "il2cpp_string_new_len") is ulong create
+            ? MetadataLiteralCache.Store(resolverBlocks, a => MatchesHelperExport(a, create), a => image.IsWritableRange(a, 8))
+            : null;
         var blocks = resolverBlocks.ToDictionary(b => b.Start);
         if (!blocks.ContainsKey(cur)) return false;
         var volatileFull = abi.VolatileRegisters.Select(r => r.GetFullRegister()).ToHashSet();
@@ -360,6 +364,7 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                 if (project && op.Op0Kind == OpKind.Memory && op.MemoryBase != Register.RSP &&
                     op.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Cmpxchg))
                 {
+                    if (op.IP == literalStore && tested && decodedSlotTag && addrRegs.Contains(Register.RDI)) continue;
                     if (!tested || op.Code != Code.Mov_rm64_r64 || !addrRegs.Contains(op.MemoryBase) ||
                         op.MemoryIndex != Register.None || op.MemoryDisplacement64 != 0 || op.SegmentPrefix != Register.None) return false;
                     storedSlot = true;
@@ -1489,7 +1494,7 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                 return [.. inputs.Select(p => (p.Key, p.Value))];
             }
             var init = RuntimeGuards.Find(blocks, physical.Handler, a => !entries.Contains(a), types.Slot, _ => false, classInit.Value,
-                forwardsToClassInit: a => MatchesHelperExport(a, classInit.Value), receiver: firstArgReg)
+                forwardsToClassInit: a => MatchesHelperExport(a, classInit.Value), receiver: firstArgReg, staticFieldsOffset: abi is Win64 ? staticFields.Value : null)
                 .Where(g => RuntimeGuards.MetadataContinuation(blocks, g.UserPath, types.Type(method.Result), abi, CallInputs,
                     g.PreservedRegister == Register.None ? null : [g.PreservedRegister])).ToList();
             var metadataGuards = RuntimeGuards.MetadataGuards(blocks, image.IsWritableFlag, a => types.Slot(a) != null, a => !entries.Contains(a)).ToArray();
@@ -2480,7 +2485,7 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
             foreach (var trap in physical.Instructions.Where(i => i.Code is Code.Int3 or Code.Ud2))
                 unknowns.Add(new(trap.IP, "identify the cold fault"));
             var faults = RuntimeGuards.Find(initProjected, physical.Handler, a => !entries.Contains(a), types.Slot, i => receiverTests.Contains(i.IP),
-                receiver: firstArgReg, receiverCall: op => calls.Any(c => c.Site == op.IP && c.Arguments is [{ Role: "receiver" }, ..]), forwardsToNullThrow: a => (exceptions ??= new(image, sorted)).NullThrow(a),
+                receiver: firstArgReg, receiverCall: op => calls.Any(c => c.Site == op.IP && c.Arguments is [{ Role: "receiver", IsImplicit: true }, ..]), forwardsToNullThrow: a => (exceptions ??= new(image, sorted)).NullThrow(a),
                 arrayElementSize: i => arrayTests.GetValueOrDefault(i.IP), boundsThrow: a => (exceptions ??= new(image, sorted)).BoundsThrow(a));
             GuardProjection[] guards = [.. faults, .. init];
             var projected = RuntimeGuards.Project(blocks, guards, entry);

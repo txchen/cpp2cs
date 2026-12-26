@@ -11,7 +11,7 @@ public class MetadataGuardProjectionTests
         return ControlFlow.Split(new(ops, [], true, false), ops[0].IP, new HashSet<ulong>());
     }
 
-    static BinarySample Guarded(string continuation, string gap = "", BinarySample? sample = null, string prefix = "")
+    internal static BinarySample Guarded(string continuation, string gap = "", BinarySample? sample = null, string prefix = "")
     {
         sample ??= RepairFixture.Create(31, 36).Sample;
         ".data\0\0\0"u8.CopyTo(sample.Image.AsSpan(432));

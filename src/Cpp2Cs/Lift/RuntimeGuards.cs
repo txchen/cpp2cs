@@ -181,7 +181,11 @@ static class RuntimeGuards
     {
         Dictionary<Register, ulong> aliases = new() { [tested] = 0 };
         var info = new InstructionInfoFactory();
-        foreach (var op in block.Instructions.Take(4))
+        bool tail = receiver == Register.RCX && block.Edges is [{ Kind: "tail call" }] &&
+            block.Instructions is [_, _, _, { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 }, { Code: Code.Jmp_rel32_64 }] &&
+            block.Instructions.Take(3).All(op => op.Op0Kind == OpKind.Register && op.Op0Register.GetFullRegister() != Register.RSP &&
+                (op.Mnemonic == Mnemonic.Mov && op.Op1Kind != OpKind.Memory || op.Mnemonic == Mnemonic.Xor && op.Op0Register == op.Op1Register));
+        foreach (var op in block.Instructions.Take(tail ? 5 : 4))
         {
             if (op.SegmentPrefix != Register.None) return false;
             if (op.FlowControl is FlowControl.Call or FlowControl.IndirectCall ||
@@ -201,7 +205,7 @@ static class RuntimeGuards
         return false;
     }
 
-    public static GuardProjection[] Find(BasicBlock[] blocks, bool handler, Func<ulong, bool> unregistered, Func<ulong, Usage?> usage, Func<Instruction, bool> testedReceiver, ulong? classInit = null, ulong? nullThrow = null, Func<ulong, bool>? forwardsToNullThrow = null, Func<Instruction, int>? arrayElementSize = null, Func<ulong, bool>? boundsThrow = null, Func<ulong, bool>? forwardsToClassInit = null, Func<Instruction, bool>? receiverCall = null, Register receiver = Register.RCX)
+    public static GuardProjection[] Find(BasicBlock[] blocks, bool handler, Func<ulong, bool> unregistered, Func<ulong, Usage?> usage, Func<Instruction, bool> testedReceiver, ulong? classInit = null, ulong? nullThrow = null, Func<ulong, bool>? forwardsToNullThrow = null, Func<Instruction, int>? arrayElementSize = null, Func<ulong, bool>? boundsThrow = null, Func<ulong, bool>? forwardsToClassInit = null, Func<Instruction, bool>? receiverCall = null, Register receiver = Register.RCX, ulong? staticFieldsOffset = null)
     {
         if (handler) return [];
         var byStart = blocks.ToDictionary(b => b.Start);
@@ -284,10 +288,21 @@ static class RuntimeGuards
                 && skip.Mnemonic == Mnemonic.Jne && skip.NearBranchTarget == jump.NearBranchTarget
                 && Arm(skip.NextIP, out var invoke) && invoke.Edges is [var join] && join.Target == skip.NearBranchTarget)
             {
-                var work = invoke.Instructions.Where(i => i.FlowControl != FlowControl.UnconditionalBranch).ToArray();
+                var work = invoke.Instructions;
+                if (work is [.., { FlowControl: FlowControl.UnconditionalBranch }]) work = work[..^1];
+                var preserved = Register.None;
+                if (work is [.., var reload] && Reload(reload, klass) && reload.MemoryBase == Register.RIP &&
+                    Reload(ops[^3], klass) && reload.IPRelativeMemoryAddress == ops[^3].IPRelativeMemoryAddress &&
+                    cmp.SegmentPrefix == Register.None && byStart.TryGetValue(join.Target, out var continuation) &&
+                    continuation.Instructions is [{ Code: Code.Mov_r64_rm64, MemoryIndex: Register.None, SegmentPrefix: Register.None } storage, ..] &&
+                    storage.MemoryBase == klass && storage.MemoryDisplacement64 == staticFieldsOffset)
+                {
+                    preserved = klass;
+                    work = work[..^1];
+                }
                 if (work.Length > 0 && Init(work[^1]) && (work.Length == 1 && klass == receiver
                     || work is [var move, _] && move.Mnemonic == Mnemonic.Mov && move.Op0Register == receiver && move.Op1Register == klass))
-                    guards.Add(new(b.Start, join.Target, "runtime class init"));
+                    guards.Add(new(b.Start, join.Target, "runtime class init", PreservedRegister: preserved));
             }
             if (test.Code == Code.Cmp_r64_rm64 && test.Op1Kind == OpKind.Memory && test.SegmentPrefix == Register.None && test.MemoryIndex == Register.None &&
                 test.MemoryDisplacement64 == 24 && jump.Mnemonic is Mnemonic.Jae or Mnemonic.Jb && arrayElementSize?.Invoke(test) is > 0 and var width)

@@ -96,7 +96,7 @@ record ConstructorBody(string Initializer, string Body)
         Queue<string> pendingBarriers = new();
         List<string> statements = [];
 
-        foreach (var op in block.Instructions)
+        foreach (var (index, op) in block.Instructions.Index())
         {
             if (op.Mnemonic == Mnemonic.Nop) continue;
             if (TypedReturn.IsReturn(op))
@@ -224,6 +224,8 @@ record ConstructorBody(string Initializer, string Body)
                 {
                     if (usage.Usage.Kind == 5) regOrigin[dest] = "string:" + usage.Usage.Value;
                     else if (usage.Usage.Kind is 3 or 6 && abi.VolatileRegisters.Contains(dest)) regOrigin.Remove(dest);
+                    else if (usage.Usage.Kind == 1 && op.Op0Register == Register.RCX && op.MemoryBase == Register.RIP &&
+                        tailChained && call.Arguments.Length == 1 && RestoresReceiver(block.Instructions.AsSpan(index + 1), regOrigin)) regOrigin.Remove(dest);
                     else return null;
                     continue;
                 }
@@ -252,6 +254,17 @@ record ConstructorBody(string Initializer, string Body)
         return new(initializer, body);
     }
 
+    static bool RestoresReceiver(ReadOnlySpan<Instruction> ops, Dictionary<Register, string> origins)
+    {
+        foreach (var op in ops)
+        {
+            if (op.Mnemonic == Mnemonic.Mov && op.Op0Register == Register.RCX && TypedReturn.IsNonvolatile(op.Op1Register))
+                return origins.GetValueOrDefault(op.Op1Register) == "this";
+            if (op.Mnemonic == Mnemonic.Xor && op.Op0Register == Register.EDX && op.Op1Register == Register.EDX) continue;
+            if (op is not { Code: Code.Mov_r64_rm64, Op0Register: Register.RDX, MemoryBase: Register.RIP }) return false;
+        }
+        return false;
+    }
 
     static void ClobberVolatiles(Dictionary<Register, string> regOrigin)
     {
