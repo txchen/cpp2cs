@@ -2,19 +2,21 @@ namespace Cpp2Cs;
 
 static class SliceCommand
 {
+    internal static string Render(Slice slicer, ulong imageBase, string key, bool compact, bool pseudo, bool context, StageTimings? timings)
+    {
+        MethodContract[] family;
+        using (timings?.Measure(TimingStage.Native))
+            family = slicer.Extract(key, resolveGenericSpecialization: true, evidence: pseudo || context);
+        return slicer.View(imageBase, key, family, compact, pseudo, context);
+    }
+
     public static int Run(Slice slicer, ulong imageBase, IReadOnlyList<string> sliceMethods, string? sliceOut, bool compact = false,
         bool pseudo = false, bool context = false, StageTimings? timings = null)
     {
         string[] missing = sliceMethods.Where(k => !slicer.Contains(k)).ToArray();
         if (missing.Length == 1) throw new InvalidDataException($"Unknown method key: {missing[0]}.");
         if (missing.Length > 1) throw new InvalidDataException($"Unknown method keys: {string.Join(", ", missing)}.");
-        string Render(string key)
-        {
-            MethodContract[] family;
-            using (timings?.Measure(TimingStage.Native))
-                family = slicer.Extract(key, resolveGenericSpecialization: true, evidence: pseudo || context);
-            return slicer.View(imageBase, key, family, compact, pseudo, context);
-        }
+        string Render(string key) => SliceCommand.Render(slicer, imageBase, key, compact, pseudo, context, timings);
         if (sliceOut != null)
         {
             var outputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

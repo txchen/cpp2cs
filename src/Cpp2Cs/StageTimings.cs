@@ -39,10 +39,17 @@ sealed class StageTimings : IDisposable
         return compilation.Emit(stream);
     }
 
+    static double Ms(long value) => Math.Round(value * 1000.0 / Stopwatch.Frequency, 3);
+
+    public (double Compile, double Parity) Elapsed()
+    {
+        Start(current);
+        return (Ms(ticks[(int)TimingStage.Compile]), Ms(ticks[(int)TimingStage.Parity]));
+    }
+
     public void Dispose()
     {
         Start(TimingStage.Other);
-        static double Ms(long value) => Math.Round(value * 1000.0 / Stopwatch.Frequency, 3);
         Console.Error.WriteLine(JsonSerializer.Serialize(new
         {
             loadMs = Ms(ticks[(int)TimingStage.Load]), nativeMs = Ms(ticks[(int)TimingStage.Native]),

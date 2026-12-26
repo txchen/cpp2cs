@@ -28,6 +28,7 @@ public static class Program
         ["lift"] = "--timings --assembly --out --method --tier --fill-stubs --stats --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity --check-extra-game-calls",
         ["apply"] = "--timings --assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity --check-extra-game-calls",
         ["check-reachability"] = "--dll-dir --project --game-assemblies --binary --metadata --json --tsv --strict-third-party --roots-file",
+        ["check-method"] = "--stdio --method --in --assemblies --assembly --assembly-alias --references --config --include-debug --check-float-multiplicity --check-extra-game-calls --timings",
         ["verify"] = "--timings --assembly-alias --assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
     };
 
@@ -98,13 +99,13 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key == "--json" && verb is not ("audit-assets" or "inspect") || key is not ("--summary" or "--compact" or "--context" or "--pseudo" or "--timings" or "--stats" or "--require-coverage" or "--require-original-coverage" or "--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
+            if (key == "--json" && verb is not ("audit-assets" or "inspect") || key is not ("--stdio" or "--summary" or "--compact" or "--context" or "--pseudo" or "--timings" or "--stats" or "--require-coverage" or "--require-original-coverage" or "--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
                 value = args[n];
             }
-            if (key is "--reference" or "--dummy")
+            if (key is "--reference" or "--references" or "--dummy")
                 (key == "--dummy" ? dummies : references).AddRange(
                     Directory.GetFiles(value, "*.dll")
                 );
@@ -222,10 +223,17 @@ public static class Program
             if (sliceMethods.Count == 0)
                 throw new InvalidDataException("Missing --method or --methods-file.");
         }
+        CheckMethodCommand? session = null;
+        if (verb == "check-method")
+        {
+            if (values.ContainsKey("--stdio") == values.ContainsKey("--method")) throw new InvalidDataException("Use --stdio or --method KEY.");
+            if (values.ContainsKey("--in") == values.ContainsKey("--assemblies")) throw new InvalidDataException("Use --in SRC or --assemblies DIR.");
+            session = new(Arg("--in") is string root ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) : null, Arg("--method"), []);
+        }
         using var timings = values.ContainsKey("--timings") ? new StageTimings() : null;
         timings?.Start(TimingStage.Load);
-        using var binary = new MappedFile(Need("--binary"));
-        using var metadata = new MappedFile(Need("--metadata"));
+        using var binary = new MappedFile(Need("--binary"), snapshot: session != null);
+        using var metadata = new MappedFile(Need("--metadata"), snapshot: session != null);
         var imageFile = BinaryImages.Open(binary);
         var catalog = new Metadata(metadata);
         if (assemblies.Except(catalog.Images.Select(i => i.Name), StringComparer.Ordinal).Any()) throw new InvalidDataException("Unknown metadata image.");
@@ -247,7 +255,7 @@ public static class Program
         timings?.Start(TimingStage.Other);
         bool batch = verb is not ("inspect" or "slice") && g == null;
         if (
-            !batch && verb is not ("slice" or "apply") && Arg("--method") is string method && method != g?.Key
+            !batch && verb is not ("slice" or "apply" or "check-method") && Arg("--method") is string method && method != g?.Key
         )
             throw new InvalidDataException("Unsupported tier or scope.");
         var referenceSet = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -258,7 +266,9 @@ public static class Program
             foreach (var file in files)
             {
                 var name = AssemblyName.GetAssemblyName(file);
-                string hash = Reports.Hash(File.ReadAllBytes(file));
+                var bytes = File.ReadAllBytes(file);
+                session?.References.TryAdd(file, bytes);
+                string hash = Reports.Hash(bytes);
                 if (identities.TryGetValue(name.FullName, out var priorHash) && priorHash != hash)
                     throw new InvalidDataException($"Conflicting {role} {name.Name}.");
                 identities[name.FullName] = hash;
@@ -266,7 +276,7 @@ public static class Program
                     referenceSet[name.FullName] = file;
                 if (g != null && name.Name == g.Image[..^4] && role == "dummy")
                 {
-                    using var pe = new PEReader(File.OpenRead(file));
+                    using var pe = new PEReader(new MemoryStream(bytes));
                     if (
                         System.Reflection.Metadata.Ecma335.MetadataTokens.GetToken(
                             Managed.Method(pe, g)
@@ -297,6 +307,10 @@ public static class Program
         if (batch)
         {
             var batchInput = new Input(Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes), Reports.Digest(dependencies));
+            if (session != null)
+                return AssemblyRecovery.Run("verify", session.Root ?? Need("--assemblies"), null, Arg("--assemblies"), false, parityOptions,
+                    null, null, batchInput, references, dummies, imageFile, catalog, registration, runtime,
+                    assemblies: assemblies, timings: timings, session: session);
             return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs, deterministicTier: offlineTier1 ? 1 : 0, stats: values.ContainsKey("--stats"), timings: timings);
         }
         if (g == null)
@@ -315,6 +329,8 @@ public static class Program
             }
             return 0;
         }
+        if (session != null)
+            return ScalarCheck.Run(session, g, Arg("--assemblies"), referenceSet.Values, imageFile, catalog, registration, runtime, parityOptions, timings ?? new StageTimings());
         string scalarTypeName = runtime.Name(0);
         if (hasTypeFilter)
         {
@@ -368,17 +384,11 @@ public static class Program
         if (!supplied && referenceSet.Count == 0)
             throw new InvalidDataException("Supply compiler references with --reference.");
         Directory.CreateDirectory(dir);
-        Finding[] bodyFindings = [];
         HashSet<string> compared = [];
         Dictionary<string, string> candidates = [];
         bool paired = false;
         int Finish(Review? review, Action? publish = null)
         {
-            if (bodyFindings.Length != 0)
-            {
-                review ??= new(g.Key, "parity", 0, null, [], [], []);
-                review = review with { Reason = "parity", Findings = [.. review.Findings.Concat(bodyFindings).DistinctBy(f => f.Fingerprint)] };
-            }
             if (submission != null && review != null) Console.Error.WriteLine(JsonSerializer.Serialize(review));
             List<Review> items = review == null ? [] : [review];
             if (review?.Reason != "compile")
@@ -511,79 +521,13 @@ public static class Program
             }
         }
         candidates[g.Image] = Reports.Hash(assembly);
-        timings?.Start(TimingStage.Parity);
-        double? actual = Managed.Constant(assembly, g, out var obligation, out var declarationObligation);
-        paired = actual != null;
-        if (supplied)
-            ClearApproval();
-        if (verb is "lift" or "verify" or "apply" && actual == null)
-        {
-            using var candidatePe = new PEReader(new MemoryStream(assembly));
-            var candidateRef = Microsoft.CodeAnalysis.MetadataReference.CreateFromImage(assembly);
-            var reader = CSharpCompilation.Create("CandidateReader", references: (expectedDeclaration?.References ?? []).Append(candidateRef));
-            var symbol = (Microsoft.CodeAnalysis.IAssemblySymbol)reader.GetAssemblyOrModuleSymbol(candidateRef)!;
-            var member = symbol.GetTypeByMetadataName(runtime.Name(0))?.GetMembers(g.Name).OfType<Microsoft.CodeAnalysis.IMethodSymbol>().SingleOrDefault(m => m.IsStatic && m.Arity == 0 && DeclarationJoin.Matches(m, runtime.Signature(0)));
-            if (member != null)
-            {
-                paired = true;
-                timings?.Start(TimingStage.Native);
-                var contract = new Slice(imageFile, catalog, registration, runtime, parityOptions.VectorConsumers.ToHashSet(StringComparer.Ordinal)).Extract(g.Key)[0];
-                timings?.Start(TimingStage.Parity);
-                bodyFindings = MethodParity.Compare(contract, imageFile.Base, candidatePe, member, null, parityOptions, null, (_, _) => false, code => compared.Add(code), signature => signature == runtime.Method(0), sameVirtualSlot: runtime.SameVirtualSlot, isDevirtualized: runtime.IsDevirtualizedCall);
-                if (parityOptions.Downgrade(runtime.Method(0), g.Name, false))
-                    bodyFindings = [.. bodyFindings.Select(f => f with { Severity = "LOW" })];
-            }
-        }
-        double expectedValue = g.Value;
-        if (declarationObligation == null && actual != null && (expectedDeclaration == null || !Managed.SameGlobals(expectedDeclaration, assembly)))
-        {
-            declarationObligation = expectedDeclaration == null
-                ? "Supply compiler references to check the assembly and module declarations."
-                : "Match the original assembly and module declarations.";
-        }
-        if (actual == null)
-        {
-            timings?.Start(TimingStage.Other);
-            int result = Finish(new(g.Key, "unknown", 0, null, [], [], declarationObligation == null ? [obligation] : [obligation, declarationObligation]));
-            return verb == "scaffold" ? 0 : result;
-        }
-        compared.Add("EXTRA_CRITICAL_CALL");
-        compared.Add(ScalarParity.Code(g.Result));
-        Review? open = null;
-        if (BitConverter.DoubleToInt64Bits(actual.Value) != BitConverter.DoubleToInt64Bits(expectedValue))
-        {
-            string code = ScalarParity.Code(g.Result),
-                expected = Managed.Number(expectedValue),
-                found = Managed.Number(actual.Value),
-                fingerprint = Reports.Fingerprint(
-                    new[] { g.Key, code, g.Result, expected, found }
-                );
-            Console.Error.WriteLine($"{code}: expected {expected}; actual {found}");
-            open = new(
-                g.Key,
-                "parity",
-                0,
-                null,
-                [],
-                [
-                    new(
-                        code,
-                        parityOptions.Downgrade(runtime.Method(0), g.Name, false) ? "LOW" : "HIGH",
-                        site,
-                        expected,
-                        found,
-                        fingerprint,
-                        false
-                    ),
-                ],
-                []
-            );
-        }
-        if (declarationObligation != null)
-            open = open == null ? new(g.Key, "unknown", 0, null, [], [], [declarationObligation]) : open with { Unresolved = [declarationObligation] };
-        timings?.Start(TimingStage.Other);
+        var (open, matched) = ScalarCheck.Compare(g, assembly, expectedDeclaration, imageFile, runtime, parityOptions,
+            () => new Slice(imageFile, catalog, registration, runtime, parityOptions.VectorConsumers.ToHashSet(StringComparer.Ordinal)).Extract(g.Key)[0],
+            compared, timings, verb is "lift" or "verify" or "apply", log: true);
+        if (supplied) ClearApproval();
+        paired = matched;
         provider?.Dispose();
-        if (submission != null && open == null && bodyFindings.Length == 0)
+        if (submission != null && open == null)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(build)!);
             Directory.CreateDirectory(Path.GetDirectoryName(source)!);

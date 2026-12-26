@@ -158,6 +158,28 @@ Recover middleware decoders and shims before large gameplay batches. Run whole-a
 
 Review raw Unity object null tests (`UNITY_OBJECT_NULL_COALESCING`), discarded status checks (`RETURN_VALUE_IGNORED`), lost constructor defaults (`CTOR_MISSING_INIT`) and writes through other objects (`FIELD_MISSING`). The verifier matches known Unity static values to their getters, not to arbitrary values of the same type.
 
+### Preview method edits
+
+Start one read-only session for a recovery workspace:
+
+```sh
+cpp2cs check-method --stdio --binary GameAssembly.dll --metadata global-metadata.dat --assembly Sample.dll --reference refs --in work/src
+```
+
+Send one JSON object per line. Read one reply before sending the next request.
+
+```jsonl
+{"id":1,"op":"slice","method":"Sample.dll!0x06000001"}
+{"id":2,"op":"check","method":"Sample.dll!0x06000001","files":{"Sample.dll/Counter.cs":"public static class Counter { public static int Read() => 1; }"}}
+{"id":3,"op":"reload","paths":["Sample.dll/Counter.cs"]}
+{"id":4,"op":"check","methods":["Sample.dll!0x06000001","Sample.dll!0x06000002"]}
+{"id":5,"op":"quit"}
+```
+
+`files` replaces full files for one check. Use `paths` on a check to preview disk edits instead. Only `reload` changes the session baseline. Restart for new native inputs, references or options. For one check, replace `--stdio` with `--method KEY`.
+
+Check `compiled`, then `parityClean`, then `verified`. No HIGH finding does not prove a method. Read the [protocol and evidence limits](docs/architecture.md#method-check-session). Save accepted edits separately or use `apply`. Run full `verify` on the saved source.
+
 ### Source provenance
 
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
@@ -258,7 +280,7 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 ## Coverage and triage
 
 - Start with `inspect --summary [--json]` and the native pair. This inventory skips disassembly. Use full `inspect` for method keys.
-- Add `--timings` to `slice`, `lift`, `apply` or `verify` for a JSON line on stderr. Compare load, native extraction, Roslyn emit and parity times in milliseconds. The flag does not change stdout or saved reports.
+- Add `--timings` to `slice`, `lift`, `apply`, `check-method` or `verify` for a JSON line on stderr. Compare load, native extraction, Roslyn emit and parity times in milliseconds. The flag does not change stdout or saved reports.
 - Add `lift --stats` to print a reason histogram and save `liftRejections` in `needs-review.json`. Use `slice --methods-file FILE --compact --out DIR` to write one shorter slice per distinct key.
 - Read `verify` coverage on stdout and in `needs-review.json`. Compare `candidateAssemblies` (SHA-256), `coverage` and `ruleComparisons`. A paired method can still be unresolved. See [coverage definitions](docs/architecture.md#recovery-coverage).
 - Add `audit-assets --original DIR --require-original-coverage` to block if no container decoded or a fatal container error occurred. Check `originalCoverage` for unsupported formats, truncated fields and ambiguous matches.
@@ -274,6 +296,7 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 | `lift` | Recover method bodies and record open items. |
 | `slice` | Print the native evidence and draft for one or more methods (`--method` or `--methods-file`, optional `--out`). |
 | `apply` | Check a candidate body or batch before accepting edits. |
+| `check-method` | Preview method families on a fixed snapshot. Use `--stdio` for repeated checks. |
 | `check-reachability` | Trace game methods and optional asset callbacks to throwing stubs across managed DLLs. |
 | `verify` | Check source or supplied assemblies against native evidence. |
 | `repair-assets` | Repair a separate copy of an exported project. |

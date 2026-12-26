@@ -52,12 +52,13 @@ static class Managed
     public static CSharpCompilation Compile(
         Getter g,
         SyntaxTree tree,
-        IEnumerable<string> references
+        IEnumerable<string> references,
+        Dictionary<string, byte[]>? snapshot = null
     ) =>
         CSharpCompilation.Create(
             g.Image[..^4],
             [tree],
-            references.Select(path => MetadataReference.CreateFromFile(path)),
+            references.Select(path => snapshot == null ? MetadataReference.CreateFromFile(path) : MetadataReference.CreateFromImage(snapshot[path])),
             new CSharpCompilationOptions(
                 OutputKind.DynamicallyLinkedLibrary,
                 optimizationLevel: OptimizationLevel.Release,
@@ -118,12 +119,16 @@ static class Managed
         return default;
     }
 
-    public static bool SameGlobals(CSharpCompilation expected, byte[] candidate)
+    public static byte[]? EmitDeclaration(CSharpCompilation expected, StageTimings? timings)
     {
         using var stream = new MemoryStream();
-        if (!expected.Emit(stream).Success) return false;
-        stream.Position = 0;
-        using var original = new PEReader(stream);
+        return StageTimings.Emit(expected, stream, timings).Success ? stream.ToArray() : null;
+    }
+
+    public static bool SameGlobals(byte[]? expected, byte[] candidate)
+    {
+        if (expected == null) return false;
+        using var original = new PEReader(new MemoryStream(expected));
         using var actual = new PEReader(new MemoryStream(candidate));
         return DeclarationMetadata.Matches(original, actual, globalsOnly: true);
     }

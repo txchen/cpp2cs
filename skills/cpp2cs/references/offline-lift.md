@@ -27,7 +27,7 @@ Run `slice --method KEY` with the native pair. Repeat the option or use `--metho
 
 Add `--context` for field offsets, enum aliases, direct callee signatures, available parameter defaults and generated members. A default does not prove the argument at a call. Check each ABI position. Add `--pseudo` to read structured branches and simple loops. Follow explicit jumps, `native(...)`, raw guard paths and unknowns by RVA. Compare each generated child separately. For `MoveNext`, follow state dispatch through shared cleanup and exception paths. Inspect unassigned blocks. Do not guess a missing state.
 
-Submit a body or matching declaration with `apply --out work --method KEY --candidate FILE`. Use `--candidates FILE` for batches. Recheck the [whole selection](parity.md).
+For repeated checks, [preview edits in memory](parity.md#preview-method-edits). Pass complete files for previews. Submit a body or matching declaration with `apply --out work --method KEY --candidate FILE`. Use `--candidates FILE` for batches. Recheck the [whole selection](parity.md).
 
 ## Model repair
 

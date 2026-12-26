@@ -177,7 +177,7 @@ public class ImageScaffoldTests
         });
     }
 
-    static BinarySample DependencySample()
+    internal static BinarySample DependencySample()
     {
         var sample = new BinarySample();
         sample.Tables[5].AddRange(sample.Tables[5].ToArray()); sample.Set(5, 36, 1);

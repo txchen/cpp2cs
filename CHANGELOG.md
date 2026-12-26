@@ -6,7 +6,8 @@
 - Keep pending native evidence open after expression matches. Policy `cpp2cs.m4.22` changes the hash and requires a new baseline. Report verification coverage, rule comparisons and checked DLL hashes.
 - Add `inspect --summary [--json]`, `lift --stats` and streaming `slice --compact` output.
 - Add `slice --pseudo` with RVA labels, raw unknowns and `MoveNext` phases. Add `--context` for typed symbols. Use the same compact evidence for model repair.
-- Add `--timings` to slice, lift, apply and verify. Write stage times to stderr.
+- Add `--timings` to slice, lift, apply, verify and check-method. Write stage times to stderr.
+- Add `check-method --stdio` for read-only checks and slices on a warm snapshot. Preview full-file edits, reload saved source and distinguish compilation, parity findings and open proof obligations. Use `--method KEY` for one check.
 - Report original container and shader coverage. Add optional `--require-original-coverage` and `--require-coverage` gates.
 - Specify file and method provenance. Report adaptations, fallbacks and unverified gaps. Export annotation sidecars with `--methods-out`.
 - Split the recovery skill into nine task references.

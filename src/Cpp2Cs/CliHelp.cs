@@ -11,7 +11,7 @@ static class CliHelp
     public static int Overview()
     {
         Console.WriteLine(
-            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | verify | provenance | check-reachability | inspect-shaders | lift-shader | verify-shaders | repair-assets | audit-assets\nUse VERB --help for options."
+            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | check-method | verify | provenance | check-reachability | inspect-shaders | lift-shader | verify-shaders | repair-assets | audit-assets\nUse VERB --help for options."
         );
         return 0;
     }
@@ -56,6 +56,7 @@ static class CliHelp
             "dummy" => "--out DIR",
             "scaffold" => "--out DIR [--script-identity-map]",
             "slice" => "[--method KEY]... [--methods-file FILE] [--out DIR] [--compact] [--pseudo] [--context]",
+            "check-method" => "(--in SRC | --assemblies DIR) (--stdio | --method KEY) [--assembly-alias OldName=NewName]... [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls] [--timings]",
             "apply" => "--out DIR (--method KEY [--candidate FILE] | --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
             "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--fill-stubs] [--stats] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
             _ =>
@@ -71,6 +72,8 @@ static class CliHelp
             Console.WriteLine("Use --timings for stage times in milliseconds on stderr.");
         if (verb == "lift")
             Console.WriteLine("Use --tier 0 for offline leaves or --tier 1 for offline structured bodies. Use --tier 0 --fill-stubs or --tier 1 --fill-stubs to replace only existing placeholders. Chat repair requires --tier 1 or 2 and --chat-client.");
+        if (verb == "check-method")
+            Console.WriteLine("Preview only. --references is an alias for --reference. Use one JSON object per line: check (method or methods, optional files or paths), reload (optional paths), slice (method) or quit. Paths start at SRC. --timings writes session totals to stderr.");
         if (verb == "verify")
             Console.WriteLine("Compare integer offsets at calls. Check up to two levels of small same-assembly helpers for missing calls and optional extra game calls.");
         return 0;

@@ -41,7 +41,8 @@ record ParityOptions(bool IncludeDebug, bool CheckFloatMultiplicity, string[] De
         BoolGuardBranches = [.. body.BoolGuardBranches.Select(g => g.Kind == "call" ? g with { Key = CandidateCall(g.Key) } : g)]
     };
 
-    public string Hash => Reports.Digest(new { Version = "cpp2cs.m4.22", AssemblyAliases, Options = new object[] { IncludeDebug, CheckFloatMultiplicity, DebugMethods, CriticalCalls, LogCalls, StringCalls, ShimAssemblies, VectorConsumers, ExtraGameCalls } });
+    public const string PolicyVersion = "cpp2cs.m4.22";
+    public string Hash => Reports.Digest(new { Version = PolicyVersion, AssemblyAliases, Options = new object[] { IncludeDebug, CheckFloatMultiplicity, DebugMethods, CriticalCalls, LogCalls, StringCalls, ShimAssemblies, VectorConsumers, ExtraGameCalls } });
 
     public bool Downgrade(string signature, string name, bool callback) => !IncludeDebug && (DebugMethods.Contains(signature, StringComparer.Ordinal) || callback && name is ("OnDrawGizmos" or "OnDrawGizmosSelected" or "OnValidate"));
 }

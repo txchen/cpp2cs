@@ -6,6 +6,25 @@ Run `verify --out work` with the original pair on existing source. Use `--assemb
 
 For timing comparisons, keep the inputs, candidate and scope fixed. Add `--timings` to `verify` or `apply`. Read the JSON line on stderr. Compare `loadMs`, `nativeMs`, `compileMs` (Roslyn emit), `parityMs`, `otherMs` and `totalMs`. Check the same coverage and findings before comparing times.
 
+## Preview method edits
+
+Start `cpp2cs check-method --stdio --in work/src` with the same native pair, assembly selection, references and policy as `verify`. For fixed DLLs, replace `--in work/src` with `--assemblies DIR` and omit edits and reloads.
+
+Send one line. Read one JSON reply. Keep the same process for the next candidate.
+
+```jsonl
+{"id":1,"op":"slice","method":"Sample.dll!0x06000001"}
+{"id":2,"op":"check","method":"Sample.dll!0x06000001","files":{"Sample.dll/Counter.cs":"public static class Counter { public static int Read() => 1; }"}}
+{"id":3,"op":"check","methods":["Sample.dll!0x06000001"],"paths":["Sample.dll/Counter.cs"]}
+{"id":4,"op":"reload"}
+{"id":5,"op":"quit"}
+```
+
+1. Use `slice` for compact pseudo-C and context. Use `files` for complete candidate files or `paths` for disk edits. Both apply only to one check. Group related methods to share one assembly emit.
+2. Match `id`. On `ok:false`, fix the request from `error`. On `compiled:false`, fix `diagnostics`. Inspect `coverage` and follow each finding to its native site.
+3. Require `verified:true` for the selected scope. `parityClean:true` excludes HIGH findings only. Review lower severities, unpaired children and `obligations`. Stop retrying if the missing evidence cannot come from a body edit.
+4. Save accepted changes separately or use `apply --candidates FILE`. Use `reload` after disk edits. Supply the previous `snapshot` in requests to guard against a stale source baseline. Restart for other input changes. Finish with full `verify`. The session never publishes.
+
 ## Scoped verification and slice idioms
 
 Start with a **full-assembly convergence sweep** across every recovered game and middleware assembly. Select each original image with `--assembly NAME`. Use `--assembly-alias ExampleMiddleware=Game.Middleware --assembly-alias ExampleTools=Game.Middleware` for a merge. Supply the final DLLs in `--assemblies DIR` or add their directory as `--reference DIR` for source. Use direct original-to-final mappings, not chains. Recheck baselines when the map or policy changes. Under policy `cpp2cs.m4.22`, clear all `HIGH` findings first and then inspect the sharpened `MEDIUM CALLEE_MISSING` queue; devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` struct/math wrappers are already normalized.
