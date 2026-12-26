@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.32.0
+
+- Generate native dummy DLLs, scaffolds and lifts for v27 and v27.1 without custom attribute blobs. Keep missing attribute evidence open. Preserve compiler contracts when reusing the generated DLLs.
+- Match explicit getter bridges when the native property row is absent. Emit null defaults before required parameters without conflicting default values.
+- Add `inspect --timings`. Keep JSON output on stdout and stage times on stderr. Exclude retained bodies from offline `lift --stats` rejections.
+- Read large UnityFS nodes in bounded slices. Avoid repeated resource copies. Keep original coverage and cross-file ambiguity checks in asset audits.
+
 ## 0.31.0
 
 - Require matching typed raises on every native exit for reachability exemptions. Block conditional throws. Add middleware startup hooks, Timeline assets, `--roots-file`, graph gaps and candidate hashes.

@@ -47,7 +47,7 @@ static class CliHelp
         {
             Console.WriteLine(verb == "repair-assets"
                 ? "cpp2cs repair-assets --raw DIR (--out DIR | --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--restore-compression] [--report FILE]\nUse --restore-compression with --original to restore proven block compression. Preview with --dry-run."
-                : "cpp2cs audit-assets --project DIR [--original DIR] [--require-original-coverage] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--portability] [--report FILE | --report - | --json]\nUse --report - or --json for read-only JSON on stdout. Add --portability for WebGL and mobile scripts.\nCheck texture expansion and block alignment, Unity object construction, finalizer APIs, localization GUIDs, WAV sample loops and shader textures (--original).");
+                : "cpp2cs audit-assets --project DIR [--original DIR] [--require-original-coverage] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--portability] [--report FILE | --report - | --json]\nUse --report - or --json for read-only JSON on stdout. Add --portability for WebGL and mobile scripts.\nCheck texture expansion and block alignment, Unity object construction, finalizer APIs, localization GUIDs, WAV sample loops and shader textures (--original). Read bundle data in bounded slices.");
             return 0;
         }
         string usage = verb switch
@@ -62,16 +62,18 @@ static class CliHelp
             _ =>
                 "--out DIR [--method KEY | --type NAME... | --type-prefix PREFIX...] [--assemblies DIR] [--assembly-alias OldName=NewName]... [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
         };
-        if (verb is "slice" or "lift" or "apply" or "verify") usage += " [--timings]";
+        if (verb is "inspect" or "slice" or "lift" or "apply" or "verify") usage += " [--timings]";
         Console.WriteLine(
             $"cpp2cs {verb} --binary FILE --metadata FILE {(verb == "dummy" ? "" : "[--reference DIR] [--dummy DIR] ")}{(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
         );
         if (verb == "slice")
             Console.WriteLine("Use --pseudo for pseudo-C with native unknowns and MoveNext phases. Add --context for scoped fields, enum values, signatures and generated members.");
-        if (verb is "slice" or "lift" or "apply" or "verify")
+        if (verb == "dummy")
+            Console.WriteLine("For v27 and v27.1, omit custom attribute values that only native code supplies.");
+        if (verb is "inspect" or "slice" or "lift" or "apply" or "verify")
             Console.WriteLine("Use --timings for stage times in milliseconds on stderr.");
         if (verb == "lift")
-            Console.WriteLine("Use --tier 0 for offline leaves or --tier 1 for offline structured bodies. Use --tier 0 --fill-stubs or --tier 1 --fill-stubs to replace only existing placeholders. Chat repair requires --tier 1 or 2 and --chat-client.");
+            Console.WriteLine("Use --tier 0 for offline leaves or --tier 1 for offline structured bodies. Use --tier 0 --fill-stubs or --tier 1 --fill-stubs to replace only existing placeholders. Chat repair requires --tier 1 or 2 and --chat-client.\nOffline --stats counts one rejection per concrete method not lifted. Declaration checks can remain open for lifted bodies.");
         if (verb == "check-method")
             Console.WriteLine("Preview only. --references is an alias for --reference. Use one JSON object per line: check (method or methods, optional files or paths), reload (optional paths), slice (method) or quit. Paths start at SRC. --timings writes session totals to stderr.");
         if (verb == "verify")

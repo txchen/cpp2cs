@@ -19,7 +19,7 @@ Tier 1 first runs Tier 0. On Win64 it can also recover longer call chains and bo
 
 On an existing partially recovered workspace, run `lift --tier 1 --fill-stubs --out DIR` or `lift --tier 0 --fill-stubs --out DIR` (optionally with `--assembly` and parity switches such as `--check-extra-game-calls`). `--fill-stubs` loads all `.cs` files in each target assembly's source directory (including split `partial class` files), replaces only exact `throw new NotImplementedException();` placeholders (and auto-property `{ _ = field; throw new NotImplementedException(); }` stubs) via Roslyn syntax-tree rewriting, preserves all recovered bodies, comments, `using` directives and formatting, and automatically reverts any newly filled method that causes a compile error or parity finding.
 
-Use `--stats` to rank open methods by reason. Compare `liftRejections` with the reverted counts. Inspect the draft before treating a shape as the cause. A compile or parity rejection takes priority over a shape label.
+Use `--stats` to rank rejected bodies. Check `selected = declaration_only + lifted bodies + sum(liftRejections)`. Reversions are part of the histogram. A retained body can still need declaration review. For `--fill-stubs`, count only newly filled bodies. Inspect the draft before treating a shape as the cause. A compile or parity rejection takes priority over a shape label.
 
 ## Inspect and submit
 

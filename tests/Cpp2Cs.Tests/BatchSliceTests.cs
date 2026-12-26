@@ -55,6 +55,12 @@ public class BatchSliceTests
             Assert.True(totals.GetProperty("direct_entry").GetInt32() > 0);
             Assert.True(totals.GetProperty("generic_only_or_shared").GetInt32() > 0);
             Assert.DoesNotContain(key, summary.Stdout);
+            Assert.Empty(summary.Stderr);
+            var timed = Run(["inspect", .. Inputs(root), "--summary", "--json", "--timings"]);
+            Assert.Equal((0, summary.Stdout), (timed.Code, timed.Stdout));
+            using var times = System.Text.Json.JsonDocument.Parse(timed.Stderr);
+            Assert.True(times.RootElement.GetProperty("loadMs").GetDouble() > 0);
+            Assert.Equal(0, times.RootElement.GetProperty("compileMs").GetDouble());
         }
         finally
         {

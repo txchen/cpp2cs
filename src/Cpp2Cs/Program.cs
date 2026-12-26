@@ -21,7 +21,7 @@ public static class Program
         ["inspect-shaders"] = "--in --shader --disasm --out",
         ["repair-assets"] = "--raw --out --dry-run --original --identity-map --code --guid-remap --restore-compression --report",
         ["audit-assets"] = "--project --original --built-data --package-cache --shim-dir --addressables-spec --write-manifest --verify-manifest --portability --report --json --require-original-coverage",
-        ["inspect"] = "--assembly --project --out --coupling --summary --json",
+        ["inspect"] = "--timings --assembly --project --out --coupling --summary --json",
         ["dummy"] = "--assembly --out",
         ["scaffold"] = "--assembly --out --script-identity-map",
         ["slice"] = "--method --methods-file --out --compact --context --pseudo --timings",
@@ -244,6 +244,7 @@ public static class Program
         if (verb == "inspect" && values.ContainsKey("--summary"))
         {
             if (couplings.Count != 0 || Arg("--project") != null) throw new InvalidDataException("Use --summary without --coupling or --project.");
+            timings?.Start(TimingStage.Native);
             return Native.Summary(imageFile, catalog, registration, assemblies, values.ContainsKey("--json"));
         }
         if (verb == "inspect" && values.ContainsKey("--json")) throw new InvalidDataException("Use --json with --summary.");
@@ -315,6 +316,7 @@ public static class Program
         }
         if (g == null)
         {
+            timings?.Start(TimingStage.Native);
             Native.WriteInspection(Console.Out, imageFile, catalog, registration, runtime, assemblies);
             if (Arg("--project") is string inspectProject)
             {
@@ -386,7 +388,7 @@ public static class Program
         Directory.CreateDirectory(dir);
         HashSet<string> compared = [];
         Dictionary<string, string> candidates = [];
-        bool paired = false;
+        bool paired = false, filled = false;
         int Finish(Review? review, Action? publish = null)
         {
             if (submission != null && review != null) Console.Error.WriteLine(JsonSerializer.Serialize(review));
@@ -395,9 +397,15 @@ public static class Program
                 Reports.Triage(items, baseline.Findings.ToHashSet(), Arg("--baseline") != null, Arg("--write-baseline"), input, policy, Arg("--method") == null, e => e.Method == g.Key && compared.Contains(e.Code));
             cancellation.ThrowIfCancellationRequested();
             Dictionary<string, int>? rejections = values.ContainsKey("--stats") ? [] : null;
-            if (rejections != null && review != null) rejections[review.Reason == "compile" ? "compile_failed" : "open_obligation"] = 1;
+            if (rejections != null)
+            {
+                if (review != null) rejections[review.Reason == "compile" ? "compile_failed" : "open_obligation"] = 1;
+                else if (fillStubs && !filled) rejections["not_filled"] = 1;
+            }
             Reports.SaveRecovery(report, new(1, input, policy, scope, 1, review == null ? 1 : 0, [.. items]),
                 candidates, 0, 1, 1, 0, paired ? 1 : 0, paired && review != null ? 1 : 0, 0, compared, rejections);
+            if (rejections != null)
+                Console.WriteLine($"{(fillStubs ? "filled stubs" : "lifted bodies")}: {(rejections.Count == 0 ? 1 : 0)} (reverted 0)");
             if (review == null) publish?.Invoke();
             Console.WriteLine(
                 $"checked 1; passed {(review == null ? 1 : 0)}; findings {review?.Findings.Length ?? 0}"
@@ -490,6 +498,7 @@ public static class Program
                     .TypeKind == Microsoft.CodeAnalysis.TypeKind.Error
             )
                 throw new InvalidDataException("Supply a core library reference.");
+            filled = fillStubs && stamp;
             if (stamp)
                 candidate = SourceHeader.Stamp(candidate, g.Image, catalog.Types[0].Token, verb == "scaffold" ? "scaffold" : offlineTier1 ? "lift-t1" : "lift-t0");
             expectedDeclaration = compilation;

@@ -522,6 +522,17 @@ sealed class Metadata
             throw Invalid(t);
         return owners;
     }
+    public void ValidateAttributeTypes(ImageRow image)
+    {
+        var range = Range(image.AttributeStart, image.AttributeCount, Count(24, 12), 24);
+        int count = Count(25, 4);
+        for (int i = range.Start; i < range.Start + range.Count; i++)
+        {
+            int row = tables[24].Start + 12 * i;
+            Range(Int(row + 4), Int(row + 8), count, 25);
+        }
+    }
+
     public Rows AttributeRanges(ImageRow image) => Range(image.AttributeStart, image.AttributeCount, Count(25, 8), 25);
 
     public ReadOnlySpan<byte> AttributeData(int index, out uint token)

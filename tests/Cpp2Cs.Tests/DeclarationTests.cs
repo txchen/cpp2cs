@@ -156,7 +156,7 @@ public class DeclarationTests
     }
 
     [Fact]
-    public void RequireManagedEvidenceWhenNativeAttributesArePresent()
+    public void RejectMissingLegacyAttributeRanges()
     {
         var sample = new BinarySample();
         sample.Set(20, 36, 1);
@@ -238,6 +238,36 @@ public class DeclarationTests
         var source = Declarations.Source(reader.GetTypeByMetadataName("Counter")!);
         Assert.Contains("ICount.@Count", source.ToString());
         Emit("Proof", source.ToString(), contract);
+    }
+
+    [Theory]
+    [InlineData("IPage", "IPage", "IPage.get_Number")]
+    [InlineData("IPage<T>", "IPage<double>", "IPage<System.Double>.get_Number")]
+    public void MatchOnlyTheExplicitGetterBridgeWithTheNativeAccessor(string definition, string contract, string getter)
+    {
+        var sample = new BinarySample();
+        sample.Set(5, 0, sample.Name(getter));
+        sample.Set(5, 24, 0x9e1);
+        var tree = CSharpSyntaxTree.ParseText($$"""
+            public interface {{definition}} { double Number { get; } }
+            public class Page : {{contract}} { double {{contract}}.Number => 1; public double Number => 2; }
+            """);
+        var compilation = CSharpCompilation.Create("PageBridgeFixture", [tree], [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, metadataImportOptions: MetadataImportOptions.All));
+        using var bytes = new MemoryStream();
+        Assert.True(compilation.Emit(bytes).Success);
+        var page = compilation.RemoveAllSyntaxTrees().WithAssemblyName("Reader").AddReferences(MetadataReference.CreateFromImage(bytes.ToArray()))
+            .GetTypeByMetadataName("Page")!;
+        sample.Read((_, catalog) =>
+        {
+            string[] Issues(bool paired) => [.. DeclarationJoin.PropertyIssues(catalog, 0, page, "declaration",
+                (method, offset) => paired && offset == 0 && method?.MetadataName == getter)];
+            Assert.Equal("Unexpected declaration property: Page.Number.", Assert.Single(Issues(true)));
+            Assert.Equal(2, Issues(false).Length);
+            catalog.Methods[0] = catalog.Methods[0] with { Name = "IOther.get_Number" };
+            Assert.Equal(2, Issues(true).Length);
+            return 0;
+        });
     }
 
     [Fact]
@@ -559,6 +589,8 @@ public class DeclarationTests
         const string source = """
             using System;
             public enum Mode { None = -1, Active = 1 }
+            public struct Entry { public Mode Value; }
+            public delegate Mode Select(Entry item);
             [AttributeUsage(AttributeTargets.Method)]
             public sealed class TagAttribute : Attribute { public TagAttribute(Outer.Mask mask, sbyte offset) { } }
             public sealed class Outer
@@ -599,6 +631,7 @@ public class DeclarationTests
             public static class OptionalBeforeRequired
             {
                 public static int Invoke([Optional, DefaultParameterValue(7)] int n, bool flag) => flag ? n : 0;
+                public static void Choose([Optional, DefaultParameterValue(null)] decimal[] options, decimal amount) { }
                 public static decimal InvokeDecimal([Optional, DecimalConstant(0, 0, 0, 0, 7)] decimal n, bool flag) => flag ? n : 0m;
             }
             public sealed class OuterWithLambda

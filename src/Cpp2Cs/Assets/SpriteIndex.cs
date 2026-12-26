@@ -35,7 +35,7 @@ public sealed class SpriteIndex
             bool bundle = prefix.StartsWith("UnityFS\0"u8);
             if (!bundle && BinaryPrimitives.ReadInt32BigEndian(prefix[8..]) != 22) continue;
             stream.Position = 0;
-            if (bundle) SpriteBundle.Read(stream, Add); else SpriteBinary.Read(stream, Add);
+            if (bundle) SpriteBundle.Read(stream, Add); else SpriteBinary.Read(new(stream), Add);
         }
         return index;
     }

@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using Microsoft.CodeAnalysis;
@@ -6,6 +7,11 @@ namespace Cpp2Cs;
 
 static class DeclarationJoin
 {
+    static readonly SymbolDisplayFormat ExplicitInterfaceFormat = new(
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
+        miscellaneousOptions: SymbolDisplayMiscellaneousOptions.ExpandValueTuple);
+
     static uint? OriginalToken(ISymbol symbol)
     {
         var annotations = symbol.GetAttributes().Where(a => a.AttributeClass?.ToDisplayString() == "Il2CppDummyDll.TokenAttribute").ToArray();
@@ -54,6 +60,8 @@ static class DeclarationJoin
         if (symbol == null) throw new InvalidDataException($"Missing declaration for {image.Name}!{runtime.Name(i)}.");
         Match([symbol], row.Token, used, image.Name);
         if ((row.Parent < 0 ? null : runtime.Type(row.Parent)) != (symbol.BaseType == null ? null : NativeName(symbol.BaseType))) throw new InvalidDataException($"Base type differs for {runtime.Name(i)}.");
+        if (symbol.BaseType is { TypeKind: TypeKind.Error } unresolved && NativeName(unresolved) is "System.Enum" or "System.ValueType" or "System.MulticastDelegate")
+            throw new InvalidDataException($"Cannot resolve {unresolved} for {runtime.Name(i)}. Use the matching core library or generate native declarations.");
         var typeDefinition = originalMetadata.GetTypeDefinition(MetadataTokens.TypeDefinitionHandle(symbol.MetadataToken & 0xffffff));
         if (((uint)typeDefinition.Attributes & ~0x100000u) != (row.Flags & ~0x100000u)) throw new InvalidDataException($"Type flags differ for {runtime.Name(i)}.");
         if (typeDefinition.GetFields().Count != row.Fields.Count) throw new InvalidDataException($"Field count differs for {runtime.Name(i)}.");
@@ -82,7 +90,8 @@ static class DeclarationJoin
             }
             var value = Match(namedFields.Where(f => NativeFieldType(f) == fieldType && f.IsStatic == runtime.IsStaticField(field.Type)), field.Token, used, image.Name);
             CheckOffset(MetadataTokens.FieldDefinitionHandle(value.MetadataToken & 0xffffff));
-            if (value.HasConstantValue && defaults.TryGetValue(row.Fields.Start + n, out var d) && !Equals(value.ConstantValue, runtime.Default(d))) throw new InvalidDataException($"Field constant differs: {image.Name}!0x{field.Token:X8}.");
+            if (value.HasConstantValue && defaults.TryGetValue(row.Fields.Start + n, out var d) && !Equals(value.ConstantValue, runtime.Default(d)))
+                throw new InvalidDataException($"Field constant differs: {image.Name}!0x{field.Token:X8}. Check the supplied declaration or generate native declarations.");
         }
         var members = symbol.GetMembers().OfType<IMethodSymbol>().Where(m => (m.MetadataToken & 0xffffff) != 0).ToLookup(m => m.MetadataName);
         if (typeDefinition.GetMethods().Count != row.Methods.Count) throw new InvalidDataException($"Method count differs for {runtime.Name(i)}.");
@@ -129,7 +138,33 @@ static class DeclarationJoin
             if (matches is [var match]) remaining.Remove(match);
             else yield return $"Pair {role} property {type}.{property.Name} (0x{property.Token:X8}) by its accessor signatures.";
         }
-        foreach (var extra in remaining) yield return $"Unexpected {role} property: {extra.ToDisplayString()}.";
+        HashSet<int> bridges = [];
+        foreach (var extra in remaining)
+            if (!IsGetterBridge(extra))
+                yield return $"Unexpected {role} property: {extra.ToDisplayString()}.";
+
+        bool IsGetterBridge(IPropertySymbol property)
+        {
+            // A bridge for an inherited getter can have a MethodImpl but no native property row.
+            if (property is not { IsStatic: false, Parameters.Length: 0, GetMethod: { } getter, SetMethod: null,
+                ExplicitInterfaceImplementations: [{ GetMethod: { } target, SetMethod: null } contract] } ||
+                OriginalToken(property) != null || getter.ExplicitInterfaceImplementations is not [var implementation] ||
+                !SymbolEqualityComparer.Default.Equals(target, implementation) ||
+                !SymbolEqualityComparer.Default.Equals(property.Type, contract.Type) || property.RefKind != contract.RefKind) return false;
+
+            string prefix = contract.ContainingType.ToDisplayString(ExplicitInterfaceFormat).Replace(", ", ",") + ".";
+            if (property.MetadataName != prefix + contract.MetadataName || getter.MetadataName != prefix + target.MetadataName) return false;
+            var methods = catalog.Types[index].Methods;
+            var matches = Enumerable.Range(0, methods.Count).Where(n =>
+            {
+                var method = catalog.Methods[methods.Start + n];
+                const MethodAttributes flags = MethodAttributes.Private | MethodAttributes.Final | MethodAttributes.Virtual | MethodAttributes.SpecialName;
+                const MethodAttributes mask = flags | MethodAttributes.MemberAccessMask | MethodAttributes.Static;
+                return method.Name == getter.MetadataName && ((MethodAttributes)method.Flags & mask) == flags && matchesAccessor(getter, n);
+            }).Take(2).ToArray();
+            return matches is [int offset] && bridges.Add(offset) && !Enumerable.Range(Math.Max(0, range.Start), range.Count)
+                .Any(n => catalog.Properties[n].Get == offset || catalog.Properties[n].Set == offset);
+        }
     }
 
     internal static bool RefModes(IMethodSymbol member, MethodRow method, Metadata catalog, RuntimeTypes runtime)

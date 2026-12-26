@@ -5,7 +5,7 @@
 Keep the line 1 header and any build or evidence fields. Use the actual generator version. The header describes the primary origin only. Use a separate comment above a manual or different method:
 
 ```csharp
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.31.0
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.32.0
 // cpp2cs-method: 0x06000005 | method=hand-slice | evidence=slice | ref=read-5
 ```
 

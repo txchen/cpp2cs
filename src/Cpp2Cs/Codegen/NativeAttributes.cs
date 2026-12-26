@@ -15,7 +15,12 @@ static class NativeAttributes
     public static void Emit(MetadataBuilder builder, ImageRow image, Metadata catalog, RuntimeTypes runtime, Func<int, StorageType?, EntityHandle> constructor, Func<uint, EntityHandle> parent)
     {
         if (image.AttributeCount == 0) return;
-        if (catalog.Version < 29) throw new InvalidDataException("Custom attribute values require metadata version 29 or later.");
+        if (catalog.Version < 29)
+        {
+            // These ranges identify types. Native code supplies the constructors and values.
+            catalog.ValidateAttributeTypes(image);
+            return;
+        }
         string AssemblyName(int definition)
         {
             var row = catalog.Assemblies[catalog.Images[catalog.TypeImages[definition]].Assembly];

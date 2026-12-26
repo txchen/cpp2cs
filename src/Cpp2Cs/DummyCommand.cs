@@ -46,6 +46,8 @@ static class DummyCommand
             foreach (string path in created) File.Delete(path);
             throw;
         }
+        if (catalog.Version < 29 && images.Any(i => i.AttributeCount > 0))
+            Console.Error.WriteLine("Omitted custom attributes. Metadata before version 29 does not encode their values.");
         Console.WriteLine($"Emitted {images.Length} declaration assemblies.");
         if (unresolvedImports.Count != 0)
         {

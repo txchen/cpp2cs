@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.31.0-$rid.tar.gz"
+archive="cpp2cs-v0.32.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.31.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.32.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.31.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.32.0 --source ./packages
 ```
 
 ### Agent skill
@@ -72,7 +72,7 @@ cpp2cs inspect --binary GameAssembly.dll --metadata global-metadata.dat
 cpp2cs dummy --binary GameAssembly.dll --metadata global-metadata.dat --out declarations
 ```
 
-Use the declaration DLLs with AssetRipper and export to `raw-project/`. Keep its `.meta` files. Dummy DLLs contain declarations, not recovered behavior. If a pre-v29 image needs custom attribute values, supply matching external dummy DLLs for recovery.
+Use the declaration DLLs with AssetRipper and export to `raw-project/`. Keep its `.meta` files. Dummy DLLs contain declarations, not recovered behavior. For v27 and v27.1, `dummy`, `scaffold` and `lift` can use the native pair alone. These layouts do not encode custom attribute values. The dummy omits them. Supply matching external declarations with `--dummy` to verify those attributes. Do not mix core libraries from different builds.
 
 **2. Scaffold and lift C# source.**
 
@@ -185,8 +185,8 @@ Check `compiled`, then `parityClean`, then `verified`. No HIGH finding does not 
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.31.0
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.31.0
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.32.0
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.32.0
 ```
 
 Follow the [provenance specification](docs/provenance.md). Mark manual or different methods with `// cpp2cs-method:` and evidence. Mark adaptations with `// mod: <category> - <why>`. Mark reduced behavior with `// fallback:` and open gaps with `// unverified:`. Regenerate the ledger from source:
@@ -280,10 +280,10 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 ## Coverage and triage
 
 - Start with `inspect --summary [--json]` and the native pair. This inventory skips disassembly. Use full `inspect` for method keys.
-- Add `--timings` to `slice`, `lift`, `apply`, `check-method` or `verify` for a JSON line on stderr. Compare load, native extraction, Roslyn emit and parity times in milliseconds. The flag does not change stdout or saved reports.
-- Add `lift --stats` to print a reason histogram and save `liftRejections` in `needs-review.json`. Use `slice --methods-file FILE --compact --out DIR` to write one shorter slice per distinct key.
+- Add `--timings` to `inspect` (including `--summary --json`), `slice`, `lift`, `apply`, `check-method` or `verify` for a JSON line on stderr. Compare load, native extraction, Roslyn emit and parity times in milliseconds. The flag does not change stdout or saved reports.
+- Add `lift --stats` to print a reason histogram and save `liftRejections` in `needs-review.json`. Offline, `selected = declaration_only + lifted bodies + sum(liftRejections)`. A lifted body can still need declaration review. Use `slice --methods-file FILE --compact --out DIR` to write one shorter slice per distinct key.
 - Read `verify` coverage on stdout and in `needs-review.json`. Compare `candidateAssemblies` (SHA-256), `coverage` and `ruleComparisons`. A paired method can still be unresolved. See [coverage definitions](docs/architecture.md#recovery-coverage).
-- Add `audit-assets --original DIR --require-original-coverage` to block if no container decoded or a fatal container error occurred. Check `originalCoverage` for unsupported formats, truncated fields and ambiguous matches.
+- Add `audit-assets --original DIR --require-original-coverage` to block if no container decoded or a fatal container error occurred. The audit reads bundle nodes in bounded slices. Check `originalCoverage` for unsupported formats, truncated fields and ambiguous matches.
 - Add `--json FILE --require-coverage` to `lift-shader` or `verify-shaders` to report and block on incomplete coverage or `// UNLIFTED:` markers. Review compute shaders separately. These gates are opt-in.
 
 ## Command overview

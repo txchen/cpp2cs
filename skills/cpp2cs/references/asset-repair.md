@@ -91,4 +91,4 @@ When porting 2D Unity builds from Windows x64 to arm64 or WebGL (Wasm), audit th
 
 ## Check original coverage
 
-For an audit with `--original`, inspect `originalCoverage`. Review unsupported and failed containers, truncated MonoBehaviour fields and skipped ambiguous matches. Add `--require-original-coverage` to require a decoded container and no fatal container error. A decoded container does not prove every object was read.
+For an audit with `--original`, inspect `originalCoverage`. The audit reads bundle nodes in bounded slices. It counts skipped top-level fields without retaining a diagnostic per field. Review unsupported and failed containers, truncated MonoBehaviour fields and skipped ambiguous matches. Add `--require-original-coverage` to require a decoded container and no fatal container error. A decoded container does not prove every object was read.

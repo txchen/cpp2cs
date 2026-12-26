@@ -80,7 +80,7 @@ public class NativeCoreCliTests
     }
 
     [Fact]
-    public void WriteNoDummyFilesWhenTheSecondImageNeedsAttributeEvidence()
+    public void WriteNoDummyFilesWhenTheSecondImageHasInvalidAttributeRanges()
     {
         var sample = Create();
         sample.Set(20, 40 + 36, 1);
@@ -96,7 +96,7 @@ public class NativeCoreCliTests
     [Theory]
     [InlineData(27)]
     [InlineData(28)]
-    public void RequireLegacyAttributeEvidenceOnlyForReachableImages(int version)
+    public void ValidateLegacyAttributeRangesOnlyForReachableImages(int version)
     {
         var s = Create();
         s.Version = version;
@@ -121,6 +121,126 @@ public class NativeCoreCliTests
             s.Tables[23].AddRange(BinarySample.Words(2));
             File.WriteAllBytes(meta, s.Metadata());
             Assert.Equal(1, Scaffold());
+            return 0;
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RetainTheLiftedBodyAndReportMissingLegacyAttributes(bool reuseDummy)
+    {
+        var s = Create();
+        s.Set(20, 36, 1);
+        s.Tables[24].AddRange(BinarySample.Words(0x06000001, 0, 1));
+        s.Tables[25].AddRange(BinarySample.Words(14));
+        s.Set(19, 68, 1);
+        s.Word(176, 17);
+        s.Pointer(704 + 16 * 8, 2512);
+        s.Data(2512, 8, 0, 0x0e8056);
+        s.Pointer(1024, 2560);
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("Label"), 16, 0x04000001));
+        s.Tables[7].AddRange(BinarySample.Words(0, 16, 0));
+        const string label = "A中😀";
+        s.Tables[8].AddRange(BinarySample.Words(label.Length));
+        s.Tables[8].AddRange(System.Text.Encoding.UTF8.GetBytes(label));
+        s.Files((pe, meta) =>
+        {
+            string root = Path.GetDirectoryName(pe)!;
+            string dummy = Path.Combine(root, "dummy"), work = Path.Combine(root, "work");
+            string[] pair = ["--binary", pe, "--metadata", meta];
+            Assert.Equal(0, Program.Main(["dummy", .. pair, "--out", dummy]));
+            using var output = new PEReader(File.OpenRead(Path.Combine(dummy, "Sample.dll")));
+            var reader = output.GetMetadataReader();
+            Assert.Empty(reader.CustomAttributes);
+            var field = reader.GetFieldDefinition(Assert.Single(reader.FieldDefinitions));
+            Assert.Equal(label, System.Text.Encoding.Unicode.GetString(reader.GetBlobBytes(reader.GetConstant(field.GetDefaultValue()).Value)));
+            string[] declarations = reuseDummy ? ["--dummy", dummy] : [];
+            Assert.Equal(2, Program.Main(["lift", .. pair, .. declarations, "--assembly", "Sample.dll", "--out", work, "--stats"]));
+            var report = Reports.Load<Report>(Path.Combine(work, "needs-review.json"));
+            Assert.Contains(report.Items.SelectMany(r => r.Unresolved), u => u.Contains("pre-v29 custom attributes", StringComparison.Ordinal));
+            Assert.Equal(1, report.Coverage!["selected"]);
+            Assert.Equal(0, report.Coverage["declaration_only"]);
+            Assert.Empty(report.LiftRejections!);
+            Assert.Contains("return 1", File.ReadAllText(Path.Combine(work, "src", "Sample.dll", "DoubleConstReturnSample.cs")));
+            Assert.False(Directory.Exists(Path.Combine(work, "verified")));
+            if (reuseDummy)
+            {
+                var changed = output.GetEntireImage().GetContent().ToArray();
+                int start = changed.AsSpan().IndexOf(System.Text.Encoding.Unicode.GetBytes(label));
+                changed[start] = (byte)'B';
+                string other = Directory.CreateDirectory(Path.Combine(root, "other")).FullName;
+                File.WriteAllBytes(Path.Combine(other, "Sample.dll"), changed);
+                Assert.Equal(1, Program.Main(["scaffold", .. pair, "--dummy", other, "--assembly", "Sample.dll", "--out", Path.Combine(root, "bad")]));
+            }
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void ScaffoldAnExplicitValueTypeAgainstTheGeneratedLegacyCore()
+    {
+        var s = Create();
+        s.Set(19, 0, s.Name("Cell"));
+        s.Set(19, 16, 4);
+        s.Set(19, 28, 0x111);
+        s.Set(19, 68, 1);
+        s.Set(19, 80, 1);
+        s.Data(368, 0, 0, 0x110000);
+        s.Data(1536, 24);
+        s.Word(176, 17);
+        s.Pointer(704 + 16 * 8, 2512);
+        s.Data(2512, 7, 0, 0x080006);
+        s.Pointer(1024, 2560);
+        s.Data(2560, 20);
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("Value"), 16, 0x04000001));
+        s.Files((pe, meta) =>
+        {
+            string root = Path.GetDirectoryName(pe)!;
+            string dummy = Path.Combine(root, "dummy"), work = Path.Combine(root, "work");
+            string[] pair = ["--binary", pe, "--metadata", meta];
+            Assert.Equal(0, Program.Main(["dummy", .. pair, "--out", dummy]));
+            Assert.Equal(0, Program.Main(["scaffold", .. pair, "--assembly", "Sample.dll", "--dummy", dummy, "--out", work]));
+            string source = File.ReadAllText(Path.Combine(work, "src", "Sample.dll", "Cell.cs"));
+            Assert.Contains("struct Cell", source);
+            Assert.Contains("FieldOffset(4)", source);
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void ScaffoldLegacyEnumValuesAgainstTheirNativeCore()
+    {
+        var s = Create();
+        s.Set(19, 0, s.Name("SignalKind"));
+        s.Set(19, 16, 13);
+        s.Set(19, 20, 9);
+        s.Set(19, 28, 0x101);
+        s.Set(19, 64, 0);
+        s.Set(19, 68, 2);
+        s.Set(19, 80, 3);
+        s.Tables[5].RemoveRange(0, 32);
+        for (int row = 88; row < s.Tables[19].Count; row += 88)
+            s.Set(19, row + 36, s.Tables[19][row + 36] - 1);
+        s.Word(48, 0);
+        s.Data(368, 0, 0, 0x110000);
+        s.Word(176, 18);
+        s.Pointer(704 + 16 * 8, 2512);
+        s.Data(2512, 7, 0, 0x080606);
+        s.Pointer(704 + 17 * 8, 2528);
+        s.Data(2528, 0, 0, 0x118056);
+        s.Pointer(1024, 2560);
+        s.Data(2560, 16, 0);
+        s.Tables[11].AddRange(BinarySample.Words(s.Name("value__"), 16, 0x04000001, s.Name("Idle"), 17, 0x04000002));
+        s.Tables[7].AddRange(BinarySample.Words(1, 17, 0));
+        s.Tables[8].AddRange(BinarySample.Words(-7));
+        s.Files((pe, meta) =>
+        {
+            string work = Path.Combine(Path.GetDirectoryName(pe)!, "work");
+            Assert.Equal(0, Program.Main(["scaffold", "--binary", pe, "--metadata", meta, "--assembly", "Sample.dll", "--out", work]));
+            string source = File.ReadAllText(Path.Combine(work, "src", "Sample.dll", "SignalKind.cs"));
+            Assert.Contains("enum SignalKind", source);
+            Assert.Contains("@Idle = -7", source);
             return 0;
         });
     }

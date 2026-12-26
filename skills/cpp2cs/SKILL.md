@@ -3,7 +3,7 @@ name: cpp2cs
 description: Recover C# and DLLs from Unity IL2CPP, inspect native slices, lift offline or with model repair, preview method edits with check-method, verify CIL parity, trace reachable stubs and audit provenance. Repair exported Unity assets, audit player data and portability, or inspect, lift and verify DXBC shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Expect `0.31.0`. Work outside the checkout. Keep original inputs and existing candidates unchanged.
+Run `cpp2cs --version`. Expect `0.32.0`. Work outside the checkout. Keep original inputs and existing candidates unchanged.
 
 ## Choose a workflow
 
@@ -24,7 +24,7 @@ Run `cpp2cs --version`. Expect `0.31.0`. Work outside the checkout. Keep origina
 ## Evidence boundaries
 
 - Use the same build, references and assembly selection throughout a workspace. A declaration DLL is not an implementation. Use a model only with authorization.
-- Use `--timings` on slice, lift, apply, check-method or verify to measure stages on stderr.
+- Use `--timings` on inspect, slice, lift, apply, check-method or verify to measure stages on stderr.
 - Report scope, DLL hashes, coverage and open obligations. A draft, clean compile, baseline or partial comparison is not proof. Only a clean full source check publishes verified output.
 - Require zero blocking stubs. Review unresolved roots and missing dependencies. A scene frontier is not a release gate. A clean shader build is not visual evidence.
 - Keep line 1: `// cpp2cs: <origin> | method=<method> | tool=<version>`. It identifies the file, not each method. Mark different or manual work with `// cpp2cs-method:` and evidence. Use `// mod:`, `// fallback:` and `// unverified:` for changes, degradation and gaps. Prioritize risk, not zero manual files.

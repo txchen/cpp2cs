@@ -195,8 +195,8 @@ static class PlayerAssetChecks
             if (tex.ClassId != 28 || tex.TextureFormat is not (1 or 4) || tex.Width <= 0 || tex.Height <= 0) continue;
 
             byte[]? payload = original.ReadPayload(tex);
-            if (payload == null) continue;
-            if (!ImageCodecs.CanEncodePng(tex.Width, tex.Height, payload.Length, tex.TextureFormat == 1)) continue;
+            int length = payload?.Length ?? tex.Payload?.Length ?? 0;
+            if (!ImageCodecs.CanEncodePng(tex.Width, tex.Height, length, tex.TextureFormat == 1)) continue;
             try
             {
                 if (string.IsNullOrWhiteSpace(tex.Name) ||
@@ -214,7 +214,7 @@ static class PlayerAssetChecks
                 string guid = missingGuids[0].ToLowerInvariant();
                 if (!dryRun)
                 {
-                    byte[] pngBytes = ImageCodecs.EncodePng(tex.Width, tex.Height, payload, alpha8: tex.TextureFormat == 1);
+                    byte[] pngBytes = ImageCodecs.EncodePng(tex.Width, tex.Height, payload!, alpha8: tex.TextureFormat == 1);
                     File.WriteAllBytes(outPng, pngBytes);
                     string meta = $$"""
                         fileFormatVersion: 2
@@ -338,7 +338,7 @@ static class PlayerAssetChecks
         }
     }
 
-    static string NormalizeAssemblyName(string? name)
+    internal static string NormalizeAssemblyName(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return "Assembly-CSharp";
         return name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
@@ -357,6 +357,19 @@ static class PlayerAssetChecks
         return "Assembly-CSharp";
     }
 
+    internal static HashSet<long> ExportedBehaviourIds(string[] files)
+    {
+        HashSet<long> ids = [];
+        foreach (string path in files)
+        {
+            if (!MountedScripts.IsScriptAsset(Path.GetExtension(path).ToLowerInvariant()) || !File.Exists(path)) continue;
+            foreach (string line in File.ReadLines(path))
+                if (line.StartsWith("--- !u!114 &", StringComparison.Ordinal) && DocHeader.Match(line) is { Success: true } header &&
+                    long.TryParse(header.Groups[2].Value, out long id)) ids.Add(id);
+        }
+        return ids;
+    }
+
     static void RepairMonoBehaviourFields(
         string[] files,
         PlayerData original,
@@ -366,12 +379,7 @@ static class PlayerAssetChecks
         IReadOnlyDictionary<string, string>? plannedText,
         IReadOnlyDictionary<string, (string Assembly, string Namespace, string Class)>? plannedScripts)
     {
-        var groups = original.MonoBehaviours
-            .Where(mb => !string.IsNullOrWhiteSpace(mb.ScriptClassName))
-            .GroupBy(mb => (mb.PathId, Assembly: NormalizeAssemblyName(mb.ScriptAssembly), Namespace: mb.ScriptNamespace ?? "", Class: mb.ScriptClassName!)).ToArray();
-        original.AmbiguousMatches += groups.Count(g => g.Count() > 1);
-        var byIdentity = groups.Where(g => g.Count() == 1 && g.Single().Fields.Count != 0)
-            .ToDictionary(g => g.Key, g => g.Single());
+        var byIdentity = original.MonoBehaviours;
         if (byIdentity.Count == 0) return;
 
         var asmdefs = files.Where(f => f.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase) && File.Exists(f))
@@ -433,7 +441,7 @@ static class PlayerAssetChecks
             var headers = DocHeader.Matches(text);
             if (headers.Count == 0) continue;
 
-            var sb = new StringBuilder(text.Length);
+            var sb = new StringBuilder(audit ? 0 : text.Length);
             int cursor = 0;
             bool changed = false;
             List<string> restoredFields = [];
@@ -452,16 +460,17 @@ static class PlayerAssetChecks
                 if (exportCounts.GetValueOrDefault(key) != 1 || !byIdentity.TryGetValue(key, out var mb)) continue;
 
                 List<string> toInsert = [];
-                foreach (var (fieldName, fieldVal) in mb.Fields)
+                foreach (var (fieldName, fieldVal) in mb)
                 {
                     if (Regex.IsMatch(doc, $@"(?m)^[ \t]*{Regex.Escape(fieldName)}:")) continue;
                     if (fieldVal.Kind == "pptr" && fieldVal.PPtrFileId != 0)
                         continue; // Never rewrite unresolvable external PPtrs into local fileIDs.
+                    restoredFields.Add($"{pathId}.{fieldName}");
+                    if (audit) { changed = true; continue; }
                     string yaml = fieldVal.Kind == "string"
                         ? FormatYamlString(fieldVal.YamlValue)
                         : fieldVal.YamlValue;
                     toInsert.Add($"  {fieldName}: {yaml}");
-                    restoredFields.Add($"{pathId}.{fieldName}");
                 }
                 if (toInsert.Count != 0)
                 {

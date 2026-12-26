@@ -20,6 +20,10 @@ static class AssemblyRecovery
         review.Reason == "unknown" && review.Findings.Length == 0 && review.Diagnostics.Length == 0 &&
         review.Unresolved is [BodyParity.DeclarationObligation or AssemblyObligation];
 
+    static bool IsDeclaration(MethodRow method) =>
+        ((MethodAttributes)method.Flags & (MethodAttributes.PinvokeImpl | MethodAttributes.Abstract)) != 0 ||
+        (method.Implementation & (int)(MethodImplAttributes.InternalCall | MethodImplAttributes.CodeTypeMask)) != 0;
+
     static string Rejection(MethodContract? body)
     {
         if (body == null || body.Entry == 0) return "no_native_entry";
@@ -62,15 +66,29 @@ static class AssemblyRecovery
                 var rows = catalog.Assemblies[image.Assembly].References;
                 foreach (int i in Enumerable.Range(Math.Max(0, rows.Start), rows.Count))
                     names.Add(catalog.Assemblies[catalog.ReferencedAssemblies[i]].Name);
-                if (!files.ContainsKey(name))
+                bool omitAttributes = verb == "verify" && supplied != null;
+                bool target = targets.ContainsKey(name);
+                bool hasFile = files.TryGetValue(name, out var existing);
+                bool checkDummy = hasFile && catalog.Version < 29 && (target || !compilerReferences.ContainsKey(name));
+                bool needsContracts = !target && (!hasFile || checkDummy) &&
+                    (NativeAssembly.IsCoreLibrary(image, catalog) || NativeAssembly.NeedsAttributeGetters(image, catalog, runtime));
+                byte[]? native = null;
+                if (!hasFile)
                 {
-                    bool omitAttributes = verb == "verify" && supplied != null;
-                    byte[] bytes = NativeAssembly.EmitDeclarationView(image, catalog, runtime, allowOmittedAttributes: omitAttributes);
-                    if (targets.ContainsKey(name)) nativeDeclarations.Add(name, bytes);
-                    files.Add(name, MetadataReference.CreateFromImage(bytes));
-                    if (!targets.ContainsKey(name) && (NativeAssembly.IsCoreLibrary(image, catalog) || NativeAssembly.NeedsAttributeGetters(image, catalog, runtime)))
-                        compilerContracts[files[name]] = MetadataReference.CreateFromImage(NativeAssembly.EmitCompilerReference(image, catalog, runtime, allowOmittedAttributes: omitAttributes));
+                    native = NativeAssembly.EmitDeclarationView(image, catalog, runtime, omitAttributes);
+                    files.Add(name, MetadataReference.CreateFromImage(native));
                 }
+                else if (checkDummy && (target || needsContracts))
+                {
+                    // Reusing our dummy must not turn omitted attributes into evidence or discard compiler contracts.
+                    using var stream = OpenReference(existing!.FilePath!);
+                    using var view = new PEReader(stream);
+                    if (view.GetMetadataReader().CustomAttributes.Count == 0)
+                        native = NativeAssembly.MatchingDummy(image, catalog, runtime, view);
+                }
+                if (native != null && target) nativeDeclarations.Add(name, native);
+                if (native != null && needsContracts)
+                    compilerContracts[files[name]] = MetadataReference.CreateFromImage(NativeAssembly.EmitCompilerReference(image, catalog, runtime, omitAttributes));
             }
             if (files.TryGetValue(name, out var file))
             {
@@ -106,7 +124,7 @@ static class AssemblyRecovery
         var recorded = editSource && File.Exists(ownershipPath) ? Reports.Load<Dictionary<string, string[]>>(ownershipPath) : [];
         Dictionary<string, string[]> acceptedBodies = [];
         Dictionary<string, string?> startingSource = [];
-        int acceptedBodyCount = 0, revertedBodyCount = 0;
+        HashSet<string> lifted = [];
         Dictionary<string, byte[]> outputs = new(StringComparer.OrdinalIgnoreCase);
         void Stage(string path, byte[] bytes)
         {
@@ -215,7 +233,7 @@ static class AssemblyRecovery
         {
             int index = indices[key];
             var method = catalog.Methods[index];
-            bool declaration = ((MethodAttributes)method.Flags & (MethodAttributes.PinvokeImpl | MethodAttributes.Abstract)) != 0 || (method.Implementation & 0x1003) != 0;
+            bool declaration = IsDeclaration(method);
             bool direct = reg.Entries[index] != 0;
             var body = session != null && direct && !declaration ? Group(key)[0] : contracts.GetValueOrDefault(key)?[0];
             return new(key, compileErrors == null && pairedMethods.Contains(key), direct, genericBodies.Contains(index),
@@ -238,11 +256,12 @@ static class AssemblyRecovery
                 if (coverage.GenericOnlyOrShared) shared++;
                 if (coverage.DirectEntry || coverage.GenericOnlyOrShared) available++;
                 if (coverage.OpaqueOrIncomplete) incomplete++;
-                if (!open.TryGetValue(key, out var review)) continue;
-                if (coverage.Paired && !coverage.DeclarationOnly && coverage.DirectEntry) partial++;
-                if (!stats || coverage.DeclarationOnly) continue;
-                if (reverted.TryGetValue(key, out string? reason)) reasons.Add(reason);
-                else if (review.Reason == "compile") reasons.Add("compile_failed");
+                var review = open.GetValueOrDefault(key);
+                if (review != null && coverage.Paired && !coverage.DeclarationOnly && coverage.DirectEntry) partial++;
+                if (!stats || coverage.DeclarationOnly || lifted.Contains(key) || repair != null && review == null) continue;
+                if (review?.Reason == "compile") reasons.Add("compile_failed");
+                else if (reverted.TryGetValue(key, out string? reason)) reasons.Add(reason);
+                else if (review == null && fillStubs) reasons.Add("not_filled");
                 else if (!coverage.DirectEntry) reasons.Add(coverage.GenericOnlyOrShared ? "generic_without_direct_entry" : "no_native_entry");
                 else if (tiers.GetValueOrDefault(key) != "unclassified") reasons.Add("open_obligation");
                 else reasons.Add(Rejection(contracts.GetValueOrDefault(key)?[0]));
@@ -464,7 +483,7 @@ static class AssemblyRecovery
                     string key = $"{image.Name}!0x{method.Token:X8}";
                     if (verb == "verify" && selectedMethods != null && !Selected(key)) continue;
                     if (slices.HasGeneratedChildren(j)) Contract(key);
-                    tiers.TryAdd(key, member.IsAbstract || member.IsExtern ? "T0a declaration" : "unclassified");
+                    tiers.TryAdd(key, IsDeclaration(method) ? "T0a declaration" : "unclassified");
                     if (((MethodAttributes)method.Flags & MethodAttributes.PinvokeImpl) != 0 ||
                         member.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove or MethodKind.ExplicitInterfaceImplementation or MethodKind.Constructor or MethodKind.StaticConstructor) || member.IsAbstract || member.IsExtern || reg.Entries[j] == 0) continue;
                     PhysicalMethod trace;
@@ -844,7 +863,7 @@ static class AssemblyRecovery
                     initializers.Remove(token);
                     expressions.Remove(bad.Index);
                     tiers[key] = "unclassified";
-                    if (offlineLift && Selected(key)) { revertedBodyCount++; reverted[key] = "compile_reverted"; }
+                    if (offlineLift && Selected(key)) reverted[key] = "compile_reverted";
                     changed.Add(ti);
                 }
                 foreach (int ti in changed)
@@ -911,7 +930,6 @@ static class AssemblyRecovery
                             surviving.Add(edit);
                         else
                         {
-                            revertedBodyCount += edit.Keys.Length;
                             foreach (string rk in edit.Keys) { tiers[rk] = "unclassified"; reverted[rk] = "compile_reverted"; }
                         }
                     }
@@ -1003,9 +1021,6 @@ static class AssemblyRecovery
 
             if (offlineLift)
             {
-                int ProposedCount() => methods.Count(m => bodies.ContainsKey(m.Method.MetadataToken) &&
-                    Selected($"{image.Name}!0x{catalog.Methods[m.Index].Token:X8}")) + fieldLikeEventTokens.Count;
-                int proposed = fillStubs ? 0 : ProposedCount();
                 while (true)
                 {
                     HashSet<int> affected = [];
@@ -1016,7 +1031,6 @@ static class AssemblyRecovery
                         {
                             activeStubEdits.Remove(bad);
                             affected.Add(bad.TreeIndex);
-                            revertedBodyCount += bad.Keys.Length;
                             foreach (string key in bad.Keys)
                             {
                                 tiers[key] = "unclassified";
@@ -1045,6 +1059,7 @@ static class AssemblyRecovery
                                 fieldLikeEvents.Remove(evTok);
                                 foreach (var paired in fieldLikeEventTokens.Where(p => p.Value == evTok).Select(p => p.Key).ToArray())
                                 {
+                                    reverted[paired] = reverted[key];
                                     fieldLikeEventTokens.Remove(paired);
                                     tiers[paired] = "unclassified";
                                 }
@@ -1064,16 +1079,18 @@ static class AssemblyRecovery
                     imageCheck = CheckImage(bytes, candidateRef, selectedMethods, selectedTypes, imageChecks, compilation, probe: false, stageDrafts: false);
                 }
                 if (activeStubEdits != null)
-                    acceptedBodyCount += activeStubEdits.Sum(e => e.Keys.Length);
+                    lifted.UnionWith(activeStubEdits.SelectMany(e => e.Keys));
                 else
                 {
-                    int accepted = ProposedCount();
-                    acceptedBodyCount += accepted;
-                    revertedBodyCount += proposed - accepted;
                     foreach (var (j, member) in methods)
                     {
                         string key = $"{image.Name}!0x{catalog.Methods[j].Token:X8}";
-                        if (!Selected(key) || member.IsAbstract || member.IsExtern || bodies.ContainsKey(member.MetadataToken) || fieldLikeEventTokens.ContainsKey(key)) continue;
+                        if (!Selected(key) || member.IsAbstract || member.IsExtern) continue;
+                        if (bodies.ContainsKey(member.MetadataToken) || fieldLikeEventTokens.ContainsKey(key))
+                        {
+                            lifted.Add(key);
+                            continue;
+                        }
                         if (contracts.TryGetValue(key, out var group))
                         {
                             string draftPath = $"drafts/{folder}/0x{catalog.Methods[j].Token:X8}.txt";
@@ -1131,7 +1148,7 @@ static class AssemblyRecovery
                     var module = type?.ContainingModule.GetMetadata();
                     return storageDefinitions[index] = type == null || module == null ? null : new(module.GetMetadataReader(), MetadataTokens.TypeDefinitionHandle(type.MetadataToken & 0xffffff), !compilerReferences.ContainsKey(dependency) && reader.GetMetadataReference(type.ContainingAssembly) == files.GetValueOrDefault(dependency));
                 }
-                bool omittedAttributes = declarationBytes != null && catalog.Version < 29 && image.AttributeCount > 0;
+                bool omittedAttributes = catalog.Version < 29 && image.AttributeCount > 0 && originalMetadata.CustomAttributes.Count == 0;
                 bool implementation = candidate.Identity.Equals(original.Identity) && !candidate.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.ReferenceAssemblyAttribute");
                 bool globals = !omittedAttributes && implementation && (declarationBytes == null ? DeclarationMetadata.Matches(originalPe, managedPe, globalsOnly: true) : DeclarationMetadata.NativeGlobalsMatch(originalPe, managedPe, compilation));
                 Dictionary<string, MethodContract?> generatedMatches = [];
@@ -1413,7 +1430,7 @@ static class AssemblyRecovery
         void ResetBuild()
         {
             builtReferences.Clear(); compiled.Clear(); items.Clear(); outputs.Clear(); snapshot.Clear(); tiers.Clear();
-            count = 0; passed = 0; acceptedBodyCount = 0; revertedBodyCount = 0; completedChecks.Clear(); reverted.Clear(); pairedMethods.Clear();
+            count = 0; passed = 0; lifted.Clear(); completedChecks.Clear(); reverted.Clear(); pairedMethods.Clear();
         }
         void BuildSelection(string[] names)
         {
@@ -1462,6 +1479,7 @@ static class AssemblyRecovery
             }
             if (items.Count == 0) throw new InvalidDataException("Unknown method key.");
             Directory.CreateDirectory(dir);
+            lifted.Clear();
             SaveReport(items.Count, 0);
             return 2;
         }
@@ -1492,12 +1510,13 @@ static class AssemblyRecovery
         Reports.Triage(items, known, baselinePath != null, baselineOutput, input, policy, count == indices.Count, e => completedChecks.Contains((e.Method, e.Code)));
         if (scripts) Reports.Save(Path.Combine(dir, "script-identity-map.json"), ScriptIdentityMap.Create(compiled.Select(p => (targets[p.Key].Name, p.Value))));
         repair?.Cancellation.ThrowIfCancellationRequested();
+        lifted.RemoveWhere(key => IsDeclaration(catalog.Methods[indices[key]]));
         SaveReport(count, passed);
         if ((verb == "verify" || repair != null) && supplied == null && !isScoped && count == indices.Count && passed == count && items.Count == 0) Workspace.Publish(dir, snapshot);
         if (hasTypeFilter)
             Console.WriteLine($"scoped verify: {selectedTypes!.Count} types ({count}/{indices.Count} methods); verified/ publication disabled");
         if (verb == "lift" && repair == null)
-            Console.WriteLine($"{(fillStubs ? "filled stubs" : "lifted bodies")}: {acceptedBodyCount} (reverted {revertedBodyCount})");
+            Console.WriteLine($"{(fillStubs ? "filled stubs" : "lifted bodies")}: {lifted.Count} (reverted {reverted.Count})");
         Console.WriteLine(string.Join("; ", tiers.Where(p => Selected(p.Key)).GroupBy(p => p.Value).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Key} {g.Count()}/{count}")));
         Console.WriteLine($"checked {count}; passed {passed}; findings {items.Sum(r => r.Findings.Length)}");
         if (submission != null)

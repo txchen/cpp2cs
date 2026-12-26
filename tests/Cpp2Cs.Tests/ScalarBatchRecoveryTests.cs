@@ -97,12 +97,15 @@ public class ScalarBatchRecoveryTests
             string Header(string method, string version) => $"// cpp2cs: Sample.dll!0x02000001 | method={method} | tool={version} | upstream=Example";
             string original = File.ReadAllText(source);
             File.WriteAllText(source, Header(before, "0.9.0") + original[original.IndexOf('\n')..]);
-            Assert.Equal(exitCode, Program.Main(["lift", "--tier", "1", "--fill-stubs", .. args]));
+            Assert.Equal(exitCode, Program.Main(["lift", "--tier", "1", "--fill-stubs", "--stats", .. args]));
+            Report Stats() => Reports.Load<Report>(Path.Combine(work, "needs-review.json"));
+            Assert.Empty(Stats().LiftRejections!);
             string filled = File.ReadAllText(source);
             Assert.StartsWith(Header(after, before == "hand-slice" ? "0.9.0" : SourceHeader.ToolVersion) + "\n", filled);
             Assert.Single(File.ReadLines(source), line => line.StartsWith("// cpp2cs:", StringComparison.Ordinal));
             Assert.Contains("return 1d;", filled);
-            Assert.Equal(exitCode, Program.Main(["lift", "--fill-stubs", .. args]));
+            Assert.Equal(exitCode, Program.Main(["lift", "--fill-stubs", "--stats", .. args]));
+            Assert.Equal(1, Stats().LiftRejections!.Values.Sum());
             Assert.Equal(filled, File.ReadAllText(source));
             return 0;
         });

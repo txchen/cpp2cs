@@ -10,7 +10,7 @@ sealed record AssetReport(int SchemaVersion, string Command, AssetCount[] Counts
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public OriginalCoverage? OriginalCoverage { get; init; }
 }
-sealed record OriginalCoverage(int Scanned, int Decoded, int Unsupported, int Failed, int TruncatedMonoBehaviourFields, int SkippedAmbiguousMatches);
+sealed record OriginalCoverage(int Scanned, int Decoded, int Unsupported, int Failed, long TruncatedMonoBehaviourFields, int SkippedAmbiguousMatches);
 
 static class AssetCommands
 {
@@ -89,11 +89,11 @@ static class AssetCommands
         try
         {
             string[] rawFiles = AssetPaths.ProjectFiles(project);
-            var playerOriginal = original == null ? null : PlayerData.Load(original);
+            var playerOriginal = original == null ? null : PlayerData.Load(original, repair ? null : PlayerAssetChecks.ExportedBehaviourIds(rawFiles));
             var sprites = original == null ? null : SpriteIndex.Load(AssetPaths.Entries(original).Where(p =>
                 (p.EndsWith(".assets", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) &&
                 File.Exists(p) && !playerOriginal!.FailedContainers.Contains(p)).ToArray());
-            var playerBuilt = builtData == null ? null : PlayerData.Load(builtData);
+            var playerBuilt = builtData == null ? null : PlayerData.Load(builtData, new HashSet<long>());
             if (output != null)
             {
                 string parent = Directory.CreateDirectory(Path.GetDirectoryName(output)!).FullName;

@@ -74,7 +74,7 @@ static class Declarations
                     }
                     else
                     {
-                        string val = Constant(p.Type, p.ExplicitDefaultValue);
+                        string val = p.ExplicitDefaultValue == null ? "null" : Constant(p.Type, p.ExplicitDefaultValue);
                         if (p.Type.SpecialType is SpecialType.System_Byte or SpecialType.System_SByte or SpecialType.System_Int16 or SpecialType.System_UInt16)
                             val = "(" + Type(p.Type) + ")" + (val.StartsWith('-') ? "(" + val + ")" : val);
                         optionalAttributes += "[global::System.Runtime.InteropServices.DefaultParameterValue(" + val + ")] ";

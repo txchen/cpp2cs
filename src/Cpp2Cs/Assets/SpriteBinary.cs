@@ -40,6 +40,11 @@ internal sealed class SpriteReader(ReadOnlyMemory<byte> data, bool big = false)
     }
 }
 
+internal readonly record struct SerializedFile(long Length, Func<long, int, byte[]> Slice)
+{
+    public SerializedFile(Stream stream) : this(stream.Length, (offset, count) => SpriteBinary.Slice(stream, offset, count)) { }
+}
+
 internal static class SpriteBinary
 {
     internal const int MaxSlice = 512 * 1024 * 1024;
@@ -51,10 +56,10 @@ internal static class SpriteBinary
         byte[] bytes = new byte[count]; file.ReadExactly(bytes); return bytes;
     }
 
-    public static void Read(Stream file, Action<(string, long), float[]> add)
+    public static void Read(SerializedFile file, Action<(string, long), float[]> add)
     {
         if (file.Length < 48) return;
-        var bytes = Slice(file, 0, 48);
+        var bytes = file.Slice(0, 48);
         if (BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(8)) != 22) return;
         var header = new SpriteReader(bytes, true);
         header.Take(16);
@@ -64,8 +69,8 @@ internal static class SpriteBinary
         if (header.Long() != file.Length) throw new InvalidDataException("Invalid serialized file size.");
         long start = header.Long();
         header.Take(8);
-        if (start < 48 || start > file.Length || metadata > start - 48) throw new InvalidDataException("Invalid object data offset.");
-        var r = new SpriteReader(Slice(file, 48, metadata), big);
+        if (start < 48 || start > file.Length || metadata < 0 || metadata > start - 48) throw new InvalidDataException("Invalid object data offset.");
+        var r = new SpriteReader(file.Slice(48, metadata), big);
         r.Terminated(); r.Take(4);
         bool tree = r.Byte() != 0;
         var classes = new int[r.Count(23)];
@@ -82,8 +87,8 @@ internal static class SpriteBinary
             r.Align(); r.Take(8);
             long relative = r.Long(); int size = r.Int(), type = r.Int();
             if ((uint)type >= classes.Length || classes[type] != 213) continue;
-            if (relative < 0 || relative > file.Length - start || (uint)size > file.Length - start - relative) continue;
-            try { ReadSprite(new(Slice(file, start + relative, size), big), big, add); }
+            if (relative < 0 || relative > file.Length - start || size < 0 || size > file.Length - start - relative) continue;
+            try { ReadSprite(new(file.Slice(start + relative, size), big), big, add); }
             catch (InvalidDataException) { continue; }
         }
     }

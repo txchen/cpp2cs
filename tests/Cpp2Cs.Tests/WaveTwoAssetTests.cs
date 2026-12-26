@@ -54,6 +54,51 @@ public sealed class WaveTwoAssetTests : IDisposable
         Assert.Equal(new OriginalCoverage(3, 1, 1, 1, 5, 0), Reports.Load<AssetReport>(Report).OriginalCoverage);
     }
 
+    sealed class SparseBundle(byte[] prefix, long padding) : MemoryStream(prefix)
+    {
+        public override long Length => base.Length + padding;
+    }
+
+    [Fact]
+    public void RejectNegativeSliceLengthInLargeBundleNode()
+    {
+        const long padding = 3L << 30;
+        byte[] prefix = BuildUncompressedUnityFsBundle([("CAB", new byte[48], 4)], padding);
+        using var stream = new SparseBundle(prefix, padding);
+        SerializedFile node = default;
+        SpriteBundle.ReadNodes(stream, (file, _, _) => node = file);
+        Assert.Equal(padding + 48, node.Length);
+        Assert.Throws<InvalidDataException>(() => node.Slice(48, int.MinValue));
+    }
+
+    [Fact]
+    public void AuditLargeBundlesWithoutKeepingTextureBytesOrUnmatchedFields()
+    {
+        const int count = 8192;
+        byte[] file = BuildSerializedFile("2022.3.0f1",
+            [(2, 28, "Image", 1, 1, 4, 0, 1, [], "archive:/CAB/data.resS", 16, 4),
+             (3, 28, "SampleInline", 1, 1, 4, 0, 1, [1, 2, 3, 4], "", 0, 0)],
+            [], [], (100, "Runner", 2.5f, new string('x', 256), true, -2, 0, 0), count);
+        int label = file.AsSpan().IndexOf(BinarySample.Words(unchecked((int)0x80000348), 6, -1));
+        BinarySample.Put(file, label, 0);
+        byte[] resource = new byte[1024 * 1024];
+        resource[16] = 42;
+        WriteFile(Original, "one.bundle", BuildUncompressedUnityFsBundle([("CAB", file, 4), ("data.resS", resource, 0)]));
+        var index = PlayerData.Load(Original, new HashSet<long> { 100 });
+        Assert.All(index.Textures, t => Assert.True(t.Payload is { Length: 4, Data: null }));
+        Assert.Equal("speed", Assert.Single(Assert.Single(index.MonoBehaviours).Value).Key);
+        Assert.Equal(4L * count, index.TruncatedFields);
+
+        const string guid = "0123456789abcdef0123456789abcdef";
+        WriteText(Project, "Assets/Runner.cs", "public class Runner { public float speed; }");
+        WriteText(Project, "Assets/Runner.cs.meta", $"guid: {guid}");
+        WriteText(Project, "Assets/One.unity", $"--- !u!114 &100\nMonoBehaviour:\n  m_Script: {{fileID: 11500000, guid: {guid}}}\n");
+        Assert.Contains("MONOBEHAVIOUR_FIELD_DROPPED", RunAudit("--original", Original));
+        WriteFile(Original, "two.assets", file);
+        Assert.DoesNotContain("MONOBEHAVIOUR_FIELD_DROPPED", RunAudit("--original", Original));
+        Assert.Equal(new OriginalCoverage(2, 2, 0, 0, 8L * count, count), Reports.Load<AssetReport>(Report).OriginalCoverage);
+    }
+
     [Fact]
     public void RestoreOnlyAlignedColorTexturesWithUniqueOriginalEvidence()
     {
@@ -403,14 +448,14 @@ public sealed class WaveTwoAssetTests : IDisposable
         byte[] sfBundle = BuildSerializedFile(
             unityVersion: "2022.3.0f1",
             textures: [
-                (1L, 28, "NestedTex", 1, 1, 4, 0, 1, [], "archive:/CAB-test/textures/shared.resS", 0UL, 4u),
+                (1L, 28, "NestedTex", 1, 1, 4, 0, 1, [], "archive:/CAB-test/textures/shared.resS", 2UL, 4u),
                 (2L, 28, "MissingTex", 1, 1, 4, 0, 1, [], "archive:/CAB-test/missing/shared.resS", 0UL, 4u)
             ],
             resources: [], runtimeInits: [], monoBehaviour: null);
         byte[] bundle = BuildUncompressedUnityFsBundle([
             ("CAB-test", sfBundle, 4),
             ("shared.resS", [1, 1, 1, 1], 0),
-            ("textures/shared.resS", [9, 8, 7, 6], 0)
+            ("textures/shared.resS", [0, 0, 9, 8, 7, 6, 0], 0)
         ]);
         string bundleDir = Path.Combine(root, "orig_bundle");
         WriteFile(bundleDir, "test.bundle", bundle);
@@ -840,7 +885,7 @@ public sealed class WaveTwoAssetTests : IDisposable
         return sample;
     }
 
-    static byte[] BuildUncompressedUnityFsBundle((string Name, byte[] Data, int Flags)[] nodes)
+    static byte[] BuildUncompressedUnityFsBundle((string Name, byte[] Data, int Flags)[] nodes, long padding = 0)
     {
         static void WriteBeInt(MemoryStream ms, int v) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteInt32BigEndian(b, v); ms.Write(b); }
         static void WriteBeLong(MemoryStream ms, long v) { Span<byte> b = stackalloc byte[8]; BinaryPrimitives.WriteInt64BigEndian(b, v); ms.Write(b); }
@@ -850,17 +895,17 @@ public sealed class WaveTwoAssetTests : IDisposable
         var dir = new MemoryStream();
         dir.Write(new byte[16]); // uncompressedDataHash
         WriteBeInt(dir, 1);      // 1 block
-        long totalLen = nodes.Sum(n => (long)n.Data.Length);
+        long totalLen = nodes.Sum(n => (long)n.Data.Length) + padding;
         WriteBeInt(dir, (int)totalLen);
         WriteBeInt(dir, (int)totalLen);
         WriteBeShort(dir, 0); // uncompressed
 
         WriteBeInt(dir, nodes.Length);
         long cursor = 0;
-        foreach (var (name, data, flags) in nodes)
+        foreach (var (index, (name, data, flags)) in nodes.Index())
         {
             WriteBeLong(dir, cursor);
-            WriteBeLong(dir, data.Length);
+            WriteBeLong(dir, data.Length + (index == nodes.Length - 1 ? padding : 0));
             WriteBeInt(dir, flags);
             dir.Write(Encoding.UTF8.GetBytes(name));
             dir.WriteByte(0);
@@ -875,7 +920,7 @@ public sealed class WaveTwoAssetTests : IDisposable
         WriteBeInt(header, 6); // version 6 (no 16-byte align)
         header.Write("5.x.x\0"u8);
         header.Write("2022.3.0f1\0"u8);
-        long totalFileSize = header.Length + 20 + dirBytes.Length + dataBytes.Length;
+        long totalFileSize = header.Length + 20 + dirBytes.Length + dataBytes.Length + padding;
         WriteBeLong(header, totalFileSize);
         WriteBeInt(header, dirBytes.Length);
         WriteBeInt(header, dirBytes.Length);
@@ -890,7 +935,7 @@ public sealed class WaveTwoAssetTests : IDisposable
         (long PathId, int ClassId, string Name, int W, int H, int Format, int Filter, int Images, byte[] Inline, string StreamPath, ulong StreamOff, uint StreamSize)[] textures,
         (string Path, int FileId, long PathId)[] resources,
         (string Asm, string Ns, string Cls, string Method, int LoadType)[] runtimeInits,
-        (long PathId, string ScriptClass, float Speed, string Label, bool Flag, sbyte SignedByte, int ExtFileId, long ExtPathId)? monoBehaviour)
+        (long PathId, string ScriptClass, float Speed, string Label, bool Flag, sbyte SignedByte, int ExtFileId, long ExtPathId)? monoBehaviour, int behaviourCount = 1)
     {
         static void Align(MemoryStream ms) { while (ms.Length % 4 != 0) ms.WriteByte(0); }
         static void WriteInt(MemoryStream ms, int v) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteInt32LittleEndian(b, v); ms.Write(b); }
@@ -1017,7 +1062,8 @@ public sealed class WaveTwoAssetTests : IDisposable
             dataMs.WriteByte(mb.Flag ? (byte)1 : (byte)0); Align(dataMs);
             dataMs.WriteByte(unchecked((byte)mb.SignedByte)); Align(dataMs);
             WriteInt(dataMs, mb.ExtFileId); WriteLong(dataMs, mb.ExtPathId);
-            objects.Add((mb.PathId, start, (int)(dataMs.Length - start), ti));
+            for (int i = 0; i < behaviourCount; i++)
+                objects.Add((mb.PathId + i, start, (int)(dataMs.Length - start), ti));
         }
 
         var metaMs = new MemoryStream();

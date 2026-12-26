@@ -33,6 +33,14 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
     public static byte[] EmitDeclarationView(ImageRow image, Metadata catalog, RuntimeTypes runtime, bool allowOmittedAttributes = false) =>
         new NativeAssembly(image, catalog, runtime).Build(allowUnresolvedImports: true, allowOmittedAttributes: allowOmittedAttributes);
 
+    internal static byte[]? MatchingDummy(ImageRow image, Metadata catalog, RuntimeTypes runtime, PEReader supplied)
+    {
+        byte[] emitted;
+        try { emitted = EmitDeclarationView(image, catalog, runtime); }
+        catch (InvalidDataException) { return null; } // A supplied declaration can fill a gap in the native data.
+        return supplied.GetEntireImage().GetContent().AsSpan().SequenceEqual(emitted) ? emitted : null;
+    }
+
     internal static (MethodAttributes Flags, MethodImplAttributes Implementation) UnresolvedImport(MethodRow method) =>
         ((MethodAttributes)method.Flags & ~MethodAttributes.PinvokeImpl,
         (MethodImplAttributes)method.Implementation & ~(MethodImplAttributes.CodeTypeMask | MethodImplAttributes.ManagedMask |

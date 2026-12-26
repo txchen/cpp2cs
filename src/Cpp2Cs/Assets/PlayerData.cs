@@ -17,11 +17,10 @@ sealed record TextureRecord(
     int MipCount,
     int FilterMode,
     int ImageCount,
-    byte[] InlineData,
     string StreamPath,
     ulong StreamOffset,
     uint StreamSize,
-    byte[]? BundleStreamData = null)
+    SpriteBundle.Payload? Payload)
 {
     public bool IsReadable { get; init; }
     public int Dimension { get; init; }
@@ -36,20 +35,7 @@ sealed record RuntimeInitCallback(string Assembly, string Namespace, string Clas
     public string Key => $"{Assembly}:{Namespace}.{ClassName}.{MethodName} (loadType={LoadType})";
 }
 
-sealed record SerializedFieldValue(string Kind, string YamlValue, int PPtrFileId = 0, long PPtrPathId = 0, string? PPtrExternalFile = null);
-
-sealed record MonoBehaviourRecord(
-    string SourceFile,
-    long PathId,
-    int ScriptFileId,
-    long ScriptPathId,
-    string Name,
-    Dictionary<string, SerializedFieldValue> Fields)
-{
-    public string? ScriptAssembly { get; init; }
-    public string? ScriptClassName { get; init; }
-    public string? ScriptNamespace { get; init; }
-}
+sealed record SerializedFieldValue(string Kind, string YamlValue, int PPtrFileId = 0);
 
 sealed class PlayerData
 {
@@ -84,9 +70,9 @@ sealed class PlayerData
         [1121] = "m_PrefabInstance", [1138] = "m_PrefabAsset", [1152] = "FileSize", [1161] = "Hash128"
     };
 
-    readonly record struct TypeTreeNode(byte Level, string Type, string Name, int ByteSize, int MetaFlag);
-    readonly record struct TypeEntry(int ClassId, TypeTreeNode[] Nodes);
-    readonly record struct ObjectEntry(long PathId, long Offset, int Size, int TypeIndex);
+    readonly record struct TypeTreeNode(string Type, string Name, int MetaFlag);
+    readonly record struct TypeEntry(int ClassId, TypeTreeNode[]? Nodes);
+    readonly record struct PendingBehaviour(long PathId, string ScriptFile, long ScriptId, Dictionary<string, SerializedFieldValue>? Fields);
 
     public string RootDirectory { get; }
     public List<TextureRecord> Textures { get; } = [];
@@ -95,19 +81,20 @@ sealed class PlayerData
     public int Decoded { get; private set; }
     public int Unsupported { get; private set; }
     public HashSet<string> FailedContainers { get; } = [];
-    public int TruncatedFields { get; private set; }
+    public long TruncatedFields { get; private set; }
     public int AmbiguousMatches { get; set; }
-    public List<MonoBehaviourRecord> MonoBehaviours { get; } = [];
+    public Dictionary<(long PathId, string Assembly, string Namespace, string Class), Dictionary<string, SerializedFieldValue>> MonoBehaviours { get; } = [];
+    readonly IReadOnlySet<long>? auditIds;
     readonly Dictionary<(string File, long PathId), string> objectNames = [];
     readonly Dictionary<(string File, long PathId), (string Assembly, string ClassName, string Namespace)> monoScripts = [];
 
-    PlayerData(string rootDirectory) => RootDirectory = rootDirectory;
+    PlayerData(string rootDirectory, IReadOnlySet<long>? auditIds) => (RootDirectory, this.auditIds) = (rootDirectory, auditIds);
 
-    public static PlayerData Load(string directory)
+    public static PlayerData Load(string directory, IReadOnlySet<long>? auditIds = null)
     {
-        var data = new PlayerData(directory);
+        var data = new PlayerData(directory, auditIds);
         List<(string SourceFile, List<(string Path, int FileId, long PathId)> RawResources, string[] Externals)> pendingResources = [];
-        List<(MonoBehaviourRecord Record, string[] Externals)> pendingMonoBehaviours = [];
+        List<PendingBehaviour> pendingMonoBehaviours = [];
 
         Span<byte> head = stackalloc byte[12];
         foreach (string path in AssetPaths.Entries(directory))
@@ -146,7 +133,7 @@ sealed class PlayerData
                         decoded |= data.ReadSerializedFile(nodeStream, $"{relPath}::{(nodeName.Length != 0 ? nodeName : name)}", ownerDir, readResource, pendingResources, pendingMonoBehaviours));
                 }
                 else if (serialized)
-                    decoded = data.ReadSerializedFile(stream, relPath, ownerDir, null, pendingResources, pendingMonoBehaviours);
+                    decoded = data.ReadSerializedFile(new(stream), relPath, ownerDir, null, pendingResources, pendingMonoBehaviours);
                 if (decoded) data.Decoded++;
                 else data.Unsupported++;
             }
@@ -154,24 +141,6 @@ sealed class PlayerData
             {
                 data.FailedContainers.Add(path);
             }
-        }
-
-        string? ResolveExternalOwner(string sourceKey, string externalPath)
-        {
-            string extNorm = externalPath.Replace('\\', '/').TrimStart('/');
-            if (extNorm.Length == 0) return null;
-            int sep = sourceKey.IndexOf("::", StringComparison.Ordinal);
-            if (sep >= 0)
-            {
-                string bundlePrefix = sourceKey[..(sep + 2)];
-                string nodeRel = extNorm.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
-                    ? extNorm[(extNorm.IndexOf('/', "archive:/".Length) + 1)..]
-                    : extNorm;
-                return bundlePrefix + nodeRel.TrimStart('/');
-            }
-            string dirRel = Path.GetDirectoryName(sourceKey)?.Replace(Path.DirectorySeparatorChar, '/') ?? "";
-            string combined = dirRel.Length == 0 ? extNorm : $"{dirRel}/{extNorm}";
-            return combined;
         }
 
         foreach (var (sourceFile, raw, externals) in pendingResources)
@@ -185,31 +154,48 @@ sealed class PlayerData
                 data.Resources.Add(new(resPath, fileId, pathId, targetFile, objName));
             }
         }
-        foreach (var (mb, externals) in pendingMonoBehaviours)
+        HashSet<(long, string, string, string)> seen = [], ambiguous = [];
+        foreach (var mb in pendingMonoBehaviours)
         {
-            string? scriptFile = mb.ScriptFileId == 0
-                ? mb.SourceFile
-                : (mb.ScriptFileId > 0 && mb.ScriptFileId <= externals.Length ? ResolveExternalOwner(mb.SourceFile, externals[mb.ScriptFileId - 1]) : null);
-            if (scriptFile != null && data.monoScripts.TryGetValue((scriptFile, mb.ScriptPathId), out var script))
-                data.MonoBehaviours.Add(mb with { ScriptAssembly = script.Assembly, ScriptClassName = script.ClassName, ScriptNamespace = script.Namespace });
-            else
-                data.MonoBehaviours.Add(mb);
+            if (!data.monoScripts.TryGetValue((mb.ScriptFile, mb.ScriptId), out var script) || string.IsNullOrWhiteSpace(script.ClassName)) continue;
+            var key = (mb.PathId, script.Assembly, script.Namespace, script.ClassName);
+            if (!seen.Add(key))
+            {
+                ambiguous.Add(key);
+                data.MonoBehaviours.Remove(key);
+            }
+            else if (mb.Fields is { Count: > 0 }) data.MonoBehaviours.Add(key, mb.Fields);
         }
+        data.AmbiguousMatches += ambiguous.Count;
+        data.objectNames.Clear();
+        data.objectNames.TrimExcess();
+        data.monoScripts.Clear();
+        data.monoScripts.TrimExcess();
         return data;
+    }
+
+    static string? ResolveExternalOwner(string sourceKey, string externalPath)
+    {
+        string extNorm = externalPath.Replace('\\', '/').TrimStart('/');
+        if (extNorm.Length == 0) return null;
+        int sep = sourceKey.IndexOf("::", StringComparison.Ordinal);
+        if (sep >= 0)
+        {
+            string bundlePrefix = sourceKey[..(sep + 2)];
+            string nodeRel = extNorm.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
+                ? extNorm[(extNorm.IndexOf('/', "archive:/".Length) + 1)..]
+                : extNorm;
+            return bundlePrefix + nodeRel.TrimStart('/');
+        }
+        string dirRel = Path.GetDirectoryName(sourceKey)?.Replace(Path.DirectorySeparatorChar, '/') ?? "";
+        return dirRel.Length == 0 ? extNorm : $"{dirRel}/{extNorm}";
     }
 
     public byte[]? ReadPayload(TextureRecord texture)
     {
-        if (texture.InlineData.Length != 0) return texture.InlineData;
+        if (texture.Payload is { } payload) return payload.Data;
         if (texture.StreamSize == 0 || string.IsNullOrWhiteSpace(texture.StreamPath)) return null;
         if (texture.StreamSize > SpriteBinary.MaxSlice) return null;
-        if (texture.BundleStreamData != null)
-        {
-            if (texture.StreamOffset > (ulong)texture.BundleStreamData.Length ||
-                texture.StreamSize > (ulong)texture.BundleStreamData.Length - texture.StreamOffset)
-                return null;
-            return texture.BundleStreamData.AsSpan((int)texture.StreamOffset, (int)texture.StreamSize).ToArray();
-        }
         string clean = texture.StreamPath.Replace('\\', '/');
         if (clean.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase))
             return null; // Unresolved archive:/ path must not fall back to filesystem.
@@ -251,12 +237,12 @@ sealed class PlayerData
         catch (JsonException) { }
     }
 
-    bool ReadSerializedFile(Stream file, string sourceName, string ownerDirectory, Func<string, byte[]?>? readBundleResource,
+    bool ReadSerializedFile(SerializedFile file, string sourceName, string ownerDirectory, SpriteBundle.ReadResource? readBundleResource,
         List<(string SourceFile, List<(string Path, int FileId, long PathId)> RawResources, string[] Externals)> pendingResources,
-        List<(MonoBehaviourRecord Record, string[] Externals)> pendingMonoBehaviours)
+        List<PendingBehaviour> pendingMonoBehaviours)
     {
         if (file.Length < 48) throw new InvalidDataException("Truncated serialized file.");
-        var bytes = SpriteBinary.Slice(file, 0, 48);
+        var bytes = file.Slice(0, 48);
         if (BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(8)) != 22) return false;
         var header = new SpriteReader(bytes, true);
         header.Take(16);
@@ -268,7 +254,7 @@ sealed class PlayerData
         header.Take(8);
         if (dataOffset < 48 || dataOffset > file.Length || metadataSize <= 0 || metadataSize > dataOffset - 48) throw new InvalidDataException("Invalid serialized metadata range.");
 
-        var r = new SpriteReader(SpriteBinary.Slice(file, 48, metadataSize), big);
+        var r = new SpriteReader(file.Slice(48, metadataSize), big);
         string unityVersion = r.TerminatedString();
         r.Take(4);      // targetPlatform
         bool enableTypeTree = r.Byte() != 0;
@@ -279,7 +265,7 @@ sealed class PlayerData
         {
             int classId = r.Int();
             r.Take(classId == 114 ? 35 : 19);
-            TypeTreeNode[] nodes = [];
+            TypeTreeNode[]? nodes = null;
             if (enableTypeTree)
             {
                 int nodeCount = r.Count(32);
@@ -288,22 +274,14 @@ sealed class PlayerData
                 var rawNodes = r.Take(nodeCount * 32);
                 var strBuf = r.Take(stringLen).Span;
                 r.Array(4); // m_TypeDependencies
-                nodes = ParseTypeTree(rawNodes.Span, strBuf, nodeCount, big);
+                if (classId == 114 && nodeCount != 0) nodes = ParseTypeTree(rawNodes.Span, strBuf, nodeCount, big);
             }
             types[i] = new(classId, nodes);
         }
 
         int objCount = r.Count(24);
-        var objects = new ObjectEntry[objCount];
-        for (int i = 0; i < objCount; i++)
-        {
-            r.Align();
-            long pathId = r.Long();
-            long relOffset = r.Long();
-            int size = r.Int();
-            int typeIdx = r.Int();
-            objects[i] = new(pathId, relOffset, size, typeIdx);
-        }
+        if (objCount != 0) r.Align();
+        var objects = new SpriteReader(r.Take(checked(objCount * 24)), big);
 
         // Skip m_ScriptTypes (count * 12 bytes: int fileID + long pathID)
         string[] externals = [];
@@ -333,19 +311,23 @@ sealed class PlayerData
         }
         catch (InvalidDataException) { }
 
-        foreach (var obj in objects)
+        var scriptFiles = externals.Select(path => ResolveExternalOwner(sourceName, path)).ToArray();
+        for (int i = 0; i < objCount; i++)
         {
-            if ((uint)obj.TypeIndex >= types.Length || obj.Offset < 0 || obj.Offset > file.Length - dataOffset || (uint)obj.Size > file.Length - dataOffset - obj.Offset)
+            var obj = (PathId: objects.Long(), Offset: objects.Long(), Size: objects.Int(), TypeIndex: objects.Int());
+            if ((uint)obj.TypeIndex >= types.Length || obj.Offset < 0 || obj.Offset > file.Length - dataOffset || obj.Size < 0 || obj.Size > file.Length - dataOffset - obj.Offset)
                 throw new InvalidDataException("Invalid serialized object range.");
             var type = types[obj.TypeIndex];
             try
             {
-                var slice = SpriteBinary.Slice(file, dataOffset + obj.Offset, obj.Size);
+                if (type.ClassId == 114 && type.Nodes == null) continue;
+                int length = type.ClassId is 28 or 89 or 147 or 300 or 115 or 114 ? obj.Size : Math.Min(obj.Size, 260);
+                var slice = file.Slice(dataOffset + obj.Offset, length);
                 var reader = new SpriteReader(slice, big);
                 switch (type.ClassId)
                 {
                     case 28 or 89: // Texture2D / Cubemap
-                        var tex = ReadTexture(reader, sourceName, ownerDirectory, obj.PathId, type.ClassId, unityVersion, readBundleResource);
+                        var tex = ReadTexture(reader, sourceName, ownerDirectory, obj.PathId, type.ClassId, unityVersion, readBundleResource, auditIds != null);
                         Textures.Add(tex);
                         if (tex.Name.Length != 0) objectNames[(sourceName, obj.PathId)] = tex.Name;
                         break;
@@ -358,14 +340,11 @@ sealed class PlayerData
                         break;
                     case 115: // MonoScript
                         if (TryReadMonoScript(reader, out string asm, out string cls, out string ns))
-                            monoScripts[(sourceName, obj.PathId)] = (asm, cls, ns);
+                            monoScripts[(sourceName, obj.PathId)] = (PlayerAssetChecks.NormalizeAssemblyName(asm), cls, ns);
                         break;
                     case 114: // MonoBehaviour
-                        if (type.Nodes.Length != 0)
-                        {
-                            var mb = ReadMonoBehaviour(reader, sourceName, obj.PathId, type.Nodes, externals);
-                            if (mb != null) pendingMonoBehaviours.Add((mb, externals));
-                        }
+                        if (ReadMonoBehaviour(reader, sourceName, obj.PathId, type.Nodes!, scriptFiles) is { } mb)
+                            pendingMonoBehaviours.Add(mb);
                         break;
                     default:
                         // Capture m_Name for other named assets (Sprites, Materials, TextAssets, etc.)
@@ -396,18 +375,19 @@ sealed class PlayerData
 
     static TypeTreeNode[] ParseTypeTree(ReadOnlySpan<byte> raw, ReadOnlySpan<byte> strBuf, int count, bool big)
     {
-        var nodes = new TypeTreeNode[count];
+        List<TypeTreeNode> nodes = [];
         for (int i = 0; i < count; i++)
         {
             var n = raw.Slice(i * 32, 32);
-            byte level = n[2];
+            if (n[2] != 1) continue;
             uint typeOff = big ? BinaryPrimitives.ReadUInt32BigEndian(n[4..]) : BinaryPrimitives.ReadUInt32LittleEndian(n[4..]);
             uint nameOff = big ? BinaryPrimitives.ReadUInt32BigEndian(n[8..]) : BinaryPrimitives.ReadUInt32LittleEndian(n[8..]);
-            int byteSize = big ? BinaryPrimitives.ReadInt32BigEndian(n[12..]) : BinaryPrimitives.ReadInt32LittleEndian(n[12..]);
             int metaFlag = big ? BinaryPrimitives.ReadInt32BigEndian(n[20..]) : BinaryPrimitives.ReadInt32LittleEndian(n[20..]);
-            nodes[i] = new(level, ResolveTypeString(strBuf, typeOff), ResolveTypeString(strBuf, nameOff), byteSize, metaFlag);
+            string name = ResolveTypeString(strBuf, nameOff);
+            if (nodes.Count == 0 && name is "m_GameObject" or "m_Enabled" or "m_Script" or "m_Name") continue;
+            nodes.Add(new(ResolveTypeString(strBuf, typeOff), name, metaFlag));
         }
-        return nodes;
+        return [.. nodes];
     }
 
     static string ResolveTypeString(ReadOnlySpan<byte> local, uint offset)
@@ -446,7 +426,7 @@ sealed class PlayerData
     }
 
     static TextureRecord ReadTexture(SpriteReader r, string sourceFile, string ownerDirectory, long pathId, int classId,
-        string unityVersion, Func<string, byte[]?>? readBundleResource)
+        string unityVersion, SpriteBundle.ReadResource? readBundleResource, bool audit)
     {
         if (!TryParseUnityVersion(unityVersion, out int major, out int minor) ||
             major < 2020 || (major == 2020 && minor < 2))
@@ -496,7 +476,7 @@ sealed class PlayerData
         r.Take(blobSize);
         r.Align();
         int imgSize = r.Count(1);
-        byte[] inlineData = imgSize > 0 ? r.Take(imgSize).ToArray() : [];
+        var inlineData = r.Take(imgSize);
         r.Align();
         ulong streamOffset = 0;
         uint streamSize = 0;
@@ -510,7 +490,7 @@ sealed class PlayerData
         if (r.Left != 0)
             throw new InvalidDataException($"Texture2D layout did not consume exact object bytes ({r.Left} bytes remaining).");
 
-        byte[]? bundleStream = null;
+        SpriteBundle.Payload? payload = imgSize == 0 ? null : new(imgSize, audit ? null : inlineData.ToArray());
         if (inlineData.Length == 0 && streamSize > 0 && readBundleResource != null && streamPath.Length != 0)
         {
             string normalized = streamPath.Replace('\\', '/');
@@ -527,11 +507,11 @@ sealed class PlayerData
                 bundleRel = normalized.TrimStart('/');
             }
             if (!string.IsNullOrEmpty(bundleRel) && !bundleRel.Contains("..", StringComparison.Ordinal))
-                bundleStream = readBundleResource(bundleRel);
+                payload = readBundleResource(bundleRel, streamOffset, streamSize, audit);
         }
         return new(sourceFile, ownerDirectory, pathId, classId, name, width, height, textureFormat,
             mipCount <= 0 ? 1 : mipCount, filterMode, imageCount <= 0 ? 1 : imageCount,
-            inlineData, streamPath, streamOffset, streamSize, bundleStream) { IsReadable = readable, Dimension = dimension };
+            streamPath, streamOffset, streamSize, payload) { IsReadable = readable, Dimension = dimension };
     }
 
     static List<(string Path, int FileId, long PathId)> ReadResourceManager(SpriteReader r)
@@ -575,50 +555,36 @@ sealed class PlayerData
         return result;
     }
 
-    MonoBehaviourRecord? ReadMonoBehaviour(SpriteReader r, string sourceFile, long pathId, TypeTreeNode[] nodes, string[] externals)
+    PendingBehaviour? ReadMonoBehaviour(SpriteReader r, string sourceFile, long pathId, TypeTreeNode[] nodes, string?[] scriptFiles)
     {
         // Standard MonoBehaviour header: m_GameObject (PPtr: int + long), m_Enabled (byte + align), m_Script (PPtr: int + long), m_Name (string)
         r.Int(); r.Long(); // m_GameObject
         r.Byte(); r.Align(); // m_Enabled
         int scriptFileId = r.Int();
         long scriptPathId = r.Long();
-        string name = ReadString(r);
+        r.String();
 
-        var fields = new Dictionary<string, SerializedFieldValue>(StringComparer.Ordinal);
-        int i = 0;
-        // Advance past root and standard MonoBehaviour fields in the type tree
-        while (i < nodes.Length)
+        var fields = auditIds == null || auditIds.Contains(pathId) ? new Dictionary<string, SerializedFieldValue>(StringComparer.Ordinal) : null;
+        for (int i = 0; i < nodes.Length; i++)
         {
             var node = nodes[i];
-            if (node.Level == 1 && node.Name is not ("m_GameObject" or "m_Enabled" or "m_Script" or "m_Name"))
-                break;
-            i++;
-        }
-
-        while (i < nodes.Length)
-        {
-            var node = nodes[i];
-            int next = i + 1;
-            while (next < nodes.Length && nodes[next].Level > node.Level) next++;
-            if (node.Level != 1) { i = next; continue; }
-
-            bool align = (node.MetaFlag & 0x4000) != 0;
-            if (TryReadFieldValue(r, node, externals, out var value))
+            if (!TryReadFieldValue(r, node, out var value))
             {
-                fields[node.Name] = value;
-                if (align) r.Align();
-            }
-            else
-            {
-                TruncatedFields += nodes.Skip(i).Count(n => n.Level == 1);
+                TruncatedFields += nodes.Length - i;
                 break;
             }
-            i = next;
+            if (fields != null)
+                fields[node.Name] = auditIds == null || value.PPtrFileId != 0 ? value : Present;
+            if ((node.MetaFlag & 0x4000) != 0) r.Align();
         }
-        return new(sourceFile, pathId, scriptFileId, scriptPathId, name, fields);
+        string? scriptFile = scriptFileId == 0 ? sourceFile :
+            scriptFileId > 0 && scriptFileId <= scriptFiles.Length ? scriptFiles[scriptFileId - 1] : null;
+        return scriptFile == null ? null : new(pathId, scriptFile, scriptPathId, fields);
     }
 
-    static bool TryReadFieldValue(SpriteReader r, TypeTreeNode node, string[] externals, out SerializedFieldValue value)
+    static readonly SerializedFieldValue Present = new("present", "");
+
+    bool TryReadFieldValue(SpriteReader r, TypeTreeNode node, out SerializedFieldValue value)
     {
         value = default!;
         switch (node.Type)
@@ -653,7 +619,8 @@ sealed class PlayerData
                 value = new("byte", r.Byte().ToString(CultureInfo.InvariantCulture));
                 return true;
             case "string":
-                value = new("string", ReadString(r));
+                if (auditIds == null) value = new("string", ReadString(r));
+                else { r.String(); value = Present; }
                 return true;
             case "Vector2Int":
                 int vx = r.Int(), vy = r.Int();
@@ -664,8 +631,7 @@ sealed class PlayerData
                 {
                     int fid = r.Int();
                     long pid = r.Long();
-                    string? extFile = fid > 0 && fid <= externals.Length ? Path.GetFileName(externals[fid - 1]) : null;
-                    value = new("pptr", fid == 0 ? $"{{fileID: {pid}}}" : "", fid, pid, extFile);
+                    value = new("pptr", fid == 0 ? $"{{fileID: {pid}}}" : "", fid);
                     return true;
                 }
                 return false;
