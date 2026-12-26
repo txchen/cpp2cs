@@ -31,7 +31,7 @@ static class AssemblyRecovery
         return body.Calls.Length != 0 ? "unsupported_call_shape" : "unsupported_body";
     }
 
-    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null, IReadOnlyList<string>? typeFilters = null, IReadOnlyList<string>? typePrefixFilters = null, bool fillStubs = false, int deterministicTier = 0, bool stats = false)
+    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null, IReadOnlyList<string>? typeFilters = null, IReadOnlyList<string>? typePrefixFilters = null, bool fillStubs = false, int deterministicTier = 0, bool stats = false, StageTimings? timings = null)
     {
         bool hasTypeFilter = typeFilters is { Count: > 0 } || typePrefixFilters is { Count: > 0 };
         bool isScoped = scope != null || hasTypeFilter;
@@ -123,7 +123,9 @@ static class AssemblyRecovery
         var entries = reg.Entries.Concat(reg.SpecEntries).Where(e => e != 0).Distinct().Order().ToArray();
         var methodsAt = reg.Entries.Select((e, i) => (e, i)).Where(p => p.e != 0).ToLookup(p => p.e, p => p.i);
         var genericEntries = reg.SpecEntries.ToHashSet();
-        var slices = new Slice(pe, catalog, reg, runtime, parityOptions.VectorConsumers.ToHashSet(StringComparer.Ordinal), assemblies);
+        Slice slices;
+        using (timings?.Measure(TimingStage.Native))
+            slices = new Slice(pe, catalog, reg, runtime, parityOptions.VectorConsumers.ToHashSet(StringComparer.Ordinal), assemblies);
         var defaults = catalog.FieldDefaults.ToDictionary(d => d.Member);
         var owners = Enumerable.Range(0, catalog.Types.Length).ToLookup(runtime.Name);
         var allocation = new Lazy<ulong?>(() => RuntimeExports.Entry(pe, "il2cpp_object_new"));
@@ -160,7 +162,9 @@ static class AssemblyRecovery
         Dictionary<string, MethodContract[]> contracts = [];
         MethodContract[] Group(string key)
         {
-            if (!contracts.TryGetValue(key, out var group)) contracts.Add(key, group = slices.Extract(key));
+            if (contracts.TryGetValue(key, out var group)) return group;
+            using var timing = timings?.Measure(TimingStage.Native);
+            contracts.Add(key, group = slices.Extract(key, evidence: repair != null));
             return group;
         }
         var nativeTargets = new Lazy<HashSet<string>>(() => indices.Where(p => reg.Entries[p.Value] != 0).SelectMany(p => Group(p.Key)).SelectMany(b => b.Calls).Where(c => c.Candidates.Length == 1 && c.Result != null).Select(c => CallSite.Signature(c.Candidates[0])).ToHashSet(StringComparer.Ordinal));
@@ -411,7 +415,8 @@ static class AssemblyRecovery
                     tiers.TryAdd(key, member.IsAbstract || member.IsExtern ? "T0a declaration" : "unclassified");
                     if (((MethodAttributes)method.Flags & MethodAttributes.PinvokeImpl) != 0 ||
                         member.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove or MethodKind.ExplicitInterfaceImplementation or MethodKind.Constructor or MethodKind.StaticConstructor) || member.IsAbstract || member.IsExtern || reg.Entries[j] == 0) continue;
-                    var trace = slices.Trace(j);
+                    PhysicalMethod trace;
+                    using (timings?.Measure(TimingStage.Native)) trace = slices.Trace(j);
                     string result = runtime.Type(method.Result);
                     bool canBeEmptyVoid = member.MethodKind is MethodKind.Ordinary or MethodKind.PropertySet or MethodKind.ExplicitInterfaceImplementation &&
                         member.ReturnsVoid && !member.Parameters.Any(p => p.RefKind == RefKind.Out);
@@ -785,7 +790,7 @@ static class AssemblyRecovery
             while (expressions.Count != 0)
             {
                 var proofCompilation = baselineCompilation.RemoveAllSyntaxTrees().AddSyntaxTrees(generatedTrees);
-                var emission = proofCompilation.Emit(expressionBytes);
+                var emission = StageTimings.Emit(proofCompilation, expressionBytes, timings);
                 if (emission.Success) break;
                 if ((offlineLift || verb == "verify") && RemoveErrors(proofCompilation, emission.Diagnostics, proof: true))
                 {
@@ -817,7 +822,7 @@ static class AssemblyRecovery
                     trees[group.Key] = Fill(group.Key, [.. group]);
             }
             var edits = supplied == null ? AssemblyEdits.Emit(baselineCompilation, trees,
-                offlineLift && !fillStubs ? (batch, errors) => RemoveErrors(batch, errors, proof: false) : null) : new AssemblyEditResult(baselineCompilation, [], []);
+                offlineLift && !fillStubs ? (batch, errors) => RemoveErrors(batch, errors, proof: false) : null, timings) : new AssemblyEditResult(baselineCompilation, [], []);
             if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
             if (verb == "lift" && fillStubs && activeStubEdits != null && edits.Rejected.Count != 0)
             {
@@ -830,7 +835,7 @@ static class AssemblyRecovery
                         var singleTree = Fill(rejectedTree, [.. surviving, edit]);
                         var probeList = originals.ToList();
                         probeList[rejectedTree] = singleTree;
-                        var singleAttempt = AssemblyEdits.Emit(baselineCompilation, probeList);
+                        var singleAttempt = AssemblyEdits.Emit(baselineCompilation, probeList, timings: timings);
                         if (singleAttempt.Diagnostics == null && singleAttempt.Rejected.Count == 0)
                             surviving.Add(edit);
                         else
@@ -843,7 +848,7 @@ static class AssemblyRecovery
                     activeStubEdits.AddRange(surviving);
                     trees[rejectedTree] = Fill(rejectedTree, surviving);
                 }
-                edits = AssemblyEdits.Emit(baselineCompilation, trees);
+                edits = AssemblyEdits.Emit(baselineCompilation, trees, timings: timings);
                 if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
             }
             using var expressionPe = proofErrors == null && expressions.Count != 0 ? new System.Reflection.PortableExecutable.PEReader(new MemoryStream(expressionBytes.ToArray())) : null;
@@ -895,12 +900,12 @@ static class AssemblyRecovery
                     var locals = methods.Where(m => children.Contains(m.Index) && m.Method.Name.Contains(">g__", StringComparison.Ordinal)).Select(m => (m.Method, runtime.Signature(m.Index))).ToArray();
                     (Review? Review, object? Sites) Check(string response)
                     {
-                        var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper, slices.StaticRootedFields, runtime.IsDevirtualizedCall), CompareScope, family || submission != null, locals);
+                        var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper, slices.StaticRootedFields, runtime.IsDevirtualizedCall), CompareScope, family || submission != null, locals, timings);
                         edits = proposed.Result;
                         return (proposed.Review, proposed.Sites);
                     }
                     if (submission == null)
-                        requests.Add(repair!.Request(input, policy, key, ModelBody.Evidence(pe.Base, key, Group(key)), selection.Header, referenceContext, Check, review => failures.Add(key, review)));
+                        requests.Add(repair!.Request(input, policy, key, ModelBody.Evidence(pe.Base, key, Group(key), slices), selection.Header, referenceContext, Check, review => failures.Add(key, review)));
                     else if (Check(submission[key]).Review is { } rejected)
                         failures.Add(key, rejected);
                     else
@@ -979,7 +984,7 @@ static class AssemblyRecovery
                             trees[ti] = generatedTrees[ti] = regenerateFreshTree(ti);
                     }
                     if (affected.Count == 0) break;
-                    edits = AssemblyEdits.Emit(baselineCompilation, trees);
+                    edits = AssemblyEdits.Emit(baselineCompilation, trees, timings: timings);
                     if (edits.Diagnostics != null) { compileErrors = edits.Diagnostics; failedImage = image.Name; return; }
                     compilation = edits.Compilation;
                     bytes = edits.Bytes;
@@ -1031,6 +1036,7 @@ static class AssemblyRecovery
 
             (int Checked, HashSet<string> Passed, HashSet<string> ProvenBodies, List<Review> Items) CheckImage(byte[] bytes, MetadataReference candidateRef, HashSet<string>? selectedMethods, HashSet<string>? selectedTypes, HashSet<(string Method, string Code)> completedChecks, CSharpCompilation compilation, bool probe, bool stageDrafts = true)
             {
+                using var timing = timings?.Measure(TimingStage.Parity);
                 bool Selected(string key) => selectedMethods == null || selectedMethods.Contains(key);
                 int count = 0;
                 HashSet<string> passed = new(StringComparer.Ordinal);
@@ -1351,7 +1357,7 @@ static class AssemblyRecovery
                         if (compilation.GetAssemblyOrModuleSymbol(reference) is IAssemblySymbol dependency && builtReferences.TryGetValue(dependency.Identity.Name, out var peer) && reference != peer) linked = linked.ReplaceReference(reference, peer);
                     if (linked == compilation) continue;
                     using var check = new MemoryStream();
-                    var emit = linked.Emit(check);
+                    var emit = StageTimings.Emit(linked, check, timings);
                     if (!emit.Success) { failedImage = targets[name].Name; compileErrors = emit.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Select(d => d.ToString()).ToArray(); break; }
                     if (!check.ToArray().AsSpan().SequenceEqual(snapshot[SourcePaths.Escape(targets[name].Name)]))
                         foreach (var method in catalog.Methods.Where(m => catalog.Images[catalog.TypeImages[m.Owner]].Name == targets[name].Name))

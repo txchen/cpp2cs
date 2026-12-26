@@ -9,7 +9,7 @@ using Iced.Intel;
 
 namespace Cpp2Cs;
 
-sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, IReadOnlySet<string>? vectorConsumers = null, IReadOnlySet<string>? assemblies = null)
+sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, IReadOnlySet<string>? vectorConsumers = null, IReadOnlySet<string>? assemblies = null)
 {
     static readonly (Register, int)[] Win64Inputs =
     [
@@ -42,7 +42,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
     }
 
     static readonly JsonSerializerOptions RelaxedJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-    static string FormatText(string value) => JsonSerializer.Serialize(value, RelaxedJson);
+    internal static string FormatText(string value) => JsonSerializer.Serialize(value, RelaxedJson);
 
     readonly Dictionary<ulong, PhysicalMethod> traces = [];
     public PhysicalMethod Trace(int method)
@@ -707,7 +707,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         return false;
     }
 
-    EhTryBlock[] EnrichTryBlocks(ulong entry, EhTryBlock[] rawTryBlocks, BasicBlock[] normalBlocks)
+    EhTryBlock[] EnrichTryBlocks(ulong entry, EhTryBlock[] rawTryBlocks, BasicBlock[] normalBlocks, Dictionary<ulong, PhysicalMethod>? handlerTraces)
     {
         if (rawTryBlocks.Length == 0) return [];
         var normalReachable = normalBlocks.Select(b => b.Start).ToHashSet();
@@ -726,6 +726,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 bool invalidTypeDesc = h.HasTypeDescriptor && h.CppType == null;
                 bool isIl2CppWrapper = !invalidTypeDesc && (!h.HasTypeDescriptor || h.CppType!.Contains("Il2CppExceptionWrapper", StringComparison.Ordinal));
                 var funclet = PhysicalMethods.TraceFunclet(image, h.Funclet, sorted);
+                handlerTraces?.TryAdd(h.Funclet, funclet);
                 List<string> catchTypes = [];
                 HashSet<string> seenTypes = new(StringComparer.Ordinal);
                 List<ulong> continuations = [.. h.Continuations];
@@ -872,6 +873,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                         continue;
                     }
                     var contTrace = PhysicalMethods.TraceFunclet(image, cont, sorted);
+                    handlerTraces?.TryAdd(cont, contTrace);
                     if (contTrace.Instructions.Length == 0) continue;
                     var contBlockArr = ControlFlow.Split(contTrace, cont, entries);
                     var contBlocks = contBlockArr.ToDictionary(b => b.Start);
@@ -1347,7 +1349,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
 
     public bool Contains(string key) => indices.ContainsKey(key);
 
-    public MethodContract[] Extract(string key, bool resolveGenericSpecialization = false)
+    public MethodContract[] Extract(string key, bool resolveGenericSpecialization = false, bool evidence = false)
     {
         if (!indices.TryGetValue(key, out int index)) throw new InvalidDataException($"Unknown method key: {key}.");
         List<MethodContract> contracts = [];
@@ -1357,11 +1359,13 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             var identity = new BodyIdentity(metadata.Images[metadata.TypeImages[method.Owner]].Name, types.Name(method.Owner), method.Token, method.Container < 0 ? 0 : metadata.Containers[method.Container].Parameters.Count, m == index ? null : key);
             ulong entry = reg.Entries[m];
             GenericSpecialization? specialization = null;
+            MethodSignature? closedSig = null;
             if (entry == 0 && resolveGenericSpecialization && ResolveSharedGenericSpec(m) is int specIndex)
             {
-                var spec = reg.Specs[specIndex];
+                var signature = Signature(m, specIndex);
                 entry = reg.SpecEntries[specIndex];
-                specialization = new(types.Method(m, spec.ClassInst, spec.MethodInst), entry, specIndex);
+                specialization = new(signature.ToString(), entry, specIndex);
+                if (evidence) closedSig = signature;
             }
             if (entry == 0)
             {
@@ -1522,6 +1526,22 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             var blockStarts = blocks.Select(b => b.Start).ToHashSet();
             Dictionary<ulong, Dictionary<Register, int>> blockEntryInts = [];
             List<(ulong Site, string Origin, string DelegateType)> rawDelegateInvokes = [];
+            string Storage(string type) => EnumOwner(type) is int owner && metadata.Types[owner].Element >= 0
+                ? types.Type(metadata.Types[owner].Element) : type;
+
+            FrameValue? ComparisonValue(CallFrame frame, Register register)
+            {
+                var value = frame.Value(register);
+                if (value is { Kind: "parameter" } && value.Text.StartsWith("arg", StringComparison.Ordinal) &&
+                    int.TryParse(value.Text.AsSpan(3), out int p) && (uint)p < method.Parameters.Count)
+                {
+                    string type = closedSig?.Parameters[p] ?? types.Type(metadata.Parameters[method.Parameters.Start + p].Type);
+                    if (register.GetSize() < RuntimeGuards.ValueWidth(Storage(type))) return null;
+                }
+                return value;
+            }
+
+            Dictionary<ulong, (FrameValue?, FrameValue?)>? comparisons = null;
             var calls = CallAnalysis.Analyze(metadata, types, reg, m, initProjected, literalBySite, targets, owners, InterfaceMethods, (i, frame) =>
             {
                 if (i.Code == Code.Mov_r64_rm64 && i.Op1Kind == OpKind.Memory && i.MemoryIndex == Register.None &&
@@ -1662,6 +1682,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                         rawNumericCompares[i.IP] = new(i.IP, lhsOp, rhsOp, IsFloat: true);
                     }
                 }
+                if (evidence && i.Mnemonic is Mnemonic.Cmp or Mnemonic.Test)
+                    (comparisons ??= [])[i.IP] = (ComparisonValue(frame, i.Op0Register), ComparisonValue(frame, i.Op1Register));
                 if (i.Mnemonic == Mnemonic.Cmp && i.OpCount == 2)
                 {
                     RecordNativeIntCompare(i, frame);
@@ -1797,8 +1819,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 if (RuntimeGuards.IsNullTest(i, out var receiverReg) && frame.Value(receiverReg)?.Kind == "receiver") receiverTests.Add(i.IP);
                 if (i.FlowControl == FlowControl.Return)
                 {
-                    string result = types.Type(method.Result);
-                    string storage = types.StorageType(method.Result);
+                    string result = closedSig?.Result ?? types.Type(method.Result);
+                    string storage = closedSig == null ? types.StorageType(method.Result) : Storage(result);
                     var returned = frame.Value(result is "System.Double" or "System.Single" ? Register.XMM0 : Register.RAX);
                     string? expression = result == "System.Void" ? "" : returned?.Kind switch
                     {
@@ -2000,7 +2022,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                     CompareDirectionParity.IsCanonicalReceiver(receiver.Origin) &&
                     CompareDirectionParity.IsNumericNonBoolType(fieldStorageType))
                     fieldKeyByReadSite[i.IP] = (isStaticField ? $"static:{types.Name(t)}::{field.Name}" : $"{receiver.Origin}.{field.Name}", fieldStorageType);
-            }, staticFields.Value, abi, vtableBase.Value, IsRegisterOnlyRuntimeHelper, IsKnownRuntimeHelper, (site, target, frame) => ResolveRuntimeHelper(site, target, frame, abi));
+            }, staticFields.Value, abi, vtableBase.Value, IsRegisterOnlyRuntimeHelper, IsKnownRuntimeHelper, (site, target, frame) => ResolveRuntimeHelper(site, target, frame, abi), evidence ? entry : null, closedSig);
 
             (string Key, string DeclField, string Storage)? ResolveNativeMemField(Instruction ins, CallFrame curFrame)
             {
@@ -2691,8 +2713,11 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 entries);
             var numericCompares = CompareDirectionParity.ExtractNative(projected, contractFlow, predicates, contractFields, contractReturns.ToList(), rawNumericCompares, fieldKeyByReadSite, info);
             var arithmeticOps = ArithmeticOpParity.FilterNative(projected, rawArithmeticOps, fields, info);
+            var tryBlocks = image.TryBlocks(entry);
+            Dictionary<ulong, PhysicalMethod>? handlerTraces = evidence && tryBlocks.Length != 0 ? [] : null;
             contracts.Add(new(Key(metadata, m), types.Method(m), entry, identity)
             {
+                Comparisons = comparisons,
                 Specialization = specialization,
                 Flow = contractFlow,
                 Operations = [.. projected.SelectMany(b => b.Instructions).Where(i => i.Mnemonic is Mnemonic.Add or Mnemonic.Sub or Mnemonic.Mul or Mnemonic.Imul or Mnemonic.Div or Mnemonic.Idiv or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor or Mnemonic.Shl or Mnemonic.Shr or Mnemonic.Sar).Select(i => new NumericOperation(i.IP, i.Mnemonic switch { Mnemonic.Imul => "mul", Mnemonic.Idiv => "div", Mnemonic.Div => "div.un", Mnemonic.Shr => "shr.un", Mnemonic.Sar => "shr", _ => i.Mnemonic.ToString().ToLowerInvariant() }))],
@@ -2744,7 +2769,8 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 Unknowns = unknowns.ToArray(),
                 Fragments = physical.Fragments,
                 CallSites = image.LandingPads(entry),
-                TryBlocks = EnrichTryBlocks(entry, image.TryBlocks(entry), rawBlocks),
+                TryBlocks = EnrichTryBlocks(entry, tryBlocks, rawBlocks, handlerTraces),
+                HandlerTraces = handlerTraces,
                 CompleteExtent = physical.Complete,
                 OpaqueHandler = physical.Handler,
                 Transitions = method.Name == "MoveNext" ? fields.Where(f => f.Field == "<>1__state" && f.Value != null && f.Receiver == "this").Select(f => new StateTransition(f.Site, f.Value!)).ToArray() : []
@@ -3323,7 +3349,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
     internal static bool IsSignMask64(ReadOnlySpan<byte> mask) =>
         mask.Length == 16 && BinaryPrimitives.ReadUInt64LittleEndian(mask) == 0x8000000000000000UL;
 
-    static string PredicateText(Predicate p)
+    internal static string PredicateText(Predicate p, Func<int, string?>? symbol = null)
     {
         if (p.Flags?.Mnemonic is Mnemonic.Comiss or Mnemonic.Ucomiss or Mnemonic.Comisd or Mnemonic.Ucomisd &&
             p.Condition is not (Mnemonic.Jrcxz or Mnemonic.Jecxz or Mnemonic.Loop or Mnemonic.Loope or Mnemonic.Loopne))
@@ -3334,6 +3360,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
         if (p.Flags is not { } flags || flags.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test)) return $"if ({p.Condition} flags)";
         string Operand(int n)
         {
+            if (symbol?.Invoke(n) is string name) return name;
             var output = new StringOutput();
             new IntelFormatter().FormatOperand(flags, output, n);
             return output.ToString();
@@ -3407,24 +3434,7 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
                 foreach (var edge in b.Edges) output.AppendLine($"  {edge.Kind} {string.Join(",", edge.Cases)} -> {Site(edge.Target)}");
             }
             foreach (var g in c.Guards) output.AppendLine($"projected {g.Reason}{(g.Reason == "cold null fault" ? " [null-trap]" : "")} {Site(g.Test)} -> {Site(g.UserPath)}");
-            foreach (var eh in c.CallSites) output.AppendLine($"eh [{Site(eh.Start)}, {Site(eh.End)}) -> {(eh.LandingPad != 0 ? Site(eh.LandingPad) : "none")} action {eh.Action}");
-            foreach (var tb in c.TryBlocks)
-            {
-                string ranges = string.Join(", ", tb.Ranges.Select(r => $"[{Site(r.Start)}, {Site(r.End)})"));
-                output.AppendLine($"try {ranges} states [{tb.TryLow}..{tb.TryHigh}]:");
-                foreach (var h in tb.Handlers)
-                {
-                    string filter = h.CatchTypes.Length != 0
-                        ? string.Join(" | ", h.CatchTypes)
-                        : h.IsFinallyLowering ? "finally-cleanup" : "unknown";
-                    string conts = h.Continuations.Length != 0
-                        ? " -> cont " + string.Join(", ", h.Continuations.Select(Site))
-                        : "";
-                    output.AppendLine($"  catch ({filter}) handler {Site(h.Funclet)}{conts}");
-                    foreach (var call in h.Calls)
-                        output.AppendLine($"    {Site(call.Site)} call {call.Target}");
-                }
-            }
+            RenderHandlers(output, c, Site);
             foreach (var map in c.Switches)
             {
                 output.AppendLine($"switch at {Site(map.Site)} {{");
@@ -3435,6 +3445,28 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             foreach (var u in c.Unknowns) output.AppendLine($"unknown: {u.Reason}" + (u.Site == 0 ? "" : $" at {Site(u.Site)}"));
         }
         return output.ToString();
+    }
+
+    internal static void RenderHandlers(StringBuilder output, MethodContract c, Func<ulong, string> Site)
+    {
+        foreach (var eh in c.CallSites) output.AppendLine($"eh [{Site(eh.Start)}, {Site(eh.End)}) -> {(eh.LandingPad != 0 ? Site(eh.LandingPad) : "none")} action {eh.Action}");
+        foreach (var tb in c.TryBlocks)
+        {
+            string ranges = string.Join(", ", tb.Ranges.Select(r => $"[{Site(r.Start)}, {Site(r.End)})"));
+            output.AppendLine($"try {ranges} states [{tb.TryLow}..{tb.TryHigh}]:");
+            foreach (var h in tb.Handlers)
+            {
+                string filter = h.CatchTypes.Length != 0
+                    ? string.Join(" | ", h.CatchTypes)
+                    : h.IsFinallyLowering ? "finally-cleanup" : "unknown";
+                string conts = h.Continuations.Length != 0
+                    ? " -> cont " + string.Join(", ", h.Continuations.Select(Site))
+                    : "";
+                output.AppendLine($"  catch ({filter}) handler {Site(h.Funclet)}{conts}");
+                foreach (var call in h.Calls)
+                    output.AppendLine($"    {Site(call.Site)} call {call.Target}");
+            }
+        }
     }
 
     internal static bool IsNumericRmwType(string type) => type is

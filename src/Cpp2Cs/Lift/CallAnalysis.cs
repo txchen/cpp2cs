@@ -34,7 +34,7 @@ static class CallAnalysis
             defName.StartsWith("System.EventHandler`", StringComparison.Ordinal);
     }
 
-    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null, IAbiLowering? abi = null, ulong? vtableBase = null, Func<ulong, bool>? isRegisterOnlyHelper = null, Func<ulong, bool>? isKnownRuntimeHelper = null, Func<ulong, ulong, CallFrame, (string Label, FrameValue? Result)?>? resolveRuntimeHelper = null)
+    public static CallSite[] Analyze(Metadata metadata, RuntimeTypes types, Registration reg, int method, BasicBlock[] blocks, Dictionary<ulong, LiteralUse> literals, ILookup<ulong, NativeTarget> targets, IReadOnlyDictionary<string, int> typeNames, Func<int, int[]> interfaceMethods, Action<Instruction, CallFrame> observe, ulong? staticFieldsOffset = null, IAbiLowering? abi = null, ulong? vtableBase = null, Func<ulong, bool>? isRegisterOnlyHelper = null, Func<ulong, bool>? isKnownRuntimeHelper = null, Func<ulong, ulong, CallFrame, (string Label, FrameValue? Result)?>? resolveRuntimeHelper = null, ulong? resolvedEntry = null, MethodSignature? closedSig = null)
     {
         if (blocks.Length == 0) return [];
         abi ??= new Win64();
@@ -145,7 +145,7 @@ static class CallAnalysis
         }
 
         var seed = new CallFrame();
-        if (types.NeedsBuffer(methodRow.Result) is bool hasBuffer)
+        if ((closedSig == null ? types.NeedsBuffer(methodRow.Result) : Buffer(method, closedSig)) is bool hasBuffer)
         {
             var cursor = new AbiCursor(abi);
             if (hasBuffer) seed.EntryLocation(cursor.Next(ParamClass.Integer).Location, new("buffer", "result"), 8);
@@ -153,7 +153,8 @@ static class CallAnalysis
                 seed.EntryLocation(cursor.Next(ParamClass.Integer).Location, new("receiver", types.Name(methodRow.Owner), Origin: "this"), 8);
             for (int n = 0; n < methodRow.Parameters.Count; n++)
             {
-                string type = types.Type(metadata.Parameters[methodRow.Parameters.Start + n].Type);
+                int parameterType = metadata.Parameters[methodRow.Parameters.Start + n].Type;
+                string type = closedSig?.Parameters[n] ?? types.Type(parameterType);
                 var (kind, stackBytes) = Classify(type);
                 var slot = cursor.Next(kind, stackBytes);
                 if (slot.Location.Register != Register.None && slot.SecondRegister != Register.None)
@@ -162,7 +163,9 @@ static class CallAnalysis
                     seed.Assign(slot.SecondRegister, new("parameter", kind == ParamClass.PackedVector3 ? $"arg{n}.z" : $"arg{n}.hi"));
                     continue;
                 }
-                bool reference = types.IsReference(metadata.Parameters[methodRow.Parameters.Start + n].Type);
+                bool reference = types.IsReference(parameterType) || closedSig != null &&
+                    (type is "System.Object" or "System.String" || type.EndsWith(']') ||
+                     typeNames.TryGetValue(type, out int definition) && (metadata.Types[definition].Bits & 1) == 0);
                 var value = reference ? new FrameValue("receiver", type, Origin: $"arg{n}") : new FrameValue("parameter", $"arg{n}");
                 seed.EntryLocation(slot.Location, value, slot.StackBytes > 8 ? slot.StackBytes : RuntimeGuards.ValueWidth(type));
             }
@@ -404,7 +407,7 @@ static class CallAnalysis
                 }
                 else if (memBase is { Kind: "parameter" } paramBase && paramBase.Text.StartsWith("arg", StringComparison.Ordinal) &&
                     int.TryParse(paramBase.Text.AsSpan(3), out int paramIdx) && (uint)paramIdx < methodRow.Parameters.Count &&
-                    types.Type(metadata.Parameters[methodRow.Parameters.Start + paramIdx].Type) == "UnityEngine.Vector3")
+                    (closedSig?.Parameters[paramIdx] ?? types.Type(metadata.Parameters[methodRow.Parameters.Start + paramIdx].Type)) == "UnityEngine.Vector3")
                 {
                     if (op.Mnemonic == Mnemonic.Movss && op.MemoryDisplacement64 is 0 or 4 or 8)
                         fieldReceiver = new("vector axis", op.MemoryDisplacement64 switch { 0 => "x", 4 => "y", _ => "z" }, op.IP, paramBase.Text);
@@ -450,7 +453,7 @@ static class CallAnalysis
             }
         }
         var byStart = blocks.ToDictionary(b => b.Start);
-        var entry = reg.Entries[method];
+        var entry = resolvedEntry ?? reg.Entries[method];
         Dictionary<ulong, CallFrame> input = new() { [entry] = seed };
         Queue<ulong> work = new(); work.Enqueue(entry);
         Dictionary<ulong, (Instruction Op, CallFrame Frame)> sites = [];
@@ -663,7 +666,8 @@ static class CallAnalysis
                 : null;
             bool isRuntimeHelper = runtimeHelper != null || (candidates.Length == 0 && op.FlowControl != FlowControl.IndirectCall &&
                 isKnownRuntimeHelper?.Invoke(resolvedCallTarget) == true);
-            calls.Add(new(op.IP, candidates) { Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments, GenericDefinition = genericDefinition, IsRuntimeHelper = isRuntimeHelper, RuntimeHelper = runtimeHelper });
+            calls.Add(new(op.IP, candidates) { DirectTarget = signatures is [var direct] ? (direct.Id, direct.Spec) : null,
+                Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments, GenericDefinition = genericDefinition, IsRuntimeHelper = isRuntimeHelper, RuntimeHelper = runtimeHelper });
         }
         // A spilled receiver can lose its type. Reuse only the target identity, not the argument bindings.
         var invokers = calls.Where(c => c is { Dispatch.TableBase: null, Result.Type: "System.Void", Candidates.Length: 1 })

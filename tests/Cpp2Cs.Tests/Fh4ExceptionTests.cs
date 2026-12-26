@@ -376,6 +376,33 @@ public sealed class Fh4ExceptionTests
     }
 
     [Fact]
+    public void HandlerAddressAloneDoesNotProveMethodTypeArguments()
+    {
+        var sample = BuildFh4Sample(Fh4Variant.TypedViaLeaResolver, includeCatchCall: true);
+        sample.Set(5, 32 + 16, 0);
+        sample.Tables[14].AddRange(BinarySample.Words(1, 1, 1, 0));
+        sample.Tables[12].AddRange(BinarySample.Words(0, sample.Name("T"), 65535, 0));
+        sample.Pointer(3400, 3416);
+        sample.Word(3416, 1);
+        sample.Pointer(3424, 3432);
+        sample.Pointer(3432, 264);
+        sample.Read((image, metadata) =>
+        {
+            var original = Registrations.Find(image, metadata);
+            var reg = original with
+            {
+                Entries = [original.Entries[0], 0], Specs = [new(1, -1, 0)], SpecEntries = [original.Entries[1]],
+                Instances = image.Base + 0x2000 + 3400, InstanceCount = 1
+            };
+            var slicer = new Slice(image, metadata, reg, new(image, metadata, reg));
+            string view = ModelBody.Evidence(image.Base, Small.Key, slicer.Extract(Small.Key, evidence: true), slicer);
+            Assert.Contains("callee Sample.dll!0x06000002 static void DoubleConstReturnSample.OnError<T>()", view);
+            Assert.DoesNotContain("DoubleConstReturnSample.OnError<System.Double>()", view);
+            return 0;
+        });
+    }
+
+    [Fact]
     public void DecodePe64Fh4LeaResolverTypedCatchBareCatchUnknownAndFinallyCleanup()
     {
         // 1. Typed catch via lea -> resolver -> il2cpp_class_is_assignable_from + catch call
@@ -393,6 +420,11 @@ public sealed class Fh4ExceptionTests
             Assert.Contains("try [0x00001004, 0x0000100B) states [0..0]:", rendered);
             Assert.Contains("catch (System.Exception) handler 0x00001080 -> cont 0x00001030", rendered);
             Assert.Contains("call Sample.dll!DoubleConstReturnSample::OnError()->System.Void", rendered);
+            var slicer = new Slice(image, metadata, reg, runtime);
+            string view = ModelBody.Evidence(image.Base, Small.Key, slicer.Extract(Small.Key, evidence: true), slicer);
+            Assert.Contains("handler trace 1080:", view);
+            Assert.Contains("1080 native(", view);
+            Assert.Contains("DoubleConstReturnSample.OnError()", view);
             return 0;
         });
 

@@ -87,18 +87,21 @@ static class Declarations
     static string Constant(ITypeSymbol type, object? value)
     {
         if (value == null) return "default";
-        string text = value switch
-        {
-            float f when float.IsFinite(f) => ScalarReturn.Expression("System.Single", f),
-            double d when double.IsFinite(d) => ScalarReturn.Expression("System.Double", d),
-            float f => float.IsNaN(f) ? "(0f / 0f)" : f > 0 ? "(1f / 0f)" : "(-1f / 0f)",
-            double d => double.IsNaN(d) ? "(0d / 0d)" : d > 0 ? "(1d / 0d)" : "(-1d / 0d)",
-            decimal d => d.ToString(System.Globalization.CultureInfo.InvariantCulture) + "m",
-            _ => SymbolDisplay.FormatPrimitive(value, true, false)!
-        };
+        string text = Literal(value);
         if (type.TypeKind != TypeKind.Enum) return text;
         return "(" + Type(type) + ")" + (text.StartsWith('-') ? "(" + text + ")" : text);
     }
+
+    internal static string Literal(object value) => value switch
+    {
+        float f when float.IsFinite(f) => ScalarReturn.Expression("System.Single", f),
+        double d when double.IsFinite(d) => ScalarReturn.Expression("System.Double", d),
+        float f => float.IsNaN(f) ? "(0f / 0f)" : f > 0 ? "(1f / 0f)" : "(-1f / 0f)",
+        double d => double.IsNaN(d) ? "(0d / 0d)" : d > 0 ? "(1d / 0d)" : "(-1d / 0d)",
+        decimal d => d.ToString(System.Globalization.CultureInfo.InvariantCulture) + "m",
+        _ => SymbolDisplay.FormatPrimitive(value, true, false)!
+    };
+
     static string ByRef(RefKind kind) => kind switch { RefKind.Ref => "ref ", RefKind.RefReadOnly => "ref readonly ", _ => "" };
     static string Generics(IEnumerable<ITypeParameterSymbol> parameters)
     {

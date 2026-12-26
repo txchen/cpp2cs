@@ -47,11 +47,8 @@ static class ModelBody
         return (block, addAsync, []);
     }
 
-    public static string Evidence(ulong imageBase, string key, MethodContract[] family)
-    {
-        var facts = family.Select(c => new { c.Key, c.Identity, c.Signature, c.CompleteExtent, c.OpaqueHandler, c.Literals, c.Calls, c.Delegates, c.Fields, c.Usages, c.Switches, c.ValueSwitches, c.Guards, c.FieldTests, c.ScalarOperations, c.Operations, c.Returns, c.Transitions, c.Unknowns });
-        return Slice.Render(imageBase, key, family) + System.Text.Json.JsonSerializer.Serialize(facts);
-    }
+    public static string Evidence(ulong imageBase, string key, MethodContract[] family, Slice slicer) =>
+        slicer.View(imageBase, key, family, compact: true, pseudo: true, context: true);
 
     public static (SyntaxNode? Node, BlockSyntax? Body, string Header) Select(CSharpCompilation compilation, string owner, IMethodSymbol method, MethodSignature signature)
     {
@@ -60,7 +57,7 @@ static class ModelBody
         return (selected, body, (selected as MethodDeclarationSyntax)?.WithBody(null).ToString() ?? method.ToDisplayString());
     }
 
-    public static (AssemblyEditResult Result, Review? Review, object? Sites) Edit(string response, AssemblyEditResult accepted, MethodContract contract, string owner, IMethodSymbol method, MethodSignature signature, string? proof, Func<PEReader, IMethodSymbol, Finding[]> compare, Func<byte[], Review?> compareScope, bool family, (IMethodSymbol Method, MethodSignature Signature)[] locals)
+    public static (AssemblyEditResult Result, Review? Review, object? Sites) Edit(string response, AssemblyEditResult accepted, MethodContract contract, string owner, IMethodSymbol method, MethodSignature signature, string? proof, Func<PEReader, IMethodSymbol, Finding[]> compare, Func<byte[], Review?> compareScope, bool family, (IMethodSymbol Method, MethodSignature Signature)[] locals, StageTimings? timings = null)
     {
         IMethodSymbol? Member(IAssemblySymbol assembly) => assembly.GetTypeByMetadataName(owner)?.GetMembers(method.Name).OfType<IMethodSymbol>().SingleOrDefault(m => DeclarationJoin.Matches(m, method, signature));
         var current = accepted.Compilation;
@@ -97,13 +94,14 @@ static class ModelBody
             if (block == null) return Error(errors);
             var attempt = Replace(block, addAsync);
             using var buffer = new MemoryStream();
-            var emit = attempt.Emit(buffer);
+            var emit = StageTimings.Emit(attempt, buffer, timings);
             if (!emit.Success)
             {
                 var changed = attempt.SyntaxTrees.Single(t => !current.SyntaxTrees.Contains(t));
                 int start = changed.GetRoot().GetAnnotatedNodes(marker).Single().SpanStart;
                 return Error(emit.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Select(d => $"{d.Id} [{(d.Location.SourceTree == changed ? d.Location.SourceSpan.Start - start + block.SpanStart : 0)},{d.Location.SourceSpan.Length}]: {d.GetMessage(System.Globalization.CultureInfo.InvariantCulture)}").ToArray());
             }
+            using var timing = timings?.Measure(TimingStage.Parity);
             byte[] bytes = buffer.ToArray();
             using var pe = new PEReader(new MemoryStream(bytes));
             var symbol = Emitted(bytes);
@@ -119,7 +117,7 @@ static class ModelBody
             var findings = compare(pe, symbol);
             if (findings.Length != 0) return new(contract.Key, "parity", 0, null, [], findings, []);
             using var expectedBytes = new MemoryStream();
-            using var expected = proof != null && Replace((BlockSyntax)SyntaxFactory.ParseStatement(proof)).Emit(expectedBytes).Success ? new PEReader(new MemoryStream(expectedBytes.ToArray())) : null;
+            using var expected = proof != null && StageTimings.Emit(Replace((BlockSyntax)SyntaxFactory.ParseStatement(proof)), expectedBytes, timings).Success ? new PEReader(new MemoryStream(expectedBytes.ToArray())) : null;
             int token = expected == null ? 0 : Emitted(expectedBytes.ToArray()).MetadataToken;
             if (expected == null) return new(contract.Key, "parity", 0, null, [], [], [MissingProof]);
             if (!IntegerParity.Matches(expected, token, pe, symbol.MetadataToken))

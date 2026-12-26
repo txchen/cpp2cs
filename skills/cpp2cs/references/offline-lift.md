@@ -23,9 +23,15 @@ Use `--stats` to rank open methods by reason. Compare `liftRejections` with the 
 
 ## Inspect and submit
 
-Run `slice --method KEY` with the native pair. Repeat the option or use `--methods-file FILE --out DIR`. The command writes one file per distinct key. Use `--compact` for short hexadecimal RVAs and fewer repeated instructions. Use the full slice for operand checks. Follow generated children and exception paths. Submit a body or matching declaration with `apply --out work --method KEY --candidate FILE`. Use `--candidates FILE` for batches. Recheck the [whole selection](parity.md).
+Run `slice --method KEY` with the native pair. Repeat the option or use `--methods-file FILE --out DIR`. The command writes one file per distinct key. Use `--compact` for short hexadecimal RVAs and fewer repeated instructions. Use the full slice for operand checks.
+
+Add `--context` for field offsets, enum aliases, direct callee signatures, available parameter defaults and generated members. A default does not prove the argument at a call. Check each ABI position. Add `--pseudo` to read structured branches and simple loops. Follow explicit jumps, `native(...)`, raw guard paths and unknowns by RVA. Compare each generated child separately. For `MoveNext`, follow state dispatch through shared cleanup and exception paths. Inspect unassigned blocks. Do not guess a missing state.
+
+Submit a body or matching declaration with `apply --out work --method KEY --candidate FILE`. Use `--candidates FILE` for batches. Recheck the [whole selection](parity.md).
 
 ## Model repair
+
+The model receives the compact pseudo-C and context view. It is evidence, not proof. Use `--timings` to separate native extraction, Roslyn emit and parity time from other work. Model requests count toward `otherMs`.
 
 Match native null handling faithfully when lifting from `slice` drafts. Treat `[null-trap]` branches as compiler-generated null dereference checks, not business logic. Do not invent speculative `!= null &&` guards inside `if (...) ... else ...` conditions that route `null` into the `else` branch, and do not add silent `?.` or default fallbacks in setters or constructors that allow partial collection mutation. Preserve what happens on null, including any writes before the return or throw.
 

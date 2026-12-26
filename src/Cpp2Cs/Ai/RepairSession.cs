@@ -8,7 +8,7 @@ namespace Cpp2Cs;
 sealed record RepairSession(ChatProvider Provider, string? Model, string Cache, int Limit, int Tier, CancellationToken Cancellation = default)
 {
     readonly string configuration = Provider.Configuration();
-    internal byte[] Key(Input input, string policy, string method, string slice, string declaration, List<ChatMessage> messages, string references = "") => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { tool = typeof(RepairSession).Module.ModuleVersionId, revisions = "ir1/rules2/prompt2", input, policy, method, slice, declaration, references, configuration, Model = Model ?? "cli-default", defaultModel = Model == null, messages = messages.Select(m => new[] { m.Role.Value, m.Text }) }));
+    internal byte[] Key(Input input, string policy, string method, string slice, string declaration, List<ChatMessage> messages, string references = "") => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { tool = typeof(RepairSession).Module.ModuleVersionId, revisions = "ir1/rules2/prompt3", input, policy, method, slice, declaration, references, configuration, Model = Model ?? "cli-default", defaultModel = Model == null, messages = messages.Select(m => new[] { m.Role.Value, m.Text }) }));
 
     readonly object cacheGate = new();
 

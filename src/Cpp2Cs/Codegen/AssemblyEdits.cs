@@ -8,17 +8,17 @@ record AssemblyEditResult(CSharpCompilation Compilation, byte[] Bytes, Dictionar
 static class AssemblyEdits
 {
     public static AssemblyEditResult Emit(CSharpCompilation baseline, IReadOnlyList<SyntaxTree> proposed,
-        Func<CSharpCompilation, IEnumerable<Diagnostic>, bool>? isolate = null)
+        Func<CSharpCompilation, IEnumerable<Diagnostic>, bool>? isolate = null, StageTimings? timings = null)
     {
         var original = baseline.SyntaxTrees.ToArray();
         var batch = baseline;
         List<int> changed = [];
         for (int i = 0; i < original.Length; i++)
             if (!ReferenceEquals(original[i], proposed[i])) { batch = batch.ReplaceSyntaxTree(original[i], proposed[i]); changed.Add(i); }
-        static (byte[] Bytes, Diagnostic[] Errors) Try(CSharpCompilation compilation)
+        (byte[] Bytes, Diagnostic[] Errors) Try(CSharpCompilation compilation)
         {
             using var buffer = new MemoryStream();
-            var emit = compilation.Emit(buffer);
+            var emit = StageTimings.Emit(compilation, buffer, timings);
             return emit.Success ? (buffer.ToArray(), []) : ([], emit.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).ToArray());
         }
         static string[] Messages(Diagnostic[] errors) => [.. errors.Select(d => d.ToString())];

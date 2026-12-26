@@ -4,6 +4,8 @@
 
 Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.22` keeps pending native evidence open after expression matches. Rebuild older baselines.
 
+For timing comparisons, keep the inputs, candidate and scope fixed. Add `--timings` to `verify` or `apply`. Read the JSON line on stderr. Compare `loadMs`, `nativeMs`, `compileMs` (Roslyn emit), `parityMs`, `otherMs` and `totalMs`. Check the same coverage and findings before comparing times.
+
 ## Scoped verification and slice idioms
 
 Start with a **full-assembly convergence sweep** across every recovered game and middleware assembly. Select each original image with `--assembly NAME`. Use `--assembly-alias ExampleMiddleware=Game.Middleware --assembly-alias ExampleTools=Game.Middleware` for a merge. Supply the final DLLs in `--assemblies DIR` or add their directory as `--reference DIR` for source. Use direct original-to-final mappings, not chains. Recheck baselines when the map or policy changes. Under policy `cpp2cs.m4.22`, clear all `HIGH` findings first and then inspect the sharpened `MEDIUM CALLEE_MISSING` queue; devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` struct/math wrappers are already normalized.
@@ -16,7 +18,7 @@ For `verify --assemblies`, try the target references first. The verifier can sup
 
 For Unity value inlining, compare the exact getter. Vector2 and Vector3 support zero and one. Vector3 also supports up, right and forward. Check Quaternion and Matrix4x4 identity and Color white, black and clear. A different value is not interchangeable.
 
-Follow `MoveNext` state dispatch instead of RVA order. A continuation can precede its setup. Preserve virtual calls, exception landing pads and writes before a trap. A speculative guard can route a null into an unrelated else arm. Compare an old float value before mutating its field if the native code does so.
+Use `slice --pseudo --context` to follow `MoveNext` state dispatch instead of RVA order. A continuation can precede its setup. Preserve virtual calls, exception landing pads and writes before a trap. A speculative guard can route a null into an unrelated else arm. Compare an old float value before mutating its field if the native code does so.
 
 During iterative recovery, repeat or combine `--type NAME` and `--type-prefix PREFIX` on `verify`. An exact metadata type name also selects its nested `+` types. Type filters are mutually exclusive with `--method` and `--write-baseline`, and disable `DIR/verified/` publication.
 

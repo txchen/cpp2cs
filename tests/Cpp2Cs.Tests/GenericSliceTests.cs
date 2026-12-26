@@ -66,6 +66,74 @@ public sealed class GenericSliceTests
         return s;
     }
 
+    static string SpecializedEvidence(BinarySample sample) => sample.Read((image, metadata) =>
+    {
+        var reg = Registrations.Find(image, metadata);
+        var slicer = new Slice(image, metadata, reg, new(image, metadata, reg));
+        var family = slicer.Extract(Small.Key, resolveGenericSpecialization: true, evidence: true);
+        return ModelBody.Evidence(image.Base, Small.Key, family, slicer);
+    });
+
+    [Fact]
+    public void SeedClosedFloatParameterInXmm0()
+    {
+        var sample = BuildGenericSample(false);
+        sample.Set(10, 8, 3);
+        sample.Data(2300, 0, -1, 0);
+        sample.Data(2212, 0, 1, 0);
+        sample.Data(272, 12 << 16);
+        sample.Word(0, 0x40000000);
+        Convert.FromHexString("F30F5905B80F0000C3").CopyTo(sample.Image, 576);
+        Assert.Contains("arg0 mul 0x40000000 [4B]", SpecializedEvidence(sample));
+    }
+
+    [Fact]
+    public void SeedClosedReferenceParameterAsReceiver()
+    {
+        var sample = BuildGenericSample(false);
+        sample.Set(10, 8, 3);
+        sample.Set(19, 68, 1);
+        sample.Tables[11].AddRange(BinarySample.Words(sample.Name("amount"), 0, 0x04000001));
+        sample.Pointer(280, 2464);
+        sample.Data(2464, 16);
+        Convert.FromHexString("F20F104110C3").CopyTo(sample.Image, 576);
+        Assert.Contains("arg0.amount", SpecializedEvidence(sample));
+    }
+
+    [Fact]
+    public void ResolveEnumComparisonFromClosedParameter()
+    {
+        var sample = BuildGenericSample(false);
+        sample.Set(10, 8, 3);
+        sample.Data(2300, 0, -1, 0);
+        sample.Data(2212, 0, 0, 1);
+        sample.Data(272, 8 << 16);
+        sample.Pointer(2072, 2400);
+        sample.Word(176, 7);
+        sample.Pointer(1880, 2400);
+        sample.Pointer(1888, 2416);
+        sample.Data(2400, 1, 0, 0x110000);
+        sample.Data(2416, 1, 0, 0x118056);
+        sample.Tables[19].AddRange(BinarySample.Words(sample.Name("Mode"), 0, 5, -1, 2, 0, -1, 0x101,
+            0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 3, 0x02000002));
+        sample.Set(20, 12, 2);
+        sample.Tables[11].AddRange(BinarySample.Words(sample.Name("Ready"), 6, 0x04000001));
+        sample.Tables[7].AddRange(BinarySample.Words(0, 0, 0));
+        sample.Tables[8].AddRange(BinarySample.Words(2));
+        sample.Word(208, 2);
+        sample.Pointer(216, 2448);
+        sample.Pointer(2456, 2464);
+        sample.Word(224, 2);
+        sample.Pointer(232, 2480);
+        sample.Pointer(2480, 304);
+        sample.Pointer(2488, 2500);
+        sample.Data(2500, 20);
+        Convert.FromHexString("83F9027401C3C3").CopyTo(sample.Image, 576);
+        string view = SpecializedEvidence(sample);
+        Assert.Contains("if (arg0 == 2)", view);
+        Assert.Contains("enum 2 = Mode.Ready", view);
+    }
+
     [Fact]
     public void SlicePrefersSharedSystemObjectSpecializationOverValueAndOtherRefSpecs()
     {
@@ -103,6 +171,10 @@ public sealed class GenericSliceTests
             Assert.Equal(0, Program.Main(["slice", "--binary", pePath, "--metadata", metaPath, "--method", Small.Key, "--out", outDir]));
             string written = File.ReadAllText(Path.Combine(outDir, "Sample.dll", "0x06000001.txt"));
             Assert.Contains("specialization Sample.dll!DoubleConstReturnSample<System.Object>::Read<System.Object>(System.Object[])->System.Object at 0x00001040", written);
+            Assert.Equal(0, Program.Main(["slice", "--binary", pePath, "--metadata", metaPath, "--method", Small.Key, "--context", "--out", outDir]));
+            string context = File.ReadAllText(Path.Combine(outDir, "Sample.dll", "0x06000001.txt"));
+            Assert.Contains("static object DoubleConstReturnSample<System.Object>.Read<System.Object>(object[]", context);
+            Assert.DoesNotContain("pseudo-C", context);
             return 0;
         });
     }

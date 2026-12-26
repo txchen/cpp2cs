@@ -55,15 +55,20 @@ static class CliHelp
             "inspect" => "[--project DIR [--out DIR]] [--coupling PREFIX]... [--summary [--json]]",
             "dummy" => "--out DIR",
             "scaffold" => "--out DIR [--script-identity-map]",
-            "slice" => "[--method KEY]... [--methods-file FILE] [--out DIR] [--compact]",
+            "slice" => "[--method KEY]... [--methods-file FILE] [--out DIR] [--compact] [--pseudo] [--context]",
             "apply" => "--out DIR (--method KEY [--candidate FILE] | --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
             "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--fill-stubs] [--stats] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
             _ =>
                 "--out DIR [--method KEY | --type NAME... | --type-prefix PREFIX...] [--assemblies DIR] [--assembly-alias OldName=NewName]... [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
         };
+        if (verb is "slice" or "lift" or "apply" or "verify") usage += " [--timings]";
         Console.WriteLine(
             $"cpp2cs {verb} --binary FILE --metadata FILE {(verb == "dummy" ? "" : "[--reference DIR] [--dummy DIR] ")}{(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
         );
+        if (verb == "slice")
+            Console.WriteLine("Use --pseudo for pseudo-C with native unknowns and MoveNext phases. Add --context for scoped fields, enum values, signatures and generated members.");
+        if (verb is "slice" or "lift" or "apply" or "verify")
+            Console.WriteLine("Use --timings for stage times in milliseconds on stderr.");
         if (verb == "lift")
             Console.WriteLine("Use --tier 0 for offline leaves or --tier 1 for offline structured bodies. Use --tier 0 --fill-stubs or --tier 1 --fill-stubs to replace only existing placeholders. Chat repair requires --tier 1 or 2 and --chat-client.");
         if (verb == "verify")

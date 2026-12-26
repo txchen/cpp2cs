@@ -132,6 +132,16 @@ See the [silent-degradation recovery playbook](skills/cpp2cs/references/middlewa
 
 `SHADER_PROPERTY_TYPE_MISMATCH` means a ShaderLab property and a program declaration disagree on texture, scalar or vector storage. Check local includes as well as the shader.
 
+### Inspect an open method
+
+```sh
+cpp2cs slice --binary GameAssembly.dll --metadata global-metadata.dat --method 'Sample.dll!0x06000001' --pseudo --context
+```
+
+Use `--pseudo` for a pseudo-C view, not compilable source. Follow each RVA. Check `native(...)`, unknowns and raw guard paths before editing. For a recognized `MoveNext`, follow the dispatch, state phases, shared blocks and handlers. Do not infer execution order from the layout.
+
+Use `--context` alone or with `--pseudo`. It adds field offsets, typed enum values, resolved direct callee signatures, available defaults and generated family links. Repeat `--method` or use `--methods-file FILE --compact --out DIR` for a batch. Model repair uses the compact combined view. Neither view grants verification.
+
 `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
 
 Policy `cpp2cs.m4.22` keeps pending native evidence open after expression matches. The policy hash changed. It also checks inlined field reads, literals on conditional paths and inherited calls. It matches raw Unity null checks by receiver and site. Review unmatched receivers, dropped Unity operators and nullable dictionary keys. Rebuild older baselines after review.
@@ -248,6 +258,7 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 ## Coverage and triage
 
 - Start with `inspect --summary [--json]` and the native pair. This inventory skips disassembly. Use full `inspect` for method keys.
+- Add `--timings` to `slice`, `lift`, `apply` or `verify` for a JSON line on stderr. Compare load, native extraction, Roslyn emit and parity times in milliseconds. The flag does not change stdout or saved reports.
 - Add `lift --stats` to print a reason histogram and save `liftRejections` in `needs-review.json`. Use `slice --methods-file FILE --compact --out DIR` to write one shorter slice per distinct key.
 - Read `verify` coverage on stdout and in `needs-review.json`. Compare `candidateAssemblies` (SHA-256), `coverage` and `ruleComparisons`. A paired method can still be unresolved. See [coverage definitions](docs/architecture.md#recovery-coverage).
 - Add `audit-assets --original DIR --require-original-coverage` to block if no container decoded or a fatal container error occurred. Check `originalCoverage` for unsupported formats, truncated fields and ambiguous matches.

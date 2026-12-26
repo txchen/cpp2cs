@@ -83,6 +83,9 @@ public class SliceIdiomTests
             Assert.Contains(contract.Fields, f => f.Field == "First" && f.Receiver == "this" && f.Value == "arg0" && f.IsWrite);
             Assert.Contains(contract.Fields, f => f.Field == "Second" && f.Receiver == "this" && f.Value == "arg1" && f.IsWrite);
             Assert.DoesNotContain(contract.Unknowns, u => u.Reason is "unresolved memory access" or "unresolved call" or "incomplete native extent");
+            string pseudo = PseudoView.Render(pe.Base, Small.Key, contracts, true);
+            Assert.Contains("100D [barrier-mark(this.First)]", pseudo);
+            Assert.Contains("1019 tail [barrier-mark(this.Second)]", pseudo);
             return Slice.Render(pe.Base, Small.Key, contracts);
         });
         Assert.Contains("this.First = arg0;", rendered);
@@ -320,5 +323,25 @@ public class SliceIdiomTests
 
         string rendered = Slice.Render(baseAddr, contract.Key, [contract]);
         Assert.Contains("state dispatch: -1 -> 0x00001010, 0 -> 0x00001020, 1 -> 0x00001030", rendered);
+
+        var shared = new BasicBlock(baseAddr + 0x1040, Decode(baseAddr + 0x1040, "C3"), []);
+        var handler = new BasicBlock(baseAddr + 0x1050, Decode(baseAddr + 0x1050, "0F0B"), []);
+        BasicBlock ToShared(BasicBlock block, string code) => block with
+        {
+            Instructions = Decode(block.Start, code), Edges = [new("goto", shared.Start, [])]
+        };
+        var phases = contract with
+        {
+            Blocks = [b0, b1, bInit, ToShared(bState0, "B801000000EB19"), ToShared(bState1, "B802000000EB09"), shared, handler],
+            CallSites = [new(bState0.Start, bState1.Start, handler.Start, 1)]
+        };
+        string pseudo = PseudoView.Render(baseAddr, phases.Key, [phases], true);
+        Assert.Contains("this.<>1__state", pseudo);
+        Assert.Contains("phase state -1:" + Environment.NewLine + "  1010:", pseudo);
+        Assert.Contains("phase state 0:" + Environment.NewLine + "  1020:", pseudo);
+        Assert.Contains("phase state 1:" + Environment.NewLine + "  1030:", pseudo);
+        Assert.Contains("phase shared:" + Environment.NewLine + "  1040:", pseudo);
+        Assert.Contains("phase handlers:" + Environment.NewLine + "  1050:", pseudo);
+        Assert.Single(pseudo.Split('\n'), line => line.Contains("1040 native(ret)"));
     }
 }

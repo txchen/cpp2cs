@@ -24,11 +24,11 @@ public static class Program
         ["inspect"] = "--assembly --project --out --coupling --summary --json",
         ["dummy"] = "--assembly --out",
         ["scaffold"] = "--assembly --out --script-identity-map",
-        ["slice"] = "--method --methods-file --out --compact",
-        ["lift"] = "--assembly --out --method --tier --fill-stubs --stats --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity --check-extra-game-calls",
-        ["apply"] = "--assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity --check-extra-game-calls",
+        ["slice"] = "--method --methods-file --out --compact --context --pseudo --timings",
+        ["lift"] = "--timings --assembly --out --method --tier --fill-stubs --stats --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity --check-extra-game-calls",
+        ["apply"] = "--timings --assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity --check-extra-game-calls",
         ["check-reachability"] = "--dll-dir --project --game-assemblies --binary --metadata --json --tsv --strict-third-party --roots-file",
-        ["verify"] = "--assembly-alias --assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
+        ["verify"] = "--timings --assembly-alias --assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
     };
 
     public static int Main(string[] args)
@@ -98,7 +98,7 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key == "--json" && verb is not ("audit-assets" or "inspect") || key is not ("--summary" or "--compact" or "--stats" or "--require-coverage" or "--require-original-coverage" or "--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
+            if (key == "--json" && verb is not ("audit-assets" or "inspect") || key is not ("--summary" or "--compact" or "--context" or "--pseudo" or "--timings" or "--stats" or "--require-coverage" or "--require-original-coverage" or "--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -222,6 +222,8 @@ public static class Program
             if (sliceMethods.Count == 0)
                 throw new InvalidDataException("Missing --method or --methods-file.");
         }
+        using var timings = values.ContainsKey("--timings") ? new StageTimings() : null;
+        timings?.Start(TimingStage.Load);
         using var binary = new MappedFile(Need("--binary"));
         using var metadata = new MappedFile(Need("--metadata"));
         var imageFile = BinaryImages.Open(binary);
@@ -240,7 +242,9 @@ public static class Program
         var runtime = new RuntimeTypes(imageFile, catalog, registration);
         if (verb == "dummy")
             return DummyCommand.Run(Need("--out"), assemblies, catalog, runtime);
+        timings?.Start(TimingStage.Native);
         var g = verb is "inspect" or "slice" || assemblyAliases.Count != 0 ? null : Native.ProvenScalar(imageFile, catalog, registration, runtime);
+        timings?.Start(TimingStage.Other);
         bool batch = verb is not ("inspect" or "slice") && g == null;
         if (
             !batch && verb is not ("slice" or "apply") && Arg("--method") is string method && method != g?.Key
@@ -276,7 +280,12 @@ public static class Program
             dependencies.AddRange(identities.Select(p => new[] { role, p.Key, p.Value }));
         }
         if (verb == "slice")
-            return SliceCommand.Run(new Slice(imageFile, catalog, registration, runtime), imageFile.Base, sliceMethods, Arg("--out"), values.ContainsKey("--compact"));
+        {
+            Slice slicer;
+            using (timings?.Measure(TimingStage.Native)) slicer = new Slice(imageFile, catalog, registration, runtime);
+            return SliceCommand.Run(slicer, imageFile.Base, sliceMethods, Arg("--out"), values.ContainsKey("--compact"),
+                values.ContainsKey("--pseudo"), values.ContainsKey("--context"), timings);
+        }
         var parityOptions = Reports.Policy(Arg("--config"), Arg("--include-debug") != null, Arg("--check-float-multiplicity") != null, Arg("--check-extra-game-calls") != null) with { AssemblyAliases = AssemblyAliases.Parse(assemblyAliases) };
         if (parityOptions.ShimAssemblies.Except(catalog.Images.Select(i => i.Name), StringComparer.Ordinal).Any())
             throw new InvalidDataException("Select an exact target image name in shimAssemblies.");
@@ -288,7 +297,7 @@ public static class Program
         if (batch)
         {
             var batchInput = new Input(Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes), Reports.Digest(dependencies));
-            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs, deterministicTier: offlineTier1 ? 1 : 0, stats: values.ContainsKey("--stats"));
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs, deterministicTier: offlineTier1 ? 1 : 0, stats: values.ContainsKey("--stats"), timings: timings);
         }
         if (g == null)
         {
@@ -477,7 +486,7 @@ public static class Program
             compilation = compilation.ReplaceSyntaxTree(tree, candidate);
             text = candidate.ToString();
             using var stream = new MemoryStream();
-            var emit = compilation.Emit(stream);
+            var emit = StageTimings.Emit(compilation, stream, timings);
             if (!emit.Success)
             {
                 var messages = emit.Diagnostics.Select(d => d.ToString()).ToArray();
@@ -502,6 +511,7 @@ public static class Program
             }
         }
         candidates[g.Image] = Reports.Hash(assembly);
+        timings?.Start(TimingStage.Parity);
         double? actual = Managed.Constant(assembly, g, out var obligation, out var declarationObligation);
         paired = actual != null;
         if (supplied)
@@ -516,7 +526,9 @@ public static class Program
             if (member != null)
             {
                 paired = true;
+                timings?.Start(TimingStage.Native);
                 var contract = new Slice(imageFile, catalog, registration, runtime, parityOptions.VectorConsumers.ToHashSet(StringComparer.Ordinal)).Extract(g.Key)[0];
+                timings?.Start(TimingStage.Parity);
                 bodyFindings = MethodParity.Compare(contract, imageFile.Base, candidatePe, member, null, parityOptions, null, (_, _) => false, code => compared.Add(code), signature => signature == runtime.Method(0), sameVirtualSlot: runtime.SameVirtualSlot, isDevirtualized: runtime.IsDevirtualizedCall);
                 if (parityOptions.Downgrade(runtime.Method(0), g.Name, false))
                     bodyFindings = [.. bodyFindings.Select(f => f with { Severity = "LOW" })];
@@ -531,6 +543,7 @@ public static class Program
         }
         if (actual == null)
         {
+            timings?.Start(TimingStage.Other);
             int result = Finish(new(g.Key, "unknown", 0, null, [], [], declarationObligation == null ? [obligation] : [obligation, declarationObligation]));
             return verb == "scaffold" ? 0 : result;
         }
@@ -568,6 +581,7 @@ public static class Program
         }
         if (declarationObligation != null)
             open = open == null ? new(g.Key, "unknown", 0, null, [], [], [declarationObligation]) : open with { Unresolved = [declarationObligation] };
+        timings?.Start(TimingStage.Other);
         provider?.Dispose();
         if (submission != null && open == null && bodyFindings.Length == 0)
         {

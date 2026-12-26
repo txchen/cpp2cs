@@ -19,6 +19,7 @@ record CallSite(ulong Site, string[] Candidates)
         return slot < 0 ? candidate : candidate[..slot];
     }
 
+    internal (int Method, int Spec)? DirectTarget { get; init; }
     public BoundArgument[] Arguments { get; init; } = [];
     public int? Slot { get; init; }
     public string? RepeatedInterfaceTarget { get; init; }
@@ -110,11 +111,13 @@ record GenericSpecialization(string Signature, ulong Entry, int SpecIndex);
 record StateTransition(ulong Site, string State);
 record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Identity)
 {
+    internal Dictionary<ulong, (FrameValue? Left, FrameValue? Right)>? Comparisons { get; init; }
     public GenericSpecialization? Specialization { get; init; }
     public PInvokeInfo? PInvoke { get; init; }
     public ContractBlock[] Flow { get; init; } = [];
     public ScalarOperation[] ScalarOperations { get; init; } = [];
     public NumericOperation[] Operations { get; init; } = [];
+    internal Dictionary<ulong, PhysicalMethod>? HandlerTraces { get; init; }
     public BasicBlock[] RawBlocks { get; init; } = [];
     public BasicBlock[] Blocks { get; init; } = [];
     public NumericTest[] FloatBranches { get; init; } = [];

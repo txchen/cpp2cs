@@ -4,7 +4,7 @@ namespace Cpp2Cs.Tests;
 
 public class DispatchTests
 {
-    static BinarySample Dispatch(bool hidden, int slot)
+    internal static BinarySample Dispatch(bool hidden, int slot)
     {
         var s = new BinarySample();
         s.Set(19, 0, s.Name("Stage"));

@@ -63,6 +63,39 @@ public class BatchSliceTests
     }
 
     [Fact]
+    public void StreamTheSamePseudoEvidenceAndReportTimingsOnlyOnRequest()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            DispatchWorkloadTests.Create(root);
+            const string key = "Dispatch.dll!0x06000003";
+            string list = Path.Combine(root, "methods.txt");
+            File.WriteAllLines(list, [key, "Dispatch.dll!0x06000001", key]);
+            string[] flags = ["--compact", "--pseudo", "--context"];
+            var single = Run(["slice", .. Inputs(root), "--method", key, .. flags]);
+            Assert.Equal((0, ""), (single.Code, single.Stderr));
+            Assert.Contains("1090 native(rdtsc) | unknown: unresolved native effect", single.Stdout);
+            Assert.Contains("static int Router.Opaque()", single.Stdout);
+            var batch = Run(["slice", .. Inputs(root), "--methods-file", list, .. flags, "--timings"]);
+            Assert.Equal(0, batch.Code);
+            Assert.StartsWith(single.Stdout, batch.Stdout);
+            Assert.Contains("case 38: goto 1081;", batch.Stdout);
+            using var timing = System.Text.Json.JsonDocument.Parse(batch.Stderr);
+            Assert.True(timing.RootElement.GetProperty("nativeMs").GetDouble() > 0);
+            Assert.Equal(0, timing.RootElement.GetProperty("compileMs").GetDouble());
+            var work = Path.Combine(root, "work");
+            var lift = Run(["lift", .. Inputs(root), "--reference", Path.Combine(root, "refs"), "--dummy", Path.Combine(root, "dummy"),
+                "--out", work, "--timings"]);
+            Assert.Equal(2, lift.Code);
+            using var stages = System.Text.Json.JsonDocument.Parse(lift.Stderr.TrimEnd().Split('\n')[^1]);
+            foreach (string stage in new[] { "loadMs", "nativeMs", "compileMs", "parityMs", "totalMs" })
+                Assert.True(stages.RootElement.GetProperty(stage).GetDouble() > 0, stage);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public void RepeatedMethodSlicesInOrder()
     {
         string root = Directory.CreateTempSubdirectory().FullName;
