@@ -8,6 +8,8 @@ Check the draft before treating a cold call as application code. On Win64, cpp2c
 
 On Win64, check both GC exports before interpreting a reference store without a barrier call. `il2cpp_gc_has_strict_wbarriers` must return false. `il2cpp_gc_wbarrier_set_field` must only store the reference and return. This proof covers direct instance setters, static setters with a saved argument and string defaults before a custom base call. Use a fresh lift for defaults that require field initializers. For a cold null check, follow the receiver through method slot loads and any saved-register restore.
 
+For `new T(...)`, trace the class slot, the allocation result and the constructor receiver. Check the method spec for a closed generic type. Confirm that later calls and returns use the same object. Check that pre-base object defaults follow declaration order. For a move between the class load and the flag test, check the next static use against the class slot. A call alone does not force initialization of a `BeforeFieldInit` type.
+
 Supported Tier-0 shapes include:
 - Scalar, 8-bit boolean, float/double zero, enum, string and `null` constant returns.
 - Unchecked Int32 returns from a proven `lea` on register arguments or two ordered instance field reads combined by addition, subtraction, multiplication or bitwise operations. Unknown registers and ambiguous fields stay open.

@@ -8,7 +8,7 @@ static class StraightCalls
 {
     public static string? Prove(MethodContract contract, IMethodSymbol owner, Func<string, IMethodSymbol?> resolve,
         Func<string, INamedTypeSymbol?>? resolveType = null, bool expanded = false, ulong? staticOffset = null,
-        Func<INamedTypeSymbol, ulong, IFieldSymbol?>? staticField = null)
+        Func<INamedTypeSymbol, ulong, IFieldSymbol?>? staticField = null, bool plainStores = false)
     {
         int calls = contract.Calls.Count(c => !TypedReturn.IsWriteBarrierHelper(c.RuntimeHelper));
         if (!BlockEvaluator.Supports(owner) || calls > (expanded ? 6 : 3) || !expanded && calls == 0 ||
@@ -16,7 +16,7 @@ static class StraightCalls
             ops.Length > (expanded ? 80 : 40) ||
             contract.Unknowns.Any(u => u.Reason != "return value" && !(u.Reason == "identify the cold fault" && trapSites.Contains(u.Site))))
             return null;
-        var context = new EvalContext(contract, owner, resolve, resolveType, staticOffset, staticField, false);
+        var context = new EvalContext(contract, owner, resolve, resolveType, staticOffset, staticField, false, plainStores);
         var state = BlockEvaluator.Start(owner);
         List<string> lines = [];
         if (!BlockEvaluator.Run(context, state, tail ? ops : ops[..^1], lines, traps) ||

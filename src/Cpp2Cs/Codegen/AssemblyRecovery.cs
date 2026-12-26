@@ -583,7 +583,7 @@ static class AssemblyRecovery
                             bodies.Add(member.MetadataToken, access);
                         }
                         else if (abi is Win64 && StraightCalls.Prove(contract, member, ResolveMethod, context.GetTypeByMetadataName,
-                            deterministicTier >= 1 || verb == "verify", storageOffset.Value, (t, offset) => FieldAt(t, offset, true)) is string calls)
+                            deterministicTier >= 1 || verb == "verify", storageOffset.Value, (t, offset) => FieldAt(t, offset, true), plainStores.Value) is string calls)
                         {
                             expressions.Add(j);
                             tiers[key] = "T0g";
@@ -591,7 +591,7 @@ static class AssemblyRecovery
                         }
                         else if (abi is Win64 && (deterministicTier >= 1 || verb == "verify") &&
                             StructuredBody.Prove(contract, member, ResolveMethod, context.GetTypeByMetadataName,
-                                storageOffset.Value, (t, offset) => FieldAt(t, offset, true)) is { } structured)
+                                storageOffset.Value, (t, offset) => FieldAt(t, offset, true), plainStores.Value) is { } structured)
                         {
                             expressions.Add(j);
                             tiers[key] = structured.TierTag;
@@ -862,8 +862,11 @@ static class AssemblyRecovery
                     int ti = sources.IndexOf(tree);
                     if (!proofSources.ContainsKey(ti)) continue;
                     var node = tree.GetRoot().FindToken(error.Location.SourceSpan.Start).Parent?.AncestorsAndSelf()
-                        .FirstOrDefault(n => n is MethodDeclarationSyntax or AccessorDeclarationSyntax or ConstructorDeclarationSyntax);
-                    if (node == null || compilation.GetSemanticModel(tree).GetDeclaredSymbol(node) is not IMethodSymbol declared) continue;
+                        .FirstOrDefault(n => n is MethodDeclarationSyntax or AccessorDeclarationSyntax or ConstructorDeclarationSyntax or
+                            VariableDeclaratorSyntax { Initializer: not null, Parent.Parent: FieldDeclarationSyntax });
+                    var symbol = node == null ? null : compilation.GetSemanticModel(tree).GetDeclaredSymbol(node);
+                    if ((symbol is IFieldSymbol { IsStatic: false, ContainingType.InstanceConstructors: [var ctor] }
+                        ? ctor : symbol as IMethodSymbol) is not { } declared) continue;
                     string owner = NativeName(declared.ContainingType);
                     if (methods.Where(m => m.Method.MetadataName == declared.MetadataName && m.Method.IsStatic == declared.IsStatic &&
                         runtime.Name(catalog.Methods[m.Index].Owner) == owner && Matches(declared, m.Method, runtime.Signature(m.Index))).Take(2).ToArray() is not [var bad]) continue;

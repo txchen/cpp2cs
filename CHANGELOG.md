@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.35.0
+
+- Recover Win64 `new T(...)` when a class slot, allocation result and bound constructor identify the same object. Keep one local for later calls, stores and returns.
+- Recover ordered object defaults before a parameterless base call when the GC exports prove plain stores.
+- Follow a saved value between a class load and a two-stage initialization check. Require a static use of the same type with strict initialization. Keep the existing CFG limits and `cpp2cs.m4.22` checks.
+
 ## 0.34.0
 
 - Recover Win64 instance and static reference setters when two GC exports prove that the write barrier is a plain store.

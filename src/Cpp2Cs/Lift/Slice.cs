@@ -1301,6 +1301,18 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
     }
 
     ExceptionExports? exceptions;
+    bool TriggersClassInit(Usage slot, Instruction use)
+    {
+        if (!owners.TryGetValue(slot.Value, out int owner) || types.StorageSignature(slot.Index)?.Definition != owner ||
+            metadata.Types[owner] is not { Container: < 0 } type ||
+            ((TypeAttributes)type.Flags & TypeAttributes.BeforeFieldInit) != 0 || (type.Bits & 8) == 0) return false;
+        if (use.FlowControl == FlowControl.Next)
+            return types.FieldAt(owner, use.MemoryDisplacement64, true) != null;
+        return targets[use.NearBranchTarget].Take(2).ToArray() is [{ Spec: < 0 } target] &&
+            metadata.Methods[target.Method] is { Container: < 0 } row && row.Owner == owner && row.Name != ".cctor" &&
+            ((MethodAttributes)row.Flags & MethodAttributes.Static) != 0;
+    }
+
     readonly Lazy<ulong?> classInit = new(() => RuntimeExports.Entry(image, "il2cpp_runtime_class_init"));
 
     public bool HasGeneratedChildren(int index) => generated.Contains((metadata.Methods[index].Owner,metadata.Methods[index].Name));
@@ -1494,7 +1506,7 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                 return [.. inputs.Select(p => (p.Key, p.Value))];
             }
             var init = RuntimeGuards.Find(blocks, physical.Handler, a => !entries.Contains(a), types.Slot, _ => false, classInit.Value,
-                forwardsToClassInit: a => MatchesHelperExport(a, classInit.Value), receiver: firstArgReg, staticFieldsOffset: abi is Win64 ? staticFields.Value : null)
+                forwardsToClassInit: a => MatchesHelperExport(a, classInit.Value), receiver: firstArgReg, staticFieldsOffset: abi is Win64 ? staticFields.Value : null, classUse: TriggersClassInit)
                 .Where(g => RuntimeGuards.MetadataContinuation(blocks, g.UserPath, types.Type(method.Result), abi, CallInputs,
                     g.PreservedRegister == Register.None ? null : [g.PreservedRegister])).ToList();
             var metadataGuards = RuntimeGuards.MetadataGuards(blocks, image.IsWritableFlag, a => types.Slot(a) != null, a => !entries.Contains(a)).ToArray();

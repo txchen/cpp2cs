@@ -17,8 +17,8 @@ Use the original image name and native top-level TypeDef token for C#. Use the s
 Use the version of the tool that produced the file. Do not change it just because a newer tool checked the file.
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.34.0 | build=sample-2
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.34.0 | evidence=wind-ps
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.35.0 | build=sample-2
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.35.0 | evidence=wind-ps
 ```
 
 Use `scaffold` for declarations. Use `lift-t0`, `lift-t1`, `lift-shader` or `model` for generated work.
@@ -27,6 +27,8 @@ Keep extra fields when you update a header. Use short identifiers, not machine p
 Keep values on one line. Do not put tabs or vertical bars in a value.
 
 ## Method and block annotations
+
+For a manual construction, record the allocation site and the bound constructor together. If a field initializer runs before the base call, include its order in the constructor evidence.
 
 Leave unchanged mechanical methods clean. Add a method comment only when the origin differs from the file header,
 or when you recover, adapt or degrade a method or block manually. Put the comment on its own line above that scope.

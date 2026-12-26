@@ -219,7 +219,8 @@ static class RuntimeGuards
         return false;
     }
 
-    public static GuardProjection[] Find(BasicBlock[] blocks, bool handler, Func<ulong, bool> unregistered, Func<ulong, Usage?> usage, Func<Instruction, bool> testedReceiver, ulong? classInit = null, ulong? nullThrow = null, Func<ulong, bool>? forwardsToNullThrow = null, Func<Instruction, int>? arrayElementSize = null, Func<ulong, bool>? boundsThrow = null, Func<ulong, bool>? forwardsToClassInit = null, Func<Instruction, bool>? receiverCall = null, Register receiver = Register.RCX, ulong? staticFieldsOffset = null)
+    public static GuardProjection[] Find(BasicBlock[] blocks, bool handler, Func<ulong, bool> unregistered, Func<ulong, Usage?> usage, Func<Instruction, bool> testedReceiver, ulong? classInit = null, ulong? nullThrow = null, Func<ulong, bool>? forwardsToNullThrow = null, Func<Instruction, int>? arrayElementSize = null, Func<ulong, bool>? boundsThrow = null, Func<ulong, bool>? forwardsToClassInit = null, Func<Instruction, bool>? receiverCall = null, Register receiver = Register.RCX, ulong? staticFieldsOffset = null,
+        Func<Usage, Instruction, bool>? classUse = null)
     {
         if (handler) return [];
         var byStart = blocks.ToDictionary(b => b.Start);
@@ -265,6 +266,33 @@ static class RuntimeGuards
             return blocks.All(b => b.Instructions.All(op => !Writes(op, reg) || Zero(op) ||
                 op.Mnemonic == Mnemonic.Pop && b.Edges.Length == 0));
         }
+        bool ScheduledLoad(Instruction[] ops, Register klass, ulong join)
+        {
+            if (classUse == null || receiver != Register.RCX || klass != receiver || ops.Length < 4 ||
+                !Reload(ops[^4], klass) || ops[^4].MemoryBase != Register.RIP ||
+                usage(ops[^4].IPRelativeMemoryAddress) is not { Kind: 1 } slot ||
+                ops[^3] is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register, SegmentPrefix: Register.None } move ||
+                move.HasRepPrefix || move.HasRepnePrefix || move.HasLockPrefix || !TypedReturn.IsNonvolatile(move.Op0Register) ||
+                move.Op1Kind != OpKind.Register ||
+                !byStart.TryGetValue(join, out var next)) return false;
+            var work = next.Instructions;
+            if (work is [{ Code: Code.Mov_r64_rm64, MemoryBase: Register.RCX, MemoryIndex: Register.None, SegmentPrefix: Register.None } storage, var field, ..] &&
+                storage.MemoryDisplacement64 == staticFieldsOffset && field.MemoryBase == storage.Op0Register &&
+                field.MemoryIndex == Register.None && field.SegmentPrefix == Register.None && field.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx)
+                return classUse(slot, field);
+            foreach (var op in work)
+            {
+                if (op.HasRepPrefix || op.HasRepnePrefix || op.HasLockPrefix || op.SegmentPrefix != Register.None) return false;
+                if (op.Code == Code.Call_rel32_64 || op.Code == Code.Jmp_rel32_64 && next.Edges is [{ Kind: "tail call" }])
+                    return classUse(slot, op);
+                if (op.Op0Kind != OpKind.Register ||
+                    !(op.Mnemonic == Mnemonic.Mov && op.Op1Kind == OpKind.Register ||
+                      op.Mnemonic == Mnemonic.Xor && op.Op0Register == op.Op1Register ||
+                      op.Code == Code.Add_rm64_imm8 && op.Op0Register == Register.RSP ||
+                      op.Code == Code.Pop_r64 && TypedReturn.IsNonvolatile(op.Op0Register))) return false;
+            }
+            return false;
+        }
         foreach (var b in blocks)
         {
             var ops = b.Instructions;
@@ -295,18 +323,22 @@ static class RuntimeGuards
             if (jump.Mnemonic == Mnemonic.Je && test.Mnemonic == Mnemonic.Test && test.Op0Kind == OpKind.Memory
                 && klass.GetSize() == 8 && test.MemoryIndex == Register.None && test.MemoryDisplacement64 == 307
                 && test.SegmentPrefix == Register.None && test.Op1Kind == OpKind.Immediate8 && test.Immediate8 == 2
-                && ops.Length >= 3 && ops[^3].Code == Code.Mov_r64_rm64 && ops[^3].Op0Register == klass
-                && ops[^3].IsIPRelativeMemoryOperand && usage(ops[^3].IPRelativeMemoryAddress) is { Kind: 1 }
-                && Arm(jump.NextIP, out var started) && started.Instructions is [var cmp, var skip]
+                && ops.Length >= 3 && Arm(jump.NextIP, out var started) && started.Instructions is [var cmp, var skip]
                 && CompareZero(cmp) && cmp.MemoryBase == klass && cmp.MemoryIndex == Register.None && cmp.MemorySize.GetSize() == 4 && cmp.MemoryDisplacement64 is 224 or 228
                 && skip.Mnemonic == Mnemonic.Jne && skip.NearBranchTarget == jump.NearBranchTarget
                 && Arm(skip.NextIP, out var invoke) && invoke.Edges is [var join] && join.Target == skip.NearBranchTarget)
             {
+                var load = ops[^3];
+                if (!Reload(load, klass) || usage(load.IPRelativeMemoryAddress) is not { Kind: 1 })
+                {
+                    if (!ScheduledLoad(ops, klass, join.Target)) continue;
+                    load = ops[^4];
+                }
                 var work = invoke.Instructions;
                 if (work is [.., { FlowControl: FlowControl.UnconditionalBranch }]) work = work[..^1];
                 var preserved = Register.None;
                 if (work is [.., var reload] && Reload(reload, klass) && reload.MemoryBase == Register.RIP &&
-                    Reload(ops[^3], klass) && reload.IPRelativeMemoryAddress == ops[^3].IPRelativeMemoryAddress &&
+                    reload.IPRelativeMemoryAddress == load.IPRelativeMemoryAddress &&
                     cmp.SegmentPrefix == Register.None && byStart.TryGetValue(join.Target, out var continuation) &&
                     continuation.Instructions is [{ Code: Code.Mov_r64_rm64, MemoryIndex: Register.None, SegmentPrefix: Register.None } storage, ..] &&
                     storage.MemoryBase == klass && storage.MemoryDisplacement64 == staticFieldsOffset)

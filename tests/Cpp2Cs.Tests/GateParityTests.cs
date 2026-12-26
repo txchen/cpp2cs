@@ -7,7 +7,7 @@ using Xunit;
 
 namespace Cpp2Cs.Tests;
 
-public class GateParityTests
+public partial class GateParityTests
 {
     static readonly MetadataReference Core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
     static readonly CSharpCompilationOptions Options = new(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release, metadataImportOptions: MetadataImportOptions.All);

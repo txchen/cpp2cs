@@ -5,14 +5,16 @@ using Microsoft.CodeAnalysis.CSharp;
 namespace Cpp2Cs;
 
 record EvalContext(MethodContract Contract, IMethodSymbol Owner, Func<string, IMethodSymbol?> Resolve,
-    Func<string, INamedTypeSymbol?>? Type, ulong? StaticOffset, Func<INamedTypeSymbol, ulong, IFieldSymbol?>? StaticField, bool Structured)
+    Func<string, INamedTypeSymbol?>? Type, ulong? StaticOffset, Func<INamedTypeSymbol, ulong, IFieldSymbol?>? StaticField, bool Structured,
+    bool PlainStores = false, Dictionary<int, string>? Defaults = null)
 {
     int reads;
     public int NextRead() => reads++;
 }
 
-enum EvalKind { Expression, Immediate, Scalar, Class, StaticFields, Address }
-record EvalValue(string Expr, ITypeSymbol? Type, int Width, EvalKind Kind = EvalKind.Expression, ulong Bits = 0, string? Field = null, bool Snapshot = false);
+enum EvalKind { Expression, Immediate, Scalar, Class, StaticFields, Address, Allocation }
+record EvalValue(string Expr, ITypeSymbol? Type, int Width, EvalKind Kind = EvalKind.Expression, ulong Bits = 0, string? Field = null, bool Snapshot = false,
+    ulong? Allocation = null);
 record FlagsState(EvalValue Left, EvalValue Right, bool Float);
 
 sealed record EvalState
@@ -219,7 +221,7 @@ static class BlockEvaluator
         return true;
     }
 
-    static void Clobber(EvalState state)
+    internal static void Clobber(EvalState state)
     {
         foreach (var r in Abi.VolatileRegisters) state.Values.Remove(r.GetFullRegister());
         state.OptionalBarrier = null;
@@ -236,7 +238,7 @@ static class BlockEvaluator
         var field = shared ? context.StaticField?.Invoke(type, op.MemoryDisplacement64) : type.GetMembers(access.Field).OfType<IFieldSymbol>().SingleOrDefault();
         if (field == null || field.IsConst || field.IsVolatile || field.IsStatic != shared || field.Name != access.Field ||
             DeclarationJoin.NativeFieldType(field) != access.Type || access.DeclaringType != null && DeclarationJoin.NativeName(type) != access.DeclaringType ||
-            Width(field.Type) != op.MemorySize.GetSize() || Width(field.Type) == 0 || field.IsReadOnly && access.IsWrite ||
+            Width(field.Type) != op.MemorySize.GetSize() || Width(field.Type) == 0 || field.IsReadOnly && access.IsWrite && context.Defaults == null ||
             !TypedReturn.IsMemberAccessible(field, context.Owner.ContainingType, basis.Expr == "this")) return null;
         bool backing = basis.Expr == "this" && context.Owner.AssociatedSymbol is IPropertySymbol p && field.Name == "<" + p.Name + ">k__BackingField";
         if (!backing && !SyntaxFacts.IsValidIdentifier(field.Name)) return null;
@@ -259,9 +261,16 @@ static class BlockEvaluator
         else
         {
             if (!FieldBody.MatchesStore(op, field.Type!) || Format(source, field.Type!) is not string rhs) return false;
+            if (context.Defaults != null)
+                return state.Values[op.MemoryBase].Expr == "this" && ObjectConstruction.StoreDefault(context, op, field, source!, rhs);
             if (field.Type!.IsReferenceType)
             {
-                if (rhs == "null") state.OptionalBarrier = field.Field;
+                if (source?.Allocation is ulong site && context.PlainStores)
+                {
+                    if (!context.Contract.Fields.Any(f => f.Site == op.IP && f.Value == $"new:{site:X}" && f.Receiver == "this") ||
+                        state.Values[op.MemoryBase].Expr != "this") return false;
+                }
+                else if (rhs == "null") state.OptionalBarrier = field.Field;
                 else state.Barrier = field.Field;
             }
             lines.Add(field.Expr + " = " + rhs + ";");
@@ -298,7 +307,12 @@ static class BlockEvaluator
             }
             if (op.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch)
             {
-                if (!Call(context, state, op, lines)) return false;
+                if (op.Code == Code.Call_rel32_64 && !op.HasRepPrefix && !op.HasRepnePrefix && values.GetValueOrDefault(Register.RCX) is { Kind: EvalKind.Class } klass &&
+                    context.Contract.Calls.Any(c => c.Site == op.IP && c.IsRuntimeHelper && c.RuntimeHelper == $"helper il2cpp_object_new({klass.Expr})"))
+                {
+                    if (!ObjectConstruction.Create(context, state, ops, ref n, lines, klass)) return false;
+                }
+                else if (context.Defaults != null || !Call(context, state, op, lines)) return false;
                 continue;
             }
             if (op.FlowControl != FlowControl.Next || op.Mnemonic == Mnemonic.Movsd && op.OpCount != 2) return false;
@@ -321,7 +335,7 @@ static class BlockEvaluator
                     right = new(literal.Text, null, literal.Width, EvalKind.Scalar);
                 else if (op.Code == Code.Mov_r64_rm64 && context.Contract.Usages.FirstOrDefault(u => u.Site == op.IP)?.Usage is { } usage)
                 {
-                    if (usage.Kind == 1) right = new("", context.Type?.Invoke(usage.Value), 8, EvalKind.Class);
+                    if (usage.Kind == 1) right = new(usage.Value, context.Type?.Invoke(usage.Value), 8, EvalKind.Class);
                     else if (usage.Kind == 5) right = new(SymbolDisplay.FormatLiteral(usage.Value, true), context.Type?.Invoke("System.String"), 8);
                     else if (usage.Kind is 3 or 6) { values.Remove(dest); continue; }
                     else return false;
@@ -350,7 +364,8 @@ static class BlockEvaluator
                     if (!Store(context, state, op, field, right, lines)) return false;
                     continue;
                 }
-                if (context.Structured || values[op.MemoryBase].Expr != "this")
+                if (context.Structured || values[op.MemoryBase].Expr != "this" ||
+                    context.Contract.Guards.Any(g => g.Reason == "runtime class init"))
                 {
                     string local = "_read" + op.IP.ToString("X") + "_" + context.NextRead();
                     lines.Add("var " + local + " = " + field.Expr + ";");

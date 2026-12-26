@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.34.0-$rid.tar.gz"
+archive="cpp2cs-v0.35.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.34.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.35.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.34.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.35.0 --source ./packages
 ```
 
 ### Agent skill
@@ -185,8 +185,8 @@ Check `compiled`, then `parityClean`, then `verified`. No HIGH finding does not 
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.34.0
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.34.0
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.35.0
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.35.0
 ```
 
 Follow the [provenance specification](docs/provenance.md). Mark manual or different methods with `// cpp2cs-method:` and evidence. Mark adaptations with `// mod: <category> - <why>`. Mark reduced behavior with `// fallback:` and open gaps with `// unverified:`. Regenerate the ledger from source:
@@ -317,7 +317,9 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 | `lift --tier 1 --chat-client openai --model ID` | Use a trusted OpenAI-compatible endpoint. Set `OPENAI_API_KEY` for remote calls. |
 | `cpp2cs apply` | Supply a body with `--method KEY --candidate FILE`, or a batch with `--candidates FILE`. No provider call. |
 
-Both offline tiers recover empty static constructors. On Win64, they can recover reference setters and pre-base string defaults without a separate barrier call. The runtime exports must prove that the barrier is a plain store. A missing call alone is not evidence.
+On Win64, both offline tiers can recover `new T(...)` in a return, field assignment or call. They match the allocated object to one accessible constructor and preserve the order of effects. A saved value can separate a class load from an initialization check when the next static use triggers initialization of that exact type.
+
+Both offline tiers recover empty static constructors. On Win64, they can recover reference setters and pre-base string or object defaults without a separate barrier call. The runtime exports must prove that the barrier is a plain store. A missing call alone is not evidence.
 
 On Win64, both offline tiers can recognize the internal Unity 6 metadata resolver without an export. They check the tagged slots and the registers used after the guard. For v27–31, they also recognize a resolver that caches string literals. A cold null check can precede a tail call if the receiver and exception helper are proven. Static access can follow a class initializer that reloads the same class slot. Both tiers handle calls to constructed generic base constructors and user-defined conversions. Tier 1 can follow shared return blocks and additional MSVC jump tables. Check the lifted and reverted counts separately. Open obligations still block verification.
 

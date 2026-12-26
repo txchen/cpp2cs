@@ -3,7 +3,7 @@ name: cpp2cs
 description: Recover C# and DLLs from Unity IL2CPP, inspect native slices, lift offline or with model repair, preview method edits with check-method, verify CIL parity, trace reachable stubs and audit provenance. Repair exported Unity assets, audit player data and portability, or inspect, lift and verify DXBC shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Expect `0.34.0`. Work outside the checkout. Keep original inputs and existing candidates unchanged.
+Run `cpp2cs --version`. Expect `0.35.0`. Work outside the checkout. Keep original inputs and existing candidates unchanged.
 
 ## Choose a workflow
 

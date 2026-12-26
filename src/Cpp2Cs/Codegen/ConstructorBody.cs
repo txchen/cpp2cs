@@ -24,6 +24,9 @@ record ConstructorBody(string Initializer, string Body)
             method.ContainingType.BaseType?.SpecialType == SpecialType.System_Object)
             return new("", " { }");
 
+        if (plainStores && fieldInitializers != null && barrierSites.Count == 0 && nonBarrierCalls.Length >= 3)
+            return ObjectConstruction.Initializers(contract, method, fieldInitializers);
+
         if (nonBarrierCalls is not [var call] || call.Candidates is not [var signature] ||
             call.Arguments is not [{ Role: "receiver", Value.Origin: "this" }, ..])
             return null;

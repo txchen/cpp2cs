@@ -7,11 +7,11 @@ static class StructuredBody
 {
     public static (string Body, string TierTag)? Prove(MethodContract contract, IMethodSymbol owner,
         Func<string, IMethodSymbol?> resolveMethod, Func<string, INamedTypeSymbol?> resolveType,
-        ulong? staticOffset = null, Func<INamedTypeSymbol, ulong, IFieldSymbol?>? staticField = null)
+        ulong? staticOffset = null, Func<INamedTypeSymbol, ulong, IFieldSymbol?>? staticField = null, bool plainStores = false)
     {
         if (!BlockEvaluator.Supports(owner) || StructuredCfg.Build(contract, out var traps, out var trapSites) is not { } regions ||
             contract.Unknowns.Any(u => u.Reason != "return value" && !(u.Reason == "identify the cold fault" && trapSites.Contains(u.Site)))) return null;
-        var context = new EvalContext(contract, owner, resolveMethod, resolveType, staticOffset, staticField, true);
+        var context = new EvalContext(contract, owner, resolveMethod, resolveType, staticOffset, staticField, true, plainStores);
         bool early = false, diamond = false, cache = false, dispatch = false;
         int locals = 0;
         Dictionary<string, HashSet<ulong>> cases = [];
