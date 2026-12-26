@@ -5,6 +5,42 @@ namespace Cpp2Cs;
 
 static class FieldBarrier
 {
+    public static string? PlainSetter(PhysicalMethod trace, IMethodSymbol method, Func<INamedTypeSymbol, ulong, IFieldSymbol?> fieldAt)
+    {
+        if (!trace.Complete || trace.Handler || method.IsStatic || !method.ReturnsVoid ||
+            method.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertySet) || method.ContainingType.TypeKind != TypeKind.Class ||
+            method.Parameters is not [{ RefKind: RefKind.None, Type.IsReferenceType: true } value] ||
+            trace.Instructions is not [{ Code: Code.Mov_rm64_r64, MemoryBase: Register.RCX, MemoryIndex: Register.None,
+                Op1Register: Register.RDX, SegmentPrefix: Register.None, HasRepPrefix: false, HasRepnePrefix: false, HasLockPrefix: false } store, var ret] ||
+            store.NextIP != ret.IP || !TypedReturn.IsReturn(ret)) return null;
+        var field = fieldAt(method.ContainingType, store.MemoryDisplacement64);
+        if (field == null || !SymbolEqualityComparer.Default.Equals(field.ContainingType, method.ContainingType)) return null;
+        return Assignment(field, method, value);
+    }
+
+    public static string? PlainStaticSetter(MethodContract contract, Instruction[] ops, IMethodSymbol method,
+        ulong? staticOffset, Func<INamedTypeSymbol, ulong, IFieldSymbol?> fieldAt)
+    {
+        if (!method.IsStatic || !method.ReturnsVoid || method.MethodKind is not (MethodKind.Ordinary or MethodKind.PropertySet) ||
+            method.Parameters is not [{ RefKind: RefKind.None, Type.IsReferenceType: true } value] ||
+            !contract.CompleteExtent || contract.OpaqueHandler || contract.Calls.Length != 0 || contract.Unknowns.Length != 0 ||
+            contract.Fields is not [{ Receiver: "static", Access: OpAccess.Write, Coalesced: false } write] ||
+            ops is not [{ Code: Code.Push_r64, Op0Register: Register.RBX }, { Code: Code.Sub_rm64_imm8, Op0Register: Register.RSP, Immediate8: 32 },
+                { Mnemonic: Mnemonic.Mov, Op0Register: Register.RBX, Op1Register: Register.RCX },
+                { Code: Code.Mov_r64_rm64, MemoryBase: Register.RIP, Op0Register: Register.RAX } load,
+                { Code: Code.Mov_r64_rm64, MemoryBase: Register.RAX, MemoryIndex: Register.None, Op0Register: Register.RCX or Register.RDX } storage,
+                { Code: Code.Mov_rm64_r64, MemoryIndex: Register.None, Op1Register: Register.RBX } store,
+                { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 32 }, { Code: Code.Pop_r64, Op0Register: Register.RBX }, var ret] ||
+            ops.Any(op => op.SegmentPrefix != Register.None || op.HasLockPrefix || op.HasRepPrefix || op.HasRepnePrefix) ||
+            !TypedReturn.IsReturn(ret) || storage.MemoryDisplacement64 != staticOffset || store.MemoryBase != storage.Op0Register ||
+            store.IP != write.Site || contract.Usages.FirstOrDefault(u => u.Site == load.IP)?.Usage is not { Kind: 1 } slot ||
+            slot.Value != DeclarationJoin.NativeName(method.ContainingType) || write.DeclaringType != slot.Value) return null;
+        var field = fieldAt(method.ContainingType, store.MemoryDisplacement64);
+        if (field == null || field.Name != write.Field || DeclarationJoin.NativeFieldType(field) != write.Type ||
+            !SymbolEqualityComparer.Default.Equals(field.ContainingType, method.ContainingType)) return null;
+        return Assignment(field, method, value);
+    }
+
     public static string? InlineSetter(PhysicalMethod trace, ulong? table, IMethodSymbol method, Func<INamedTypeSymbol, ulong, IFieldSymbol?> fieldAt)
     {
         if (table == null || !trace.Complete || trace.Handler || method.IsStatic || !method.ReturnsVoid || method.MethodKind == MethodKind.Constructor || method.ContainingType.TypeKind != TypeKind.Class || method.Parameters is not [{ RefKind: RefKind.None } p] || !p.Type.IsReferenceType ||
@@ -85,12 +121,12 @@ static class FieldBarrier
 
     static string? Assignment(IFieldSymbol? field, IMethodSymbol method, IParameterSymbol p)
     {
-        if (field == null || field.IsStatic || field.IsReadOnly || field.IsVolatile || field.IsConst || !SymbolEqualityComparer.Default.Equals(field.Type, p.Type)) return null;
+        if (field == null || field.IsStatic != method.IsStatic || field.IsReadOnly || field.IsVolatile || field.IsConst || !SymbolEqualityComparer.Default.Equals(field.Type, p.Type)) return null;
         if (!Microsoft.CodeAnalysis.CSharp.SyntaxFacts.IsValidIdentifier(p.Name)) return null;
         bool backing = method.AssociatedSymbol is IPropertySymbol property &&
             field.Name == "<" + property.Name + ">k__BackingField";
         if (!backing && !Microsoft.CodeAnalysis.CSharp.SyntaxFacts.IsValidIdentifier(field.Name)) return null;
-        string storage = backing ? "field" : "this." + Declarations.Id(field.Name);
+        string storage = backing ? "field" : (field.IsStatic ? Declarations.Type(field.ContainingType) : "this") + "." + Declarations.Id(field.Name);
         return " { " + storage + " = " + Declarations.Id(p.Name) + "; }";
     }
 }

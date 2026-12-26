@@ -133,6 +133,191 @@ public class GuardedCallerTests
     }
 
     [Theory]
+    [InlineData("32C0C3", "4C8902C3", true)]
+    [InlineData("B001C3", "4C8902C3", false)]
+    [InlineData("32C0C3", "4C8901C3", false)]
+    [InlineData("32C0C3", "4C8902E800000000C3", false)]
+    [InlineData("32C0C3", "654C8902C3", false)]
+    public void RequireBothPlainStoreExports(string strict, string setter, bool accepted)
+    {
+        var sample = new BinarySample();
+        SliceIdiomTests.WriteExports(sample, ("il2cpp_gc_has_strict_wbarriers", 0x1100), ("il2cpp_gc_wbarrier_set_field", 0x1120));
+        Convert.FromHexString(strict).CopyTo(sample.Image, 512 + 0x100);
+        Convert.FromHexString(setter).CopyTo(sample.Image, 512 + 0x120);
+        sample.Read((pe, _) =>
+        {
+            Assert.Equal(accepted, RuntimeExports.PlainReferenceStores(pe, []));
+            Assert.False(RuntimeExports.PlainReferenceStores(pe, [pe.Base + 0x1120]));
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void ProveOnlyTheExactReferenceSetter()
+    {
+        const string signature = "public void Store(string value)";
+        const string fields = " public string Label; public object Other; public volatile string Shared;";
+        var type = Compile(signature + " {}" + fields).GetTypeByMetadataName("Relay")!;
+        var method = type.GetMembers("Store").OfType<IMethodSymbol>().Single();
+        string? Body(string hex, string name = "Label") =>
+            FieldBarrier.PlainSetter(new(Decode(hex), [], true, false), method,
+                (owner, offset) => offset == 16 ? owner.GetMembers(name).OfType<IFieldSymbol>().Single() : null);
+        const string store = "48895110C3";
+        string? body = Body(store);
+        Assert.Equal(" { this.@Label = @value; }", body);
+        Parity(signature + " { Label = value; }" + fields, signature + body + fields);
+        Assert.Null(Body(store, "Other"));
+        Assert.Null(Body(store, "Shared"));
+        Assert.Null(Body("48895118C3"));
+        Assert.Null(Body("4C894110C3"));
+        Assert.Null(Body("4889511048895118C3"));
+        Assert.Null(Body("48895110C20800"));
+
+        const string property = "public string Label { set";
+        type = Compile(property + "; get; }").GetTypeByMetadataName("Relay")!;
+        method = type.GetMembers("Label").OfType<IPropertySymbol>().Single().SetMethod!;
+        var setter = Body(store, "<Label>k__BackingField");
+        Assert.Equal(" { field = @value; }", setter);
+        Parity(property + "; get; }", property + setter + " get; }");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RequireTheOwningClassAndStaticStorageForAPlainStore(bool property)
+    {
+        const string signature = "public static void Store(string value)";
+        const string shared = " public static string Label;";
+        var type = Compile(property ? "public static string Label { set; get; }" : signature + " {}" + shared)
+            .GetTypeByMetadataName("Relay")!;
+        var method = property ? type.GetMembers("Label").OfType<IPropertySymbol>().Single().SetMethod! :
+            type.GetMembers("Store").OfType<IMethodSymbol>().Single();
+        string name = property ? "<Label>k__BackingField" : "Label";
+        var ops = Decode("534883EC204889CB488B0500010000488B4840488959084883C4205BC3");
+        var contract = Contract(ops) with
+        {
+            Fields = [new(ops[5].IP, "static", name, "System.String", OpAccess.Write, null) { DeclaringType = "Relay" }],
+            Usages = [new(ops[3].IP, new(1, 0, "Relay"))]
+        };
+        string? Body(MethodContract c, ulong offset = 64) => FieldBarrier.PlainStaticSetter(c, ops, method, offset,
+            (owner, disp) => disp == 8 ? owner.GetMembers(name).OfType<IFieldSymbol>().Single() : null);
+        var proof = Body(contract);
+        Assert.NotNull(proof);
+        if (property)
+            Parity("public static string Label { set; get; }", "public static string Label { set" + proof + " get; }");
+        else
+            Parity(signature + " { Label = value; }" + shared, signature + proof + shared);
+        Assert.Null(Body(contract, 72));
+        Assert.Null(Body(contract with { Usages = [new(ops[3].IP, new(1, 0, "Other"))] }));
+        Assert.Null(Body(contract with { Usages = [new(ops[3].IP, new(2, 0, "Relay"))] }));
+        ops[5].MemoryBase = Register.RDX;
+        Assert.Null(Body(contract));
+    }
+
+    [Fact]
+    public void PreserveTheLiteralBeforeTheBaseCall()
+    {
+        var ops = Decode("534883EC204889CB488B050001000031D24889D948894310488943184883C4205BE900010000");
+        var site = new CallSite(ops[^1].IP, ["Synthetic.dll!Parent`1<System.Int32>::.ctor()->System.Void"])
+        {
+            Arguments = [new(0, "receiver", "Relay", new("receiver", "Relay", Origin: "this"))]
+        };
+        var contract = Contract(ops, site) with
+        {
+            Fields = [new(ops[6].IP, "this", "Label", "System.String", OpAccess.Write, null) { DeclaringType = "Relay" },
+                new(ops[7].IP, "this", "Other", "System.String", OpAccess.Write, null) { DeclaringType = "Relay" }],
+            Usages = [new(ops[3].IP, new(5, 0, "blue"))]
+        };
+        using var bytes = new MemoryStream();
+        var declaration = Compile("public string Label, Other; public Relay() {}");
+        Assert.True(declaration.Emit(bytes).Success);
+        var library = MetadataReference.CreateFromImage(bytes.ToArray());
+        var reader = CSharpCompilation.Create("Reader", references: declaration.References.Append(library));
+        var type = reader.GetTypeByMetadataName("Relay")!;
+        var ctor = type.InstanceConstructors.Single();
+        new BinarySample().Read((pe, metadata) =>
+        {
+            var runtime = new RuntimeTypes(pe, metadata, Registrations.Find(pe, metadata));
+            Dictionary<int, string> defaults = [];
+            ConstructorBody? Prove(MethodContract c, bool plain) =>
+                ConstructorBody.Prove(c, ctor, metadata, runtime, defaults, plainStores: plain);
+            Assert.Null(Prove(contract, false));
+            Assert.Null(Prove(contract with { Usages = [] }, true));
+            Assert.Null(ConstructorBody.Prove(contract, ctor, metadata, runtime, plainStores: true));
+            Assert.Null(Prove(contract with
+            {
+                Fields = [contract.Fields[0] with { Field = "Other" }, contract.Fields[1] with { Field = "Label" }]
+            }, true));
+            Assert.Empty(defaults);
+            var proof = Prove(contract, true);
+            Assert.NotNull(proof);
+            string Value(string field) => defaults[type.GetMembers(field).Single().MetadataToken];
+            Parity("public string Label = \"blue\", Other = \"blue\"; public Relay() {}",
+                $"public string Label = {Value("Label")}, Other = {Value("Other")}; public Relay()" + proof.Initializer + proof.Body);
+            return 0;
+        });
+    }
+
+    [Theory]
+    [InlineData("4531C0", 0, "4889D9", true)]
+    [InlineData("4C8B0500010000", 3, "4889D9", true, false)]
+    [InlineData("4C8B0500010000", 3, "4889D9", true)]
+    [InlineData("4C8B0500010000", 6, "4889D9", true)]
+    [InlineData("4C8B0500010000", 5, "4889D9", false)]
+    [InlineData("4C8B0500010000", 3, "89D9", false)]
+    [InlineData("4C8B0500010000", 3, "4889D1", false)]
+    [InlineData("4C8B02", 3, "4889D9", false)]
+    public void FollowTheSavedReceiverPastAMethodSlot(string load, int kind, string copy, bool accepted, bool tail = true)
+    {
+        string live = load + "B201" + copy + (tail ? "4883C4205BE900010000" : "E8000100004883C4205BC3");
+        var ops = Decode("534883EC204889CB4885DB74" + (live.Length / 2).ToString("X2") + live + "E800020000CC");
+        var call = new CallSite(ops[tail ? ^3 : ^6].IP, ["Set"])
+        {
+            Arguments = [new(0, "receiver", "Relay", new("receiver", "Relay")) { IsImplicit = true },
+                new(1, "value", "System.Boolean", new("integer", "1", 1))],
+            Result = new("System.Void", Register.None, false, null)
+        };
+        var slot = new Usage(kind, 0, "Set");
+        var contract = Contract(ops, call) with { Usages = kind == 0 ? [] : [new(ops[5].IP, slot)] };
+        var guards = RuntimeGuards.Find(contract.Blocks, false, _ => true, _ => slot, _ => true,
+            nullThrow: ops[^2].NearBranchTarget, receiverCall: op => op.IP == call.Site);
+        if (!accepted) { Assert.Empty(guards); return; }
+        Assert.Single(guards);
+        const string signature = "public static void Run(Relay value)";
+        var type = Compile(signature + " {}").GetTypeByMetadataName("Relay")!;
+        IMethodSymbol Resolve(string name) => type.GetMembers(name).OfType<IMethodSymbol>().Single();
+        var body = StraightCalls.Prove(contract with { Blocks = RuntimeGuards.Project(contract.Blocks, guards, contract.Entry) }, Resolve("Run"), Resolve);
+        Assert.Equal(" { @value.@Set(true); }", body);
+        Parity(signature + " { value.Set(true); }", signature + body);
+    }
+
+    [Theory]
+    [InlineData("C3", true)]
+    [InlineData("C20000", true)]
+    [InlineData("C20800", false)]
+    [InlineData("488901C3", false)]
+    public void LiftOnlyAnEmptyStaticConstructor(string code, bool empty)
+    {
+        var sample = new BinarySample();
+        sample.Set(5, 0, sample.Name(".cctor"));
+        sample.Set(5, 24, 0x1891);
+        sample.Data(272, 1 << 16);
+        Convert.FromHexString(code).CopyTo(sample.Image, 512);
+        sample.Files((binary, metadata) =>
+        {
+            string work = Path.Combine(Path.GetDirectoryName(binary)!, "work");
+            int exit = Program.Main(["lift", "--binary", binary, "--metadata", metadata, "--reference",
+                Path.Combine(AppContext.BaseDirectory, "reference"), "--out", work, "--stats"]);
+            Assert.Equal(2, exit);
+            string file = Directory.GetFiles(Path.Combine(work, "src", "Sample.dll"), "*.cs").Single();
+            var ctor = CSharpSyntaxTree.ParseText(File.ReadAllText(file)).GetRoot().DescendantNodes()
+                .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ConstructorDeclarationSyntax>().Single();
+            Assert.Equal(empty, ctor.Body!.Statements.Count == 0);
+            return 0;
+        });
+    }
+
+    [Theory]
     [InlineData("type")]
     [InlineData("corlib")]
     [InlineData("factory")]

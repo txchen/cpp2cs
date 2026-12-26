@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.34.0
+
+- Recover Win64 instance and static reference setters when two GC exports prove that the write barrier is a plain store.
+- Preserve string defaults before a custom base constructor on the same runtimes. Require one constructor and field declaration order.
+- Recover empty static constructors from a single return.
+- Follow a checked receiver across a method slot load or a tail epilogue that restores a saved register. Keep the existing CFG limits and `cpp2cs.m4.22` checks.
+
 ## 0.33.0
 
 - Recover more Win64 calls behind tagged metadata initialization. For v27–31, check the string literal cache against the slot index and `il2cpp_string_new_len`.

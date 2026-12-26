@@ -152,6 +152,7 @@ static class AssemblyRecovery
         var allocation = new Lazy<ulong?>(() => RuntimeExports.Entry(pe, "il2cpp_object_new"));
         var storageOffset = new Lazy<ulong?>(() => RuntimeExports.StaticFieldsOffset(pe, entries));
         var barrier = new Lazy<ulong?>(() => RuntimeExports.Entry(pe, "il2cpp_gc_wbarrier_set_field"));
+        var plainStores = new Lazy<bool>(() => RuntimeExports.PlainReferenceStores(pe, entries));
         var mark = new Lazy<ulong?>(() => barrier.Value is ulong export ? RuntimeExports.BarrierMark(pe, export, entries) : null);
         var signatures = new Lazy<ILookup<string, int>>(() => Enumerable.Range(0, catalog.Methods.Length).ToLookup(i => runtime.Method(i)));
         IMethodSymbol? ResolveMethod(string signature) => signatures.Value[signature].Take(2).ToArray() is [var index] ? MethodAt(index) : null;
@@ -497,13 +498,16 @@ static class AssemblyRecovery
                         scalars.Add(j, value);
                         bodies.Add(member.MetadataToken, " { return " + ScalarReturn.Expression(result, value) + "; }");
                     }
-                    else if (canBeEmptyVoid && !trace.Handler && trace.Complete && trace.Instructions is [var singleRet] && TypedReturn.IsReturn(singleRet))
+                    else if ((canBeEmptyVoid || member.MethodKind == MethodKind.StaticConstructor) &&
+                        !trace.Handler && trace.Complete && trace.Instructions is [var singleRet] && TypedReturn.IsReturn(singleRet))
                     {
                         tiers[key] = "T0d";
                         empty.Add(j);
                         bodies.Add(member.MetadataToken, " { }");
                     }
-                    else if (abi is Win64 && (FieldBarrier.TailSetter(trace, reg.Entries[j], a => RuntimeExports.ForwardsTo(pe, a, mark.Value, entries), member, CaptureField) ?? FieldBarrier.InlineSetter(trace, cardTable.Value, member, CaptureField)) is string assignment)
+                    else if (abi is Win64 && (FieldBarrier.TailSetter(trace, reg.Entries[j], a => RuntimeExports.ForwardsTo(pe, a, mark.Value, entries), member, CaptureField) ??
+                        FieldBarrier.InlineSetter(trace, cardTable.Value, member, CaptureField) ??
+                        (plainStores.Value ? FieldBarrier.PlainSetter(trace, member, CaptureField) : null)) is string assignment)
                     {
                         tiers[key] = "T0e";
                         fieldLeaves.Add(j);
@@ -555,7 +559,7 @@ static class AssemblyRecovery
                                 bodies.Add(member.MetadataToken, eventProof.ExplicitBody);
                             }
                         }
-                        else if (abi is Win64 && member.MethodKind == MethodKind.Constructor && ConstructorBody.Prove(contract, member, catalog, runtime, fillStubs ? null : initializers, signatures.Value) is { } constructor)
+                        else if (abi is Win64 && member.MethodKind == MethodKind.Constructor && ConstructorBody.Prove(contract, member, catalog, runtime, fillStubs ? null : initializers, signatures.Value, plainStores.Value) is { } constructor)
                         {
                             tiers[key] = "T0f";
                             bodies.Add(member.MetadataToken, constructor.Body);
@@ -563,6 +567,13 @@ static class AssemblyRecovery
                             if (constructor.Initializer.Length != 0) initializers.Add(member.MetadataToken, constructor.Initializer);
                         }
                         else if (abi is Win64 && sequence != null && !member.IsStatic && member.ReturnsVoid && barrier.Value is ulong helper && FieldBarrier.Setter(sequence, helper, member, CaptureField) is string setter) { expressions.Add(j); tiers[key] = "T0e"; bodies.Add(member.MetadataToken, setter); }
+                        else if (sequence != null && member.IsStatic && plainStores.Value &&
+                            FieldBarrier.PlainStaticSetter(contract, sequence, member, storageOffset.Value, (t, offset) => FieldAt(t, offset, true)) is string shared)
+                        {
+                            expressions.Add(j);
+                            tiers[key] = "T0e";
+                            bodies.Add(member.MetadataToken, shared);
+                        }
                         else if (FieldBody.Prove(contract, member, storageOffset.Value, (t, offset) => FieldAt(t, offset, true), runtime, abi) is string access)
                         {
                             if (!member.IsStatic && contract.Fields.Length == 1 && member.MethodKind != MethodKind.Constructor && !access.Contains("==", StringComparison.Ordinal) && !access.Contains("!=", StringComparison.Ordinal) && !access.Contains('!') && !access.Contains('<') && !access.Contains('>') && !access.Contains(" is ", StringComparison.Ordinal))

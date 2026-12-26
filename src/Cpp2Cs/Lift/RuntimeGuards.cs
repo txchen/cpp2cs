@@ -177,15 +177,29 @@ static class RuntimeGuards
         return true;
     }
 
-    static bool Dereferences(BasicBlock block, Register tested, Register receiver, Func<Instruction, bool>? receiverCall)
+    static bool Dereferences(BasicBlock block, Register tested, Register receiver, Func<Instruction, bool>? receiverCall, Func<ulong, Usage?> usage)
     {
         Dictionary<Register, ulong> aliases = new() { [tested] = 0 };
         var info = new InstructionInfoFactory();
-        bool tail = receiver == Register.RCX && block.Edges is [{ Kind: "tail call" }] &&
-            block.Instructions is [_, _, _, { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 }, { Code: Code.Jmp_rel32_64 }] &&
-            block.Instructions.Take(3).All(op => op.Op0Kind == OpKind.Register && op.Op0Register.GetFullRegister() != Register.RSP &&
-                (op.Mnemonic == Mnemonic.Mov && op.Op1Kind != OpKind.Memory || op.Mnemonic == Mnemonic.Xor && op.Op0Register == op.Op1Register));
-        foreach (var op in block.Instructions.Take(tail ? 5 : 4))
+        bool MethodSlot(Instruction op) => receiver == Register.RCX &&
+            op is { Code: Code.Mov_r64_rm64, MemoryBase: Register.RIP, Op0Register: Register.RDX or Register.R8 or Register.R9,
+                HasRepPrefix: false, HasRepnePrefix: false, SegmentPrefix: Register.None } &&
+            usage(op.IPRelativeMemoryAddress) is { Kind: 3 or 6 };
+        var ops = block.Instructions;
+        int epilogue = ops switch
+        {
+            [.., { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 40 }, { Code: Code.Jmp_rel32_64 }] => 2,
+            [.., { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 32 }, { Code: Code.Pop_r64 } pop,
+                { Code: Code.Jmp_rel32_64 }] when TypedReturn.IsNonvolatile(pop.Op0Register) => 3,
+            _ => 0
+        };
+        bool tail = receiver == Register.RCX && block.Edges is [{ Kind: "tail call" }] && epilogue != 0;
+        int setup = tail ? ops.Length - epilogue : Array.FindIndex(ops, 0, Math.Min(4, ops.Length), op => op.Code == Code.Call_rel32_64);
+        bool direct = setup is >= 0 and <= 3 &&
+            ops.Take(setup).All(op => op.Op0Kind == OpKind.Register && op.Op0Register.GetFullRegister() != Register.RSP &&
+                (op.Mnemonic == Mnemonic.Mov && op.Op1Kind != OpKind.Memory || MethodSlot(op) ||
+                 op.Mnemonic == Mnemonic.Xor && op.Op0Register == op.Op1Register));
+        foreach (var op in ops.Take(tail && direct ? ops.Length : 4))
         {
             if (op.SegmentPrefix != Register.None) return false;
             if (op.FlowControl is FlowControl.Call or FlowControl.IndirectCall ||
@@ -193,7 +207,7 @@ static class RuntimeGuards
                 return aliases.TryGetValue(receiver, out var delta) && delta == 0 && receiverCall?.Invoke(op) == true;
             if (op.FlowControl != FlowControl.Next) return false;
             bool address = op.MemoryIndex == Register.None && aliases.ContainsKey(op.MemoryBase);
-            if (op.Mnemonic != Mnemonic.Pop && info.GetInfo(op).GetUsedMemory().Any())
+            if (op.Mnemonic != Mnemonic.Pop && !(direct && MethodSlot(op)) && info.GetInfo(op).GetUsedMemory().Any())
                 return address && op.MemoryDisplacement64 < 4096 - aliases[op.MemoryBase] &&
                     op.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Add or Mnemonic.Sub;
             ulong? copy = op.Mnemonic == Mnemonic.Mov && op.Op1Kind == OpKind.Register && aliases.TryGetValue(op.Op1Register, out var offset) ? offset :
@@ -321,7 +335,7 @@ static class RuntimeGuards
                 ulong cold = jump.Mnemonic == Mnemonic.Je ? jump.NearBranchTarget : jump.NextIP;
                 ulong live = jump.Mnemonic == Mnemonic.Je ? jump.NextIP : jump.NearBranchTarget;
                 if (byStart.TryGetValue(cold, out var fault) && IsNullTrapBlock(fault, unregistered, receiver, nullThrow, forwardsToNullThrow) &&
-                    byStart.TryGetValue(live, out var user) && Dereferences(user, tested, receiver, receiverCall))
+                    byStart.TryGetValue(live, out var user) && Dereferences(user, tested, receiver, receiverCall, usage))
                     guards.Add(new(b.Start, live, "cold null fault"));
             }
         }

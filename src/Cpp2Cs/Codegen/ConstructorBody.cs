@@ -8,7 +8,7 @@ namespace Cpp2Cs;
 record ConstructorBody(string Initializer, string Body)
 {
     public static ConstructorBody? Prove(MethodContract contract, IMethodSymbol method, Metadata catalog, RuntimeTypes runtime,
-        Dictionary<int, string>? fieldInitializers = null, ILookup<string, int>? signatures = null)
+        Dictionary<int, string>? fieldInitializers = null, ILookup<string, int>? signatures = null, bool plainStores = false)
     {
         contract = ControlFlow.Linear(contract);
         if (method.MethodKind != MethodKind.Constructor || method.IsStatic || method.ContainingType.TypeKind != TypeKind.Class ||
@@ -81,6 +81,7 @@ record ConstructorBody(string Initializer, string Body)
         bool allowPreBaseWrites = chain == "base" && arguments.Count == 0;
         bool useInitializers = targetCtor.ContainingType.SpecialType is not (SpecialType.System_Object or SpecialType.System_ValueType);
         Dictionary<int, string> defaults = [];
+        bool hasPlainLiteral = false;
         bool beforeBase = true;
         string? optionalBarrier = null;
         var fieldsBySite = contract.Fields.ToLookup(f => f.Site);
@@ -181,7 +182,12 @@ record ConstructorBody(string Initializer, string Body)
                 if (!FieldBody.MatchesStore(op, storage.Type)) return null;
                 string? rhs = FieldBody.ResolveWriteValue(op, storage.Type, method, regOrigin);
                 if (rhs == null) return null;
-                if (storage.Type.IsReferenceType && rhs != "null") pendingBarriers.Enqueue(storage.Name);
+                bool plainLiteral = plainStores && barrierSites.Count == 0 && tailChained && useInitializers && beforeBase && method.Parameters.Length == 0 &&
+                    storage.Type.SpecialType == SpecialType.System_String && op.Code == Code.Mov_rm64_r64 &&
+                    regOrigin.GetValueOrDefault(op.MemoryBase) == "this" &&
+                    regOrigin.GetValueOrDefault(op.Op1Register)?.StartsWith("string:", StringComparison.Ordinal) == true;
+                if (plainLiteral) hasPlainLiteral = true;
+                else if (storage.Type.IsReferenceType && rhs != "null") pendingBarriers.Enqueue(storage.Name);
                 optionalBarrier = storage.Type.IsReferenceType && rhs == "null" ? storage.Name : null;
                 if (beforeBase && useInitializers)
                 {
@@ -248,6 +254,10 @@ record ConstructorBody(string Initializer, string Body)
 
         if (stack != 0 || saved.Count != 0 || shadowSpills.Count != 0 || pendingBarriers.Count != 0) return null;
 
+        if (hasPlainLiteral && (regOrigin.GetValueOrDefault(Register.RCX) != "this" ||
+            !defaults.Keys.SequenceEqual(defaults.Keys.Order()) ||
+            block.Instructions.Any(op => op.HasLockPrefix || op.HasRepPrefix || op.HasRepnePrefix || op.SegmentPrefix != Register.None ||
+                op.IsIPRelativeMemoryOperand && op.MemoryBase != Register.RIP))) return null;
         foreach (var (token, value) in defaults) fieldInitializers!.Add(token, value);
         string initializer = " : " + chain + "(" + string.Join(", ", arguments) + ")";
         string body = statements.Count == 0 ? " { }" : " { " + string.Join(' ', statements) + " }";

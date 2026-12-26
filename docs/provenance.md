@@ -17,8 +17,8 @@ Use the original image name and native top-level TypeDef token for C#. Use the s
 Use the version of the tool that produced the file. Do not change it just because a newer tool checked the file.
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.33.0 | build=sample-2
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.33.0 | evidence=wind-ps
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.34.0 | build=sample-2
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.34.0 | evidence=wind-ps
 ```
 
 Use `scaffold` for declarations. Use `lift-t0`, `lift-t1`, `lift-shader` or `model` for generated work.

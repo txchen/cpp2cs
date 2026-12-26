@@ -6,10 +6,12 @@
 
 Check the draft before treating a cold call as application code. On Win64, cpp2cs can identify the internal tagged-slot resolver without an exported metadata initializer. This includes a v27–31 resolver that caches string literals. A static access can follow a reload of the same class slot. A receiver guard can precede a tail call through a proven null-throw path. It keeps the guard open if it cannot prove the helper, the slots or the register widths on every continuation path. Keep any unresolved initialization call in review.
 
+On Win64, check both GC exports before interpreting a reference store without a barrier call. `il2cpp_gc_has_strict_wbarriers` must return false. `il2cpp_gc_wbarrier_set_field` must only store the reference and return. This proof covers direct instance setters, static setters with a saved argument and string defaults before a custom base call. Use a fresh lift for defaults that require field initializers. For a cold null check, follow the receiver through method slot loads and any saved-register restore.
+
 Supported Tier-0 shapes include:
 - Scalar, 8-bit boolean, float/double zero, enum, string and `null` constant returns.
 - Unchecked Int32 returns from a proven `lea` on register arguments or two ordered instance field reads combined by addition, subtraction, multiplication or bitwise operations. Unknown registers and ambiguous fields stay open.
-- Empty void methods (`ret` or `ret 0`, excluding methods with `out` parameters).
+- Empty void methods and static constructors (`ret` or `ret 0`, excluding methods with `out` parameters).
 - Straight-line constructors with direct or tail-call `base(...)` / `this(...)` chaining, shadow-space saves, field defaults and GC write-barrier stores (for a custom parameterless base, use field initializers only when one instance constructor owns the defaults). A parameterless constructor can recover Boolean, integer, float, double, enum and string defaults even if the compiler removes the `System.Object` call.
 - Instance and static field getters, single/multi-field setters (including MSVC GC write barriers), negated boolean getters and single-block field comparisons (preserving signed/unsigned semantics, raw null checks via `is null`/`is not null` for overloaded equality types and NaN-safe float comparisons).
 - Compiler-generated event `add_`/`remove_` CAS loops (`Delegate.Combine`/`Delegate.Remove` with a proven `lock cmpxchg` helper), emitted as field-like events when both accessors prove on the same-named backing field, or as explicit `Interlocked.CompareExchange` loops for distinct backing fields.

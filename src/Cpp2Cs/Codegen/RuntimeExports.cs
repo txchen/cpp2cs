@@ -73,6 +73,18 @@ static class RuntimeExports
         catch (InvalidDataException) { return null; }
     }
 
+    public static bool PlainReferenceStores(IBinaryImage pe, ulong[] entries)
+    {
+        return Abi.For(pe.Format) is Win64 &&
+            Entry(pe, "il2cpp_gc_has_strict_wbarriers") is ulong strict &&
+            Instructions(pe, strict, entries) is
+                [{ Mnemonic: Mnemonic.Xor, Op0Register: Register.AL, Op1Register: Register.AL, Length: 2 }, { Code: Code.Retnq, Length: 1 }] &&
+            Entry(pe, "il2cpp_gc_wbarrier_set_field") is ulong setter &&
+            Instructions(pe, setter, entries) is
+                [{ Code: Code.Mov_rm64_r64, MemoryBase: Register.RDX, MemoryIndex: Register.None, MemoryDisplacement64: 0,
+                    Op1Register: Register.R8, Length: 3 }, { Code: Code.Retnq, Length: 1 }];
+    }
+
     public static ulong? BarrierMark(IBinaryImage pe, ulong export, ulong[] entries)
     {
         var store = Tail(pe, export, [0x48, 0x8b, 0xca, 0x49, 0x8b, 0xd0], entries);
