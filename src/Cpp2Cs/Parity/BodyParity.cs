@@ -9,6 +9,13 @@ static class BodyParity
 {
     public const string DeclarationObligation = "Complete the declaration, layout and generated-member checks.";
 
+    internal static Review? RequireEvidence(Review? review, string key, string? draft, string[] pending, string[] family)
+    {
+        if (pending.Length == 0 && family.Length == 0) return review;
+        review ??= new(key, "unknown", 0, draft, [], [], []);
+        return review with { Unresolved = [.. review.Unresolved, .. pending, .. family] };
+    }
+
     public static Review? Compare(string key, IMethodSymbol original, IMethodSymbol? actual, PEReader pe, string result, double? scalar, bool empty, bool provenBody, string? draft, Finding[] metadata, bool exactDeclarations = false)
     {
         List<string> open = [];

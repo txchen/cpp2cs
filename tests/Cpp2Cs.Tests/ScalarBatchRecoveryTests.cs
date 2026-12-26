@@ -5,6 +5,44 @@ namespace Cpp2Cs.Tests;
 [Collection("Console")]
 public class ScalarBatchRecoveryTests
 {
+    [Fact]
+    public void ExpressionMatchCannotDischargeAnUnresolvedCall()
+    {
+        MethodContract contract = new("key", "signature", 1, new("Sample", "Sample", 1, 0, null))
+        {
+            CompleteExtent = true, Unknowns = [new(2, "unresolved call")]
+        };
+        var pending = OpenEvidence.For(contract, table: false, provenBody: true).ToArray();
+        var review = BodyParity.RequireEvidence(null, contract.Key, null, pending, []);
+        Assert.Equal("unresolved call", Assert.Single(review!.Unresolved));
+    }
+
+    [Theory]
+    [InlineData("lift")]
+    [InlineData("apply")]
+    public void MergePreservesAnnotationsAboveMethods(string verb)
+    {
+        Sample(true).Files((binary, metadata) =>
+        {
+            string root = Path.GetDirectoryName(binary)!;
+            string work = Path.Combine(root, "work");
+            string[] args = [.. Inputs(binary, metadata), "--out", work];
+            Assert.Equal(0, Program.Main(["scaffold", .. args]));
+            string path = Directory.GetFiles(Path.Combine(work, "src"), "*.cs", SearchOption.AllDirectories).Single();
+            string source = File.ReadAllText(path);
+            const string notes = "// cpp2cs-method: Read | method=hand-slice | evidence=native\n    // mod: port - test\n    // fallback: test\n    // unverified: check return\n    ";
+            File.WriteAllText(path, source.Insert(source.IndexOf("public static double", StringComparison.Ordinal), notes));
+            string candidate = Path.Combine(root, "candidate.cs");
+            File.WriteAllText(candidate, "{ return 1d; }");
+            string[] options = verb == "apply" ? ["--candidate", candidate] : [];
+            Assert.Equal(0, Program.Main([verb, .. args, "--method", Small.Key, .. options]));
+            string result = File.ReadAllText(path);
+            Assert.Contains(notes + "public static double", result);
+            Assert.Contains("return 1d;", result);
+            return 0;
+        });
+    }
+
     static BinarySample Sample(bool batch)
     {
         var sample = new BinarySample();
@@ -17,7 +55,7 @@ public class ScalarBatchRecoveryTests
         ["--binary", binary, "--metadata", metadata, "--reference", Path.Combine(AppContext.BaseDirectory, "reference")];
 
     [Theory]
-    [InlineData(false, 1)]
+    [InlineData(false, 0)]
     [InlineData(true, 2)]
     public void FillStubsWithAnEditedScaffold(bool batch, int exitCode)
     {
@@ -28,19 +66,18 @@ public class ScalarBatchRecoveryTests
             Assert.Equal(0, Program.Main(["scaffold", .. args]));
             string source = Directory.GetFiles(Path.Combine(work, "src"), "*.cs", SearchOption.AllDirectories).Single();
             Assert.Equal($"// cpp2cs: Sample.dll!0x02000001 | method=scaffold | tool={SourceHeader.ToolVersion}", File.ReadLines(source).First());
-            string edited = "// Keep this note.\n" + File.ReadAllText(source);
+            const string notes = "// cpp2cs-method: Read | method=hand-slice | evidence=slice | ref=read\n// mod: port - test\n// fallback: test\n// unverified: check return\n";
+            string edited = "// Keep this note.\n" + File.ReadAllText(source).Replace("throw new", notes + "throw new");
             File.WriteAllText(source, edited);
 
+            Assert.Equal(0, Program.Main(["scaffold", .. args]));
+            Assert.Equal(edited, File.ReadAllText(source));
             Assert.Equal(exitCode, Program.Main(["lift", "--fill-stubs", .. args]));
             string actual = File.ReadAllText(source);
-            if (batch)
-            {
-                Assert.StartsWith($"// cpp2cs: Sample.dll!0x02000001 | method=lift-t0 | tool={SourceHeader.ToolVersion}\n// Keep this note.", actual);
-                Assert.Single(File.ReadLines(source), line => line.StartsWith("// cpp2cs:", StringComparison.Ordinal));
-                Assert.Contains("return 1d;", actual);
-            }
-            else
-                Assert.Equal(edited, actual);
+            Assert.Contains(notes, actual);
+            Assert.Contains("// Keep this note.", actual);
+            Assert.Single(File.ReadLines(source), line => line.StartsWith("// cpp2cs:", StringComparison.Ordinal));
+            Assert.Contains("return 1d;", actual);
             return 0;
         });
     }
@@ -90,6 +127,10 @@ public class ScalarBatchRecoveryTests
             Assert.Equal(fullExit, Program.Main(["verify", .. args]));
             var full = ReadReport();
             Assert.Equal(("all", 1, 1), (full.Scope, full.Checked, full.Passed));
+            Assert.Equal(1, full.Coverage!["proven"]);
+            Assert.Equal(1, full.Coverage["direct_entry"]);
+            Assert.Equal(1, full.RuleComparisons!["EXTRA_CRITICAL_CALL"]);
+            Assert.Equal(Reports.Hash(File.ReadAllBytes(Path.Combine(work, "build", "Sample.dll"))), full.CandidateAssemblies!["Sample.dll"]);
             if (batch)
                 Assert.Equal("Check the complete assembly declaration set before publication.", Assert.Single(Assert.Single(full.Items).Unresolved));
             else

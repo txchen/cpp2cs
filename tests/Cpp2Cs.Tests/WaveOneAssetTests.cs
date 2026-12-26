@@ -41,7 +41,9 @@ public sealed class WaveOneAssetTests : IDisposable
     {
         int status = Program.Main(["audit-assets", "--project", Project, "--report", Report, .. options]);
         using var json = JsonDocument.Parse(File.ReadAllBytes(Report));
-        Assert.Equal(new[] { "schemaVersion", "command", "counts", "items" }, json.RootElement.EnumerateObject().Select(field => field.Name));
+        string[] expected = ["schemaVersion", "command", "counts", "items"];
+        if (options.Contains("--original")) expected = [.. expected, "originalCoverage"];
+        Assert.Equal(expected, json.RootElement.EnumerateObject().Select(field => field.Name));
         var codes = json.RootElement.GetProperty("items").EnumerateArray().Select(item => item.GetProperty("code").GetString()!).ToArray();
         Assert.Equal(codes.Length == 0 ? 0 : 2, status);
         return codes;

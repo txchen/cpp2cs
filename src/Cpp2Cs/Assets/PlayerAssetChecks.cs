@@ -38,6 +38,7 @@ static class PlayerAssetChecks
             {
                 string stem = Path.GetFileNameWithoutExtension(path);
                 var matches = allByName[stem].ToArray();
+                if (matches.Length > 1) original.AmbiguousMatches++;
                 if (matches.Length == 1 && matches[0].IsHdr &&
                     ImageCodecs.TryReadPngBitDepth(path, out _, out _, out byte bitDepth, out _) &&
                     bitDepth == 8)
@@ -188,6 +189,7 @@ static class PlayerAssetChecks
                 : Path.GetFileNameWithoutExtension(assetPath);
             var atlasMatches = allTexturesByName[fontName + " Atlas"].ToArray();
             if (atlasMatches.Length == 0) atlasMatches = allTexturesByName[fontName].ToArray();
+            if (atlasMatches.Length > 1) original.AmbiguousMatches++;
             if (atlasMatches.Length != 1) continue;
             var tex = atlasMatches[0];
             if (tex.ClassId != 28 || tex.TextureFormat is not (1 or 4) || tex.Width <= 0 || tex.Height <= 0) continue;
@@ -311,6 +313,7 @@ static class PlayerAssetChecks
             if (existingResourceKeys.Contains(cleanRel)) continue;
 
             var matches = byStem[entry.ObjectName].Where(f => IsLive(f) && !movedSources.Contains(f)).ToArray();
+            if (matches.Length > 1) original.AmbiguousMatches++;
             if (matches.Length != 1) continue;
             string source = matches[0];
             string ext = Path.GetExtension(source);
@@ -363,10 +366,11 @@ static class PlayerAssetChecks
         IReadOnlyDictionary<string, string>? plannedText,
         IReadOnlyDictionary<string, (string Assembly, string Namespace, string Class)>? plannedScripts)
     {
-        var byIdentity = original.MonoBehaviours
+        var groups = original.MonoBehaviours
             .Where(mb => !string.IsNullOrWhiteSpace(mb.ScriptClassName))
-            .GroupBy(mb => (mb.PathId, Assembly: NormalizeAssemblyName(mb.ScriptAssembly), Namespace: mb.ScriptNamespace ?? "", Class: mb.ScriptClassName!))
-            .Where(g => g.Count() == 1 && g.Single().Fields.Count != 0)
+            .GroupBy(mb => (mb.PathId, Assembly: NormalizeAssemblyName(mb.ScriptAssembly), Namespace: mb.ScriptNamespace ?? "", Class: mb.ScriptClassName!)).ToArray();
+        original.AmbiguousMatches += groups.Count(g => g.Count() > 1);
+        var byIdentity = groups.Where(g => g.Count() == 1 && g.Single().Fields.Count != 0)
             .ToDictionary(g => g.Key, g => g.Single());
         if (byIdentity.Count == 0) return;
 
@@ -398,7 +402,7 @@ static class PlayerAssetChecks
         if (scriptGuidToIdentity.Count == 0) return;
 
         var yamlFiles = files.Where(f => File.Exists(f) &&
-            Path.GetExtension(f).ToLowerInvariant() is ".unity" or ".prefab" or ".asset").ToArray();
+            MountedScripts.IsScriptAsset(Path.GetExtension(f).ToLowerInvariant())).ToArray();
         string ReadYaml(string path) => plannedText != null && plannedText.TryGetValue(path, out var staged) ? staged : File.ReadAllText(path);
 
         // First pass: count project-wide occurrences of each (PathId, FullScriptIdentity) so multi-scene collisions are skipped.
@@ -420,6 +424,7 @@ static class PlayerAssetChecks
             }
         }
 
+        original.AmbiguousMatches += exportCounts.Count(p => p.Value > 1 && byIdentity.ContainsKey(p.Key));
         foreach (string path in yamlFiles)
         {
             string text = ReadYaml(path);

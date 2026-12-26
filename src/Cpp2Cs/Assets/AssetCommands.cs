@@ -5,11 +5,16 @@ namespace Cpp2Cs.Assets;
 
 sealed record AssetItem(string Path, string Code, string Detail);
 sealed record AssetCount(string Code, int Count);
-sealed record AssetReport(int SchemaVersion, string Command, AssetCount[] Counts, AssetItem[] Items);
+sealed record AssetReport(int SchemaVersion, string Command, AssetCount[] Counts, AssetItem[] Items)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public OriginalCoverage? OriginalCoverage { get; init; }
+}
+sealed record OriginalCoverage(int Scanned, int Decoded, int Unsupported, int Failed, int TruncatedMonoBehaviourFields, int SkippedAmbiguousMatches);
 
 static class AssetCommands
 {
-    public static int Run(string project, string? output, string? original, string? identityMap, string? code, string? report, string? addressablesSpec = null, string? builtData = null, string[]? shimDirs = null, string? guidRemapPath = null, string? writeManifest = null, string? verifyManifest = null, bool repairMode = false, bool dryRun = false, string? packageCache = null, bool portability = false, bool restoreCompression = false)
+    public static int Run(string project, string? output, string? original, string? identityMap, string? code, string? report, string? addressablesSpec = null, string? builtData = null, string[]? shimDirs = null, string? guidRemapPath = null, string? writeManifest = null, string? verifyManifest = null, bool repairMode = false, bool dryRun = false, string? packageCache = null, bool portability = false, bool restoreCompression = false, bool requireOriginalCoverage = false)
     {
         if (writeManifest != null && verifyManifest != null)
             throw new InvalidDataException("Use either --write-manifest or --verify-manifest, not both.");
@@ -19,6 +24,8 @@ static class AssetCommands
         bool stdout = !repair && report == "-";
         if (stdout && writeManifest != null)
             throw new InvalidDataException("Do not combine stdout reports with --write-manifest.");
+        if (requireOriginalCoverage && original == null)
+            throw new InvalidDataException("Use --require-original-coverage with --original.");
         if (restoreCompression && original == null)
             throw new InvalidDataException("Use --restore-compression with --original.");
         project = AssetPaths.DirectoryInput(project);
@@ -82,8 +89,10 @@ static class AssetCommands
         try
         {
             string[] rawFiles = AssetPaths.ProjectFiles(project);
-            var sprites = original == null ? null : SpriteIndex.Load(AssetPaths.Entries(original).Where(p => (p.EndsWith(".assets", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) && File.Exists(p)).ToArray());
             var playerOriginal = original == null ? null : PlayerData.Load(original);
+            var sprites = original == null ? null : SpriteIndex.Load(AssetPaths.Entries(original).Where(p =>
+                (p.EndsWith(".assets", StringComparison.OrdinalIgnoreCase) || p.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) &&
+                File.Exists(p) && !playerOriginal!.FailedContainers.Contains(p)).ToArray());
             var playerBuilt = builtData == null ? null : PlayerData.Load(builtData);
             if (output != null)
             {
@@ -192,6 +201,17 @@ static class AssetCommands
             var ordered = items.OrderBy(i => i.Code, StringComparer.Ordinal).ThenBy(i => i.Path, StringComparer.Ordinal).ThenBy(i => i.Detail, StringComparer.Ordinal).ToArray();
             var counts = ordered.GroupBy(i => i.Code).Select(g => new AssetCount(g.Key, g.Count())).ToArray();
             var result = new AssetReport(1, repair ? "repair-assets" : "audit-assets", counts, ordered);
+            bool coverageFailure = false;
+            if (!repair && playerOriginal is { } player)
+            {
+                int failed = player.FailedContainers.Count;
+                var coverage = new OriginalCoverage(player.Decoded + player.Unsupported + failed, player.Decoded, player.Unsupported,
+                    failed, player.TruncatedFields, player.AmbiguousMatches);
+                result = result with { OriginalCoverage = coverage };
+                if (!stdout) Console.WriteLine($"Original containers: scanned {coverage.Scanned}; decoded {coverage.Decoded}; unsupported {coverage.Unsupported}; failed {failed}; truncated MonoBehaviour fields {player.TruncatedFields}; skipped ambiguous matches {player.AmbiguousMatches}");
+                coverageFailure = requireOriginalCoverage && (player.Decoded == 0 || failed != 0);
+                if (coverageFailure) Console.Error.WriteLine("Original coverage failed. Require a decoded container and no fatal container errors.");
+            }
             if (stage != null)
             {
                 if (report != null && AssetPaths.Contains(output!, report))
@@ -210,13 +230,13 @@ static class AssetCommands
             if (stdout)
             {
                 Reports.Print(result);
-                return ordered.Length == 0 ? 0 : 2;
+                return ordered.Length == 0 && !coverageFailure ? 0 : 2;
             }
             if (report != null) Reports.Save(report, result);
             foreach (var item in ordered.Where(i => i.Code == "DUMMY_SHADER_PRESENT")) Console.WriteLine($"{item.Path}: {item.Detail}");
             foreach (var count in counts) Console.WriteLine($"{count.Code}: {count.Count}");
             Console.WriteLine($"{(repair ? "Repairs" : "Findings")}: {ordered.Length}");
-            return !repair && ordered.Length != 0 ? 2 : 0;
+            return coverageFailure || !repair && ordered.Length != 0 ? 2 : 0;
         }
         catch (AggregateException ex) when (ex.Flatten().InnerExceptions.All(e => e is InvalidDataException or ArgumentException))
         {

@@ -196,6 +196,32 @@ public class ImageScaffoldTests
         return sample;
     }
 
+    [Theory]
+    [InlineData("Dependent")]
+    [InlineData("Provider")]
+    public void FailedAssemblySetRetainsOnlyMetadataCoverage(string failed)
+    {
+        var sample = DependencySample();
+        sample.Set(5, 32 + 24, 0x10000096); // Provider.Read is an internal call.
+        sample.Files((binary, metadata) =>
+        {
+            string work = Path.Combine(Path.GetDirectoryName(binary)!, "work");
+            string[] args = ["--binary", binary, "--metadata", metadata, "--reference", Path.Combine(AppContext.BaseDirectory, "reference"), "--out", work];
+            Assert.Equal(0, Program.Main(["scaffold", .. args]));
+            string source = Path.Combine(work, "src", failed + ".dll", failed + ".cs");
+            File.AppendAllText(source, "\n#error fail this assembly\n");
+            Assert.Equal(2, Program.Main(["verify", .. args]));
+            var report = Reports.Load<Report>(Path.Combine(work, "needs-review.json"));
+            Assert.All(report.Items, item => Assert.Equal("compile", item.Reason));
+            Assert.Equal(1, report.Coverage!["declaration_only"]);
+            Assert.Equal(0, report.Coverage["paired"]);
+            Assert.Equal(2, report.Coverage["unpaired"]);
+            Assert.Empty(report.CandidateAssemblies!);
+            Assert.All(report.RuleComparisons!.Values, count => Assert.Equal(0, count));
+            return 0;
+        });
+    }
+
     [Fact]
     public void KeepPeerFindingsWhenOneExpressionProofFails()
     {

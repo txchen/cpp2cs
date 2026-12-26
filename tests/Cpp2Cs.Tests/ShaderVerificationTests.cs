@@ -60,6 +60,20 @@ public sealed class ShaderVerificationTests : IDisposable
     void Codes(params string[] expected) => Assert.Equal(expected, Check().Items.Select(i => i.Code));
 
     [Fact]
+    public void EnforceCoverageOnlyOnRequest()
+    {
+        Shader("return 1;");
+        Evidence("ps_5_0", [], ["ret"]);
+        string[] args = ["verify-shaders", "--project", Project, "--dxbc", Dxbc];
+        Assert.Equal(0, Program.Main([.. args, "--require-coverage"]));
+        Asset("Helper.hlsl", "  // UNLIFTED: instruction");
+        Assert.Equal(0, Program.Main(args));
+        Assert.Equal(2, Program.Main([.. args, "--require-coverage"]));
+        Asset("Kernel.compute", "#pragma kernel Main");
+        Assert.Equal(new ShaderCoverage(2, 1, 0, 1, 1), Check().Coverage);
+    }
+
+    [Fact]
     public void ReportOnlyMissingDistinctiveConstantsAndPromoteInStrictMode()
     {
         Shader("return 1; /* 289.0 */", header: "float Unused() { return 2.4817283; }");

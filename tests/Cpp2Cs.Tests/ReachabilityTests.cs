@@ -110,7 +110,7 @@ public sealed class ReachabilityTests : IDisposable
             """);
         Asset("ExampleMiddleware.dll.meta", $"guid: {Guid}");
         int id = Assets.ScriptFileId.For("Example", "ExampleTrack");
-        Asset("Example.unity", $$"""
+        Asset("Example.playable", $$"""
             --- !u!114 &20
             MonoBehaviour:
               m_Script: {guid: {{Guid}}, fileID: {{id}}, type: 3}
@@ -122,10 +122,14 @@ public sealed class ReachabilityTests : IDisposable
                   - m_Target: {fileID: 20}
                     m_MethodName: Play
                     m_Mode: 3
+                  - m_Target: {fileID: 20}
+                    m_MethodName: Play
+                    m_Mode: 0
             """);
         Assert.Equal(2, Run("--project", Project));
         var items = Report().GetProperty("items").EnumerateArray()
             .Where(i => i.GetProperty("bucket").GetString() == "game_reachable_unrecovered");
+        Assert.Single(Report().GetProperty("ambiguous_listeners").EnumerateArray());
         Assert.Equal(["CreateTrackMixer()", "Play(System.Int32)"], items.Select(i => i.GetProperty("method").GetString()!.Split("::")[1].Split("->")[0]));
     }
 
@@ -345,11 +349,11 @@ public sealed class ReachabilityTests : IDisposable
         Assert.Contains("::Dispatch", path[1].GetString());
         Assert.Contains("third_party_uncalled_roots\tExampleRuntime.dll!Decoder`1::Read()", File.ReadAllText(Tsv));
         Assert.Equal(2, Run("--game-assemblies", "GameCore,ExampleMiddleware", "--game-assemblies", "ExampleRuntime"));
-        Assert.Equal(5, Report().GetProperty("counts").GetProperty("game_reachable_unrecovered").GetInt32());
+        Assert.Equal(6, Report().GetProperty("counts").GetProperty("game_reachable_unrecovered").GetInt32());
     }
 
     [Fact]
-    public void KeepSecondaryRootsSeparateAndReportDisconnectedStubs()
+    public void BlockRuntimeHooksAndKeepSecondaryRootsSeparate()
     {
         Build("Assembly-CSharp", "public class GameCore { }");
         Build("ExampleRuntime", """
@@ -366,10 +370,12 @@ public sealed class ReachabilityTests : IDisposable
                 void OnPointerEnter(NotImplementedException error) => throw error;
             }
             """);
-        Assert.Equal(0, Run());
-        var items = Report().GetProperty("items").EnumerateArray().ToArray();
-        Assert.Equal(7, items.Length);
-        Assert.All(items, i => Assert.Equal("third_party_uncalled_roots", i.GetProperty("bucket").GetString()));
+        Assert.Equal(2, Run());
+        var all = Report().GetProperty("items").EnumerateArray().ToArray();
+        var items = all.Where(i => i.GetProperty("bucket").GetString() == "third_party_uncalled_roots").ToArray();
+        Assert.Equal(5, items.Length);
+        var blocking = all.Where(i => i.GetProperty("bucket").GetString() == "game_reachable_unrecovered");
+        Assert.Equal([".cctor", "Boot"], blocking.Select(i => i.GetProperty("method").GetString()!.Split("::")[1].Split('(')[0]));
         Assert.Single(items, i => i.GetProperty("path").GetArrayLength() == 0);
         Assert.Contains("OnTriggerEnter", items.Single(i => i.GetProperty("path").GetArrayLength() == 2).GetProperty("path")[0].GetString());
         Assert.Equal(2, Run("--strict-third-party"));
@@ -438,6 +444,7 @@ public sealed class ReachabilityTests : IDisposable
                 "ThirdParty.dll!Vendor.Emitter::Emit(System.Int32,System.Int32)->System.Int32", output.ToString().Split(Environment.NewLine));
             var report = Report();
             Assert.Empty(report.GetProperty("items").EnumerateArray());
+            Assert.Single(report.GetProperty("third_party_defensive").EnumerateArray());
             Assert.Equal(0, report.GetProperty("counts").GetProperty("native_intentional").GetInt32());
             Assert.DoesNotContain("::Emit", File.ReadAllText(Tsv));
 
@@ -539,12 +546,33 @@ public sealed class ReachabilityTests : IDisposable
         Assert.Equal("game_reachable_unrecovered", Assert.Single(Report().GetProperty("items").EnumerateArray()).GetProperty("bucket").GetString());
     }
 
-    [Theory]
-    [InlineData("NotImplementedException", 0)]
-    [InlineData("NotSupportedException", 2)]
-    public void RequireNativeConstructorForThePairedSignature(string exception, int status)
+    [Fact]
+    public void ManifestRootsAndMissingAssembliesAreVisible()
     {
-        Build("Sample", "public static class DoubleConstReturnSample { public static double Read() => throw new System.NotImplementedException(); }");
+        Build("Absent", "public static class Data { public static void Read() {} }");
+        Build("Library", "public class Events { void Fire() { Data.Read(); throw new System.PlatformNotSupportedException(); } }");
+        Build("Assembly-CSharp", "public class Entry {}");
+        File.Delete(Path.Combine(dir, "Absent.dll"));
+        string manifest = Path.Combine(dir, "roots.txt");
+        File.WriteAllText(manifest, "Library.dll!Events::Fire()->System.Void\nMissing");
+        Assert.Equal(0, Run());
+        Assert.Equal(2, Run("--roots-file", manifest));
+        var report = Report();
+        Assert.Equal("Missing", report.GetProperty("unresolved_roots")[0].GetString());
+        Assert.Contains(report.GetProperty("missing_assembly_edges").EnumerateArray(), e => e.GetString()!.Contains("Absent.dll!Data::Read"));
+        Assert.Equal(Reports.Hash(File.ReadAllBytes(manifest)), report.GetProperty("input").GetProperty("rootsSha256").GetString());
+        Assert.Equal(Reports.Hash(File.ReadAllBytes(Path.Combine(dir, "Library.dll"))), report.GetProperty("candidateAssemblies").GetProperty("Library.dll").GetString());
+    }
+
+    [Theory]
+    [InlineData("NotImplementedException", "always", "native_intentional")]
+    [InlineData("NotImplementedException", "construct", "game_reachable_unrecovered")]
+    [InlineData("NotSupportedException", "always", "game_reachable_unrecovered")]
+    [InlineData("NotSupportedException", "always", "native_intentional", "NotSupportedException")]
+    [InlineData("PlatformNotSupportedException", "always", "native_intentional", "PlatformNotSupportedException")]
+    public void RequireMatchingNativeRaiseForThrowOnlyBodies(string exception, string shape, string bucket, string managed = "NotImplementedException")
+    {
+        Build("Sample", $"public static class DoubleConstReturnSample {{ public static double Read() => throw new System.{managed}(); }}");
         Assert.Equal(2, Run("--game-assemblies", "Sample"));
         Build("Assembly-CSharp", "public class GameCore {}");
         const string script = "public class ExampleEffect { void Awake() => DoubleConstReturnSample.Read(); }";
@@ -552,6 +580,45 @@ public sealed class ReachabilityTests : IDisposable
         Asset("ExampleEffect.cs", script);
         Asset("ExampleEffect.cs.meta", $"guid: {Guid}");
         Asset("Example.prefab", $"m_Script: {{fileID: 11500000, guid: {Guid}}}");
+        var s = NativeThrow(exception, shape);
+        int status = bucket == "native_intentional" ? 0 : 2;
+        Assert.Equal(status, s.Files((binary, metadata) => Run("--project", Project, "--binary", binary, "--metadata", metadata)));
+        Assert.Equal(bucket, Report().GetProperty("items")[0].GetProperty("bucket").GetString());
+        Assert.Equal("asset:Assets/Example.prefab", Report().GetProperty("items")[0].GetProperty("path")[0].GetString());
+        Assert.Equal(status == 0 ? 1 : 0, Report().GetProperty("counts").GetProperty("native_intentional").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(true, true, "native_intentional", 0)]
+    [InlineData(true, false, "native_conditional_throw", 2)]
+    [InlineData(false, false, "third_party_uncalled_roots", 0)]
+    public void ClassifyConditionalThrowsByImplementationAndReachability(bool reachable, bool recovered, string bucket, int exit)
+    {
+        string implementation = recovered ? "if (Enabled) return Math.Sqrt(Value);" : "";
+        Build("Sample", $$"""
+            using System;
+            public static class DoubleConstReturnSample {
+                public static bool Enabled;
+                public static double Value;
+                public static double Read() {
+                    {{implementation}}
+                    throw new NotImplementedException();
+                }
+            }
+            """);
+        Build("Assembly-CSharp", reachable ? "class Game { double Run() => DoubleConstReturnSample.Read(); }" : "class Game {}");
+        NativeThrow("NotImplementedException", "conditional").Files((binary, metadata) =>
+        {
+            string[] pair = ["--binary", binary, "--metadata", metadata];
+            Assert.Equal(exit, Run(pair));
+            Assert.Equal(bucket, Assert.Single(Report().GetProperty("items").EnumerateArray()).GetProperty("bucket").GetString());
+            if (!reachable) Assert.Equal(2, Run([.. pair, "--strict-third-party"]));
+            return 0;
+        });
+    }
+
+    static BinarySample NativeThrow(string exception, string shape)
+    {
         var s = new BinarySample();
         s.Tables[19].AddRange(BinarySample.Words(s.Name(exception), s.Name("System"), 4, -1, 2, -1, -1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x02000002));
         s.Set(20, 12, 2);
@@ -564,10 +631,20 @@ public sealed class ReachabilityTests : IDisposable
         s.Data(1904, 0, 0, 1 << 16); s.Data(1920, 1, 0, 0x12 << 16);
         s.Word(48, 2); s.Pointer(56, 2100);
         s.Word(2100, BinarySample.Base + 0x1000); s.Word(2108, BinarySample.Base + 0x1020);
-        Convert.FromHexString("4883EC28E817000000CC").CopyTo(s.Image, 512);
-        s.Image[544] = 0xc3;
-        Assert.Equal(status, s.Files((binary, metadata) => Run("--project", Project, "--binary", binary, "--metadata", metadata, "--strict-third-party")));
-        Assert.Equal("asset:Assets/Example.prefab", Report().GetProperty("items")[0].GetProperty("path")[0].GetString());
-        Assert.Equal(status == 0 ? 1 : 0, Report().GetProperty("counts").GetProperty("native_intentional").GetInt32());
+        if (shape == "construct")
+        {
+            Convert.FromHexString("4883EC28E817000000CC").CopyTo(s.Image, 512);
+            s.Image[544] = 0xc3;
+        }
+        else
+        {
+            SliceIdiomTests.WriteExports(s, ("il2cpp_object_new", 0x1100), ("il2cpp_raise_exception", 0x1160));
+            s.Word(1280, 0x20000009);
+            s.Image[512 + 0x100] = 0xc3;
+            s.Image[512 + 0x160] = 0xcc;
+            string branch = shape == "conditional" ? "85C97515" : "90909090";
+            Convert.FromHexString(branch + "488B0DF5140000E8F00000004889C1E848010000CCC3").CopyTo(s.Image, 512);
+        }
+        return s;
     }
 }

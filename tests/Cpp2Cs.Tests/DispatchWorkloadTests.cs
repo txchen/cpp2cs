@@ -139,9 +139,12 @@ public class DispatchWorkloadTests
             string[] inputs = ["--binary", Path.Combine(fixture,"dispatch.dll"), "--metadata", Path.Combine(fixture,"global-metadata.dat"), "--reference", Path.Combine(fixture,"refs"), "--dummy", Path.Combine(fixture,"dummy")];
             Dictionary<string,string> Run(string workspace)
             {
-                Assert.Equal(2, Program.Main(["lift", .. inputs, "--out", workspace, "--tier", "0", "--script-identity-map"]));
+                Assert.Equal(2, Program.Main(["lift", .. inputs, "--out", workspace, "--tier", "0", "--stats", "--script-identity-map"]));
                 Assert.Single(Reports.Load<ScriptIdentityMap>(Path.Combine(workspace,"script-identity-map.json")).Scripts);
                 var report = Reports.Load<Report>(Path.Combine(workspace,"needs-review.json"));
+                Assert.True(report.LiftRejections!["opaque_handler"] > 0);
+                Assert.True(report.Coverage!["opaque_or_incomplete"] > 0);
+                Assert.Equal(report.Checked, report.Coverage["paired"] + report.Coverage["unpaired"]);
                 string Draft(int token) => File.ReadAllText(Path.Combine(workspace, $"drafts/Dispatch.dll/0x0600000{token}.txt"));
                 Assert.Contains("case 38:", Draft(1));
                 Assert.Contains("case 1, 2, 5, 6", Draft(4));

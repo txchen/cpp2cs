@@ -3357,10 +3357,10 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
 
     public static string Render(IBinaryImage image, Metadata metadata, Registration reg, RuntimeTypes types, string key) => Render(image.Base, key, Extract(image, metadata, reg, types, key, resolveGenericSpecialization: true));
 
-    public static string Render(ulong imageBase, string key, MethodContract[] contracts)
+    public static string Render(ulong imageBase, string key, MethodContract[] contracts, bool compact = false)
     {
         var output = new StringBuilder();
-        string Site(ulong ip) => $"0x{ip - imageBase:X8}";
+        string Site(ulong ip) => compact ? $"{ip - imageBase:X}" : $"0x{ip - imageBase:X8}";
         foreach (var c in contracts)
         {
             if (c.Key != key) output.AppendLine("generated child");
@@ -3400,7 +3400,10 @@ sealed class Slice(IBinaryImage image, Metadata metadata, Registration reg, Runt
             {
                 output.AppendLine(trapBlocks.Contains(b.Start) ? $"block {Site(b.Start)} [null-trap]:" : $"block {Site(b.Start)}:");
                 foreach (var i in b.Instructions)
-                    output.AppendLine(notes.TryGetValue(i.IP, out var note) ? $"  {Site(i.IP)} {note}  // {i}" : $"  {Site(i.IP)} native({i});");
+                {
+                    if (compact) output.AppendLine($"{Site(i.IP)} {(notes.TryGetValue(i.IP, out var summary) ? summary : i.ToString())}");
+                    else output.AppendLine(notes.TryGetValue(i.IP, out var note) ? $"  {Site(i.IP)} {note}  // {i}" : $"  {Site(i.IP)} native({i});");
+                }
                 foreach (var edge in b.Edges) output.AppendLine($"  {edge.Kind} {string.Join(",", edge.Cases)} -> {Site(edge.Target)}");
             }
             foreach (var g in c.Guards) output.AppendLine($"projected {g.Reason}{(g.Reason == "cold null fault" ? " [null-trap]" : "")} {Site(g.Test)} -> {Site(g.UserPath)}");

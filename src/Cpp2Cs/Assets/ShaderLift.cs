@@ -23,7 +23,7 @@ static class ShaderLift
         return best;
     }
 
-    public static int Run(string dxbc, string? filter, bool all, string? stage, string? program, bool allPrograms, string? output)
+    public static int Run(string dxbc, string? filter, bool all, string? stage, string? program, bool allPrograms, string? output, string? json = null, bool requireCoverage = false)
     {
         if (!all && filter == null || filter != null && string.IsNullOrWhiteSpace(filter))
             throw new InvalidDataException("Supply --shader GUID-OR-NAME or --all.");
@@ -43,20 +43,32 @@ static class ShaderLift
         if (shaders.Length == 0) throw new InvalidDataException("No matching shader.");
         if (!all && shaders.Length > 1) throw new InvalidDataException("Ambiguous shader. Supply a unique GUID or name, or add --all.");
 
+        if (json != null)
+        {
+            json = AssetPaths.Resolve(json);
+            if (AssetPaths.Contains(dxbc, json) || output != null && AssetPaths.Contains(AssetPaths.Resolve(output), json))
+                throw new InvalidDataException("Write the coverage report outside the DXBC and HLSL outputs.");
+        }
+        int matched = 0, incomplete = 0, markers = 0;
+        int compute = shaders.Count(s => s.Item.Programs.Any(p => p.Model.StartsWith("cs_", StringComparison.Ordinal)) ||
+            s.Item.Path?.EndsWith(".compute", StringComparison.OrdinalIgnoreCase) == true);
         List<List<Candidate>> results = [];
         foreach (var (ordinal, shader) in shaders)
         {
+            int before = results.Count;
             string name = Regex.Replace(shader.Name ?? "", "[^a-zA-Z0-9_-]", "_");
             if (name.Length > 96) name = name[..96];
             var candidates = shader.Programs.Index().Where(p => index < 0 || p.Index == index).GroupBy(p => p.Item.Model.Split('_')[0]);
             foreach (var group in candidates)
             {
-                if (group.Key is not ("vs" or "ps" or "cs") || stage != null && group.Key != stage) continue;
+                if (stage != null && group.Key != stage) continue;
+                if (group.Key is not ("vs" or "ps" or "cs")) { incomplete += group.Count(); continue; }
                 List<Candidate> variants = [];
                 foreach (var (i, p) in group)
                 {
                     if (p.Instructions is not { Count: > 0 })
                     {
+                        incomplete++;
                         if (allPrograms || index >= 0) throw new InvalidDataException($"No instructions for program {i}. Run inspect-shaders --disasm.");
                         continue;
                     }
@@ -64,15 +76,29 @@ static class ShaderLift
                     if (allPrograms) results.Add([candidate]);
                     else variants.Add(candidate);
                 }
-                if (variants.Count > 0) results.Add(variants);
+                if (variants.Count > 0)
+                {
+                    incomplete += variants.Count - 1;
+                    results.Add(variants);
+                }
             }
+            if (results.Count > before) matched++;
         }
         if (results.Count == 0) throw new InvalidDataException("No matching vs, ps or cs program with instructions. Check the index and run inspect-shaders --disasm.");
+        int Finish()
+        {
+            var coverage = new ShaderCoverage(shaders.Length, matched, incomplete, markers, compute);
+            if (json != null) Reports.Save(json, new { schemaVersion = 1, coverage });
+            Console.WriteLine((output == null ? "// " : "") + coverage);
+            return requireCoverage && !coverage.Complete() ? 2 : 0;
+        }
         if (output == null)
         {
             if (results.Count != 1) throw new InvalidDataException("Supply --out DIR for multiple programs.");
-            Console.Write(Best(results[0]).Source);
-            return 0;
+            string source = Best(results[0]).Source;
+            markers = ShaderCoverage.CountMarkers(source);
+            Console.Write(source);
+            return Finish();
         }
         bool directory = results.Count > 1 || Directory.Exists(output) || Path.EndsInDirectorySeparator(output);
         output = AssetPaths.Resolve(output);
@@ -87,11 +113,12 @@ static class ShaderLift
             string temp = Path.Combine(Path.GetDirectoryName(path)!, Path.GetRandomFileName());
             try
             {
+                markers += ShaderCoverage.CountMarkers(result.Source);
                 File.WriteAllText(temp, result.Source);
                 File.Move(temp, path, true);
             }
             finally { File.Delete(temp); }
         }
-        return 0;
+        return Finish();
     }
 }

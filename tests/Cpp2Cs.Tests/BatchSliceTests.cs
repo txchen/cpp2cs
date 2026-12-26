@@ -44,6 +44,17 @@ public class BatchSliceTests
             Assert.StartsWith(key + Environment.NewLine, result.Stdout);
             Assert.DoesNotContain("=== METHOD:", result.Stdout);
             Assert.Contains("case 38:", result.Stdout);
+            var compact = Run(["slice", .. Inputs(root), "--method", key, "--compact"]);
+            Assert.Equal(0, compact.Code);
+            Assert.Contains("case 38:", compact.Stdout);
+            Assert.True(compact.Stdout.Length < result.Stdout.Length);
+            var summary = Run(["inspect", .. Inputs(root), "--summary", "--json"]);
+            Assert.Equal(0, summary.Code);
+            using var report = System.Text.Json.JsonDocument.Parse(summary.Stdout);
+            var totals = report.RootElement.GetProperty("totals");
+            Assert.True(totals.GetProperty("direct_entry").GetInt32() > 0);
+            Assert.True(totals.GetProperty("generic_only_or_shared").GetInt32() > 0);
+            Assert.DoesNotContain(key, summary.Stdout);
         }
         finally
         {
@@ -101,6 +112,7 @@ public class BatchSliceTests
                   {second}   # inline note
                 # Another comment
                 {third}
+                {second}
 
                 """
             );

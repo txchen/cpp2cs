@@ -41,6 +41,19 @@ sealed record SourceHeader(string Origin, string Method, string Version, string[
         return method == null || version == null ? null : new(parts[0], method, version, [.. extra]);
     }
 
+    public static (string Symbol, string Method, string Evidence, string Reference)? ParseMethod(string text)
+    {
+        string[] parts = text.Split('|', StringSplitOptions.TrimEntries);
+        if (parts.Length is not (3 or 4) || parts[0].Length == 0 ||
+            !parts[1].StartsWith("method=", StringComparison.Ordinal) ||
+            !parts[2].StartsWith("evidence=", StringComparison.Ordinal) ||
+            parts.Length == 4 && (!parts[3].StartsWith("ref=", StringComparison.Ordinal) || parts[3].Length == 4)) return null;
+        string method = parts[1][7..], evidence = parts[2][9..];
+        if (method is not ("hand-slice" or "hand-shim" or "hand-stub" or "model" or "lift-t0" or "lift-t1") ||
+            evidence is not ("slice" or "rva" or "native" or "data" or "oracle" or "spec")) return null;
+        return (parts[0], method, evidence, parts.Length == 4 ? parts[3][4..] : "");
+    }
+
     public static string WithoutHeader(string source)
     {
         int end = source.IndexOf('\n');

@@ -72,6 +72,34 @@ public sealed class ProvenanceTests : IDisposable
     }
 
     [Fact]
+    public void MissingGateRejectsMalformedMethodEvidenceWithValidHeader()
+    {
+        Write("Example.cs", Lifted + "\n// cpp2cs-method: Read | method=hand-slice");
+        string[] args = ["provenance", "--in", root];
+        Assert.Equal(0, Program.Main([.. args, "--fail-on-hand"]));
+        Assert.Equal(2, Program.Main([.. args, "--fail-on-missing"]));
+    }
+
+    [Fact]
+    public void ReportMethodEvidenceAndRiskMarkersInSourceOrder()
+    {
+        Write("B.cs", Lifted + "\n// unverified: compare callback\n");
+        Write("A.cs", Lifted + "\n// cpp2cs-method: 0x06000001 | method=hand-shim | evidence=spec | ref=cases\n// mod: port - use local input\n// fallback: no device");
+        string json = Path.Combine(root, "summary.json"), methods = Path.Combine(root, "methods.json");
+        Assert.Equal(2, Program.Main(["provenance", "--in", root, "--json", json, "--methods-out", methods, "--fail-on-hand"]));
+        using var report = JsonDocument.Parse(File.ReadAllBytes(json));
+        var summary = report.RootElement.GetProperty("summary");
+        foreach (string key in new[] { "methodAnnotations", "handMethods", "mods", "fallbacks", "unverified" })
+            Assert.Equal(1, summary.GetProperty(key).GetInt32());
+        using var sidecar = JsonDocument.Parse(File.ReadAllBytes(methods));
+        var rows = sidecar.RootElement.GetProperty("rows");
+        Assert.Equal("cases", rows[0].GetProperty("reference").GetString());
+        Assert.Equal("unverified", rows[3].GetProperty("kind").GetString());
+        Assert.Equal(0, Program.Main(["provenance", "--in", root, "--methods-out", methods + ".tsv"]));
+        Assert.Contains("A.cs\t2\tcpp2cs-method\t0x06000001\thand-shim\tspec\tcases", File.ReadAllText(methods + ".tsv"));
+    }
+
+    [Fact]
     public void RequireInputsAndSeparateReports()
     {
         Write("Example.cs", Lifted);

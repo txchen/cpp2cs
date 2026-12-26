@@ -12,13 +12,15 @@ static class MountedScripts
     static readonly Regex FileId = new(@"\bfileID:\s*(-?\d+)\b");
     static readonly Regex Guid = new(@"\bguid:\s*([0-9a-fA-F]{32})\b");
 
-    public static IEnumerable<Mount> Read(string project, IEnumerable<string> owners)
+    public static bool IsScriptAsset(string extension) => extension is ".unity" or ".prefab" or ".asset" or ".playable";
+
+    public static IEnumerable<Mount> Read(string project, IEnumerable<string> owners, ISet<string> unresolved, ISet<string> ambiguous)
     {
         string assets = Path.Combine(project, "Assets");
         if (!Directory.Exists(assets) || new DirectoryInfo(assets).LinkTarget != null)
             throw new InvalidDataException("Supply a project with an Assets directory without links.");
-        var files = AssetPaths.Entries(assets).Where(path => Path.GetExtension(path).ToLowerInvariant() is
-            ".asmdef" or ".unity" or ".prefab" or ".asset" || path.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase) ||
+        var files = AssetPaths.Entries(assets).Where(path => IsScriptAsset(Path.GetExtension(path).ToLowerInvariant()) ||
+            path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".cs.meta", StringComparison.OrdinalIgnoreCase) ||
             path.EndsWith(".dll.meta", StringComparison.OrdinalIgnoreCase)).Where(File.Exists).Order(StringComparer.Ordinal).ToArray();
         var assemblies = files.Where(path => path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase))
             .ToDictionary(path => Path.GetDirectoryName(path)!, UnityAssetAudit.AssemblyName);
@@ -67,7 +69,7 @@ static class MountedScripts
         }
 
         HashSet<string> mounted = [];
-        foreach (string file in files.Where(path => Path.GetExtension(path).ToLowerInvariant() is ".unity" or ".prefab" or ".asset"))
+        foreach (string file in files.Where(path => IsScriptAsset(Path.GetExtension(path).ToLowerInvariant())))
         {
             using var input = File.OpenText(file);
             if (input.Peek() == 0) continue;
@@ -76,8 +78,14 @@ static class MountedScripts
             text = UnityAssetAudit.WithoutComments(text);
             string relative = Path.GetRelativePath(project, file).Replace(Path.DirectorySeparatorChar, '/');
             foreach (Match script in Script.Matches(text))
-                foreach (string owner in Resolve(script.Groups[1].Value))
+            {
+                string reference = script.Groups[1].Value;
+                if (FileId.Match(reference).Groups[1].Value == "0") continue;
+                var matches = Resolve(reference);
+                if (matches.Length == 0) unresolved.Add($"{relative}: {reference}");
+                foreach (string owner in matches)
                     if (mounted.Add(owner)) yield return new(relative, owner);
+            }
             if (!text.Contains("m_MethodName:")) continue;
             foreach (var target in UnityAssetAudit.EventTargets(text))
             {
@@ -85,6 +93,7 @@ static class MountedScripts
                 if (candidates.Length == 0 && target.Type.Split(',', 3, StringSplitOptions.TrimEntries) is [var type, var assembly, ..])
                     candidates = byType[type].Where(owner => owner.StartsWith(assembly + ".dll!", StringComparison.Ordinal)).ToArray();
                 if (candidates is [var owner]) yield return new(relative, owner, target.Method, target.Mode, target.Static);
+                else (candidates.Length > 1 ? ambiguous : unresolved).Add($"{relative}: {target.Type}::{target.Method}");
             }
         }
     }

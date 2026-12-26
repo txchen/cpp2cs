@@ -1,12 +1,25 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace Cpp2Cs.Assets;
 
+sealed record ShaderCoverage(
+    [property: JsonPropertyName("total_shaders")] int Total,
+    [property: JsonPropertyName("dxbc_matched")] int Matched,
+    [property: JsonPropertyName("incomplete_passes")] int Incomplete,
+    [property: JsonPropertyName("unlifted_marker_count")] int Markers,
+    [property: JsonPropertyName("compute_shaders_seen")] int Compute)
+{
+    public static int CountMarkers(string text) => Regex.Count(text, @"//[ \t]*UNLIFTED:");
+    public bool Complete() => Total > 0 && Matched == Total && Incomplete == 0 && Markers == 0;
+    public override string ToString() => $"total_shaders {Total}; dxbc_matched {Matched}; incomplete_passes {Incomplete}; unlifted_marker_count {Markers}; compute_shaders_seen {Compute}";
+}
+
 static class ShaderVerification
 {
     internal sealed record Finding(string Code, string Severity, string Path, string Shader, string Detail);
-    internal sealed record Report(int SchemaVersion, int Shaders, int MatchedDxbc, int IncompletePasses, bool ForwardPlus, Finding[] Items, int MatchedGroups = 0);
+    internal sealed record Report(int SchemaVersion, int Shaders, int MatchedDxbc, int IncompletePasses, bool ForwardPlus, Finding[] Items, int MatchedGroups, ShaderCoverage Coverage);
     delegate void AddFinding(string code, string detail, string severity = "HIGH");
 
     static readonly Regex GlobalKeyword = new("""
@@ -27,7 +40,7 @@ static class ShaderVerification
         (?:\.[aw]|\balpha|\ba)\s*\*\s*(?:\w+\.(?:rgb|xyz)|rgb)\b
         """, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.IgnorePatternWhitespace);
 
-    public static int Run(string project, string? dxbc, string? json, string? tsv, bool strict, bool checkConstants)
+    public static int Run(string project, string? dxbc, string? json, string? tsv, bool strict, bool checkConstants, bool requireCoverage = false)
     {
         project = AssetPaths.DirectoryInput(project);
         if (dxbc != null) dxbc = AssetPaths.Resolve(dxbc);
@@ -58,7 +71,8 @@ static class ShaderVerification
         }
         Console.WriteLine($"Shaders: {report.Shaders}. DXBC matches: {report.MatchedDxbc}. Groups: {report.MatchedGroups}. Incomplete passes: {report.IncompletePasses}. Findings: {report.Items.Length}.");
         foreach (var item in report.Items) Console.WriteLine($"{item.Severity} {item.Code} {item.Path} ({item.Shader}): {item.Detail}");
-        return report.Items.Any(item => strict || item.Severity == "HIGH") ? 2 : 0;
+        Console.WriteLine(report.Coverage);
+        return requireCoverage && !report.Coverage.Complete() || report.Items.Any(item => strict || item.Severity == "HIGH") ? 2 : 0;
     }
 
     internal static Report Check(string project, string? dxbc, bool checkConstants = false, bool strict = false)
@@ -67,7 +81,7 @@ static class ShaderVerification
         string assets = Path.Combine(project, "Assets");
         if (!Directory.Exists(assets) || new DirectoryInfo(assets).LinkTarget != null)
             throw new InvalidDataException("Supply a project with an Assets directory without links.");
-        var files = AssetPaths.Entries(assets).Where(p => Path.GetExtension(p).ToLowerInvariant() is ".shader" or ".mat" or ".asset" ||
+        var files = AssetPaths.Entries(assets).Where(p => Path.GetExtension(p).ToLowerInvariant() is ".shader" or ".mat" or ".asset" or ".compute" or ".hlsl" or ".cginc" or ".hlsli" ||
             p.EndsWith(".shader.meta", StringComparison.OrdinalIgnoreCase))
             .Where(File.Exists).ToHashSet(StringComparer.Ordinal);
         IEnumerable<string> Files(string suffix) => files.Where(p => p.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
@@ -80,7 +94,7 @@ static class ShaderVerification
         var guids = shaders.ToLookup(s => s.Guid, StringComparer.OrdinalIgnoreCase);
         Dictionary<string, HashSet<string>> keywords = new(StringComparer.OrdinalIgnoreCase);
         List<Finding> findings = [];
-        int matched = 0, groups = 0, incomplete = 0;
+        int matched = 0, groups = 0, incomplete = 0, incompleteCoverage = 0;
         ShaderSource reader = new(project);
         string Relative(string path) => Path.GetRelativePath(project, path).Replace(Path.DirectorySeparatorChar, '/');
         foreach (var shader in shaders)
@@ -95,8 +109,12 @@ static class ShaderVerification
             if (variants.Length > 0) matched++;
             groups += variants.Length;
             var passes = reader.Read(shader, variants.Any(v => v.NoVertexColor), checkConstants && variants.Length > 0).ToArray();
-            incomplete += passes.Count(p => !p.Complete);
+            int unresolved = passes.Count(p => !p.Complete);
+            incomplete += unresolved;
             bool usePass = Regex.IsMatch(shader.BodyText, @"\bUsePass\s+");
+            bool missingDisassembly = records.Any(r => r.Programs.Any(p => p.Instructions is not { Count: > 0 }));
+            incompleteCoverage += missingDisassembly ? passes.Length : unresolved;
+            if (usePass || passes.Length == 0) incompleteCoverage++;
             for (int group = 0; group < Math.Max(1, variants.Length); group++)
             {
                 var evidence = variants.ElementAtOrDefault(group);
@@ -123,8 +141,13 @@ static class ShaderVerification
                         findings.Add(new("SHADER_UNDECLARED_MATERIAL_KEYWORD", "MEDIUM", Relative(path), guids[guid].Single().Name!, $"No shader variant declares {word}."));
             }
         }
+        int compute = Files(".compute").Count();
+        int total = Files(".shader").Count() + compute;
+        int markers = files.Where(path => Path.GetExtension(path).ToLowerInvariant() is ".shader" or ".compute" or ".hlsl" or ".cginc" or ".hlsli")
+            .Sum(path => ShaderCoverage.CountMarkers(File.ReadAllText(path)));
+        var coverage = new ShaderCoverage(total, matched, incompleteCoverage, markers, compute);
         return new(1, shaders.Length, matched, incomplete, forwardPlus, [.. findings.Distinct().OrderBy(f => f.Code, StringComparer.Ordinal)
-            .ThenBy(f => f.Path, StringComparer.Ordinal).ThenBy(f => f.Shader, StringComparer.Ordinal).ThenBy(f => f.Detail, StringComparer.Ordinal)], groups);
+            .ThenBy(f => f.Path, StringComparer.Ordinal).ThenBy(f => f.Shader, StringComparer.Ordinal).ThenBy(f => f.Detail, StringComparer.Ordinal)], groups, coverage);
     }
 
     static string ProgramSet(ShaderInspection.Shader shader)

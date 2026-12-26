@@ -287,7 +287,7 @@ sealed partial class UnityAssetAudit
             }
 
         if (path == qualityPath) CheckQuality(text, Add);
-        if (extension is (".unity" or ".prefab" or ".asset") && text.Contains("m_TargetAssemblyTypeName:", StringComparison.Ordinal))
+        if (MountedScripts.IsScriptAsset(extension) && text.Contains("m_TargetAssemblyTypeName:", StringComparison.Ordinal))
             CheckEventAssemblies(text, Add);
         if (text.Contains("m_PersistentCalls:", StringComparison.Ordinal)) CheckEvents(text, Add);
     }
@@ -455,7 +455,7 @@ sealed partial class UnityAssetAudit
                         else if (AssetPath(guid) is { } external)
                         {
                             type = scriptTypes.GetValueOrDefault(external);
-                            if (type == null && (Ends(external, ".prefab") || Ends(external, ".unity") || Ends(external, ".asset")) &&
+                            if (type == null && MountedScripts.IsScriptAsset(Path.GetExtension(external).ToLowerInvariant()) &&
                                 Objects(File.ReadAllText(external)).TryGetValue(id, out var obj)) type = ScriptType(obj);
                         }
                         if (type == null) continue;

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.31.0
+
+- Require matching typed raises on every native exit for reachability exemptions. Block conditional throws. Add middleware startup hooks, Timeline assets, `--roots-file`, graph gaps and candidate hashes.
+- Keep pending native evidence open after expression matches. Policy `cpp2cs.m4.22` changes the hash and requires a new baseline. Report verification coverage, rule comparisons and checked DLL hashes.
+- Add `inspect --summary [--json]`, `lift --stats` and streaming `slice --compact` output.
+- Report original container and shader coverage. Add optional `--require-original-coverage` and `--require-coverage` gates.
+- Specify file and method provenance. Report adaptations, fallbacks and unverified gaps. Export annotation sidecars with `--methods-out`.
+- Split the recovery skill into nine task references.
+
 ## 0.30.0
 
 - `verify` matches cross-type and static field reads, small inlined helpers and functional literals across conditional branches. Policy `cpp2cs.m4.21` requires a new baseline.

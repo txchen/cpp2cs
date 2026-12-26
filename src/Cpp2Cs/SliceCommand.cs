@@ -2,40 +2,38 @@ namespace Cpp2Cs;
 
 static class SliceCommand
 {
-    public static int Run(Slice slicer, ulong imageBase, IReadOnlyList<string> sliceMethods, string? sliceOut)
+    public static int Run(Slice slicer, ulong imageBase, IReadOnlyList<string> sliceMethods, string? sliceOut, bool compact = false)
     {
         string[] missing = sliceMethods.Where(k => !slicer.Contains(k)).ToArray();
         if (missing.Length == 1) throw new InvalidDataException($"Unknown method key: {missing[0]}.");
         if (missing.Length > 1) throw new InvalidDataException($"Unknown method keys: {string.Join(", ", missing)}.");
-        var rendered = sliceMethods.Select(key => (Key: key, Text: Slice.Render(imageBase, key, slicer.Extract(key, resolveGenericSpecialization: true)))).ToArray();
+        string Render(string key) => Slice.Render(imageBase, key, slicer.Extract(key, resolveGenericSpecialization: true), compact);
         if (sliceOut != null)
         {
             var outputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (key, sliceText) in rendered)
+            foreach (string key in sliceMethods)
             {
                 int split = key.LastIndexOf('!');
                 string file = Path.Combine(sliceOut, SourcePaths.Escape(key[..split]), key[(split + 1)..] + ".txt");
-                if (!outputs.TryAdd(file, sliceText))
+                if (!outputs.TryAdd(file, key))
                     throw new InvalidDataException($"Conflicting output path: {file}.");
             }
-            foreach (var (file, sliceText) in outputs)
+            foreach (var (file, key) in outputs)
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                File.WriteAllText(file, sliceText);
+                File.WriteAllText(file, Render(key));
             }
             Console.WriteLine(outputs.Count == 1 ? "Wrote 1 slice." : $"Wrote {outputs.Count} slices.");
             return 0;
         }
-        if (rendered.Length == 1)
+        foreach (string key in sliceMethods)
         {
-            Console.Write(rendered[0].Text);
-            return 0;
-        }
-        for (int i = 0; i < rendered.Length; i++)
-        {
-            if (i > 0) Console.WriteLine();
-            Console.WriteLine($"=== METHOD: {rendered[i].Key} ===");
-            Console.Write(rendered[i].Text);
+            if (sliceMethods.Count > 1 && !compact)
+            {
+                if (key != sliceMethods[0]) Console.WriteLine();
+                Console.WriteLine($"=== METHOD: {key} ===");
+            }
+            Console.Write(Render(key));
         }
         return 0;
     }

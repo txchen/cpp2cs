@@ -92,6 +92,11 @@ sealed class PlayerData
     public List<TextureRecord> Textures { get; } = [];
     public List<ResourceEntry> Resources { get; } = [];
     public List<RuntimeInitCallback> RuntimeInits { get; } = [];
+    public int Decoded { get; private set; }
+    public int Unsupported { get; private set; }
+    public HashSet<string> FailedContainers { get; } = [];
+    public int TruncatedFields { get; private set; }
+    public int AmbiguousMatches { get; set; }
     public List<MonoBehaviourRecord> MonoBehaviours { get; } = [];
     readonly Dictionary<(string File, long PathId), string> objectNames = [];
     readonly Dictionary<(string File, long PathId), (string Assembly, string ClassName, string Namespace)> monoScripts = [];
@@ -128,20 +133,27 @@ sealed class PlayerData
             try
             {
                 using var stream = File.OpenRead(path);
-                if (stream.Length < 48) continue;
-                stream.ReadExactly(head);
-                if (head[..8].SequenceEqual("UnityFS\0"u8))
+                bool named = ext.ToLowerInvariant() is ".assets" or ".bundle" or ".unity3d" || name == "globalgamemanagers";
+                int size = stream.ReadAtLeast(head, head.Length, false);
+                bool bundle = head[..size].StartsWith("UnityFS\0"u8);
+                bool serialized = size == head.Length && BinaryPrimitives.ReadInt32BigEndian(head[8..]) == 22;
+                if (!named && !bundle && !serialized) continue;
+                if (stream.Length < 48) throw new InvalidDataException("Truncated player container.");
+                bool decoded = false;
+                if (bundle)
                 {
                     SpriteBundle.ReadNodes(stream, (nodeStream, nodeName, readResource) =>
-                        data.ReadSerializedFile(nodeStream, $"{relPath}::{(nodeName.Length != 0 ? nodeName : name)}", ownerDir, readResource, pendingResources, pendingMonoBehaviours));
+                        decoded |= data.ReadSerializedFile(nodeStream, $"{relPath}::{(nodeName.Length != 0 ? nodeName : name)}", ownerDir, readResource, pendingResources, pendingMonoBehaviours));
                 }
-                else if (BinaryPrimitives.ReadInt32BigEndian(head[8..12]) == 22)
-                {
-                    data.ReadSerializedFile(stream, relPath, ownerDir, null, pendingResources, pendingMonoBehaviours);
-                }
+                else if (serialized)
+                    decoded = data.ReadSerializedFile(stream, relPath, ownerDir, null, pendingResources, pendingMonoBehaviours);
+                if (decoded) data.Decoded++;
+                else data.Unsupported++;
             }
-            catch (InvalidDataException) { }
-            catch (EndOfStreamException) { }
+            catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or OverflowException)
+            {
+                data.FailedContainers.Add(path);
+            }
         }
 
         string? ResolveExternalOwner(string sourceKey, string externalPath)
@@ -239,22 +251,22 @@ sealed class PlayerData
         catch (JsonException) { }
     }
 
-    void ReadSerializedFile(Stream file, string sourceName, string ownerDirectory, Func<string, byte[]?>? readBundleResource,
+    bool ReadSerializedFile(Stream file, string sourceName, string ownerDirectory, Func<string, byte[]?>? readBundleResource,
         List<(string SourceFile, List<(string Path, int FileId, long PathId)> RawResources, string[] Externals)> pendingResources,
         List<(MonoBehaviourRecord Record, string[] Externals)> pendingMonoBehaviours)
     {
-        if (file.Length < 48) return;
+        if (file.Length < 48) throw new InvalidDataException("Truncated serialized file.");
         var bytes = SpriteBinary.Slice(file, 0, 48);
-        if (BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(8)) != 22) return;
+        if (BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(8)) != 22) return false;
         var header = new SpriteReader(bytes, true);
         header.Take(16);
         bool big = header.Byte() != 0;
         header.Take(3);
         int metadataSize = header.Int();
-        if (header.Long() != file.Length) return;
+        if (header.Long() != file.Length) throw new InvalidDataException("Invalid serialized file length.");
         long dataOffset = header.Long();
         header.Take(8);
-        if (dataOffset < 48 || dataOffset > file.Length || metadataSize <= 0 || metadataSize > dataOffset - 48) return;
+        if (dataOffset < 48 || dataOffset > file.Length || metadataSize <= 0 || metadataSize > dataOffset - 48) throw new InvalidDataException("Invalid serialized metadata range.");
 
         var r = new SpriteReader(SpriteBinary.Slice(file, 48, metadataSize), big);
         string unityVersion = r.TerminatedString();
@@ -323,9 +335,8 @@ sealed class PlayerData
 
         foreach (var obj in objects)
         {
-            if ((uint)obj.TypeIndex >= types.Length) continue;
-            if (obj.Offset < 0 || obj.Offset > file.Length - dataOffset || (uint)obj.Size > file.Length - dataOffset - obj.Offset)
-                continue;
+            if ((uint)obj.TypeIndex >= types.Length || obj.Offset < 0 || obj.Offset > file.Length - dataOffset || (uint)obj.Size > file.Length - dataOffset - obj.Offset)
+                throw new InvalidDataException("Invalid serialized object range.");
             var type = types[obj.TypeIndex];
             try
             {
@@ -372,6 +383,7 @@ sealed class PlayerData
             }
             catch (InvalidDataException) { }
         }
+        return true;
     }
 
     static string ReadString(SpriteReader r)
@@ -563,7 +575,7 @@ sealed class PlayerData
         return result;
     }
 
-    static MonoBehaviourRecord? ReadMonoBehaviour(SpriteReader r, string sourceFile, long pathId, TypeTreeNode[] nodes, string[] externals)
+    MonoBehaviourRecord? ReadMonoBehaviour(SpriteReader r, string sourceFile, long pathId, TypeTreeNode[] nodes, string[] externals)
     {
         // Standard MonoBehaviour header: m_GameObject (PPtr: int + long), m_Enabled (byte + align), m_Script (PPtr: int + long), m_Name (string)
         r.Int(); r.Long(); // m_GameObject
@@ -598,7 +610,7 @@ sealed class PlayerData
             }
             else
             {
-                // Stop decoding further fields if an unsupported complex type is encountered so offsets stay exact.
+                TruncatedFields += nodes.Skip(i).Count(n => n.Level == 1);
                 break;
             }
             i = next;

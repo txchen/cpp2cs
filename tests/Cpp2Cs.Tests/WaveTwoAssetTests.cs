@@ -37,6 +37,24 @@ public sealed class WaveTwoAssetTests : IDisposable
     }
 
     [Fact]
+    public void RequireDecodedOriginalAndReportTruncationAndFatalErrors()
+    {
+        Directory.CreateDirectory(Path.Combine(Project, "Assets"));
+        WriteFile(Original, "old.assets", new byte[64]);
+        string[] args = ["audit-assets", "--project", Project, "--original", Original, "--report", Report];
+        Assert.Equal(0, Program.Main(args));
+        Assert.Equal(2, Program.Main([.. args, "--require-original-coverage"]));
+        var data = BuildSerializedFile("2022.3.0f1", [], [], [], (500, "Runner", 4.5f, "speed", true, -2, 0, 0));
+        int offset = data.AsSpan().IndexOf(BinarySample.Words(unchecked((int)0x800000a1), 0, 4));
+        BinarySample.Put(data, offset, 0);
+        WriteFile(Original, "valid.assets", data);
+        Assert.Equal(0, Program.Main([.. args, "--require-original-coverage"]));
+        WriteFile(Original, "truncated.assets", data[..55]);
+        Assert.Equal(2, Program.Main([.. args, "--require-original-coverage"]));
+        Assert.Equal(new OriginalCoverage(3, 1, 1, 1, 5, 0), Reports.Load<AssetReport>(Report).OriginalCoverage);
+    }
+
+    [Fact]
     public void RestoreOnlyAlignedColorTexturesWithUniqueOriginalEvidence()
     {
         var serialized = BuildSerializedFile("2022.3.0f1", [
@@ -499,6 +517,7 @@ public sealed class WaveTwoAssetTests : IDisposable
             """);
 
         var auditCodes = RunAudit("--original", Original);
+        Assert.Equal(1, Reports.Load<AssetReport>(Report).OriginalCoverage!.SkippedAmbiguousMatches);
         Assert.DoesNotContain("PIXEL_ART_LOSSY_COMPRESSION", auditCodes);
         // HDR + non-HDR sharing "DupProbe" name must NOT report HDR_CUBEMAP_CLIPPED_TO_UNORM in audit either!
         Assert.DoesNotContain("HDR_CUBEMAP_CLIPPED_TO_UNORM", auditCodes);

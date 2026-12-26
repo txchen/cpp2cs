@@ -20,22 +20,22 @@ static class CliHelp
     {
         if (verb == "provenance")
         {
-            Console.WriteLine("cpp2cs provenance --in DIR [--in DIR]... [--out FILE] [--json FILE] [--fail-on-missing] [--fail-on-hand]\nScan source headers and // mod: lines. Print a risk heatmap and optionally write TSV and JSON. Exit 2 for selected missing headers or hand-* methods.");
+            Console.WriteLine("cpp2cs provenance --in DIR [--in DIR]... [--out FILE] [--json FILE] [--methods-out FILE] [--fail-on-missing] [--fail-on-hand]\nScan headers, method annotations, modifications, fallbacks and unverified gaps. Print a risk heatmap and optionally write TSV and JSON. Use --fail-on-missing for missing headers or invalid method annotations. Use --fail-on-hand for manual files or methods.");
             return 0;
         }
         if (verb == "check-reachability")
         {
-            Console.WriteLine("cpp2cs check-reachability --dll-dir DIR [--project DIR] [--game-assemblies NAME[,NAME]...]... [--binary FILE --metadata FILE] [--strict-third-party] [--json FILE] [--tsv FILE]\nTrace NotImplementedException sites from all game methods (default Assembly-CSharp). Add --project to include asset-mounted callbacks. Exit 2 for reachable stubs. Use --strict-third-party to include defensive throws, stripped package enumerators and uncalled third-party stubs.");
+            Console.WriteLine("cpp2cs check-reachability --dll-dir DIR [--project DIR] [--game-assemblies NAME[,NAME]...]... [--binary FILE --metadata FILE] [--roots-file FILE] [--strict-third-party] [--json FILE] [--tsv FILE]\nTrace unsupported and unimplemented exception sites from all game methods (default Assembly-CSharp). Add --project to include asset-mounted callbacks. Exit 2 for reachable stubs. Use --strict-third-party to include defensive throws, stripped package enumerators and uncalled third-party stubs.");
             return 0;
         }
         if (verb == "verify-shaders")
         {
-            Console.WriteLine("cpp2cs verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--check-constants] [--strict]\nCheck shader passes and material keywords. Supply inspect-shaders --disasm JSON for DXBC evidence. Add --check-constants to compare distinctive literals. Exit 2 for HIGH findings or any finding with --strict.");
+            Console.WriteLine("cpp2cs verify-shaders --project DIR [--dxbc FILE] [--json FILE] [--tsv FILE] [--check-constants] [--strict] [--require-coverage]\nCheck shader passes and material keywords. Supply inspect-shaders --disasm JSON for DXBC evidence. Add --check-constants to compare distinctive literals. Exit 2 for HIGH findings or any finding with --strict.");
             return 0;
         }
         if (verb == "lift-shader")
         {
-            Console.WriteLine("cpp2cs lift-shader --dxbc FILE (--shader GUID-OR-NAME | --all) [--stage vs|ps|cs] [--program INDEX | --all-programs] [--out FILE-OR-DIR]\nLift inspect-shaders --disasm JSON to HLSL. Select one program per stage by default. INDEX is zero-based in programs. Use --out DIR for multiple results. One result defaults to stdout.");
+            Console.WriteLine("cpp2cs lift-shader --dxbc FILE (--shader GUID-OR-NAME | --all) [--stage vs|ps|cs] [--program INDEX | --all-programs] [--out FILE-OR-DIR] [--json FILE] [--require-coverage]\nLift inspect-shaders --disasm JSON to HLSL. Select one program per stage by default. INDEX is zero-based in programs. Use --out DIR for multiple results. One result defaults to stdout.");
             return 0;
         }
         if (verb == "inspect-shaders")
@@ -47,17 +47,17 @@ static class CliHelp
         {
             Console.WriteLine(verb == "repair-assets"
                 ? "cpp2cs repair-assets --raw DIR (--out DIR | --dry-run) [--original DIR] [--identity-map FILE] [--code DIR] [--guid-remap FILE] [--restore-compression] [--report FILE]\nUse --restore-compression with --original to restore proven block compression. Preview with --dry-run."
-                : "cpp2cs audit-assets --project DIR [--original DIR] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--portability] [--report FILE | --report - | --json]\nUse --report - or --json for read-only JSON on stdout. Add --portability for WebGL and mobile scripts.\nCheck texture expansion and block alignment, Unity object construction, finalizer APIs, localization GUIDs, WAV sample loops and shader textures (--original).");
+                : "cpp2cs audit-assets --project DIR [--original DIR] [--require-original-coverage] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--portability] [--report FILE | --report - | --json]\nUse --report - or --json for read-only JSON on stdout. Add --portability for WebGL and mobile scripts.\nCheck texture expansion and block alignment, Unity object construction, finalizer APIs, localization GUIDs, WAV sample loops and shader textures (--original).");
             return 0;
         }
         string usage = verb switch
         {
-            "inspect" => "[--project DIR [--out DIR]] [--coupling PREFIX]...",
+            "inspect" => "[--project DIR [--out DIR]] [--coupling PREFIX]... [--summary [--json]]",
             "dummy" => "--out DIR",
             "scaffold" => "--out DIR [--script-identity-map]",
-            "slice" => "[--method KEY]... [--methods-file FILE] [--out DIR]",
+            "slice" => "[--method KEY]... [--methods-file FILE] [--out DIR] [--compact]",
             "apply" => "--out DIR (--method KEY [--candidate FILE] | --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
-            "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--fill-stubs] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
+            "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--fill-stubs] [--stats] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
             _ =>
                 "--out DIR [--method KEY | --type NAME... | --type-prefix PREFIX...] [--assemblies DIR] [--assembly-alias OldName=NewName]... [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
         };

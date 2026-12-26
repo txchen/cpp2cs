@@ -1,0 +1,172 @@
+# Verify candidates, read reports, review rules and baselines
+
+## Evidence and coverage
+
+Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.22` keeps pending native evidence open after expression matches. Rebuild older baselines.
+
+## Scoped verification and slice idioms
+
+Start with a **full-assembly convergence sweep** across every recovered game and middleware assembly. Select each original image with `--assembly NAME`. Use `--assembly-alias ExampleMiddleware=Game.Middleware --assembly-alias ExampleTools=Game.Middleware` for a merge. Supply the final DLLs in `--assemblies DIR` or add their directory as `--reference DIR` for source. Use direct original-to-final mappings, not chains. Recheck baselines when the map or policy changes. Under policy `cpp2cs.m4.22`, clear all `HIGH` findings first and then inspect the sharpened `MEDIUM CALLEE_MISSING` queue; devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` struct/math wrappers are already normalized.
+
+Field type checks ignore assembly qualifications. Use the owner and field in the expected value to inspect the declaration. Check static storage and each getter receiver before accepting an inlined access.
+
+Compare the native and candidate `MoveNext()` type names in each finding. A changed `d__` ordinal alone is not a defect. Check the declaring type and owner signature before you assign an ambiguous overload.
+
+For `verify --assemblies`, try the target references first. The verifier can supply a `netstandard` facade for 2.0 and 2.1. Check `compile` entries even if other assemblies have findings. Fix the proof diagnostics and rerun before you write a baseline.
+
+For Unity value inlining, compare the exact getter. Vector2 and Vector3 support zero and one. Vector3 also supports up, right and forward. Check Quaternion and Matrix4x4 identity and Color white, black and clear. A different value is not interchangeable.
+
+Follow `MoveNext` state dispatch instead of RVA order. A continuation can precede its setup. Preserve virtual calls, exception landing pads and writes before a trap. A speculative guard can route a null into an unrelated else arm. Compare an old float value before mutating its field if the native code does so.
+
+During iterative recovery, repeat or combine `--type NAME` and `--type-prefix PREFIX` on `verify`. An exact metadata type name also selects its nested `+` types. Type filters are mutually exclusive with `--method` and `--write-baseline`, and disable `DIR/verified/` publication.
+
+`slice` folds common IL2CPP v31 idioms before rendering: MSVC write-barrier field writes (`add`/`lea` + store + mark), aliased direct `BaseType::.ctor()` calls, runtime helper labels (`il2cpp_metadata_init`, `il2cpp_object_new`, `il2cpp_array_new`, `il2cpp_raise_exception`), and a `state_dispatch` header for `MoveNext()` state machines.
+
+Read `[NaN -> taken]` and `[NaN -> fallthrough]` before you invert a branch. Preserve the order of `Mathf.Min` and `Mathf.Max` operands. Check `Mathf.Abs` and `Math.Abs` against the scalar width. Do not change a signed mask test from `!= 0` to `> 0`.
+
+For `CALL_SMALL_INT_ARG_MISMATCH`, compare the value that reaches the call, including the receiver of `Int32.ToString`. Follow `inc`, `dec`, `add`, `sub` and `lea`. Do not infer a missing offset from loop arithmetic. For a call argument mismatch, check the base, index and displacement of each `lea`. For a call count deficit, check each site and each cleanup region. Keep repeated calls even if they have the same target. For `CALLEE_MISSING` and `EXTRA_CRITICAL_CALL`, check both levels of small same-assembly helpers. Cycles stop expansion. The optional extra call check can match a simple inlined field helper on the same receiver. Put primary declarations in `Type.cs` and partial declarations in `Type.Part.cs`. The compiler reads the primary file first.
+
+**Silent-bug checklist** — compare each suspect body to its native slice:
+
+- `UNITY_OBJECT_NULL_COALESCING`: compare each `??`, `??=` and `?.` with the native test on the same receiver. Check nullable keys even when native code also uses a raw pointer. Use Unity equality or its bool conversion where native code tests object lifetime. Preserve a native null trap rather than adding a fallback.
+- `CTOR_MISSING_INIT`: check `.ctor` and `.cctor`, including non-serialized collections, arrays and nonzero defaults. Check the owning instance, not a new child.
+- `RETURN_VALUE_IGNORED`: follow both arms of each bool or integer status check. Restore the branch, not just the call.
+- Inspect the paired `MoveNext()` types for async and iterator methods. Review unpaired overloads manually. For `CONST_FLOAT_MISSING`, compare the native scalar load with the candidate literal or readonly initializer.
+- `FIELD_MISSING`: check the parameter and backing field for inlined getter chains. Follow non-`this` writes through field loads and getters. A read is not a write. Check the receiver and setter.
+- `BRANCH_POLARITY_MISMATCH`: compare boolean getter and field guards (`!flag && cond` vs `flag || cond`, `if (flag)` vs `if (!flag)`) against their native short-circuit outcome and guarded landmark.
+- `COMPARE_DIRECTION_MISMATCH`: check relational (`<`/`<=` vs `>`/`>=`) and equality (`==` vs `!=`) numeric comparisons on matched constants or fields against their guarded landmark or boolean outcome.
+- `ARITHMETIC_OP_MISMATCH`: check uniquely matched numeric expressions for flipped `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization).
+- For `Cull Front`, compare triangle winding, axis signs and negative scales. Render both sides on the target GPU.
+
+## Version 1 data contracts
+
+Each root requires integer `schemaVersion: 1`. Use only the listed fields for inputs. Output reports can add coverage fields. Keys must be unique. `T[]` means an ordered array. `?` permits null. A hash has 64 lowercase SHA-256 hex digits. A method KEY combines the exact image name and MethodDef token, for example `Sample.dll!0x06000001`. A native site is an RVA such as `0x00001234`. Recovery report paths are relative to the workspace.
+
+| File and record | Required fields and constraints |
+|---|---|
+| AssetReport (`--report FILE` or audit stdout) | `schemaVersion`, `command: string` (exact verb), `counts: AssetCount[]`, `items: AssetItem[]`. Empty arrays indicate no repairs or findings. Check optional `originalCoverage` separately. |
+| AssetCount | `code: string`, `count: integer` (number of items with this code). Sort by code. |
+| AssetItem | `path: string` (project-relative with slash separators), `code: string`, `detail: string`. Sort by code, path and detail in ordinal order. |
+| `script-identity-map.json` root | `schemaVersion`, `scripts: Script[]`. One entry per source-declared script type with proven script base ancestry. No generated closures. |
+| Script | `assembly: string` (image name), `namespace: string` (empty for global), `typeName: string` (metadata name, nested names joined by `+`), `deterministicGuid: string` (32 lowercase hex digits), `fileId11500000: integer` (exactly 11500000). |
+| `parity-config.json` root | `schemaVersion`. Optional fields `includeDebug: bool`, `checkFloatMultiplicity: bool` and `extraGameCalls: bool` default false. `stringCalls`, `criticalCalls`, `logCalls`, `debugMethods`, `vectorConsumers` and `shimAssemblies` are optional string arrays defaulting to empty. |
+| `parity-baseline.json` root | `schemaVersion`, `input: Input`, `policyHash: hash`, `findings: BaselineEntry[]`. |
+| Input | `binarySha256: hash`, `metadataSha256: hash`, `referencesSha256: hash`. The last hash covers role, assembly identity and content digest for all reference and dummy inputs in ordinal order. |
+| BaselineEntry | `method: string` (KEY or image-scoped TypeDef token for a type finding), `code: string` (catalog ID), `fingerprint: hash`, optional `reason: string`. Each fingerprint occurs once. |
+| `guid-remap.json` root | `schemaVersion: 1`, `remaps: Remap[]`. Each remap requires 32-hex `fromGuid` and `toGuid`, plus optional `fromFileId: long?` and `toFileId: long?`. Keys `(fromGuid, fromFileId)` must be unique. |
+| `asset-manifest.json` root | `schemaVersion: 1`, `files: ManifestEntry[]` sorted ordinally by `path`. Each entry requires slash-separated `path`, non-negative `size`, and 64-hex lowercase `sha256`. |
+| `needs-review.json` root | `schemaVersion`, `input: Input`, `policyHash: hash`, `scope: string` (`all`, `assemblies:` plus sorted comma-separated escaped image names, `types:` / `type-prefixes:` for scoped type checks, or KEY; append `;method:KEY` for a method within selected images), `checked: integer`, `passed: integer`, `items: Review[]`. Counts are distinct selected native MethodDefs, including generated and declaration-only methods. `checked` includes abstentions. See the coverage fields above and optional `liftRejections`. |
+| Review | `method: string` (scoped token as above), `reason: string` (`draft`, `unknown`, `unpaired`, `compile` or `parity`), `attempts: integer` (0–3), `draft: string?`, `diagnostics: string[]` (compiler IDs and messages), `findings: Finding[]`, `unresolved: string[]` (specific obligations). One entry per failing subject. |
+| Finding | `code: string`, `severity: string` (`HIGH`, `MEDIUM` or `LOW`), `site: string?` (native RVA), `expected: string`, `actual: string`, `fingerprint: hash`, `baselined: bool`. |
+
+Derive the script GUID from the first 16 bytes of SHA-256 over the UTF-8 strings `cpp2cs.script.v1`, assembly, namespace and typeName joined by NUL. Reject duplicate GUIDs for distinct tuples. This creates a stable exporter identity independent of temporary paths, native addresses and member tokens. The file ID is the external script object convention. Consumers own asset bindings.
+
+Use exact signatures from `inspect` for config selectors: `Image.dll!Namespace.Type::Method(ParamType,...)->ReturnType`. Keep generic arity and by-ref markers. Use exact image names for `shimAssemblies`. A selector enables a check. It cannot supply missing evidence.
+
+Repeat `--assembly NAME` to select exact image names on inspect, scaffold, lift, apply and verify. Use native method tokens even when a dummy DLL uses a different row order. A proven primitive leaf or abstract interface declaration counts as passed in batch and method-only checks. An open type item can still block publication even when all methods pass. Subtract `passed` from `checked` for the number of open methods. The item count also includes type items. Only complete source verification without `--method`, `--type` or `--type-prefix` can publish the selected assemblies. Missing references come from the other metadata images. Use `dummy --out DIR` to write declaration DLLs outside the workspace. Repeat `--assembly NAME` to limit dummy output. Dummy method bodies are placeholders, not recovered implementations. The `dummy` command stops if an image needs custom attribute values stored in native code (pre-v29). For recovery of that image, use a supplied `--dummy` directory.
+
+Use `verify --write-baseline FILE` with a fresh destination outside the workspace. The command writes a baseline only after a complete whole-scope comparison. Every remaining item must be a parity finding with zero unresolved obligations. Use `verify --baseline FILE` to compare findings for the same input and policy. Compare fingerprints rather than RVAs. Known findings still block verified publication.
+
+## Parity catalog
+
+The tables list 80 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+
+| Metadata | Severity | Report when |
+|---|---|---|
+| `META_ENUM_VALUE` | H | An enum member is missing or has a different underlying integer. |
+| `META_FIELD_TYPE` | H | A declared field is absent or its CLR signature differs. |
+| `META_SERIALIZABLE` | H | A non-enum type loses Serializable. |
+| `META_SERIALIZE_FIELD` | H | A field loses SerializeField or SerializeReference. |
+| `META_ODIN_SERIALIZE` | H | A field or property loses Sirenix.Serialization.OdinSerializeAttribute. |
+| `META_FORMERLY_SERIALIZED` | L | A former serialized name is missing from the field's attributes. |
+| `META_METHOD_OVERRIDE_MISMATCH` | H/M | A reused base slot becomes a new slot (H), or an open virtual becomes sealed/nonvirtual (M). |
+
+| Fields and writes | Severity | Report when |
+|---|---|---|
+| `CTOR_MISSING_INIT` | H | A constructor omits a nonzero default or allocation on the entry receiver or its own static field. |
+| `FIELD_MISSING` | H/M | A proven user field access vanishes. This includes a missing write through a resolved getter result or field load. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field. |
+| `FIELD_WRITE_MISSING` | H | A non-constructor bounded native method writes a user field (direct, RMW, coalesced or write-barrier store) and candidate CIL never writes it. |
+| `FIELD_RMW_SIGN_MISMATCH` | H | A bounded non-opaque method applies a unique numeric read-modify-write direction (+= vs -=) to a field on native and the strictly opposite unique direction in candidate CIL. |
+| `FIELD_MULTIPLICITY_MISMATCH` | H | Repeated foreign component/object dereferences collapse to one with no explained local reuse. |
+| `BOOL_FIELD_WRITE_MISMATCH` | H | A bool store flips or a required true initializer disappears. |
+| `INT_FIELD_WRITE_MISMATCH` | H | A determined integer/enum field store changes after width/sign normalization. |
+| `FLOAT_FIELD_WRITE_MISMATCH` | H | A determined float store differs by more than 0.001 or a required nonzero initializer disappears. |
+| `INLINED_FOREIGN_FIELD_READ_MISSING` | H | A field chain used as the receiver of a getter is replaced by another receiver. |
+| `FLOAT_ZERO_GUARD_MISSING` | H/M | A proven field-versus-zero float guard is absent. H when it controls an observable effect, M for other proven guards. |
+| `FLOAT_THRESHOLD_COMPARE_MISSING` | H | A pre-write non-trivial float or double threshold comparison on a mutated field disappears or moves after the write. |
+| `FIELD_ID_COMPARE_MISSING` | H | An expected ID from 2 through 0x0FFFFFFF is absent from all comparisons on that typed field. |
+
+| Literals and math | Severity | Report when |
+|---|---|---|
+| `CONST_STRING_MISSING` | H | A functional literal is missing after classifying all proven sinks. |
+| `LOG_STRING_MISSING` | L | A diagnostic-only literal, exception message or caller-path literal is missing. |
+| `CONST_FLOAT_MISSING` | M | Trace the missing scalar to `ldc.r4` or a direct readonly field initializer for `Single`. Allow relative error 0.0001. Skip common scales and masks. |
+| `CONST_FLOAT_MULTIPLICITY` | M | An opted-in compact math body uses a proven non-trivial literal fewer times. |
+| `VECTOR_COMPONENT_MISMATCH` | H | A getter's single proven vector component differs. |
+| `VECTOR_AXIS_COMPARE_MISMATCH` | H | Tracked Vector2/Vector3 axis comparisons swap components (.x/.y/.z) on the same source pair or strictly invert canonical comparison polarity on a single-comparison return or guard. |
+| `DIV_OP_MISSING` | H | Native scalar division lacks matching float division, operator division or equivalent reciprocal multiply. |
+| `ARITH_SIGN_MISMATCH` | H | Pure add becomes pure subtract or conversely in a compact method (up to 120 native operations and 80 IL instructions, no neg/rem). |
+| `ARITHMETIC_OP_MISMATCH` | H | A uniquely matched numeric expression flips `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). |
+| `ARRAY_INDEX_OFFSET_MISMATCH` | H | Recovered CIL applies a constant +/-1 offset to an argument or field before indexing an array while native indexes directly, or vice versa. |
+| `EDGE_GUARD_MISSING` | H | A pre-mutation snapshot guarding a transition/event is compared after mutation or the guard disappears. |
+
+| Calls, delegates and ABI slots | Severity | Report when |
+|---|---|---|
+| `CALLEE_MISSING` | H/M | A direct, spec, interface or virtual call disappears after inlining checks. Unity 6 `AwaitableAsyncMethodBuilder::Start` can supply the affinity setter and current thread getter. H for critical effects, stubs or a proven call count deficit. M for other omissions. |
+| `EXTRA_CRITICAL_CALL` | H | A bounded native body with resolved callees has no counterpart to a fabricated base call, critical mutation, or opted-in same-assembly game call. |
+| `OVERLOAD_PARITY` | H | An implemented overload lacks fields or calls found in another implementation. Throwing placeholders do not count. |
+| `DELEGATE_MISSING` | H | A bound MethodInfo target has no matching ldftn/ldvirtftn target or proved wrapper lambda. |
+| `DELEGATE_INVOKE_MISSING` | H | A bounded native body invokes a proven delegate/event field (`method_ptr`/`invoke_impl` indirect call or tail jump) and candidate CIL never invokes that delegate field directly or through a called helper. |
+| `DELEGATE_ORDER_MISMATCH` | H | Delegate registrations swap straight-line order or change the key-to-target binding. |
+| `GENERIC_COMP_MISMATCH` | H | A closed generic component call uses a different proven type argument. |
+| `UNITY_LIFECYCLE_OVERLOAD_MISMATCH` | H | A component lookup scope, parenting overload/default, or instantiate-with-parent overload changes. |
+| `BUTTON_LISTENER_MISSING` | H | Lifecycle/event hookup omits an add-accessor, listener target or associated UI field. |
+| `BOOL_ARG_INVERSION` | H | A proven literal on a register-passed bool parameter flips at an aligned call. |
+| `STACK_BOOL_ARG_MISMATCH` | H | A bool in Win64 physical position 4 or later differs, including omitted optional arguments, or candidate passes `UnityEngine.Object::op_Implicit` where native passes a literal bool constant. |
+| `CALL_INT_ID_MISSING` | H | A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot. |
+| `ENUM_ARG_MISMATCH` | H | A small enum (0–99) differs at a typed, aligned call site. |
+| `CALL_SMALL_INT_ARG_MISMATCH` | H | A small integer, typed dictionary key or unit offset differs at its aligned call site. |
+| `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
+| `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal in a register, stack slot or complete CFG join differs at a matched call. |
+| `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |
+| `COLLECTION_ADD_LITERAL_MISMATCH` | H | Complete constant List<T>.Add or HashSet<T>.Add integer/enum literal sets differ between native (including tail-merged multi-predecessor immediates) and candidate CIL. |
+| `TAIL_MERGE_CALL_ARG_MISMATCH` | H | Native tail-merged call passes multiple distinct integer/enum immediates across incoming predecessors while candidate CIL passes a complete constant set missing one or more of them. |
+
+| Control flow, returns and extent | Severity | Report when |
+|---|---|---|
+| `ORDER_MISMATCH` | H | A state write moves across a clear/reset effect. |
+| `AWAIT_PHASE_ORDER_MISMATCH` | H | A unique non-infrastructure call or hoisted `<>4__this` user field write moves across an async `await` or iterator `yield` phase boundary in `MoveNext()`. |
+| `BOOL_RETURN_MISMATCH` | H | A bool return or activation/enabled value flips, or a constant bool stub replaces substantial branching/calls (at least 20 native operations). |
+| `CONST_INT_RETURN_MISMATCH` | H | A normalized integer/enum return differs, or a constant stub replaces substantial logic at the same threshold. |
+| `CONST_FLOAT_RETURN_MISMATCH` | H | A load-and-return constant float/double getter emits a different typed value. |
+| `BRANCH_INT_RETURN_MISMATCH` | H | Reachable integer/enum literal returns differ in an acyclic multi-exit method. |
+| `TAIL_MERGE_RETURN_MISMATCH` | H | Native integer/enum constant returns across single or tail-merged ret epilogues differ from the candidate CIL constant return set. |
+| `GUARD_RETURN_CONSTANT_SWAP` | H | A single-site boolean guard call selects the same two distinct integer/enum constants on native and candidate CIL with inverted branch polarity. |
+| `UNITY_OBJECT_NULL_COALESCING` | H/M | A raw Unity null check lacks matching native evidence or supplies a nullable key. Review uncertain pointer matches at MEDIUM. |
+| `RETURN_VALUE_IGNORED` | H | Native code branches on a bool or integer status. CIL pops the result of the same unique call. |
+| `DISCARDED_QUERY_RETURN` | H | A single-site non-void query call (`Is*`/`Has*`/`Can*`/`Get*`, or `System.Boolean`-returning `Try*`) is immediately popped in candidate CIL while native consumes `AL`/`EAX`/`RAX`. |
+| `SWITCH_INT_RETURN_MISSING` | H | A proven jump-table return immediate of at least 2 is absent from CIL return values. |
+| `BITMASK_SWITCH_MISMATCH` | H | A decoded bitmask case of at least 2 disappears from the equivalent CIL dispatch. |
+| `SWITCH_CASE_ID_MISSING` | H | A chain of at least four compare/jump case IDs of at least 100 loses a case. |
+| `SWITCH_FIELD_WRITE_MISMATCH` | H | An isolated integer switch case writes a different set of instance fields than native, catching swapped sibling fields. |
+| `BOOL_SHORTCIRCUIT_INVERSION` | H | Two non-negated bool calls change between conjunction and disjunction. |
+| `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
+| `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
+| `BRANCH_POLARITY_MISMATCH` | H | A unique boolean getter or field guard reaches a uniquely matched downstream landmark or short-circuit boolean outcome on the opposite polarity. |
+| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. |
+| `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
+| `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands. |
+| `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive. |
+| `RECURSIVE_OPERATOR_CYCLE` | H | Equality/inequality operators recurse for a null, identical or distinct reference pair. Trace call cycles with symbolic reference identities. |
+| `CATCH_HANDLER_MISMATCH` | H | A decoded PE64 FH4 managed catch handler is omitted in candidate CIL, catches a mismatched exception type, or drops a proven call inside the catch handler or exclusive continuation. |
+| `TRUNCATED_CALLEE_MISSING` | H | A known managed call in an owned fragment of a partial body is absent. |
+| `ISIL_TRUNCATED_SIZE_GAP` | H | A partial native body occupies at least 600 owned bytes and at least 20 times the emitted IL size. Count discontiguous bytes once. |
+| `TRUNCATED_STRING_MISSING` | H | A proven functional literal from fragment scanning is missing. |
+| `TRUNCATED_FLOAT_MISSING` | M | A proven scalar RIP-relative literal from fragment scanning is missing. |
+
+| Middleware replacements | Severity | Report when |
+|---|---|---|
+| `SHIM_METHOD_MISSING` | H | A selected replacement assembly loses an original method reached by native calls or an engine lifecycle callback. |
+| `SHIM_UNITY_API_MISSING` | H | Its original observable engine side effect is absent from the replacement's resolved call closure through depth 4. |
+
+Shim checks compare selected original image identities to managed candidates supplied for those images. Reachability starts from managed/native calls and public lifecycle signatures. It needs no scenes, project files or editor API.

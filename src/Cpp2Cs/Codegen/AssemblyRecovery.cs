@@ -18,7 +18,20 @@ static class AssemblyRecovery
         review.Reason == "unknown" && review.Findings.Length == 0 && review.Diagnostics.Length == 0 &&
         review.Unresolved is [BodyParity.DeclarationObligation or AssemblyObligation];
 
-    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null, IReadOnlyList<string>? typeFilters = null, IReadOnlyList<string>? typePrefixFilters = null, bool fillStubs = false, int deterministicTier = 0)
+    static string Rejection(MethodContract? body)
+    {
+        if (body == null || body.Entry == 0) return "no_native_entry";
+        if (body.OpaqueHandler) return "opaque_handler";
+        if (StructuredCfg.OverBudget(body)) return "cfg_budget_exceeded";
+        if (!body.CompleteExtent) return "incomplete_extent";
+        if (ControlFlow.HasCycle(body.Flow)) return "unsupported_loop";
+        if (body.Unknowns.Any(u => u.Reason.Contains("receiver", StringComparison.OrdinalIgnoreCase)) ||
+            body.Calls.Any(c => c.Arguments.Any(a => a.Role == "receiver" && a.Value == null))) return "unresolved_receiver";
+        if (body.Calls.Any(c => c.IsRuntimeHelper && c.RuntimeHelper == null)) return "unknown_runtime_helper";
+        return body.Calls.Length != 0 ? "unsupported_call_shape" : "unsupported_body";
+    }
+
+    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null, IReadOnlyList<string>? typeFilters = null, IReadOnlyList<string>? typePrefixFilters = null, bool fillStubs = false, int deterministicTier = 0, bool stats = false)
     {
         bool hasTypeFilter = typeFilters is { Count: > 0 } || typePrefixFilters is { Count: > 0 };
         bool isScoped = scope != null || hasTypeFilter;
@@ -188,6 +201,43 @@ static class AssemblyRecovery
             .Concat(catalog.Types.Select((t, i) => $"{catalog.Images[catalog.TypeImages[i]].Name}!0x{t.Token:X8}")).ToHashSet(StringComparer.Ordinal));
         var baseline = Reports.BaselineFor(baselinePath, input, policy, key => baselineKeys.Value.Contains(key));
         HashSet<(string Method, string Code)> completedChecks = [];
+        HashSet<string> pairedMethods = [];
+        Dictionary<string, string> reverted = [];
+        void SaveReport(int total, int proven)
+        {
+            var candidates = targets.Values.Where(i => snapshot.ContainsKey(SourcePaths.Escape(i.Name)))
+                .OrderBy(i => i.Name, StringComparer.Ordinal)
+                .ToDictionary(i => i.Name, i => Reports.Hash(snapshot[SourcePaths.Escape(i.Name)]));
+            var generic = Native.GenericBodies(reg);
+            var open = items.Where(i => indices.ContainsKey(i.Method)).ToDictionary(i => i.Method);
+            int declarations = 0, available = 0, direct = 0, shared = 0, partial = 0, incomplete = 0;
+            List<string> reasons = [];
+            foreach (var (key, index) in indices)
+            {
+                if (!Selected(key)) continue;
+                var method = catalog.Methods[index];
+                bool declaration = ((MethodAttributes)method.Flags & (MethodAttributes.PinvokeImpl | MethodAttributes.Abstract)) != 0 ||
+                    (method.Implementation & 0x1003) != 0;
+                if (declaration) declarations++;
+                bool hasEntry = reg.Entries[index] != 0;
+                if (hasEntry) direct++;
+                if (generic.Contains(index)) shared++;
+                if (hasEntry || generic.Contains(index)) available++;
+                var body = contracts.GetValueOrDefault(key)?[0];
+                if (body is { OpaqueHandler: true } or { CompleteExtent: false, Entry: not 0 }) incomplete++;
+                if (!open.TryGetValue(key, out var review)) continue;
+                if (pairedMethods.Contains(key) && !declaration && hasEntry) partial++;
+                if (!stats || declaration) continue;
+                if (reverted.TryGetValue(key, out string? reason)) reasons.Add(reason);
+                else if (review.Reason == "compile") reasons.Add("compile_failed");
+                else if (!hasEntry) reasons.Add(generic.Contains(index) ? "generic_without_direct_entry" : "no_native_entry");
+                else if (tiers.GetValueOrDefault(key) != "unclassified") reasons.Add("open_obligation");
+                else reasons.Add(Rejection(body));
+            }
+            Reports.SaveRecovery(report, new(1, input, policy, reportScope, total, proven, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()),
+                candidates, declarations, available, direct, shared, pairedMethods.Count, partial, incomplete, completedChecks.Select(c => c.Code),
+                stats ? reasons.CountBy(r => r).OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary() : null);
+        }
         var known = baseline.Findings.Where(e => (indices.ContainsKey(e.Method) || typeKeys.Contains(e.Method)) && (selectedMethods == null || selectedMethods.Contains(e.Method) || selectedTypes!.Contains(e.Method))).ToHashSet();
         if (File.Exists(report))
         {
@@ -718,7 +768,7 @@ static class AssemblyRecovery
                     initializers.Remove(token);
                     expressions.Remove(bad.Index);
                     tiers[key] = "unclassified";
-                    if (offlineLift && Selected(key)) revertedBodyCount++;
+                    if (offlineLift && Selected(key)) { revertedBodyCount++; reverted[key] = "compile_reverted"; }
                     changed.Add(ti);
                 }
                 foreach (int ti in changed)
@@ -786,7 +836,7 @@ static class AssemblyRecovery
                         else
                         {
                             revertedBodyCount += edit.Keys.Length;
-                            foreach (string rk in edit.Keys) tiers[rk] = "unclassified";
+                            foreach (string rk in edit.Keys) { tiers[rk] = "unclassified"; reverted[rk] = "compile_reverted"; }
                         }
                     }
                     activeStubEdits.RemoveAll(e => e.TreeIndex == rejectedTree);
@@ -891,7 +941,11 @@ static class AssemblyRecovery
                             activeStubEdits.Remove(bad);
                             affected.Add(bad.TreeIndex);
                             revertedBodyCount += bad.Keys.Length;
-                            foreach (string key in bad.Keys) tiers[key] = "unclassified";
+                            foreach (string key in bad.Keys)
+                            {
+                                tiers[key] = "unclassified";
+                                reverted[key] = edits.Rejected.ContainsKey(bad.TreeIndex) ? "compile_reverted" : "parity_reverted";
+                            }
                         }
                         foreach (int ti in affected)
                             trees[ti] = Fill(ti, activeStubEdits.Where(e => e.TreeIndex == ti).ToList());
@@ -906,6 +960,7 @@ static class AssemblyRecovery
                             while (root.ContainingType != null) root = root.ContainingType;
                             int ti = top.FindIndex(t => SymbolEqualityComparer.Default.Equals(t.Symbol, root));
                             if (imageCheck.ProvenBodies.Contains(key) && !edits.Rejected.ContainsKey(ti)) continue;
+                            reverted[key] = edits.Rejected.ContainsKey(ti) ? "compile_reverted" : "parity_reverted";
                             bodies.Remove(member.MetadataToken);
                             initializers.Remove(member.MetadataToken);
                             tiers[key] = "unclassified";
@@ -1112,6 +1167,11 @@ static class AssemblyRecovery
                         else if (!preserveAliasMatch)
                             actual = null;
                     }
+                    if (!probe)
+                    {
+                        if (actual == null) pairedMethods.Remove(key);
+                        else pairedMethods.Add(key);
+                    }
                     if (actual != null && plumbing.Contains(key))
                     {
                         if (!generatedMatches.ContainsKey(key))
@@ -1225,12 +1285,11 @@ static class AssemblyRecovery
                     string[] pending = contract == null ? [] : [.. OpenEvidence.For(contract, tables.ContainsKey(j), matchedBody)];
                     if (offlineLift && matchedBody && contract != null && pending.Length == 0 && !familyObligations.ContainsKey(key))
                         provenBodies.Add(key);
-                    if (review == null && (familyObligations.ContainsKey(key) || offlineLift && pending.Length != 0))
-                        review = new(key, "unknown", 0, draft, [], [], []);
+                    review = BodyParity.RequireEvidence(review, key, draft, pending, familyObligations.GetValueOrDefault(key) ?? []);
                     if (review != null)
                     {
                         bool debug = parityOptions.Downgrade(runtime.Method(j), method.Name, !method.IsStatic && method.Parameters.Length == 0 && method.ReturnsVoid);
-                        items.Add(review with { Findings = debug ? [.. review.Findings.Select(f => f with { Severity = "LOW" })] : review.Findings, Unresolved = [.. review.Unresolved, .. pending, .. familyObligations.GetValueOrDefault(key) ?? []] });
+                        items.Add(review with { Findings = debug ? [.. review.Findings.Select(f => f with { Severity = "LOW" })] : review.Findings });
                     }
                     else if (independent || simple || exactDeclarations)
                     {
@@ -1282,7 +1341,7 @@ static class AssemblyRecovery
             applyModel = true;
             previous = new(builtReferences, StringComparer.OrdinalIgnoreCase);
             builtReferences.Clear(); compiled.Clear(); items.Clear(); outputs.Clear(); snapshot.Clear(); tiers.Clear();
-            count = 0; passed = 0; acceptedBodyCount = 0; revertedBodyCount = 0; completedChecks.Clear();
+            count = 0; passed = 0; acceptedBodyCount = 0; revertedBodyCount = 0; completedChecks.Clear(); reverted.Clear(); pairedMethods.Clear();
             foreach (var name in targets.Keys.Order(StringComparer.Ordinal)) Build(name);
             if (supplied == null && compileErrors == null)
                 foreach (var (name, compilation) in compiled)
@@ -1307,6 +1366,9 @@ static class AssemblyRecovery
         {
             Console.Error.WriteLine(string.Join('\n', compileErrors));
             items.Clear();
+            pairedMethods.Clear();
+            completedChecks.Clear();
+            snapshot.Clear();
             foreach (var method in catalog.Methods)
             {
                 string image = catalog.Images[catalog.TypeImages[method.Owner]].Name;
@@ -1315,7 +1377,7 @@ static class AssemblyRecovery
             }
             if (items.Count == 0) throw new InvalidDataException("Unknown method key.");
             Directory.CreateDirectory(dir);
-            Reports.Save(report, new Report(1, input, policy, reportScope, items.Count, 0, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()));
+            SaveReport(items.Count, 0);
             return 2;
         }
         if (supplied != null)
@@ -1345,7 +1407,7 @@ static class AssemblyRecovery
         Reports.Triage(items, known, baselinePath != null, baselineOutput, input, policy, count == indices.Count, e => completedChecks.Contains((e.Method, e.Code)));
         if (scripts) Reports.Save(Path.Combine(dir, "script-identity-map.json"), ScriptIdentityMap.Create(compiled.Select(p => (targets[p.Key].Name, p.Value))));
         repair?.Cancellation.ThrowIfCancellationRequested();
-        Reports.Save(report, new Report(1, input, policy, reportScope, count, passed, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()));
+        SaveReport(count, passed);
         if ((verb == "verify" || repair != null) && supplied == null && !isScoped && count == indices.Count && passed == count && items.Count == 0) Workspace.Publish(dir, snapshot);
         if (hasTypeFilter)
             Console.WriteLine($"scoped verify: {selectedTypes!.Count} types ({count}/{indices.Count} methods); verified/ publication disabled");

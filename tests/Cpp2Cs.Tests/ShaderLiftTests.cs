@@ -58,8 +58,12 @@ public sealed class ShaderLiftTests : IDisposable
             "o0.w = _Brightness;", "cb0[42].y", "// Unmapped", "// UNLIFTED: 0x010007FE", "output.sv_target0 = o0.xyzw;", "return output;" })
             Assert.Contains(expected, source);
         string file = Path.Combine(root, "example.hlsl");
-        Assert.Empty(Run("--shader", "ABC123", "--out", file));
-        Assert.Equal(source, File.ReadAllText(file));
+        string ledger = Path.Combine(root, "coverage.json");
+        string summary = Run("--shader", "ABC123", "--out", file, "--json", ledger);
+        Assert.Contains("unlifted_marker_count 1", summary);
+        Assert.Equal(source, File.ReadAllText(file) + "// " + summary);
+        Assert.Equal(1, JsonDocument.Parse(File.ReadAllBytes(ledger)).RootElement.GetProperty("coverage").GetProperty("unlifted_marker_count").GetInt32());
+        Assert.Equal(2, Program.Main(["lift-shader", "--dxbc", Report, "--all", "--out", file, "--require-coverage"]));
     }
 
     [Fact]

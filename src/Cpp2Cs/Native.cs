@@ -53,6 +53,44 @@ static class Native
             checked((int)(address - image.Base)), result, value);
     }
 
+    public static HashSet<int> GenericBodies(Registration registration) => registration.Specs
+        .Where((_, index) => registration.SpecEntries[index] != 0).Select(spec => spec.Method).ToHashSet();
+
+    public static int Summary(IBinaryImage image, Metadata catalog, Registration registration, SortedSet<string> filters, bool json)
+    {
+        string format = image.Format == BinaryFormat.Elf64SysV ? "ELF64 AMD64 SysV" : "PE32+ AMD64";
+        var generic = GenericBodies(registration);
+        var assemblies = catalog.Images.Where(i => filters.Count == 0 || filters.Contains(i.Name))
+            .OrderBy(i => i.Name, StringComparer.Ordinal).Select(i =>
+            {
+                int total = 0, direct = 0, shared = 0, imports = 0;
+                for (int t = i.Types.Start; t < i.Types.Start + i.Types.Count; t++)
+                {
+                    var range = catalog.Types[t].Methods;
+                    for (int m = range.Start; m < range.Start + range.Count; m++)
+                    {
+                        total++;
+                        if (registration.Entries[m] != 0) direct++;
+                        if (generic.Contains(m)) shared++;
+                        if (((System.Reflection.MethodAttributes)catalog.Methods[m].Flags & System.Reflection.MethodAttributes.PinvokeImpl) != 0) imports++;
+                    }
+                }
+                return new { i.Name, types = i.Types.Count, total, direct_entry = direct, generic_only_or_shared = shared, pinvoke = imports };
+            }).ToArray();
+        var totals = new { total = assemblies.Sum(a => a.total), direct_entry = assemblies.Sum(a => a.direct_entry),
+            generic_only_or_shared = assemblies.Sum(a => a.generic_only_or_shared), pinvoke = assemblies.Sum(a => a.pinvoke) };
+        bool customAttributesV29Ready = catalog.Version >= 29;
+        if (json) Reports.Print(new { schemaVersion = 1, format, metadataVersion = catalog.Version, customAttributesV29Ready, assemblies, totals });
+        else
+        {
+            Console.WriteLine($"{format} v{catalog.Version}; registration unique; custom attributes v29 ready: {customAttributesV29Ready}");
+            Console.WriteLine("assembly\ttypes\ttotal\tdirect_entry\tgeneric_only_or_shared\tpinvoke");
+            foreach (var a in assemblies) Console.WriteLine($"{a.Name}\t{a.types}\t{a.total}\t{a.direct_entry}\t{a.generic_only_or_shared}\t{a.pinvoke}");
+            Console.WriteLine($"Total\t{assemblies.Sum(a => a.types)}\t{totals.total}\t{totals.direct_entry}\t{totals.generic_only_or_shared}\t{totals.pinvoke}");
+        }
+        return 0;
+    }
+
     public static string Inspect(IBinaryImage image, Metadata metadata, Registration registration, RuntimeTypes types, string? filter)
     {
         using var writer = new StringWriter();

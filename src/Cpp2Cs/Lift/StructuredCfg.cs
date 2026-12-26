@@ -48,14 +48,16 @@ static class StructuredCfg
         return Inputs(start);
     }
 
+    internal static bool OverBudget(MethodContract contract) => contract.Blocks.Length > 32 ||
+        contract.Blocks.Sum(b => b.Instructions.Length) > 160 || contract.Calls.Count(c => !TypedReturn.IsWriteBarrierHelper(c.RuntimeHelper)) > 12;
+
     public static Region[]? Build(MethodContract contract) => Build(contract, out _, out _);
 
     public static Region[]? Build(MethodContract contract, out HashSet<ulong> nullTrapBranches, out HashSet<ulong> nullTrapSites)
     {
         nullTrapBranches = [];
         nullTrapSites = [];
-        if (!contract.CompleteExtent || contract.OpaqueHandler || contract.Blocks.Length is 0 or > 32 ||
-            contract.Blocks.Sum(b => b.Instructions.Length) > 160 || contract.Calls.Count(c => !TypedReturn.IsWriteBarrierHelper(c.RuntimeHelper)) > 12)
+        if (!contract.CompleteExtent || contract.OpaqueHandler || contract.Blocks.Length == 0 || OverBudget(contract))
             return null;
         var blocks = contract.Blocks.ToDictionary(b => b.Start);
         HashSet<ulong> traps = [];

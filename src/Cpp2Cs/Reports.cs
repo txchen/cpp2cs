@@ -37,7 +37,13 @@ record Report(
     int Checked,
     int Passed,
     Review[] Items
-);
+)
+{
+    public Dictionary<string, string>? CandidateAssemblies { get; init; }
+    public Dictionary<string, int>? Coverage { get; init; }
+    public Dictionary<string, int>? RuleComparisons { get; init; }
+    public Dictionary<string, int>? LiftRejections { get; init; }
+}
 
 record Entry(string Method, string Code, string Fingerprint,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Reason = null);
@@ -154,12 +160,37 @@ static class Reports
     public static void Save(string path, object value) =>
         Workspace.WriteFile(path, JsonSerializer.SerializeToUtf8Bytes(value, Options));
 
+    public static void SaveRecovery(string path, Report report, Dictionary<string, string> candidates,
+        int declarations, int available, int direct, int generic, int paired, int partial, int incomplete,
+        IEnumerable<string> checks, Dictionary<string, int>? rejections)
+    {
+        var coverage = new Dictionary<string, int>
+        {
+            ["selected"] = report.Checked, ["declaration_only"] = declarations,
+            ["native_body_available"] = available, ["direct_entry"] = direct,
+            ["generic_only_or_shared"] = generic, ["paired"] = paired, ["partially_compared"] = partial,
+            ["proven"] = report.Passed, ["unpaired"] = report.Checked - paired,
+            ["opaque_or_incomplete"] = incomplete, ["unresolved"] = report.Checked - report.Passed
+        };
+        var rules = checks.CountBy(code => code).ToDictionary();
+        foreach (string code in ParityCatalog.Rules.Keys) rules.TryAdd(code, 0);
+        Save(path, report with
+        {
+            CandidateAssemblies = candidates, Coverage = coverage,
+            RuleComparisons = rules.OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary(), LiftRejections = rejections
+        });
+        Console.WriteLine("coverage: " + string.Join("; ", coverage.Select(p => $"{p.Key} {p.Value}")) +
+            $"; rules without recorded comparisons {rules.Count(p => p.Value == 0)}");
+        if (rejections != null) Console.WriteLine("lift rejections: " + (rejections.Count == 0 ? "none" :
+            string.Join("; ", rejections.Select(p => $"{p.Key} {p.Value}"))));
+    }
+
     public static void Invalidate(string path, Report prior, IEnumerable<string> methods)
     {
         if (prior.Passed == 0) return;
         var pending = methods.Except(prior.Items.Select(i => i.Method))
             .Select(key => new Review(key, "unknown", 0, null, [], [], ["Check the current source."]));
-        Save(path, prior with { Passed = 0, Items = prior.Items.Concat(pending).OrderBy(i => i.Method, StringComparer.Ordinal).ToArray() });
+        Save(path, prior with { Passed = 0, Coverage = null, CandidateAssemblies = null, RuleComparisons = null, LiftRejections = null, Items = prior.Items.Concat(pending).OrderBy(i => i.Method, StringComparer.Ordinal).ToArray() });
     }
 
     public static void Validate(Report prior, Input input, Getter getter) => Validate(prior, input, new HashSet<string> { getter.Key }, new HashSet<string>());

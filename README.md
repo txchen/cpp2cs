@@ -1,6 +1,6 @@
 # cpp2cs
 
-**Unity assets and shaders:** For Mono, standalone Unity projects or asset-only work, use [`inspect-shaders`](#inspect-serialized-shaders), [`lift-shader`](#lift-dxbc-to-hlsl), [`verify-shaders`](#shader-recovery-verification-gate), [`repair-assets` or `audit-assets`](skills/cpp2cs/REFERENCE.md#asset-repair-and-audit). No IL2CPP inputs are required. Skip `inspect`, `dummy`, `scaffold`, `lift`, `slice`, `apply` and `verify`.
+**Unity assets and shaders:** For Mono, standalone Unity projects or asset-only work, use [`inspect-shaders`](#inspect-serialized-shaders), [`lift-shader`](#lift-dxbc-to-hlsl), [`verify-shaders`](#shader-recovery-verification-gate), [`repair-assets` or `audit-assets`](skills/cpp2cs/references/asset-repair.md#asset-repair-and-audit). No IL2CPP inputs are required. Skip `inspect`, `dummy`, `scaffold`, `lift`, `slice`, `apply` and `verify`.
 
 **IL2CPP code recovery:** cpp2cs reads a Windows x86-64 PE or Linux x86-64 ELF image and its matching `global-metadata.dat`. It recovers C# source and managed assemblies without executing the image. **Verified** means the selected scope compiled against its references, every required body was accounted for, and the enabled parity checks and native evidence requirements passed.
 
@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.30.0-$rid.tar.gz"
+archive="cpp2cs-v0.31.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.30.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.31.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.30.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.31.0 --source ./packages
 ```
 
 ### Agent skill
@@ -96,7 +96,7 @@ Script remapping includes Timeline `.playable` files. If you replace a serialize
 
 Omit `--original` if you lack the original player data. For `SPRITE_PADDING`, the recursive scan selects only `.assets` and `.bundle` files. It reads Unity serialized files (format 22) directly or inside UnityFS bundles. The player metadata reader also checks extensionless files by header.
 
-Both readers support uncompressed, LZ4 and LZ4HC UnityFS data, not LZMA. For packed UI sprites, [use a scratch copy of the player data](skills/cpp2cs/REFERENCE.md#original-player-data) as `--original`. Rename supported extensionless `StreamingAssets` bundles to end in `.bundle`. Keep only one copy of each bundle in the scan tree. Duplicate entries can prevent a unique texture match.
+Both readers support uncompressed, LZ4 and LZ4HC UnityFS data, not LZMA. For packed UI sprites, [use a scratch copy of the player data](skills/cpp2cs/references/asset-repair.md#original-player-data) as `--original`. Rename supported extensionless `StreamingAssets` bundles to end in `.bundle`. Keep only one copy of each bundle in the scan tree. Duplicate entries can prevent a unique texture match.
 
 For LZMA bundles, use Unity `WebExtract` first. Give the serialized `CAB-*` files an `.assets` suffix under `--original` to recover padding or metadata.
 
@@ -128,13 +128,13 @@ Check these import and lighting findings before testing scenes:
 | `TEXTURE_LINEAR_MARKED_SRGB` | MEDIUM: In a Linear project, disable sRGB for data textures bound to normal, mask, noise and other non-color slots. Check shared color uses first. |
 | `RENDERING_LAYER_MASK_ZERO` | MEDIUM: An active scene or prefab Light has an explicit zero mask. Restore the intended rendering layers. |
 
-See the [silent-degradation recovery playbook](skills/cpp2cs/SKILL.md#silent-degradation-recovery-playbook) for decoder, audio and project settings checks.
+See the [silent-degradation recovery playbook](skills/cpp2cs/references/middleware.md#silent-degradation-recovery-playbook) for decoder, audio and project settings checks.
 
 `SHADER_PROPERTY_TYPE_MISMATCH` means a ShaderLab property and a program declaration disagree on texture, scalar or vector storage. Check local includes as well as the shader.
 
 `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
 
-Policy `cpp2cs.m4.21` checks inlined field reads, literals on conditional paths and inherited calls. It matches raw Unity null checks by receiver and site. Review unmatched receivers, dropped Unity operators and nullable dictionary keys. Rebuild older baselines after review.
+Policy `cpp2cs.m4.22` keeps pending native evidence open after expression matches. The policy hash changed. It also checks inlined field reads, literals on conditional paths and inherited calls. It matches raw Unity null checks by receiver and site. Review unmatched receivers, dropped Unity operators and nullable dictionary keys. Rebuild older baselines after review.
 
 `verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. It follows trivial getter chains and recognizes static and inherited backing storage. It excludes integer constant construction from arithmetic comparisons. It sharpens `MEDIUM CALLEE_MISSING` by reconciling devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers.
 
@@ -153,17 +153,17 @@ Review raw Unity object null tests (`UNITY_OBJECT_NULL_COALESCING`), discarded s
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.30.0
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.30.0
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.31.0
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.31.0
 ```
 
-Use `// mod: <concise reason>` only above an intentional post-recovery behavior change. Do not mark unmodified recovery. Keep the headers as the source of truth. Regenerate the ledger instead of editing it:
+Follow the [provenance specification](docs/provenance.md). Mark manual or different methods with `// cpp2cs-method:` and evidence. Mark adaptations with `// mod: <category> - <why>`. Mark reduced behavior with `// fallback:` and open gaps with `// unverified:`. Regenerate the ledger from source:
 
 ```sh
-cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --json manifests/provenance.json --fail-on-missing
+cpp2cs provenance --in work/src --in stages --out manifests/provenance.tsv --json manifests/provenance.json --methods-out manifests/methods.tsv --fail-on-missing
 ```
 
-The Risk Heatmap lists file counts by method and tool version, flags older versions and totals the mod annotations. **Minimize `hand-*`.** Track `hand-slice`, `hand-shader` and `hand-shim` files. Replace approximations with `lift`, `lift-shader` or shims driven by binary tables. Add `--fail-on-hand` to require zero manual files. Each enabled gate exits 2 on a match.
+Use the Risk Heatmap to prioritize review. A tested hand-slice can be more reliable than a draft. Use `--fail-on-hand` only for scopes that forbid manual files or methods. Either enabled provenance gate returns 2 on a match.
 
 ### Cross-assembly zero-stub gate
 
@@ -174,17 +174,20 @@ cpp2cs check-reachability --dll-dir Managed --project repaired-project --game-as
 
 Use compiled implementations, not dummy DLLs. Omit both native files for an IL-only scan. Repeat `--game-assemblies` or separate names with commas. The default is `Assembly-CSharp`. The gate searches from **all** game methods, not just scene bindings. Follow shortest paths across direct calls, delegates, virtual methods and interfaces.
 
-**Use `--project` for the release gate.** Unity can call a middleware component without a managed caller. Supply the project root with text scenes, prefabs, `.asset` files and script metadata under `Assets/`. The gate adds callbacks, constructors and virtual methods on mounted types and their loaded base types. It also follows resolved UnityEvent listeners. A path such as `asset:Assets/Effects/Example.prefab => ExampleMiddleware.dll!ExampleExplosion::Awake()->System.Void` identifies the mount. Omit `--project` for the original DLL-only scan.
+**Use `--project` for the release gate.** Unity can call a middleware component without a managed caller. Supply the project root with text scenes, prefabs, `.asset` and `.playable` files and script metadata under `Assets/`. The gate adds callbacks, constructors and virtual methods on mounted types and their loaded base types. It also follows resolved UnityEvent listeners. A path such as `asset:Assets/Effects/Example.prefab => ExampleMiddleware.dll!ExampleExplosion::Awake()->System.Void` identifies the mount. Omit `--project` for the original DLL-only scan.
 
 - `game_reachable_unrecovered`: exit 2. Recover these bodies first.
-- `native_intentional`: the paired native method also constructs or raises `System.NotImplementedException`. Informational even in strict mode.
+- `native_intentional`: every effective native exit raises the matching `NotImplementedException`, `NotSupportedException` or `PlatformNotSupportedException`, or the native throw is conditional and the managed body also implements a normal return path. Construction alone is not enough.
+- `native_conditional_throw`: exit 2 for a reachable stub that lacks the implemented return path. Review the normal path or incomplete exit evidence.
 - `third_party_uncalled_roots`: no game path. Check the secondary root path, if any. Add `--strict-third-party` to fail on these sites too.
 
 The `[editor/test-framework]` label identifies Editor and test targets on stdout. It never exempts a reachable stub.
 
-With both native files, the gate prints `[third-party-defensive]` for a reachable third-party method that has an implemented return path and a defensive throw but no match in native metadata. Check the path on stdout. These methods do not count as stubs or native evidence. The gate follows normal returns through `finally` regions in `foreach` and `using` statements. Cleanup alone does not count as an implementation. Game methods and simple guard returns do not qualify. The gate also recognizes specific stripped Unity package enumerators. For direct iterator factories, it narrows dispatch only when it can identify every returned type. Use `--strict-third-party` to count these defensive throws as reachable stubs. See the [return path rule](docs/architecture.md#managed-reachability).
+With both native files, the gate prints `[third-party-defensive]` for a reachable third-party method that has an implemented return path and a defensive throw but no match in native metadata. Check the path on stdout or in the JSON `third_party_defensive` array. These methods do not count as stubs or native evidence. The gate follows normal returns through `finally` regions in `foreach` and `using` statements. Cleanup alone does not count as an implementation. Game methods and simple guard returns do not qualify. The gate also recognizes specific stripped Unity package enumerators. For direct iterator factories, it narrows dispatch only when it can identify every returned type. Use `--strict-third-party` to count these defensive throws as reachable stubs. See the [return path rule](docs/architecture.md#managed-reachability).
 
-A clean gate does not certify reflection, missing dependencies or runtime behavior. Start [scene and progression tests](skills/cpp2cs/REFERENCE.md#post-parity-verification) early. Audit Release assemblies separately for test code.
+Runtime initialization hooks in loaded middleware are blocking roots. Add `--roots-file FILE` for reflection or data-driven roots. Use one exact signature per line, such as `Library.dll!Events::Fire()->System.Void`. Check `unresolved_roots`, `ambiguous_listeners` and `missing_assembly_edges`. Compare input and DLL hashes before reusing a result.
+
+A clean gate does not certify reflection, missing dependencies or runtime behavior. Start [scene and progression tests](skills/cpp2cs/references/runtime-qa.md#post-parity-verification) early. Audit Release assemblies separately for test code.
 
 ### Inspect serialized shaders
 
@@ -242,6 +245,14 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 | `SHADER_MISSING_FORWARD_PLUS` | HIGH: Restore clustered light variants and the URP light loop. |
 | `SHADER_UNDECLARED_MATERIAL_KEYWORD` | MEDIUM: Restore the material's shader variant declaration. |
 
+## Coverage and triage
+
+- Start with `inspect --summary [--json]` and the native pair. This inventory skips disassembly. Use full `inspect` for method keys.
+- Add `lift --stats` to print a reason histogram and save `liftRejections` in `needs-review.json`. Use `slice --methods-file FILE --compact --out DIR` to write one shorter slice per distinct key.
+- Read `verify` coverage on stdout and in `needs-review.json`. Compare `candidateAssemblies` (SHA-256), `coverage` and `ruleComparisons`. A paired method can still be unresolved. See [coverage definitions](docs/architecture.md#recovery-coverage).
+- Add `audit-assets --original DIR --require-original-coverage` to block if no container decoded or a fatal container error occurred. Check `originalCoverage` for unsupported formats, truncated fields and ambiguous matches.
+- Add `--json FILE --require-coverage` to `lift-shader` or `verify-shaders` to report and block on incomplete coverage or `// UNLIFTED:` markers. Review compute shaders separately. These gates are opt-in.
+
 ## Command overview
 
 | Command | Purpose |
@@ -257,7 +268,7 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 | `repair-assets` | Repair a separate copy of an exported project. |
 | `inspect-shaders` | Inspect serialized shader state and embedded DXBC. |
 | `lift-shader` | Lift inspected vertex, pixel or compute DXBC to named HLSL. |
-| `provenance` | Scan source headers and mod annotations. Print a Risk Heatmap and export TSV or JSON. |
+| `provenance` | Scan source headers, method evidence and risk markers. Print a Risk Heatmap and export TSV or JSON. |
 | `verify-shaders` | Compare reconstructed shaders with DXBC and material keywords. |
 | `audit-assets` | Find static asset defects without changing the project. |
 

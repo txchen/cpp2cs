@@ -15,19 +15,19 @@ public static class Program
 {
     static readonly Dictionary<string, string> Options = new()
     {
-        ["provenance"] = "--in --out --json --fail-on-missing --fail-on-hand",
-        ["verify-shaders"] = "--project --dxbc --json --tsv --strict --check-constants",
-        ["lift-shader"] = "--dxbc --shader --all --stage --program --all-programs --out",
+        ["provenance"] = "--in --out --json --methods-out --fail-on-missing --fail-on-hand",
+        ["verify-shaders"] = "--project --dxbc --json --tsv --strict --check-constants --require-coverage",
+        ["lift-shader"] = "--dxbc --shader --all --stage --program --all-programs --out --json --require-coverage",
         ["inspect-shaders"] = "--in --shader --disasm --out",
         ["repair-assets"] = "--raw --out --dry-run --original --identity-map --code --guid-remap --restore-compression --report",
-        ["audit-assets"] = "--project --original --built-data --package-cache --shim-dir --addressables-spec --write-manifest --verify-manifest --portability --report --json",
-        ["inspect"] = "--assembly --project --out --coupling",
+        ["audit-assets"] = "--project --original --built-data --package-cache --shim-dir --addressables-spec --write-manifest --verify-manifest --portability --report --json --require-original-coverage",
+        ["inspect"] = "--assembly --project --out --coupling --summary --json",
         ["dummy"] = "--assembly --out",
         ["scaffold"] = "--assembly --out --script-identity-map",
-        ["slice"] = "--method --methods-file --out",
-        ["lift"] = "--assembly --out --method --tier --fill-stubs --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity --check-extra-game-calls",
+        ["slice"] = "--method --methods-file --out --compact",
+        ["lift"] = "--assembly --out --method --tier --fill-stubs --stats --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity --check-extra-game-calls",
         ["apply"] = "--assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity --check-extra-game-calls",
-        ["check-reachability"] = "--dll-dir --project --game-assemblies --binary --metadata --json --tsv --strict-third-party",
+        ["check-reachability"] = "--dll-dir --project --game-assemblies --binary --metadata --json --tsv --strict-third-party --roots-file",
         ["verify"] = "--assembly-alias --assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
     };
 
@@ -98,7 +98,7 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key == "--json" && verb != "audit-assets" || key is not ("--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
+            if (key == "--json" && verb is not ("audit-assets" or "inspect") || key is not ("--summary" or "--compact" or "--stats" or "--require-coverage" or "--require-original-coverage" or "--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -139,14 +139,14 @@ public static class Program
         string? Arg(string key) => values.GetValueOrDefault(key);
         string Need(string key) => Arg(key) ?? throw new InvalidDataException($"Missing {key}.");
         if (verb == "provenance")
-            return Provenance.Run(inputs, Arg("--out"), Arg("--json"), values.ContainsKey("--fail-on-missing"), values.ContainsKey("--fail-on-hand"));
+            return Provenance.Run(inputs, Arg("--out"), Arg("--json"), values.ContainsKey("--fail-on-missing"), values.ContainsKey("--fail-on-hand"), Arg("--methods-out"));
         if (verb == "check-reachability")
-            return Reachability.Run(Need("--dll-dir"), gameAssemblies, Arg("--binary"), Arg("--metadata"), Arg("--strict-third-party") != null, Arg("--json"), Arg("--tsv"), Arg("--project"));
+            return Reachability.Run(Need("--dll-dir"), gameAssemblies, Arg("--binary"), Arg("--metadata"), Arg("--strict-third-party") != null, Arg("--json"), Arg("--tsv"), Arg("--project"), Arg("--roots-file"));
         if (verb == "verify-shaders")
-            return Assets.ShaderVerification.Run(Need("--project"), Arg("--dxbc"), Arg("--json"), Arg("--tsv"), values.ContainsKey("--strict"), values.ContainsKey("--check-constants"));
+            return Assets.ShaderVerification.Run(Need("--project"), Arg("--dxbc"), Arg("--json"), Arg("--tsv"), values.ContainsKey("--strict"), values.ContainsKey("--check-constants"), values.ContainsKey("--require-coverage"));
         if (verb == "lift-shader")
             return Assets.ShaderLift.Run(Need("--dxbc"), Arg("--shader"), values.ContainsKey("--all"), Arg("--stage"),
-                Arg("--program"), values.ContainsKey("--all-programs"), Arg("--out"));
+                Arg("--program"), values.ContainsKey("--all-programs"), Arg("--out"), Arg("--json"), values.ContainsKey("--require-coverage"));
         if (verb == "inspect-shaders")
             return Assets.ShaderInspection.Run(Need("--in"), Arg("--shader"), values.ContainsKey("--disasm"), Arg("--out"));
         if (verb == "repair-assets")
@@ -162,7 +162,7 @@ public static class Program
             if (values.ContainsKey("--json") && Arg("--report") != null)
                 throw new InvalidDataException("Use either --json or --report, not both.");
             string? assetReport = values.ContainsKey("--json") ? "-" : Arg("--report");
-            return Assets.AssetCommands.Run(Need("--project"), null, Arg("--original"), null, null, assetReport, Arg("--addressables-spec"), Arg("--built-data"), shimDirs.ToArray(), writeManifest: Arg("--write-manifest"), verifyManifest: Arg("--verify-manifest"), packageCache: Arg("--package-cache"), portability: values.ContainsKey("--portability"));
+            return Assets.AssetCommands.Run(Need("--project"), null, Arg("--original"), null, null, assetReport, Arg("--addressables-spec"), Arg("--built-data"), shimDirs.ToArray(), writeManifest: Arg("--write-manifest"), verifyManifest: Arg("--verify-manifest"), packageCache: Arg("--package-cache"), portability: values.ContainsKey("--portability"), requireOriginalCoverage: values.ContainsKey("--require-original-coverage"));
         }
         if (verb == "inspect" && Arg("--out") != null && Arg("--project") == null)
             throw new InvalidDataException("Use --out with --project on inspect.");
@@ -231,6 +231,12 @@ public static class Program
         if (assemblies.Count != 0 && (submissions?.Keys.Any(OutsideSelection) == true || Arg("--method") is string selectedKey && OutsideSelection(selectedKey)))
             throw new InvalidDataException("Select a method in the assembly set.");
         var registration = Registrations.Find(imageFile, catalog);
+        if (verb == "inspect" && values.ContainsKey("--summary"))
+        {
+            if (couplings.Count != 0 || Arg("--project") != null) throw new InvalidDataException("Use --summary without --coupling or --project.");
+            return Native.Summary(imageFile, catalog, registration, assemblies, values.ContainsKey("--json"));
+        }
+        if (verb == "inspect" && values.ContainsKey("--json")) throw new InvalidDataException("Use --json with --summary.");
         var runtime = new RuntimeTypes(imageFile, catalog, registration);
         if (verb == "dummy")
             return DummyCommand.Run(Need("--out"), assemblies, catalog, runtime);
@@ -270,7 +276,7 @@ public static class Program
             dependencies.AddRange(identities.Select(p => new[] { role, p.Key, p.Value }));
         }
         if (verb == "slice")
-            return SliceCommand.Run(new Slice(imageFile, catalog, registration, runtime), imageFile.Base, sliceMethods, Arg("--out"));
+            return SliceCommand.Run(new Slice(imageFile, catalog, registration, runtime), imageFile.Base, sliceMethods, Arg("--out"), values.ContainsKey("--compact"));
         var parityOptions = Reports.Policy(Arg("--config"), Arg("--include-debug") != null, Arg("--check-float-multiplicity") != null, Arg("--check-extra-game-calls") != null) with { AssemblyAliases = AssemblyAliases.Parse(assemblyAliases) };
         if (parityOptions.ShimAssemblies.Except(catalog.Images.Select(i => i.Name), StringComparer.Ordinal).Any())
             throw new InvalidDataException("Select an exact target image name in shimAssemblies.");
@@ -282,7 +288,7 @@ public static class Program
         if (batch)
         {
             var batchInput = new Input(Reports.Hash(binary.Bytes), Reports.Hash(metadata.Bytes), Reports.Digest(dependencies));
-            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs, deterministicTier: offlineTier1 ? 1 : 0);
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs, deterministicTier: offlineTier1 ? 1 : 0, stats: values.ContainsKey("--stats"));
         }
         if (g == null)
         {
@@ -355,6 +361,8 @@ public static class Program
         Directory.CreateDirectory(dir);
         Finding[] bodyFindings = [];
         HashSet<string> compared = [];
+        Dictionary<string, string> candidates = [];
+        bool paired = false;
         int Finish(Review? review, Action? publish = null)
         {
             if (bodyFindings.Length != 0)
@@ -367,18 +375,10 @@ public static class Program
             if (review?.Reason != "compile")
                 Reports.Triage(items, baseline.Findings.ToHashSet(), Arg("--baseline") != null, Arg("--write-baseline"), input, policy, Arg("--method") == null, e => e.Method == g.Key && compared.Contains(e.Code));
             cancellation.ThrowIfCancellationRequested();
-            Reports.Save(
-                report,
-                new Report(
-                    1,
-                    input,
-                    policy,
-                    scope,
-                    1,
-                    review == null ? 1 : 0,
-                    [.. items]
-                )
-            );
+            Dictionary<string, int>? rejections = values.ContainsKey("--stats") ? [] : null;
+            if (rejections != null && review != null) rejections[review.Reason == "compile" ? "compile_failed" : "open_obligation"] = 1;
+            Reports.SaveRecovery(report, new(1, input, policy, scope, 1, review == null ? 1 : 0, [.. items]),
+                candidates, 0, 1, 1, 0, paired ? 1 : 0, paired && review != null ? 1 : 0, 0, compared, rejections);
             if (review == null) publish?.Invoke();
             Console.WriteLine(
                 $"checked 1; passed {(review == null ? 1 : 0)}; findings {review?.Findings.Length ?? 0}"
@@ -424,10 +424,13 @@ public static class Program
                     string current = File.ReadAllText(source);
                     var saved = CSharpSyntaxTree.ParseText(current);
                     string bodyText = SourceHeader.WithoutHeader(current);
-                    bool placeholder = bodyText == tree.ToString();
+                    bool safeFill = fillStubs && !saved.GetRoot().ContainsDirectives && !saved.GetRoot().ContainsDiagnostics;
+                    bool placeholder = bodyText == tree.ToString() || safeFill && SyntaxFactory.AreEquivalent(saved.GetRoot(), tree.GetRoot()) &&
+                        saved.GetRoot().DescendantNodes().OfType<ThrowStatementSyntax>().Single() is { } statement &&
+                        !statement.DescendantTrivia(statement.Span).Any(t => t.IsKind(SyntaxKind.SingleLineCommentTrivia) || t.IsKind(SyntaxKind.MultiLineCommentTrivia));
                     stamp = verb == "lift" && (!fillStubs || placeholder);
                     candidate = verb == "lift" && placeholder ? Managed.Replace(saved, g.Result, g.Value) : saved;
-                    if (verb == "lift" && !placeholder && bodyText != lifted.ToString())
+                    if (verb == "lift" && !placeholder && bodyText != lifted.ToString() && !(safeFill && SyntaxFactory.AreEquivalent(saved.GetRoot(), lifted.GetRoot())))
                     {
                         string ownership = Path.Combine(dir, "accepted-bodies.json");
                         string path = relative.Replace(Path.DirectorySeparatorChar, '/');
@@ -498,7 +501,9 @@ public static class Program
                 Workspace.WriteFile(source, System.Text.Encoding.UTF8.GetBytes(text));
             }
         }
+        candidates[g.Image] = Reports.Hash(assembly);
         double? actual = Managed.Constant(assembly, g, out var obligation, out var declarationObligation);
+        paired = actual != null;
         if (supplied)
             ClearApproval();
         if (verb is "lift" or "verify" or "apply" && actual == null)
@@ -510,6 +515,7 @@ public static class Program
             var member = symbol.GetTypeByMetadataName(runtime.Name(0))?.GetMembers(g.Name).OfType<Microsoft.CodeAnalysis.IMethodSymbol>().SingleOrDefault(m => m.IsStatic && m.Arity == 0 && DeclarationJoin.Matches(m, runtime.Signature(0)));
             if (member != null)
             {
+                paired = true;
                 var contract = new Slice(imageFile, catalog, registration, runtime, parityOptions.VectorConsumers.ToHashSet(StringComparer.Ordinal)).Extract(g.Key)[0];
                 bodyFindings = MethodParity.Compare(contract, imageFile.Base, candidatePe, member, null, parityOptions, null, (_, _) => false, code => compared.Add(code), signature => signature == runtime.Method(0), sameVirtualSlot: runtime.SameVirtualSlot, isDevirtualized: runtime.IsDevirtualizedCall);
                 if (parityOptions.Downgrade(runtime.Method(0), g.Name, false))

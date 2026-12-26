@@ -193,7 +193,8 @@ static class BodyEdits
         if (old.Length != placeholders.Length || old.Length != accepted.Length || old.Length != proposed.Length) throw new InvalidDataException("Source edit conflict.");
         var indexes = old.Select((node, index) => (node, index)).ToDictionary(p => p.node, p => p.index);
         var structure = root.ReplaceNodes(old, (node, _) => WithBody(node, (BlockSyntax)Body(placeholders[indexes[node]])!));
-        if (structure.NormalizeWhitespace().ToString() != shape.NormalizeWhitespace().ToString()) throw new InvalidDataException("Declaration edit conflict.");
+        if (structure.ContainsDirectives || !SyntaxFactory.AreEquivalent(structure, shape))
+            throw new InvalidDataException("Declaration edit conflict.");
         Dictionary<SyntaxNode, SyntaxNode> changes = [];
         for (int i = 0; i < old.Length; i++)
         {
