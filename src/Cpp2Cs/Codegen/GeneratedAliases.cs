@@ -39,7 +39,7 @@ sealed record GeneratedAliases(
         resolvedTypeAliases.UnionWith(displayClassAliases);
         var typePattern = FamilyComparison.CompileTypePattern(aliases);
         var lambdaMethodAliases = ResolveLambdaMethodAliases(
-            methods.Select(m => (m.Index, runtime.Name(catalog.Methods[m.Index].Owner), m.Method, runtime.Signature(m.Index))),
+            methods.Select(m => (m.Index, runtime.Name(catalog.Methods[m.Index].Owner), m.Method, runtime.OpenSignature(m.Index))),
             candidate,
             aliases);
         Dictionary<(string Owner, string Method), (string Owner, string Method)>? lambdaMemberMap = null;
@@ -97,8 +97,8 @@ sealed record GeneratedAliases(
 
     static bool SameOwnerSignature(IMethodSymbol original, IMethodSymbol candidate) =>
         original.IsStatic == candidate.IsStatic && original.Arity == candidate.Arity && original.RefKind == candidate.RefKind &&
-        NativeName(original.ReturnType) == NativeName(candidate.ReturnType) &&
-        original.Parameters.Select(p => (p.RefKind, NativeName(p.Type))).SequenceEqual(candidate.Parameters.Select(p => (p.RefKind, NativeName(p.Type))));
+        OpenName(original.ReturnType) == OpenName(candidate.ReturnType) &&
+        original.Parameters.Select(p => (p.RefKind, OpenName(p.Type))).SequenceEqual(candidate.Parameters.Select(p => (p.RefKind, OpenName(p.Type))));
 
     internal static HashSet<string> ResolveStateMachineAliases(IEnumerable<string> nativeTypeNames, IAssemblySymbol candidate, Dictionary<string, string> aliases, IAssemblySymbol? original = null)
     {

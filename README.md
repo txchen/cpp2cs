@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.35.0-$rid.tar.gz"
+archive="cpp2cs-v0.35.1-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.35.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.35.1`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.35.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.35.1 --source ./packages
 ```
 
 ### Agent skill
@@ -185,8 +185,8 @@ Check `compiled`, then `parityClean`, then `verified`. No HIGH finding does not 
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.35.0
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.35.0
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.35.1
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.35.1
 ```
 
 Follow the [provenance specification](docs/provenance.md). Mark manual or different methods with `// cpp2cs-method:` and evidence. Mark adaptations with `// mod: <category> - <why>`. Mark reduced behavior with `// fallback:` and open gaps with `// unverified:`. Regenerate the ledger from source:

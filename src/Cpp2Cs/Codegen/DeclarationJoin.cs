@@ -59,17 +59,19 @@ static class DeclarationJoin
         var symbol = original.GetTypeByMetadataName(runtime.Name(i));
         if (symbol == null) throw new InvalidDataException($"Missing declaration for {image.Name}!{runtime.Name(i)}.");
         Match([symbol], row.Token, used, image.Name);
-        if ((row.Parent < 0 ? null : runtime.Type(row.Parent)) != (symbol.BaseType == null ? null : NativeName(symbol.BaseType))) throw new InvalidDataException($"Base type differs for {runtime.Name(i)}.");
+        if ((row.Parent < 0 ? null : runtime.OpenType(i, row.Parent)) != (symbol.BaseType == null ? null : OpenName(symbol.BaseType))) throw new InvalidDataException($"Base type differs for {runtime.Name(i)}.");
         if (symbol.BaseType is { TypeKind: TypeKind.Error } unresolved && NativeName(unresolved) is "System.Enum" or "System.ValueType" or "System.MulticastDelegate")
             throw new InvalidDataException($"Cannot resolve {unresolved} for {runtime.Name(i)}. Use the matching core library or generate native declarations.");
         var typeDefinition = originalMetadata.GetTypeDefinition(MetadataTokens.TypeDefinitionHandle(symbol.MetadataToken & 0xffffff));
+        int typeArity = row.Container < 0 ? 0 : catalog.Containers[row.Container].Parameters.Count;
+        if (typeDefinition.GetGenericParameters().Count != typeArity) throw new InvalidDataException($"Type arity differs for {runtime.Name(i)}.");
         if (((uint)typeDefinition.Attributes & ~0x100000u) != (row.Flags & ~0x100000u)) throw new InvalidDataException($"Type flags differ for {runtime.Name(i)}.");
         if (typeDefinition.GetFields().Count != row.Fields.Count) throw new InvalidDataException($"Field count differs for {runtime.Name(i)}.");
         for (int n = 0; n < row.Fields.Count; n++)
         {
             var field = catalog.Fields[row.Fields.Start + n];
             var namedFields = symbol.GetMembers(field.Name).OfType<IFieldSymbol>().ToArray();
-            string fieldType = runtime.Type(field.Type);
+            string fieldType = runtime.OpenType(i, field.Type);
             void CheckOffset(FieldDefinitionHandle handle)
             {
                 if (!runtime.IsStaticField(field.Type) && AnnotatedOffset(originalMetadata, handle) is int offset && offset != runtime.FieldOffset(i, n))
@@ -77,7 +79,7 @@ static class DeclarationJoin
             }
             if (namedFields.Length == 0 && (field.Name == "value__" && symbol.TypeKind == TypeKind.Enum || symbol.GetMembers(field.Name).OfType<IEventSymbol>().Any()))
             {
-                var names = new CallNames(originalMetadata, typeArguments: [.. typeDefinition.GetGenericParameters().Select(h => originalMetadata.GetString(originalMetadata.GetGenericParameter(h).Name))]);
+                var names = new CallNames(originalMetadata);
                 var handles = typeDefinition.GetFields().Where(h =>
                 {
                     var raw = originalMetadata.GetFieldDefinition(h);
@@ -88,7 +90,7 @@ static class DeclarationJoin
                 CheckOffset(handle);
                 continue;
             }
-            var value = Match(namedFields.Where(f => NativeFieldType(f) == fieldType && f.IsStatic == runtime.IsStaticField(field.Type)), field.Token, used, image.Name);
+            var value = Match(namedFields.Where(f => NativeFieldType(f, positional: true) == fieldType && f.IsStatic == runtime.IsStaticField(field.Type)), field.Token, used, image.Name);
             CheckOffset(MetadataTokens.FieldDefinitionHandle(value.MetadataToken & 0xffffff));
             if (value.HasConstantValue && defaults.TryGetValue(row.Fields.Start + n, out var d) && !Equals(value.ConstantValue, runtime.Default(d)))
                 throw new InvalidDataException($"Field constant differs: {image.Name}!0x{field.Token:X8}. Check the supplied declaration or generate native declarations.");
@@ -98,7 +100,7 @@ static class DeclarationJoin
         for (int j = row.Methods.Start; j < row.Methods.Start + row.Methods.Count; j++)
         {
             var method = catalog.Methods[j];
-            var signature = runtime.Signature(j);
+            var signature = runtime.OpenSignature(j);
             int arity = method.Container < 0 ? 0 : catalog.Containers[method.Container].Parameters.Count;
             var member = Match(members[method.Name].Where(m => m.IsStatic == ((method.Flags & 16) != 0) && m.Arity == arity && Matches(m, signature) && RefModes(m, method, catalog, runtime)), method.Token, used, image.Name);
             var definition = originalMetadata.GetMethodDefinition(MetadataTokens.MethodDefinitionHandle(member.MetadataToken & 0xffffff));
@@ -120,7 +122,7 @@ static class DeclarationJoin
         for (int n = 0; n < row.Events.Count; n++)
         {
             var e = catalog.Events[row.Events.Start + n];
-            Match(events.Where(s => s.MetadataName == e.Name && NativeName(s.Type) == runtime.Type(e.Type) && (s.AddMethod?.MetadataToken ?? 0) == Accessor(e.Add) && (s.RemoveMethod?.MetadataToken ?? 0) == Accessor(e.Remove)), e.Token, used, image.Name);
+            Match(events.Where(s => s.MetadataName == e.Name && OpenName(s.Type) == runtime.OpenType(i, e.Type) && (s.AddMethod?.MetadataToken ?? 0) == Accessor(e.Add) && (s.RemoveMethod?.MetadataToken ?? 0) == Accessor(e.Remove)), e.Token, used, image.Name);
         }
         return (symbol, methods);
     }
@@ -200,23 +202,37 @@ static class DeclarationJoin
 
     public static bool Matches(IMethodSymbol method, MethodSignature signature)
     {
-        return NativeName(method.ReturnType) + (method.RefKind == RefKind.None ? "" : "&") == signature.Result && method.Parameters.Select(p => NativeName(p.Type) + (p.RefKind == RefKind.None ? "" : "&")).SequenceEqual(signature.Parameters);
+        return OpenName(method.ReturnType) + (method.RefKind == RefKind.None ? "" : "&") == signature.Result && method.Parameters.Select(p => OpenName(p.Type) + (p.RefKind == RefKind.None ? "" : "&")).SequenceEqual(signature.Parameters);
     }
 
-    public static string NativeFieldType(IFieldSymbol field) => field.IsFixedSizeBuffer
-        ? NativeName(field.ContainingType) + "+<" + field.MetadataName + ">e__FixedBuffer" : NativeName(field.Type);
-
-    public static string NativeName(ITypeSymbol type)
+    internal static string TypeParameter(ITypeParameterSymbol p)
     {
-        if (type is IArrayTypeSymbol array) return NativeName(array.ElementType) + "[" + (array.Rank == 1 && !array.IsSZArray ? "*" : new string(',', array.Rank - 1)) + "]";
-        if (type is IPointerTypeSymbol pointer) return NativeName(pointer.PointedAtType) + "*";
+        if (p.TypeParameterKind == TypeParameterKind.Method) return "!!" + p.Ordinal;
+        int offset = 0;
+        for (var outer = p.DeclaringType?.ContainingType; outer != null; outer = outer.ContainingType)
+            offset += outer.Arity;
+        return "!" + (offset + p.Ordinal);
+    }
+
+    public static string NativeFieldType(IFieldSymbol field, bool positional = false) => field.IsFixedSizeBuffer
+        ? NativeName(field.ContainingType, positional, "+<" + field.MetadataName + ">e__FixedBuffer")
+        : NativeName(field.Type, positional);
+
+    public static string NativeName(ITypeSymbol type) => NativeName(type, positional: false);
+    internal static string OpenName(ITypeSymbol type) => NativeName(type, positional: true);
+
+    static string NativeName(ITypeSymbol type, bool positional, string? suffix = null)
+    {
+        if (positional && type is ITypeParameterSymbol parameter) return TypeParameter(parameter);
+        if (type is IArrayTypeSymbol array) return NativeName(array.ElementType, positional) + "[" + (array.Rank == 1 && !array.IsSZArray ? "*" : new string(',', array.Rank - 1)) + "]";
+        if (type is IPointerTypeSymbol pointer) return NativeName(pointer.PointedAtType, positional) + "*";
         if (type is not INamedTypeSymbol named) return type.MetadataName;
         Stack<INamedTypeSymbol> chain = [];
         for (var part = named; part != null; part = part.ContainingType) chain.Push(part);
         Stack<string> spaces = [];
         for (var space = named.ContainingNamespace; !space.IsGlobalNamespace; space = space.ContainingNamespace) spaces.Push(space.MetadataName);
         string prefix = spaces.Count == 0 ? "" : string.Join('.', spaces) + ".";
-        var args = chain.SelectMany(t => t.TypeArguments).Select(NativeName).ToArray();
-        return prefix + string.Join("+", chain.Select(t => t.MetadataName)) + (args.Length == 0 ? "" : "<" + string.Join(',', args) + ">");
+        var args = chain.SelectMany(t => t.TypeArguments).Select(t => NativeName(t, positional)).ToArray();
+        return prefix + string.Join("+", chain.Select(t => t.MetadataName)) + suffix + (args.Length == 0 ? "" : "<" + string.Join(',', args) + ">");
     }
 }

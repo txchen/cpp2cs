@@ -223,6 +223,13 @@ public class GeneratedOutcomeTests
             s.Set(19, 88 + 16, 2);
             s.Set(19, 88 + 20, -1);
             s.Set(19, 88 + 24, -1);
+            if (smr.GetTypeDefinition(sRunner).GetGenericParameters().Count == 1)
+            {
+                s.Set(19, 24, 0);
+                s.Set(19, 88 + 24, 1);
+                s.Tables[14].AddRange(BinarySample.Words(0, 1, 0, 0, 1, 1, 0, 1));
+                s.Tables[12].AddRange(BinarySample.Words(0, s.Name("T"), 65535, 0, 1, s.Name("T"), 65535, 0));
+            }
             s.Set(19, 88 + 28, (int)smr.GetTypeDefinition(sState).Attributes);
             s.Set(19, 88 + 36, smr.GetTypeDefinition(sRunner).GetMethods().Count);
             s.Tables[19][88 + 64] = (byte)smr.GetTypeDefinition(sState).GetMethods().Count;

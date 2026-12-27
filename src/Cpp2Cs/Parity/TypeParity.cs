@@ -90,15 +90,6 @@ static class TypeParity
             .Order(StringComparer.Ordinal)
             .ToArray() ?? [];
 
-    static string TypeParameter(ITypeParameterSymbol p)
-    {
-        if (p.TypeParameterKind == TypeParameterKind.Method) return "!!" + p.Ordinal;
-        int offset = 0;
-        for (var outer = p.DeclaringType?.ContainingType; outer != null; outer = outer.ContainingType)
-            offset += outer.Arity;
-        return "!" + (offset + p.Ordinal);
-    }
-
     static string TypeSignature(ITypeSymbol type, IAssemblySymbol containingAssembly, IReadOnlyDictionary<string, string>? aliases, Func<AssemblyIdentity, string>? identity)
     {
         string Qualifier(INamedTypeSymbol type) => (identity == null ? "" : identity(type.ContainingAssembly.Identity) + "!") +
@@ -116,7 +107,7 @@ static class TypeParity
             IArrayTypeSymbol a => Type(a.ElementType) + (a.IsSZArray ? "[]" : "[" + (a.Rank == 1 ? "*" : new string(',', a.Rank - 1)) + "]"),
             IPointerTypeSymbol p => Type(p.PointedAtType) + "*",
             INamedTypeSymbol n => (n.ContainingType == null ? Qualifier(n) : Type(n.ContainingType) + "+") + Name(n) + (n.TypeArguments.Length == 0 ? "" : "<" + string.Join(',', n.TypeArguments.Select(Type)) + ">"),
-            ITypeParameterSymbol p => TypeParameter(p),
+            ITypeParameterSymbol p => DeclarationJoin.TypeParameter(p),
             _ => t.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat).Replace("global::", "", StringComparison.Ordinal)
         };
         return Type(type);

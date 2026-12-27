@@ -243,6 +243,80 @@ public class DeclarationJoinTests
         });
     }
 
+    static IAssemblySymbol Import(string source)
+    {
+        var core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true, metadataImportOptions: MetadataImportOptions.All);
+        var compilation = CSharpCompilation.Create("Sample", [CSharpSyntaxTree.ParseText(source)], [core], options);
+        using var buffer = new MemoryStream();
+        Assert.True(compilation.Emit(buffer).Success);
+        var file = MetadataReference.CreateFromImage(buffer.ToArray());
+        var context = CSharpCompilation.Create("Reader", references: [core, file], options: options);
+        return (IAssemblySymbol)context.GetAssemblyOrModuleSymbol(file)!;
+    }
+
+    static void PairGeneric(BinarySample sample, string source, int owner)
+    {
+        var assembly = Import(source);
+        var reader = assembly.Modules.Single().GetMetadata()!.GetMetadataReader();
+        sample.Read((pe, metadata) =>
+        {
+            var runtime = new RuntimeTypes(pe, metadata, new(0, 0, pe.Base + 8192 + 1840, 8, 0, 0, [], [], [], [], 30, 0, 0));
+            DeclarationJoin.Pair(metadata, Assert.Single(metadata.Images), owner, runtime, assembly, reader, [], []);
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void RejectDifferentTypeArityWithoutAMetadataNameSuffix()
+    {
+        var sample = BinarySample.NestedGeneric();
+        sample.Set(19, 0, sample.Name("Outer"));
+        var error = Assert.Throws<InvalidDataException>(() => PairGeneric(sample, "public static class Outer { }", 0));
+        Assert.Equal("Type arity differs for Outer.", error.Message);
+    }
+
+    [Fact]
+    public void PlaceFixedBufferNameBeforeEnclosingGenericArguments()
+    {
+        var assembly = Import("public class Outer<T> { public unsafe struct Packet<U> { public fixed byte Bytes[8]; } }");
+        var packet = assembly.GetTypeByMetadataName("Outer`1+Packet`1")!;
+        var field = Assert.Single(packet.GetMembers("Bytes").OfType<IFieldSymbol>());
+        Assert.Equal("Outer`1+Packet`1+<Bytes>e__FixedBuffer<!0,!1>", DeclarationJoin.NativeFieldType(field, positional: true));
+        Assert.Equal("Outer`1+Packet`1+<Bytes>e__FixedBuffer<T,U>", DeclarationJoin.NativeFieldType(field));
+    }
+
+    [Theory]
+    [InlineData("T", "R", null)]
+    [InlineData("U", "R", "0x04000001")]
+    [InlineData("object", "R", "0x04000001")]
+    [InlineData("T", "T", "0x06000001")]
+    public void PairNestedGenericMembersByParameterPosition(string fieldType, string resultType, string? unpairedToken)
+    {
+        var sample = BinarySample.NestedGeneric();
+        sample.Set(12, 4, sample.Name("T"));
+        sample.Set(12, 36, sample.Name("\u0001"));
+        sample.Tables[19][88 + 68] = 1;
+        sample.Tables[11].AddRange(BinarySample.Words(sample.Name("Value"), 7, 0x04000001));
+        sample.Pointer(1896, 1984);
+        sample.Data(1984, 2, 0, 0x130016);
+
+        string source = $$"""
+            public static class Outer<T> {
+                public static class Inner<U> {
+                    public static {{fieldType}} Value;
+                    public static {{resultType}} Read<R>(T[] items, U key) => default;
+                }
+            }
+            """;
+        if (unpairedToken == null) PairGeneric(sample, source, 1);
+        else
+        {
+            var error = Assert.Throws<InvalidDataException>(() => PairGeneric(sample, source, 1));
+            Assert.Equal($"Unpaired declaration: Sample.dll!{unpairedToken}.", error.Message);
+        }
+    }
+
     [Fact]
     public void MatchEventStorageHiddenFromTheSymbolList()
     {

@@ -36,30 +36,97 @@ public class BinaryReaderTests
     [Fact]
     public void OpenNestedMethodUsesPositionsForOuterInnerAndMethodParameters()
     {
-        var sample = new BinarySample();
-        sample.Generic(16, 88, false);
-        sample.Set(19, 0, sample.Name("Outer`1"));
-        sample.Set(19, 64, 0);
-        sample.Set(19, 72, 1);
-        sample.Tables[15].AddRange(BinarySample.Words(1));
-        sample.Tables[19].AddRange(BinarySample.Words(sample.Name("Inner`1"), 0, 5, 1, 2, -1, 2, 0x182,
-            0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x02000002));
-        sample.Set(20, 12, 2);
-        sample.Tables[14].AddRange(BinarySample.Words(1, 2, 0, 2));
-        sample.Tables[12].AddRange(BinarySample.Words(2, sample.Name("TItem"), 65535, 0, 2, sample.Name("TKey"), 65535, 1));
-        sample.Set(5, 4, 1);
-        sample.Tables[5][30] = 2;
-        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("key"), 0x08000002, 6));
-        sample.Pointer(1880, 1952);
-        sample.Data(1952, 1, 0, 0x120000);
-        sample.Pointer(1888, 1968);
-        sample.Data(1968, 3, 0, 0x130000);
+        var sample = BinarySample.NestedGeneric();
         string signature = sample.Read((pe, m) =>
         {
             var runtime = new RuntimeTypes(pe, m, new(0, 0, pe.Base + 8192 + 1840, 7, 0, 0, [], [], [], [], 30, 0, 0));
             return runtime.OpenMethod(0);
         });
         Assert.Equal("Sample.dll!Outer`1+Inner`1::Read(!0[],!1)->!!0", signature);
+    }
+
+    [Theory]
+    [InlineData("System.Object")]
+    [InlineData("!0")]
+    [InlineData("!1")]
+    public void RejectForeignTypeParameterInsideAnOpenGenericArgument(string name)
+    {
+        var sample = BinarySample.NestedGeneric();
+        sample.Set(12, 52, sample.Name(name));
+        sample.Pointer(1896, 1984);
+        sample.Pointer(1984, 2000);
+        sample.Data(1992, 0x150000);
+        sample.Pointer(2000, 368);
+        sample.Pointer(2008, 2016);
+        sample.Word(2016, 1);
+        sample.Pointer(2024, 1888);
+        sample.Read((pe, m) =>
+        {
+            var runtime = new RuntimeTypes(pe, m, new(0, 0, pe.Base + 8192 + 1840, 8, 0, 0, [], [], [], [], 30, 0, 0));
+            Assert.Equal($"Outer`1<{name}>", runtime.Type(7));
+            Assert.Equal("Outer`1<!1>", runtime.OpenType(1, 7));
+            Assert.Throws<InvalidDataException>(() => runtime.OpenType(0, 7));
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void RejectForeignMethodParameterInAnOpenSignature()
+    {
+        var sample = new BinarySample();
+        sample.Generic(16, 88, false);
+        sample.Set(12, 20, sample.Name("!!0"));
+        sample.Tables[5].AddRange(BinarySample.Words(sample.Name("Other"), 0, 3, -1, -1, 0x06000002, 0x96, 65535));
+        sample.Set(19, 64, 2);
+        sample.Read((pe, m) =>
+        {
+            var runtime = new RuntimeTypes(pe, m, new(0, 0, pe.Base + 8192 + 1840, 5, 0, 0, [], [], [], [], 30, 0, 0));
+            Assert.Equal("!!0", runtime.OpenSignature(0).Result);
+            Assert.Throws<InvalidDataException>(() => runtime.OpenSignature(1));
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void RejectInvalidOrCyclicOpenTypeOwners()
+    {
+        var sample = BinarySample.NestedGeneric();
+        sample.Set(19, 12, 5);
+        sample.Read((pe, m) =>
+        {
+            var runtime = new RuntimeTypes(pe, m, new(0, 0, pe.Base + 8192 + 1840, 7, 0, 0, [], [], [], [], 30, 0, 0));
+            Assert.Throws<InvalidDataException>(() => runtime.OpenType(-1, 0));
+            Assert.Throws<InvalidDataException>(() => runtime.OpenType(2, 0));
+            Assert.Throws<InvalidDataException>(() => runtime.OpenType(0, 0));
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void LimitOpenTypeOwnerChainsTo128Types()
+    {
+        var sample = new BinarySample();
+        sample.Pointer(640, 264);
+        sample.Pointer(648, 368);
+        sample.Pointer(656, 384);
+        int declaring = 1;
+        for (int i = 1; i <= 128; i++)
+        {
+            int self = i + 2;
+            sample.Tables[19].AddRange(BinarySample.Words(sample.Name("Inner"), 0, self, declaring, 2, -1, -1, 0x182,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02000001 + i));
+            sample.Pointer(640 + 8 * self, 1728 + 16 * i);
+            sample.Data(1728 + 16 * i, i, 0, 0x120000);
+            declaring = self;
+        }
+        sample.Set(20, 12, 129);
+        sample.Read((pe, m) =>
+        {
+            var runtime = new RuntimeTypes(pe, m, new(0, 0, pe.Base + 8192 + 640, 131, 0, 0, [], [], [], [], 30, 0, 0));
+            Assert.Equal("System.Double", runtime.OpenType(127, 0));
+            Assert.Throws<InvalidDataException>(() => runtime.OpenType(128, 0));
+            return 0;
+        });
     }
 
     [Theory]

@@ -161,7 +161,7 @@ static class AssemblyRecovery
             var row = catalog.Methods[index];
             var image = catalog.Images[catalog.TypeImages[row.Owner]];
             if (!files.TryGetValue(Path.GetFileNameWithoutExtension(image.Name), out var declaration)) return null;
-            return DeclarationJoin.Method(context, declaration, runtime.Name(row.Owner), row.Token, row.Name, runtime.Signature(index), row.Container < 0 ? 0 : catalog.Containers[row.Container].Parameters.Count, m => m.IsStatic == ((row.Flags & 16) != 0) && DeclarationJoin.RefModes(m, row, catalog, runtime));
+            return DeclarationJoin.Method(context, declaration, runtime.Name(row.Owner), row.Token, row.Name, runtime.OpenSignature(index), row.Container < 0 ? 0 : catalog.Containers[row.Container].Parameters.Count, m => m.IsStatic == ((row.Flags & 16) != 0) && DeclarationJoin.RefModes(m, row, catalog, runtime));
         }
         bool DiagnosticSlot(string signature, int position)
         {
@@ -869,7 +869,7 @@ static class AssemblyRecovery
                         ? ctor : symbol as IMethodSymbol) is not { } declared) continue;
                     string owner = NativeName(declared.ContainingType);
                     if (methods.Where(m => m.Method.MetadataName == declared.MetadataName && m.Method.IsStatic == declared.IsStatic &&
-                        runtime.Name(catalog.Methods[m.Index].Owner) == owner && Matches(declared, m.Method, runtime.Signature(m.Index))).Take(2).ToArray() is not [var bad]) continue;
+                        runtime.Name(catalog.Methods[m.Index].Owner) == owner && Matches(declared, m.Method, runtime.OpenSignature(m.Index))).Take(2).ToArray() is not [var bad]) continue;
                     int token = bad.Method.MetadataToken;
                     string key = $"{image.Name}!0x{catalog.Methods[bad.Index].Token:X8}";
                     if (!bodies.Remove(token)) continue;
@@ -919,7 +919,7 @@ static class AssemblyRecovery
                 {
                     string key = $"{image.Name}!0x{catalog.Methods[j].Token:X8}";
                     if (!bodies.TryGetValue(member.MetadataToken, out var body)) continue;
-                    liftedStubs.Add(new(j, key, runtime.Name(catalog.Methods[j].Owner), member, runtime.Signature(j), body, initializers.GetValueOrDefault(member.MetadataToken), tiers[key]));
+                    liftedStubs.Add(new(j, key, runtime.Name(catalog.Methods[j].Owner), member, runtime.OpenSignature(j), body, initializers.GetValueOrDefault(member.MetadataToken), tiers[key]));
                 }
                 activeStubEdits = StubFiller.Plan(baselineCompilation, originals, liftedStubs, fieldLikeEventStubs, catalog, Selected);
                 foreach (var group in activeStubEdits.GroupBy(e => e.TreeIndex))
@@ -995,12 +995,12 @@ static class AssemblyRecovery
                     }
                     if (submission == null && (family || File.Exists(report)) && CompareScope(edits.Bytes) == null) continue;
                     string owner = runtime.Name(catalog.Methods[index].Owner);
-                    var signature = runtime.Signature(index);
+                    var signature = runtime.OpenSignature(index);
                     var selection = ModelBody.Select(edits.Compilation, owner, method, signature);
                     int treeIndex = submission == null || selection.Node == null ? -1 : edits.Compilation.SyntaxTrees.ToList().IndexOf(selection.Node.SyntaxTree);
                     if (submission == null && selection.Body == null) continue;
                     var children = family ? Group(key).Skip(1).Where(c => c.Identity.DeclaringType == owner).Select(c => indices[c.Key]).ToHashSet() : [];
-                    var locals = methods.Where(m => children.Contains(m.Index) && m.Method.Name.Contains(">g__", StringComparison.Ordinal)).Select(m => (m.Method, runtime.Signature(m.Index))).ToArray();
+                    var locals = methods.Where(m => children.Contains(m.Index) && m.Method.Name.Contains(">g__", StringComparison.Ordinal)).Select(m => (m.Method, runtime.OpenSignature(m.Index))).ToArray();
                     (Review? Review, object? Sites) Check(string response)
                     {
                         var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper, slices.StaticRootedFields, runtime.IsDevirtualizedCall), CompareScope, family || submission != null, locals, timings);
@@ -1233,7 +1233,7 @@ static class AssemblyRecovery
                                 int j = catalog.Types[i].Methods.Start + offset;
                                 var method = catalog.Methods[j];
                                 return member.MetadataName == method.Name && member.IsStatic == ((method.Flags & 16) != 0) &&
-                                    DeclarationJoin.Matches(member, runtime.Signature(j)) && DeclarationJoin.RefModes(member, method, catalog, runtime);
+                                    DeclarationJoin.Matches(member, runtime.OpenSignature(j)) && DeclarationJoin.RefModes(member, method, catalog, runtime);
                             }
                             issues.AddRange(DeclarationJoin.PropertyIssues(catalog, i, actualType, "candidate", Accessor));
                         }
@@ -1254,7 +1254,7 @@ static class AssemblyRecovery
                     }
                     string ownerName = runtime.Name(catalog.Methods[j].Owner);
                     var owner = candidate.GetTypeByMetadataName(aliases.Types.GetValueOrDefault(ownerName, ownerName));
-                    var actual = owner?.GetMembers(method.Name).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, method, runtime.Signature(j)));
+                    var actual = owner?.GetMembers(method.Name).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, method, runtime.OpenSignature(j)));
                     bool lambdaAliasMatched = false;
                     if (actual == null && aliases.LambdaMethods.TryGetValue(j, out var aliasedLambda))
                     {
@@ -1346,7 +1346,7 @@ static class AssemblyRecovery
                     }
                     string existingDraft = $"drafts/{folder}/0x{catalog.Methods[j].Token:X8}.txt";
                     if (session == null && draft == null && !bodies.ContainsKey(method.MetadataToken) && File.Exists(Path.Combine(dir, existingDraft))) draft = existingDraft;
-                    var proof = expressions.Contains(j) ? expressionAssembly?.GetTypeByMetadataName(runtime.Name(catalog.Methods[j].Owner))?.GetMembers(method.Name).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, method, runtime.Signature(j))) : null;
+                    var proof = expressions.Contains(j) ? expressionAssembly?.GetTypeByMetadataName(runtime.Name(catalog.Methods[j].Owner))?.GetMembers(method.Name).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, method, runtime.OpenSignature(j))) : null;
                     Dictionary<int, int>? pairedCalls = null;
                     if (proof != null && comparisons.TryGetValue(key, out var pairedFamily))
                         foreach (var (child, paired) in pairedFamily.Pairs)
@@ -1354,9 +1354,9 @@ static class AssemblyRecovery
                             int childIndex = indices[child];
                             var row = catalog.Methods[childIndex];
                             if (row.Owner != catalog.Methods[j].Owner || !row.Name.Contains(">g__", StringComparison.Ordinal)) continue;
-                            var encoded = proof.ContainingType.GetMembers(Declarations.Id(row.Name)[1..]).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, runtime.Signature(childIndex)));
+                            var encoded = proof.ContainingType.GetMembers(Declarations.Id(row.Name)[1..]).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, runtime.OpenSignature(childIndex)));
                             var target = candidate.GetTypeByMetadataName(paired.Identity.DeclaringType)?.GetMembers().OfType<IMethodSymbol>().SingleOrDefault(m => m.MetadataToken == paired.Identity.Token);
-                            if (encoded != null && target != null && Matches(target, encoded, runtime.Signature(childIndex))) (pairedCalls ??= [])[encoded.MetadataToken] = target.MetadataToken;
+                            if (encoded != null && target != null && Matches(target, encoded, runtime.OpenSignature(childIndex))) (pairedCalls ??= [])[encoded.MetadataToken] = target.MetadataToken;
                         }
                     bool equalExpression = proof != null && actual != null && IntegerParity.Matches(expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken, pairedCalls, allowTypedLocals: tables.ContainsKey(j) || bodies.ContainsKey(method.MetadataToken) || deterministicTier >= 1);
                     if (!equalExpression && fieldLeaves.Contains(j) && proof != null && actual != null && FieldParity.MissingSetterStore(key, reg.Entries[j] - pe.Base, expressionPe!, proof.MetadataToken, managedPe, actual.MetadataToken) is { } storeFinding)

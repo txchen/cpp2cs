@@ -127,6 +127,29 @@ sealed class BinarySample
         Word(1304, 0x100000001);
     }
 
+    public static BinarySample NestedGeneric()
+    {
+        var sample = new BinarySample();
+        sample.Generic(16, 88, false);
+        sample.Set(19, 0, sample.Name("Outer`1"));
+        sample.Set(19, 64, 0);
+        sample.Set(19, 72, 1);
+        sample.Tables[15].AddRange(BinarySample.Words(1));
+        sample.Tables[19].AddRange(BinarySample.Words(sample.Name("Inner`1"), 0, 5, 1, 2, -1, 2, 0x182,
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x02000002));
+        sample.Set(20, 12, 2);
+        sample.Tables[14].AddRange(BinarySample.Words(1, 2, 0, 2));
+        sample.Tables[12].AddRange(BinarySample.Words(2, sample.Name("TItem"), 65535, 0, 2, sample.Name("TKey"), 65535, 1));
+        sample.Set(5, 4, 1);
+        sample.Tables[5][30] = 2;
+        sample.Tables[10].AddRange(BinarySample.Words(sample.Name("key"), 0x08000002, 6));
+        sample.Pointer(1880, 1952);
+        sample.Data(1952, 1, 0, 0x120000);
+        sample.Pointer(1888, 1968);
+        sample.Data(1968, 3, 0, 0x130000);
+        return sample;
+    }
+
     public static void CheckDummy(BinarySample sample, Action<MetadataReader> check)
     {
         sample.Read((pe, m) =>

@@ -707,14 +707,14 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
         return DefaultValues.Read(metadata, row, code);
     }
 
-    string Decode(ulong p, HashSet<ulong> path, Dictionary<int, string> arguments)
+    string Decode(ulong p, HashSet<ulong> path, Dictionary<int, string> arguments, bool open = false)
     {
         if (path.Count >= 128 || !path.Add(p))
             throw Invalid("runtime types");
         try
         {
             uint bits = (uint)Integer(p + 8);
-            string Element() => Decode(pe.Word(p), path, arguments);
+            string Element() => Decode(pe.Word(p), path, arguments, open);
             string Parameter(bool method)
             {
                 int index = Integer(p);
@@ -723,7 +723,9 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
                 var parameter = metadata.GenericParameters[index];
                 if (metadata.Containers[parameter.Container].IsMethod != method)
                     throw Invalid("generic parameters");
-                return arguments.GetValueOrDefault(index, parameter.Name);
+                if (arguments.TryGetValue(index, out string? value)) return value;
+                if (open) throw Invalid("generic parameters");
+                return parameter.Name;
             }
             string ArrayType()
             {
@@ -731,13 +733,13 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
                 int rank = pe.Read(array + 8, 1, SectionCharacteristics.MemRead)[0];
                 if (rank is < 1 or > 32)
                     throw Invalid("array types");
-                return Decode(pe.Word(array), path, arguments) + "[" + (rank == 1 ? "*" : new string(',', rank - 1)) + "]";
+                return Decode(pe.Word(array), path, arguments, open) + "[" + (rank == 1 ? "*" : new string(',', rank - 1)) + "]";
             }
             string Generic()
             {
                 ulong generic = pe.Word(p);
-                string definition = Decode(pe.Word(generic), path, arguments);
-                return definition + Format(Arguments(pe.Word(generic + 8), path, arguments));
+                string definition = Decode(pe.Word(generic), path, arguments, open);
+                return definition + Format(Arguments(pe.Word(generic + 8), path, arguments, open));
             }
             string value = ((bits >> 16) & 255) switch
             {
@@ -776,14 +778,14 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
 
     static string Format(string[] args) => args.Length == 0 ? "" : "<" + string.Join(",", args) + ">";
 
-    string[] Arguments(ulong p, HashSet<ulong> path, Dictionary<int, string> arguments)
+    string[] Arguments(ulong p, HashSet<ulong> path, Dictionary<int, string> arguments, bool open = false)
     {
         int count = Integer(p);
         if (count <= 0 || count > 65535)
             throw Invalid("generic instances");
         ulong array = pe.Word(p + 8);
         pe.Read(array, count * 8, SectionCharacteristics.MemRead);
-        return Enumerable.Range(0, count).Select(i => Decode(pe.Word(array + 8u * (uint)i), path, arguments)).ToArray();
+        return Enumerable.Range(0, count).Select(i => Decode(pe.Word(array + 8u * (uint)i), path, arguments, open)).ToArray();
     }
 
     string Bind(int instance, int container, Dictionary<int, string> arguments)
@@ -809,12 +811,8 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
 
     public string Method(int index, int classInst = -1, int methodInst = -1) => Signature(index,classInst,methodInst).ToString();
 
-    public string OpenMethod(int index)
+    Dictionary<int, string> OpenArguments(int owner, int methodContainer = -1)
     {
-        if ((uint)index >= metadata.Methods.Length)
-            throw Invalid("methods");
-        var m = metadata.Methods[index];
-        string owner = Name(m.Owner);
         Dictionary<int, string> arguments = [];
         void BindOpen(int container, string prefix)
         {
@@ -823,10 +821,29 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
             for (int i = 0; i < parameters.Count; i++)
                 arguments.Add(parameters.Start + i, prefix + i);
         }
-        for (int type = m.Owner; type >= 0; type = Declaring(type))
+        HashSet<int> path = [];
+        int type = owner;
+        do
+        {
+            if ((uint)type >= metadata.Types.Length || path.Count >= 128 || !path.Add(type))
+                throw Invalid("types");
             BindOpen(metadata.Types[type].Container, "!");
-        BindOpen(m.Container, "!!");
-        return DecodeMethod(m, owner, m.Name, arguments).ToString();
+            type = Declaring(type);
+        } while (type >= 0);
+        BindOpen(methodContainer, "!!");
+        return arguments;
+    }
+
+    public string OpenType(int owner, int type) => Decode(Descriptor(type), [], OpenArguments(owner), open: true);
+
+    public string OpenMethod(int index) => OpenSignature(index).ToString();
+
+    public MethodSignature OpenSignature(int index)
+    {
+        if ((uint)index >= metadata.Methods.Length)
+            throw Invalid("methods");
+        var m = metadata.Methods[index];
+        return DecodeMethod(m, Name(m.Owner), m.Name, OpenArguments(m.Owner, m.Container), open: true);
     }
 
     public MethodSignature Signature(int index, int classInst = -1, int methodInst = -1)
@@ -840,10 +857,10 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
         return DecodeMethod(m, Name(m.Owner) + classArguments, m.Name + methodArguments, arguments);
     }
 
-    MethodSignature DecodeMethod(MethodRow m, string owner, string method, Dictionary<int, string> arguments)
+    MethodSignature DecodeMethod(MethodRow m, string owner, string method, Dictionary<int, string> arguments, bool open = false)
     {
         var image = metadata.Images[metadata.TypeImages[m.Owner]];
-        string Bound(int i) => Decode(Descriptor(i), [], arguments);
+        string Bound(int i) => Decode(Descriptor(i), [], arguments, open);
         var parameters = Enumerable.Range(Math.Max(0, m.Parameters.Start), m.Parameters.Count).Select(i => Bound(metadata.Parameters[i].Type));
         return new($"{image.Name}!{owner}::{method}", parameters.ToArray(), Bound(m.Result), arguments.Values.ToArray());
     }

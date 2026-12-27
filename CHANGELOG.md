@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.35.1
+
+- Match generic parameters by position when pairing declarations. A nested type can use a different name for an inherited parameter. Keep type parameters (`!n`) distinct from method parameters (`!!n`).
+
 ## 0.35.0
 
 - Recover Win64 `new T(...)` when a class slot, allocation result and bound constructor identify the same object. Keep one local for later calls, stores and returns.

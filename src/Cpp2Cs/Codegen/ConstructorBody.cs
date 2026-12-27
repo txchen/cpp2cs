@@ -49,13 +49,13 @@ record ConstructorBody(string Initializer, string Body)
             string? Name(ITypeSymbol? type) => type?.ToDisplayString(format).Replace("global::", "", StringComparison.Ordinal);
             if (owner == Name(method.ContainingType))
             {
-                if (DeclarationJoin.Matches(method, runtime.Signature(target))) return null;
+                if (DeclarationJoin.Matches(method, runtime.OpenSignature(target))) return null;
                 chain = "this";
             }
             else if (owner == Name(method.ContainingType.BaseType)) chain = "base";
             else return null;
             var targetOwner = chain == "this" ? method.ContainingType : method.ContainingType.BaseType;
-            targetCtor = targetOwner?.InstanceConstructors.SingleOrDefault(c => DeclarationJoin.Matches(c, runtime.Signature(target)));
+            targetCtor = targetOwner?.InstanceConstructors.SingleOrDefault(c => DeclarationJoin.Matches(c, runtime.OpenSignature(target)));
         }
         else if (targets.Length == 0 && method.ContainingType.BaseType is { IsGenericType: true } genericBase)
         {
