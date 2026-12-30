@@ -10,6 +10,141 @@ namespace Cpp2Cs.Tests;
 public partial class ParityTests
 {
     [Fact]
+    public void CheckExplicitStorageAndInlinedGettersAgainstTheActualAccess()
+    {
+        using var pe = Compile("""
+            class Sample {
+                int size, other;
+                public int Size { get => size; set => size = value; }
+                public int Other => other;
+                int Read() => Size;
+                int Wrong() => Other;
+                int WrongReceiver(Sample next) => next.Size;
+                void Write(int value) => Size = value;
+                void WrongTarget(Sample next, int value) => next.Size = value;
+                void Drop(int value) => other = value;
+            }
+            """);
+        Finding[] Check(string method, OpAccess access, string field = "<Size>k__BackingField") =>
+            FieldParity.Compare(Body(1) with { Fields = [new FieldAccess(128, "this", field, "System.Int32", access, null) { DeclaringType = "Sample" }] },
+                128, pe, Token(pe, method));
+        Assert.Empty(Check("Read", OpAccess.Read));
+        Assert.Empty(Check("Read", OpAccess.Read, "size"));
+        Assert.Empty(Check("Write", OpAccess.Write));
+        Assert.Equal("FIELD_MISSING", Assert.Single(Check("Wrong", OpAccess.Read)).Code);
+        Assert.Equal("FIELD_MISSING", Assert.Single(Check("WrongReceiver", OpAccess.Read)).Code);
+        Assert.Equal("FIELD_WRITE_MISSING", Assert.Single(Check("Drop", OpAccess.Write)).Code);
+        Assert.Equal("FIELD_WRITE_MISSING", Assert.Single(Check("WrongTarget", OpAccess.Write)).Code);
+        Assert.Equal("FIELD_WRITE_MISSING", Assert.Single(Check("Read", OpAccess.Write)).Code);
+    }
+
+    [Fact]
+    public void RequireOriginalGetterEvidenceForRenamedStorage()
+    {
+        using var pe = Compile("""
+            class Sample {
+                public int Size { get; }
+                static int Read(Sample a, Sample b) => a.Size;
+            }
+            """);
+        var read = new FieldAccess(128, "arg0", "length", "System.Int32", OpAccess.Read, null) { DeclaringType = "Sample" };
+        var getter = Body(2) with { Fields = [read with { Receiver = "this" }] };
+        Finding[] Check(FieldAccess field) => FieldParity.Compare(Body(1) with { Fields = [field] }, 128, pe, Token(pe, "Read"),
+            resolveOriginal: name => name == "Example.dll!Sample::get_Size()->System.Int32" ? getter : null);
+        Assert.Empty(Check(read));
+        Assert.Single(Check(read with { Receiver = "arg1" }));
+        Assert.Single(Check(read with { Field = "width" }));
+    }
+
+    [Theory]
+    [InlineData("m_text", "text")]
+    [InlineData("m_fontColor", "color")]
+    public void MatchTextGetterOnTheSameReceiver(string field, string property)
+    {
+        using var pe = Compile($$"""
+            namespace TMPro {
+                class Label {
+                    public virtual int {{property}} => 0;
+                    static int Read(Label a, Label b) => a.{{property}};
+                }
+            }
+            """, "Unity.TextMeshPro");
+        Finding[] Check(string receiver, string name) => FieldParity.Compare(Body(1) with
+        {
+            Fields = [new FieldAccess(128, receiver, name, "System.Int32", OpAccess.Read, null) { DeclaringType = "TMPro.Label" }]
+        }, 128, pe, Token(pe, "Read"));
+        Assert.Empty(Check("arg0", field));
+        Assert.Single(Check("arg1", field));
+        Assert.Single(Check("arg0", "m_other"));
+    }
+
+    [Fact]
+    public void IgnoreOnlyNumberedLambdaCachesAndEquivalentConstants()
+    {
+        using var pe = Compile("""
+            class Sample {
+                static string Empty() => "";
+                static decimal Zero() => 0m;
+                static decimal One() => 1m;
+                static decimal Construct() => new decimal(1);
+                static int Number() => 1;
+            }
+            """);
+        Finding[] Check(string method, string owner, string name) => FieldParity.Compare(Body(1) with
+        {
+            Fields = [new FieldAccess(128, "static", name, owner, OpAccess.Read, null) { DeclaringType = owner }]
+        }, 128, pe, Token(pe, method));
+        Assert.Empty(Check("Empty", "Sample+<>c", "<>9__12_0"));
+        Assert.Single(Check("Empty", "Sample+<>c", "<>9"));
+        Assert.Single(Check("Empty", "Sample", "<>9__12_0"));
+        Assert.Empty(Check("Empty", "System.String", "Empty"));
+        Assert.Single(Check("Number", "System.String", "Empty"));
+        Assert.Empty(Check("Zero", "System.Decimal", "Zero"));
+        Assert.Empty(Check("One", "System.Decimal", "One"));
+        Assert.Empty(Check("Construct", "System.Decimal", "One"));
+        Assert.Single(Check("Zero", "System.Decimal", "One"));
+        Assert.Single(Check("Number", "System.Decimal", "One"));
+    }
+
+    [Fact]
+    public void FollowOnlyDelegatesConstructedInTheComparedMethod()
+    {
+        using var pe = Compile("""
+            class Sample {
+                static System.Func<string> Cached() => () => "inside";
+                static System.Func<string> Captured(string value) => () => value + "inside";
+                static System.Func<string> Changed() => () => "outside";
+            }
+            """);
+        var native = Body(1) with { StringReads = [new("usage", "inside")] };
+        Finding[] Check(string name) => IlCalls.Compare(native, 128, pe, Token(pe, name));
+        Assert.Empty(Check("Cached"));
+        Assert.Empty(Check("Captured"));
+        Assert.Equal("CONST_STRING_MISSING", Assert.Single(Check("Changed")).Code);
+    }
+
+    [Fact]
+    public void ReplaceNeedsTheSameTwoCharactersInOrder()
+    {
+        using var pe = Compile("""
+            class Sample {
+                static string Text(string s) => s.Replace("a", "b");
+                static string Characters(string s) => s.Replace('a', 'b');
+                static string Changed(string s) => s.Replace('a', 'c');
+                static string Reversed(string s) => s.Replace('b', 'a');
+                static string Longer(string s) => s.Replace("aa", "b");
+            }
+            """);
+        Finding[] Check(string original, string candidate) => IlCalls.Compare(
+            CilContract.Read(pe, MetadataTokens.MethodDefinitionHandle(Token(pe, original) & 0xffffff)), 0, pe, Token(pe, candidate));
+        Assert.Empty(Check("Text", "Characters"));
+        Assert.Empty(Check("Characters", "Text"));
+        Assert.Contains(Check("Text", "Changed"), f => f.Code == "CONST_STRING_MISSING" && f.Expected == "b");
+        Assert.Contains(Check("Text", "Reversed"), f => f.Code == "CONST_STRING_MISSING");
+        Assert.Contains(Check("Longer", "Characters"), f => f.Code == "CONST_STRING_MISSING" && f.Expected == "aa");
+    }
+
+    [Fact]
     public void CountOnlyUnavoidableCallsWithoutLoopsOrHelpers()
     {
         using var pe = Compile("""

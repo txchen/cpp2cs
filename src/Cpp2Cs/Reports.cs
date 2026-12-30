@@ -19,6 +19,8 @@ record Finding(
     bool Baselined
 );
 
+record TrimmedFindings(ScopeTrim Rule, Finding[] Findings);
+
 record Review(
     string Method,
     string Reason,
@@ -27,7 +29,11 @@ record Review(
     string[] Diagnostics,
     Finding[] Findings,
     string[] Unresolved
-);
+)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TrimmedFindings? ScopeTrimmed { get; init; }
+}
 
 record Report(
     int SchemaVersion,
@@ -39,6 +45,10 @@ record Report(
     Review[] Items
 )
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? MetadataImages { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ScopeTrimsSha256 { get; init; }
     public Dictionary<string, string>? CandidateAssemblies { get; init; }
     public Dictionary<string, int>? Coverage { get; init; }
     public Dictionary<string, int>? RuleComparisons { get; init; }
@@ -151,8 +161,10 @@ static class Reports
         throw new InvalidDataException("Use the same assembly set for this workspace.");
     }
 
-    public static T Load<T>(string path) =>
-        JsonSerializer.Deserialize<T>(File.ReadAllBytes(path), Options)
+    public static T Load<T>(string path) => Load<T>(File.ReadAllBytes(path));
+
+    public static T Load<T>(ReadOnlySpan<byte> data) =>
+        JsonSerializer.Deserialize<T>(data, Options)
         ?? throw new InvalidDataException("Expected a JSON object.");
 
     public static void Print(object value) => Console.WriteLine(JsonSerializer.Serialize(value, Options));
@@ -162,7 +174,7 @@ static class Reports
 
     public static void SaveRecovery(string path, Report report, Dictionary<string, string> candidates,
         int declarations, int available, int direct, int generic, int paired, int partial, int incomplete,
-        IEnumerable<string> checks, Dictionary<string, int>? rejections)
+        IEnumerable<string> checks, Dictionary<string, int>? rejections, VerifyScope? scope = null)
     {
         var coverage = new Dictionary<string, int>
         {
@@ -172,10 +184,13 @@ static class Reports
             ["proven"] = report.Passed, ["unpaired"] = report.Checked - paired,
             ["opaque_or_incomplete"] = incomplete, ["unresolved"] = report.Checked - report.Passed
         };
+        if (scope?.Rules != null)
+            coverage["scope_trimmed"] = report.Items.Sum(i => i.ScopeTrimmed?.Findings.Length ?? 0);
         var rules = checks.CountBy(code => code).ToDictionary();
         foreach (string code in ParityCatalog.Rules.Keys) rules.TryAdd(code, 0);
         Save(path, report with
         {
+            MetadataImages = scope?.MetadataImages, ScopeTrimsSha256 = scope?.ScopeTrimsSha256,
             CandidateAssemblies = candidates, Coverage = coverage,
             RuleComparisons = rules.OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary(), LiftRejections = rejections
         });
@@ -207,6 +222,7 @@ static class Reports
             || prior.Input.MetadataSha256 != input.MetadataSha256
             || !HashText(prior.Input.ReferencesSha256)
             || !HashText(prior.PolicyHash)
+            || prior.ScopeTrimsSha256 != null && !HashText(prior.ScopeTrimsSha256)
             || prior.Scope != "all" && !methods.Contains(prior.Scope) && !isTypeScope
             || prior.Checked != (prior.Scope == "all" ? methods.Count : family?.Count ?? 1)
             || prior.Passed < 0 || prior.Passed > prior.Checked
@@ -220,7 +236,9 @@ static class Reports
                 item == null
                 || !methods.Contains(item.Method) && !types.Contains(item.Method)
                 || prior.Scope != "all" && !(family?.Contains(item.Method) ?? (item.Method == prior.Scope)) && declaringTypes?.Contains(item.Method) != true
-                || item.Reason is not ("draft" or "unknown" or "unpaired" or "compile" or "parity")
+                || item.Reason is not ("draft" or "unknown" or "unpaired" or "compile" or "parity" or "scope_trimmed")
+                || item.ScopeTrimmed != null && (prior.ScopeTrimsSha256 == null || item.ScopeTrimmed.Findings.Length == 0 || item.Findings.Length != 0)
+                || item.Reason == "scope_trimmed" && (item.ScopeTrimmed == null || item.Diagnostics.Length != 0 || item.Unresolved.Length != 0)
                 || item.Attempts is < 0 or > 3
                 || item.Diagnostics.Any(v => v == null)
                 || item.Unresolved.Any(v => v == null)
@@ -228,7 +246,7 @@ static class Reports
                     && (Path.IsPathRooted(item.Draft) || item.Draft.Split('/', '\\').Contains(".."))
             )
                 throw new InvalidDataException("Invalid review entry.");
-            foreach (var finding in item.Findings)
+            foreach (var finding in item.Findings.Concat(item.ScopeTrimmed?.Findings ?? []))
                 if (
                     finding == null
                     || finding.Code == null || !ParityCatalog.Rules.TryGetValue(finding.Code, out var rule) || !rule.Allows(finding.Severity)
@@ -243,19 +261,31 @@ static class Reports
         }
     }
 
-    public static void Triage(List<Review> items, HashSet<Entry> known, bool showCounts, string? baselineOutput, Input input, string policy, bool complete, Func<Entry, bool> compared)
+    public static void Triage(List<Review> items, HashSet<Entry> known, bool showCounts, string? baselineOutput, Input input, string policy, bool complete, Func<Entry, bool> compared, VerifyScope? scope = null)
     {
         var reasons = known.ToDictionary(e => e with { Reason = null }, e => e.Reason);
         HashSet<Entry> current = [];
         for (int i = 0; i < items.Count; i++)
         {
             var review = items[i];
-            items[i] = review with { Findings = [.. review.Findings.Select(f =>
+            Finding[] findings = [.. review.Findings.Select(f =>
             {
                 var entry = new Entry(review.Method, f.Code, f.Fingerprint);
                 current.Add(entry);
                 return f with { Baselined = reasons.ContainsKey(entry) };
-            })] };
+            })];
+            if (findings.Length != 0 && scope?.Rules?.GetValueOrDefault(review.Method) is { } rule)
+                items[i] = review with
+                {
+                    Reason = review is { Reason: "parity", Diagnostics.Length: 0, Unresolved.Length: 0 } ? "scope_trimmed" : review.Reason,
+                    Findings = [], ScopeTrimmed = new(rule, findings)
+                };
+            else items[i] = review with { Findings = findings };
+        }
+        if (scope?.Rules is { } rules)
+        {
+            current.RemoveWhere(e => rules.ContainsKey(e.Method));
+            foreach (var entry in reasons.Keys.Where(e => rules.ContainsKey(e.Method))) reasons.Remove(entry);
         }
         if (showCounts)
             Console.WriteLine($"known {current.Intersect(reasons.Keys).Count()}; new {current.Except(reasons.Keys).Count()}; resolved {reasons.Keys.Except(current).Count(compared)}");

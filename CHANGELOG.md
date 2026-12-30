@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.36.0
+
+- Add a Unity 6 recovery gates reference to the `cpp2cs` skill.
+- Fix `verify` for implicit struct constructors that Roslyn reports with token 0. Match local function state machines in `ManagedSelector`.
+- Add `--scope-trims` to `check-reachability` and `verify`. Report trimmed results separately. Use `check-reachability --zero-nie` to detect `NotImplementedException` throws even in trimmed or uncalled methods.
+- Select images with `verify --only-assemblies`. Report changes to Unity serialized field order as `META_SERIALIZED_FIELD_ORDER` (HIGH).
+- Reduce false findings in `cpp2cs.m4.24` for strings in bound lambdas, equivalent single-character `String.Replace` calls and URP field types that moved out of the experimental namespace. Rebuild older baselines.
+
 ## 0.35.1
 
 - Match generic parameters by position when pairing declarations. A nested type can use a different name for an inherited parameter. Keep type parameters (`!n`) distinct from method parameters (`!!n`).

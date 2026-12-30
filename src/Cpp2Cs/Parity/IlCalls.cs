@@ -92,7 +92,7 @@ static class IlCalls
         bool hasEmptyArrayAlloc = CalleeEquivalence.HasEmptyArrayAllocation(decoded);
         bool Local(string name) => name.StartsWith(direct.Identity.Image + "!", StringComparison.Ordinal);
         if (checkStrings && !calls.Any(Local) && !nativeTargets.Any(Local))
-            stringFindings = direct.Flow.Length > 1 && direct.Usages.Any(u => u.Usage.Kind == 5)
+            stringFindings = direct.Delegates.Length != 0 || direct.Flow.Length > 1 && direct.Usages.Any(u => u.Usage.Kind == 5)
                 ? LiteralParity.Strings(contract, pe, handle, [new([], direct, [], decoded, [], [])], imageBase, options, diagnosticSlot, originalPe)
                 : LiteralParity.Strings(contract, direct, imageBase, options, diagnosticSlot);
         else if (checkStrings || calls.Any(Local) && (calls.Any(CandidateOnly) || nativeTargets.Except(calls).Any()))
@@ -143,7 +143,7 @@ static class IlCalls
         bool Matches(IGrouping<string, CallSite> group)
         {
             string expectedBcl = NormalizeBcl(group.Key);
-            return calls.Contains(group.Key) || bclCalls.Contains(expectedBcl) ||
+            return calls.Contains(group.Key) || bclCalls.Contains(expectedBcl) || group.All(c => LiteralParity.MatchesReplace(c, direct.Calls)) ||
                 CalleeEquivalence.Inherited(group.Key, calls, reader, names, candidateAssembly) ||
                 group.All(c => c.EquivalentGetter != null && calls.Contains(c.EquivalentGetter)) ||
                 CalleeEquivalence.Matches(group.Key, expectedBcl, calls, hasEmptyArrayAlloc) ||

@@ -25,6 +25,211 @@ public sealed class ReachabilityTests : IDisposable
     int Run(params string[] options) => Program.Main(["check-reachability", "--dll-dir", dir, "--json", Json, "--tsv", Tsv, .. options]);
     JsonElement Report() => JsonSerializer.Deserialize<JsonElement>(File.ReadAllBytes(Json));
 
+    string Trims(string text)
+    {
+        string path = Path.Combine(dir, "trims.json");
+        File.WriteAllText(path, text);
+        return path;
+    }
+
+    [Fact]
+    public void MatchExactKeysAndNamespaceSegmentsOnly()
+    {
+        const string owner = "Library.dll!Tools.Editor.Panel";
+        const string method = owner + "::Show()->System.Void";
+        var exact = new ScopeTrim(Method: method);
+        Assert.True(exact.Matches(method, owner));
+        Assert.False(exact.Matches(owner + "::Show(System.Int32)->System.Void", owner));
+        var type = new ScopeTrim(Type: owner);
+        Assert.True(type.Matches(method, owner));
+        Assert.False(type.Matches("", owner + "+Nested"));
+        var prefix = new ScopeTrim(NamespacePrefix: "Tools.Editor");
+        Assert.True(prefix.Matches(method, owner));
+        Assert.True(prefix.Matches("", "Library.dll!Tools.Editor.Windows.Panel"));
+        Assert.False(prefix.Matches("", "Library.dll!Tools.EditorTools.Panel"));
+    }
+
+    [Fact]
+    public void AcceptExactLocalFunctionStateMachineSelectors()
+    {
+        static ScopeTrims Load(string name)
+        {
+            string type = "Library.dll!Demo.Worker+" + name;
+            return ScopeTrims.Load(JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schemaVersion = 1,
+                trims = new object[] { new { type }, new { method = type + "::MoveNext()->System.Void" } }
+            }));
+        }
+
+        Assert.Equal(2, Load("<<RunAsync>g__Watch|0>d").Trims.Length);
+        Assert.Equal(2, Load("<<RunAsync>g__Watch|1_0>d").Trims.Length);
+        foreach (string local in new[] { "*|0", "Watch?|0", "Watch |0", "|0", "Watch|", "Watch|0_", "Watch|0|1" })
+            Assert.Throws<InvalidDataException>(() => Load($"<<RunAsync>g__{local}>d"));
+    }
+
+    [Fact]
+    public void KeepTrimmedWitnessesAndBlockUnmatchedOverloads()
+    {
+        Build("Library", """
+            namespace Tools.Editor.Windows { public class View { void Open() => throw new System.NotSupportedException(); } }
+            public class Widget { public static void Run() => throw new System.NotImplementedException(); }
+            """);
+        Build("Assembly-CSharp", """
+            class Entry {
+                void Start() => Widget.Run();
+                void Run() => throw new System.NotImplementedException();
+                void Run(int id) => throw new System.NotImplementedException();
+            }
+            """);
+        Assert.Equal(2, Run());
+        Assert.False(Report().TryGetProperty("scope_trimmed", out _));
+        Assert.False(Report().GetProperty("counts").TryGetProperty("not_implemented_throws", out _));
+        Assert.Equal("bucket\tmethod\tpath", File.ReadLines(Tsv).First());
+        string path = Trims("""
+            {"schemaVersion":1,"trims":[
+              {"type":"Library.dll!Widget","reason":"Optional component"},
+              {"namespacePrefix":"Tools.Editor"},
+              {"method":"Assembly-CSharp.dll!Entry::Run()->System.Void"}
+            ]}
+            """);
+        Assert.Equal(2, Run("--scope-trims", path));
+        var report = Report();
+        Assert.Equal(Reports.Hash(File.ReadAllBytes(path)), report.GetProperty("input").GetProperty("scopeTrimsSha256").GetString());
+        Assert.Equal(3, report.GetProperty("counts").GetProperty("scope_trimmed").GetInt32());
+        var blocked = Assert.Single(report.GetProperty("items").EnumerateArray());
+        Assert.Equal("Assembly-CSharp.dll!Entry::Run(System.Int32)->System.Void", blocked.GetProperty("method").GetString());
+        var trimmed = report.GetProperty("scope_trimmed").EnumerateArray().ToArray();
+        Assert.Contains(trimmed, i => i.GetProperty("originalBucket").GetString() == "third_party_uncalled_roots");
+        var widget = Assert.Single(trimmed, i => i.GetProperty("method").GetString()!.Contains("Widget::Run"));
+        Assert.Equal("Optional component", widget.GetProperty("rule").GetProperty("reason").GetString());
+        Assert.Equal(2, widget.GetProperty("path").GetArrayLength());
+        Assert.Contains("scope_trimmed\tLibrary.dll!Widget::Run()", File.ReadAllText(Tsv));
+        Assert.Contains("game_reachable_unrecovered\tOptional component", File.ReadAllText(Tsv));
+    }
+
+    [Theory]
+    [InlineData("{")]
+    [InlineData("""{"schemaVersion":2,"trims":[]}""")]
+    [InlineData("""{"schemaVersion":1,"trims":[null]}""")]
+    [InlineData("""{"schemaVersion":1,"trims":[{"typo":"Library.dll!View"}]}""")]
+    [InlineData("""{"schemaVersion":1,"trims":[{"type":"Library.dll!View","namespacePrefix":"Tools"}]}""")]
+    [InlineData("""{"schemaVersion":1,"trims":[{"namespacePrefix":""}]}""")]
+    [InlineData("""{"schemaVersion":1,"trims":[{"method":"Run"}]}""")]
+    [InlineData("""{"schemaVersion":1,"trims":[{"type":"Library.dll!View","reason":42}]}""")]
+    public void RejectMalformedTrimRules(string manifest)
+    {
+        Build("Assembly-CSharp", "class Entry {}");
+        Assert.Equal(1, Run("--scope-trims", Trims(manifest)));
+        Assert.False(File.Exists(Json));
+    }
+
+    [Fact]
+    public void RejectDuplicateSelectorsEvenWhenReasonsDiffer()
+    {
+        string path = Trims("""
+            {"schemaVersion":1,"trims":[{"namespacePrefix":"Tools"},{"namespacePrefix":"Tools","reason":"Editor"}]}
+            """);
+        var error = Assert.Throws<InvalidDataException>(() => ScopeTrims.Load(File.ReadAllBytes(path)));
+        Assert.Contains("Duplicate --scope-trims selector", error.Message);
+        Assert.Equal(1, Run("--scope-trims", path));
+    }
+
+    [Theory]
+    [InlineData("throw new NotImplementedException { Source = GetSource() };")]
+    [InlineData("throw (flag ? (Exception)new NotSupportedException() : new NotImplementedException());")]
+    [InlineData("throw new PendingFeature();")]
+    [InlineData("throw new PendingFeature { Id = 3 };")]
+    [InlineData("throw error;")]
+    public void ZeroNieFollowsThrownObjectsAcrossBranchesInitializersAndBaseClasses(string statement)
+    {
+        Build("Support", """
+            public class Unfinished : System.NotImplementedException {}
+            public class PendingFeature : Unfinished { public int Id; }
+            """);
+        Build("Library", $$"""
+            using System;
+            class Worker {
+                string GetSource() => "worker";
+                void Run(bool flag, PendingFeature error) { {{statement}} }
+            }
+            """);
+        Build("Assembly-CSharp", "class Entry {}");
+        Assert.Equal(0, Run());
+        var rows = File.ReadAllText(Tsv);
+        Assert.Equal(2, Run("--zero-nie"));
+        var method = Assert.Single(Report().GetProperty("not_implemented_throws").EnumerateArray());
+        Assert.Contains("Worker::Run(", method.GetString());
+        Assert.Equal(rows, File.ReadAllText(Tsv));
+    }
+
+    [Fact]
+    public void ZeroNieSeparatesUnsupportedSubclassesAndInitializerArgumentsFromThrownObjects()
+    {
+        Build("Library", """
+            using System;
+            class Guard : NotSupportedException {}
+            class PlatformGuard : PlatformNotSupportedException {}
+            class Worker {
+                void Read() => throw new Guard { Source = new NotImplementedException().Message };
+                void Run() => throw new PlatformGuard();
+            }
+            """);
+        Build("Assembly-CSharp", "class Entry {}");
+        Assert.Equal(0, Run("--zero-nie"));
+        Assert.Empty(Report().GetProperty("not_implemented_throws").EnumerateArray());
+        Assert.Equal(2, Report().GetProperty("not_supported_throws").GetArrayLength());
+    }
+
+    [Fact]
+    public void ZeroNieSkipsFrameworkAndEngineThrowsButChecksUncalledProjectLibraries()
+    {
+        const string source = "class Worker { void Run() => throw new System.NotImplementedException(); }";
+        Build("Assembly-CSharp", "class Entry {}");
+        Build("System.Fake", source);
+        Build("UnityEngine.Fake", source);
+        Assert.Equal(0, Run("--zero-nie"));
+        Assert.Equal(2, Report().GetProperty("counts").GetProperty("third_party_uncalled_roots").GetInt32());
+
+        Build("UnityTools", source);
+        Assert.Equal(2, Run("--zero-nie"));
+        var method = Assert.Single(Report().GetProperty("not_implemented_throws").EnumerateArray());
+        Assert.Equal("UnityTools.dll!Worker::Run()->System.Void", method.GetString());
+    }
+
+    [Fact]
+    public void ZeroNieCountsThrowsEvenOutsideTheGraphButNotConstructionOrUnsupportedGuards()
+    {
+        Build("Library", """
+            using System;
+            class Worker {
+                void Read(NotImplementedException error) => throw error;
+                void Run(bool ready) {
+                    if (!ready) throw new NotImplementedException("pending");
+                    throw new NotSupportedException();
+                }
+                Exception Make() => new NotImplementedException();
+            }
+            """);
+        Build("Assembly-CSharp", "class Entry {}");
+        Assert.Equal(0, Run());
+        Assert.Equal(2, Run("--zero-nie"));
+        var report = Report();
+        Assert.Equal(2, report.GetProperty("counts").GetProperty("not_implemented_throws").GetInt32());
+        Assert.DoesNotContain(report.GetProperty("not_implemented_throws").EnumerateArray(), m => m.GetString()!.Contains("Make"));
+        Assert.Contains("::Run(", Assert.Single(report.GetProperty("not_supported_throws").EnumerateArray()).GetString());
+    }
+
+    [Fact]
+    public void ZeroNieAcceptsANativeUnsupportedGuard()
+    {
+        Build("Sample", "public static class DoubleConstReturnSample { public static double Read() => throw new System.NotSupportedException(); }");
+        Assert.Equal(0, NativeThrow("NotSupportedException", "always").Files((binary, metadata) =>
+            Run("--binary", binary, "--metadata", metadata, "--game-assemblies", "Sample", "--zero-nie")));
+        Assert.Equal(0, Report().GetProperty("counts").GetProperty("not_implemented_throws").GetInt32());
+        Assert.Equal(1, Report().GetProperty("counts").GetProperty("native_intentional").GetInt32());
+    }
+
     const string Guid = "abcdef1234567890abcdef1234567890";
     string Project => Path.Combine(dir, "Project");
 
@@ -612,7 +817,22 @@ public sealed class ReachabilityTests : IDisposable
             string[] pair = ["--binary", binary, "--metadata", metadata];
             Assert.Equal(exit, Run(pair));
             Assert.Equal(bucket, Assert.Single(Report().GetProperty("items").EnumerateArray()).GetProperty("bucket").GetString());
-            if (!reachable) Assert.Equal(2, Run([.. pair, "--strict-third-party"]));
+            if (!reachable)
+            {
+                Assert.Equal(2, Run([.. pair, "--strict-third-party"]));
+                string empty = Trims("""{"schemaVersion":1,"trims":[]}""");
+                Assert.Equal(2, Run([.. pair, "--strict-third-party", "--scope-trims", empty]));
+                string matched = Trims("""{"schemaVersion":1,"trims":[{"type":"Sample.dll!DoubleConstReturnSample"}]}""");
+                Assert.Equal(0, Run([.. pair, "--strict-third-party", "--scope-trims", matched]));
+                Assert.Equal(bucket, Report().GetProperty("scope_trimmed")[0].GetProperty("originalBucket").GetString());
+            }
+            if (bucket == "native_conditional_throw")
+            {
+                string trims = Trims("""{"schemaVersion":1,"trims":[{"type":"Sample.dll!DoubleConstReturnSample"}]}""");
+                Assert.Equal(0, Run([.. pair, "--scope-trims", trims]));
+                Assert.Equal(bucket, Report().GetProperty("scope_trimmed")[0].GetProperty("originalBucket").GetString());
+                Assert.Equal(2, Run([.. pair, "--scope-trims", trims, "--zero-nie"]));
+            }
             return 0;
         });
     }

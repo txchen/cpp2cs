@@ -199,7 +199,7 @@ sealed record GeneratedAliases(
         return true;
     }
 
-    static bool IsLambdaContainerName(string fullMetadataName)
+    internal static bool IsLambdaContainerName(string fullMetadataName)
     {
         int plus = fullMetadataName.LastIndexOf('+');
         if (plus <= 0 || plus + 1 >= fullMetadataName.Length) return false;

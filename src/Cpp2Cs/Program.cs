@@ -27,9 +27,9 @@ public static class Program
         ["slice"] = "--method --methods-file --out --compact --context --pseudo --timings",
         ["lift"] = "--timings --assembly --out --method --tier --fill-stubs --stats --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity --check-extra-game-calls",
         ["apply"] = "--timings --assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity --check-extra-game-calls",
-        ["check-reachability"] = "--dll-dir --project --game-assemblies --binary --metadata --json --tsv --strict-third-party --roots-file",
+        ["check-reachability"] = "--dll-dir --project --game-assemblies --binary --metadata --json --tsv --strict-third-party --roots-file --scope-trims --zero-nie",
         ["check-method"] = "--stdio --method --in --assemblies --assembly --assembly-alias --references --config --include-debug --check-float-multiplicity --check-extra-game-calls --timings",
-        ["verify"] = "--timings --assembly-alias --assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
+        ["verify"] = "--timings --scope-trims --only-assemblies --assembly-alias --assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
     };
 
     public static int Main(string[] args)
@@ -99,7 +99,7 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key == "--json" && verb is not ("audit-assets" or "inspect") || key is not ("--stdio" or "--summary" or "--compact" or "--context" or "--pseudo" or "--timings" or "--stats" or "--require-coverage" or "--require-original-coverage" or "--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
+            if (key == "--json" && verb is not ("audit-assets" or "inspect") || key is not ("--stdio" or "--summary" or "--compact" or "--context" or "--pseudo" or "--timings" or "--stats" or "--require-coverage" or "--require-original-coverage" or "--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--zero-nie" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -142,7 +142,7 @@ public static class Program
         if (verb == "provenance")
             return Provenance.Run(inputs, Arg("--out"), Arg("--json"), values.ContainsKey("--fail-on-missing"), values.ContainsKey("--fail-on-hand"), Arg("--methods-out"));
         if (verb == "check-reachability")
-            return Reachability.Run(Need("--dll-dir"), gameAssemblies, Arg("--binary"), Arg("--metadata"), Arg("--strict-third-party") != null, Arg("--json"), Arg("--tsv"), Arg("--project"), Arg("--roots-file"));
+            return Reachability.Run(Need("--dll-dir"), gameAssemblies, Arg("--binary"), Arg("--metadata"), Arg("--strict-third-party") != null, Arg("--json"), Arg("--tsv"), Arg("--project"), Arg("--roots-file"), Arg("--scope-trims"), values.ContainsKey("--zero-nie"));
         if (verb == "verify-shaders")
             return Assets.ShaderVerification.Run(Need("--project"), Arg("--dxbc"), Arg("--json"), Arg("--tsv"), values.ContainsKey("--strict"), values.ContainsKey("--check-constants"), values.ContainsKey("--require-coverage"));
         if (verb == "lift-shader")
@@ -236,6 +236,15 @@ public static class Program
         using var metadata = new MappedFile(Need("--metadata"), snapshot: session != null);
         var imageFile = BinaryImages.Open(binary);
         var catalog = new Metadata(metadata);
+        if (Arg("--only-assemblies") is string selection)
+        {
+            if (assemblies.Count != 0) throw new InvalidDataException("Use either --assembly or --only-assemblies.");
+            foreach (string name in selection.Split(',', StringSplitOptions.TrimEntries))
+            {
+                if (name.Length == 0) throw new InvalidDataException("Supply non-empty assembly names.");
+                assemblies.Add(name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? name : name + ".dll");
+            }
+        }
         if (assemblies.Except(catalog.Images.Select(i => i.Name), StringComparer.Ordinal).Any()) throw new InvalidDataException("Unknown metadata image.");
         bool OutsideSelection(string key) => !assemblies.Any(name => key.LastIndexOf('!') == name.Length && key.StartsWith(name, StringComparison.Ordinal));
         if (assemblies.Count != 0 && (submissions?.Keys.Any(OutsideSelection) == true || Arg("--method") is string selectedKey && OutsideSelection(selectedKey)))
@@ -303,6 +312,9 @@ public static class Program
         bool hasTypeFilter = verifyTypes.Count != 0 || verifyTypePrefixes.Count != 0;
         if (hasTypeFilter && Arg("--method") != null)
             throw new InvalidDataException("Use either --method or --type/--type-prefix, not both.");
+        var verifyScope = VerifyScope.Create(catalog, runtime, assemblies, values.ContainsKey("--only-assemblies"), Arg("--scope-trims"));
+        if (verifyScope?.Rules != null && Arg("--write-baseline") != null)
+            throw new InvalidDataException("Write a baseline without --scope-trims.");
         if (Arg("--write-baseline") is string destination)
             Reports.CheckBaselineDestination(destination, Need("--out"), Arg("--method"), hasTypeFilter);
         if (batch)
@@ -312,7 +324,7 @@ public static class Program
                 return AssemblyRecovery.Run("verify", session.Root ?? Need("--assemblies"), null, Arg("--assemblies"), false, parityOptions,
                     null, null, batchInput, references, dummies, imageFile, catalog, registration, runtime,
                     assemblies: assemblies, timings: timings, session: session);
-            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs, deterministicTier: offlineTier1 ? 1 : 0, stats: values.ContainsKey("--stats"), timings: timings);
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs, deterministicTier: offlineTier1 ? 1 : 0, stats: values.ContainsKey("--stats"), timings: timings, verifyScope: verifyScope);
         }
         if (g == null)
         {
@@ -394,7 +406,7 @@ public static class Program
             if (submission != null && review != null) Console.Error.WriteLine(JsonSerializer.Serialize(review));
             List<Review> items = review == null ? [] : [review];
             if (review?.Reason != "compile")
-                Reports.Triage(items, baseline.Findings.ToHashSet(), Arg("--baseline") != null, Arg("--write-baseline"), input, policy, Arg("--method") == null, e => e.Method == g.Key && compared.Contains(e.Code));
+                Reports.Triage(items, baseline.Findings.ToHashSet(), Arg("--baseline") != null, Arg("--write-baseline"), input, policy, Arg("--method") == null, e => e.Method == g.Key && compared.Contains(e.Code), verifyScope);
             cancellation.ThrowIfCancellationRequested();
             Dictionary<string, int>? rejections = values.ContainsKey("--stats") ? [] : null;
             if (rejections != null)
@@ -403,14 +415,14 @@ public static class Program
                 else if (fillStubs && !filled) rejections["not_filled"] = 1;
             }
             Reports.SaveRecovery(report, new(1, input, policy, scope, 1, review == null ? 1 : 0, [.. items]),
-                candidates, 0, 1, 1, 0, paired ? 1 : 0, paired && review != null ? 1 : 0, 0, compared, rejections);
+                candidates, 0, 1, 1, 0, paired ? 1 : 0, paired && review != null ? 1 : 0, 0, compared, rejections, verifyScope);
             if (rejections != null)
                 Console.WriteLine($"{(fillStubs ? "filled stubs" : "lifted bodies")}: {(rejections.Count == 0 ? 1 : 0)} (reverted 0)");
             if (review == null) publish?.Invoke();
             Console.WriteLine(
-                $"checked 1; passed {(review == null ? 1 : 0)}; findings {review?.Findings.Length ?? 0}"
+                $"checked 1; passed {(review == null ? 1 : 0)}; findings {items.Sum(i => i.Findings.Length)}"
             );
-            return review == null ? 0 : 2;
+            return items.All(i => i.Reason == "scope_trimmed") ? 0 : 2;
         }
         CSharpCompilation? expectedDeclaration = null;
         byte[] assembly;

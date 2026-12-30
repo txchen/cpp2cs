@@ -37,7 +37,7 @@ static class AssemblyRecovery
         return body.Calls.Length != 0 ? "unsupported_call_shape" : "unsupported_body";
     }
 
-    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null, IReadOnlyList<string>? typeFilters = null, IReadOnlyList<string>? typePrefixFilters = null, bool fillStubs = false, int deterministicTier = 0, bool stats = false, StageTimings? timings = null, CheckMethodCommand? session = null)
+    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null, IReadOnlyList<string>? typeFilters = null, IReadOnlyList<string>? typePrefixFilters = null, bool fillStubs = false, int deterministicTier = 0, bool stats = false, StageTimings? timings = null, CheckMethodCommand? session = null, VerifyScope? verifyScope = null)
     {
         bool hasTypeFilter = typeFilters is { Count: > 0 } || typePrefixFilters is { Count: > 0 };
         bool isScoped = session != null || scope != null || hasTypeFilter;
@@ -269,7 +269,7 @@ static class AssemblyRecovery
             }
             Reports.SaveRecovery(report, new(1, input, policy, reportScope, total, proven, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()),
                 candidates, declarations, available, direct, shared, pairedMethods.Count, partial, incomplete, completedChecks.Select(c => c.Code),
-                stats ? reasons.CountBy(r => r).OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary() : null);
+                stats ? reasons.CountBy(r => r).OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary() : null, verifyScope);
         }
         var suppliedBytes = supplied == null ? null : targets.Values.ToDictionary(i => SourcePaths.Escape(i.Name), i => File.ReadAllBytes(Path.Combine(supplied, SourcePaths.Escape(parityOptions.CandidateImage(i.Name)))));
         var cardTable = new Lazy<ulong?>(() => mark.Value is ulong entry ? RuntimeExports.CardTable(pe, entry, entries) : null);
@@ -1223,7 +1223,7 @@ static class AssemblyRecovery
                                 return alias.MetadataName;
                             return !generatedMatches.ContainsKey(methodKey) && actualType.GetMembers(method.MetadataName).Length == 1 ? method.MetadataName : null;
                         }
-                        var findings = TypeParity.Compare(key, originalType, actualType, code => completedChecks.Add((key, code)), aliases.Types, PairedLambda, parityOptions.AssemblyAliases);
+                        var findings = TypeParity.Compare(key, originalType, actualType, code => completedChecks.Add((key, code)), aliases.Types, PairedLambda, parityOptions.AssemblyAliases, managedPe);
                         List<string> issues = [.. propertyIssues.GetValueOrDefault(i) ?? []];
                         if (verb == "verify" || shimMethods != null)
                         {
@@ -1275,6 +1275,15 @@ static class AssemblyRecovery
                         else if (!preserveAliasMatch)
                             actual = null;
                     }
+                    // Roslyn exposes a default struct constructor even when the DLL has no MethodDef for it.
+                    string? pairingIssue = null;
+                    if (actual is { MethodKind: MethodKind.Constructor, IsImplicitlyDeclared: true, MetadataToken: 0 })
+                    {
+                        actual = null;
+                        pairingIssue = "The candidate has only an implicit value-type constructor. No MethodDef row exists.";
+                    }
+                    else if (actual == null && owner == null)
+                        pairingIssue = $"No candidate type matches {ownerName}.";
                     if (!probe)
                     {
                         if (actual == null) pairedMethods.Remove(key);
@@ -1346,7 +1355,7 @@ static class AssemblyRecovery
                     }
                     string existingDraft = $"drafts/{folder}/0x{catalog.Methods[j].Token:X8}.txt";
                     if (session == null && draft == null && !bodies.ContainsKey(method.MetadataToken) && File.Exists(Path.Combine(dir, existingDraft))) draft = existingDraft;
-                    var proof = expressions.Contains(j) ? expressionAssembly?.GetTypeByMetadataName(runtime.Name(catalog.Methods[j].Owner))?.GetMembers(method.Name).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, method, runtime.OpenSignature(j))) : null;
+                    var proof = expressions.Contains(j) && actual != null ? expressionAssembly?.GetTypeByMetadataName(runtime.Name(catalog.Methods[j].Owner))?.GetMembers(method.Name).OfType<IMethodSymbol>().SingleOrDefault(m => m.MetadataToken != 0 && Matches(m, method, runtime.OpenSignature(j))) : null;
                     Dictionary<int, int>? pairedCalls = null;
                     if (proof != null && comparisons.TryGetValue(key, out var pairedFamily))
                         foreach (var (child, paired) in pairedFamily.Pairs)
@@ -1369,7 +1378,7 @@ static class AssemblyRecovery
                     }
                     bool independent = !omittedAttributes && implementation && actual != null && (simpleBody || equalExpression && (integerBodies.Contains(j) || fieldLeaves.Contains(j)) || method.IsAbstract && actual.IsAbstract && reg.Entries[j] == 0)
                         && SimpleScope.IndependentMethod(originalPe, method.MetadataToken, managedPe, actual.MetadataToken, catalog, runtime, image, j, fieldLeaves.Contains(j), ResolveStorage);
-                    var review = BodyParity.Compare(key, method, actual, managedPe, runtime.Type(catalog.Methods[j].Result), scalars.TryGetValue(j, out double value) ? value : null, empty.Contains(j), equalExpression, draft, findings, independent || exactDeclarations || simple && generatedMatches.GetValueOrDefault(key) != null);
+                    var review = BodyParity.Compare(key, method, actual, managedPe, runtime.Type(catalog.Methods[j].Result), scalars.TryGetValue(j, out double value) ? value : null, empty.Contains(j), equalExpression, draft, findings, independent || exactDeclarations || simple && generatedMatches.GetValueOrDefault(key) != null, pairingIssue);
 
                     if (actual != null && method.Name == "MoveNext" && review is { Findings.Length: > 0 } &&
                         GeneratedAliases.TryParseStateMachineTypeName(ownerName, out _, out _, out _))
@@ -1521,7 +1530,7 @@ static class AssemblyRecovery
             Workspace.WriteFile(path, bytes);
         }
         if (editSource && keepEdits) Reports.Save(ownershipPath, acceptedBodies);
-        Reports.Triage(items, known, baselinePath != null, baselineOutput, input, policy, count == indices.Count, e => completedChecks.Contains((e.Method, e.Code)));
+        Reports.Triage(items, known, baselinePath != null, baselineOutput, input, policy, count == indices.Count, e => completedChecks.Contains((e.Method, e.Code)), verifyScope);
         if (scripts) Reports.Save(Path.Combine(dir, "script-identity-map.json"), ScriptIdentityMap.Create(compiled.Select(p => (targets[p.Key].Name, p.Value))));
         repair?.Cancellation.ThrowIfCancellationRequested();
         lifted.RemoveWhere(key => IsDeclaration(catalog.Methods[indices[key]]));
@@ -1539,7 +1548,7 @@ static class AssemblyRecovery
                 Console.Error.WriteLine($"Candidate not accepted: {key}");
             return keepEdits && acceptedCandidates.Count == submission.Count && !items.Any(r => candidateMethods!.Contains(r.Method)) ? 0 : 2;
         }
-        return verb == "scaffold" || items.Count == 0 ? 0 : 2;
+        return verb == "scaffold" || items.All(i => i.Reason == "scope_trimmed") ? 0 : 2;
     }
 
     internal static SyntaxTree WithoutProofTypes(CSharpCompilation compilation, SyntaxTree tree, HashSet<string> names)

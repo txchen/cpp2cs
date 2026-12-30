@@ -13,7 +13,7 @@
 ## Highlights
 
 - Read Windows PE64 and Linux ELF64 SysV images with IL2CPP metadata (v27–v31, v39 and v108), native EH landing pads (including PE64 MSVC FH4 try/catch metadata) and P/Invoke evidence directly. Emit declaration DLLs with `dummy` without Cpp2IL or Unity Editor.
-- Compare CIL against native evidence with 80 reporting codes (including `BRANCH_POLARITY_MISMATCH`, `COMPARE_DIRECTION_MISMATCH` and `ARITHMETIC_OP_MISMATCH` for inverted boolean guards, flipped numeric comparisons and `+`/`-` or `*`/`/` operator flips). Scope iterative checks with `verify --type` or `--type-prefix`. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
+- Compare CIL against native evidence with 81 reporting codes (including `BRANCH_POLARITY_MISMATCH`, `COMPARE_DIRECTION_MISMATCH` and `ARITHMETIC_OP_MISMATCH` for inverted boolean guards, flipped numeric comparisons and `+`/`-` or `*`/`/` operator flips). Scope iterative checks with `verify --type` or `--type-prefix`. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
 - Run `lift --tier 1` offline to recover Tier-0 bodies and small Win64 branches and switches. Add `--fill-stubs` to change only exact placeholders. Each new body must compile, match its CIL proof and pass the parity and evidence checks.
 - Reuse a logged-in `codex`, `claude` or `pi` CLI, select one with `auto`, or use local `ollama`. No additional API key is needed. Submit your own edits with `apply`.
 - Stage and repair an AssetRipper export with `repair-assets` (including BC6H/HDR OpenEXR decoding, TMP atlas PNG reconstruction, ResourceManager path restoration, MonoBehaviour field restoration and `--guid-remap`). Audit scripts, shaders, sprites, audio, shims and snapshot manifests with `audit-assets`.
@@ -29,18 +29,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.35.1-$rid.tar.gz"
+archive="cpp2cs-v0.36.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.35.1`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.36.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.35.1 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.36.0 --source ./packages
 ```
 
 ### Agent skill
@@ -144,7 +144,9 @@ Use `--context` alone or with `--pseudo`. It adds field offsets, typed enum valu
 
 `slice` shows the NaN path of scalar float branches. It also shows absolute values when all mask lanes match. Check the order of minimum and maximum operands. A NaN can change the result. For signed flags, preserve a nonzero test. A negative value is not positive.
 
-Policy `cpp2cs.m4.22` keeps pending native evidence open after expression matches. The policy hash changed. It also checks inlined field reads, literals on conditional paths and inherited calls. It matches raw Unity null checks by receiver and site. Review unmatched receivers, dropped Unity operators and nullable dictionary keys. Rebuild older baselines after review.
+Use `verify --only-assemblies Sample,Tools` instead of repeated `--assembly` for a fixed workspace selection. Check `metadataImages` for the full input list. With [`--scope-trims FILE`](skills/cpp2cs/references/reachability.md#scope-trims), match original signatures or owners. Check `scopeTrimsSha256` and `coverage.scope_trimmed`. Review the rule and findings in each item's `scopeTrimmed`. Trims do not grant proof or clear open obligations. Write baselines without trims.
+
+Policy `cpp2cs.m4.24` matches explicit property storage, inlined getters, numbered delegate caches, constant loads, lambda literals, single-character replacements and graduated URP types. It retains `META_SERIALIZED_FIELD_ORDER` (HIGH). It checks the relative declaration order of shared Unity-serializable instance fields on MonoBehaviour, ScriptableObject and `[Serializable]` types. The policy hash changed. Verification keeps pending native evidence open after expression matches. It also checks inlined field reads, literals on conditional paths and inherited calls. It matches raw Unity null checks by receiver and site. Review unmatched receivers, dropped Unity operators and nullable dictionary keys. Rebuild older baselines after review.
 
 `verify` checks constant arguments from `lea` and reports missing calls at repeated sites when it can prove the count. It checks simple inlined field helpers against the receiver and access direction. It checks all compared IDs per field, skips unimplemented overloads and recognizes Unity 6 `AwaitableAsyncMethodBuilder.Start` inlining. It follows trivial getter chains and recognizes static and inherited backing storage. It excludes integer constant construction from arithmetic comparisons. It sharpens `MEDIUM CALLEE_MISSING` by reconciling devirtualized base/interface calls, trailing optional-parameter overloads and Unity 6 `Internal_*` math/struct wrappers.
 
@@ -185,8 +187,8 @@ Check `compiled`, then `parityClean`, then `verified`. No HIGH finding does not 
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
 
 ```text
-// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.35.1
-// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.35.1
+// cpp2cs: Example.dll!0x02000002 | method=lift-t1 | tool=0.36.0
+// cpp2cs: shader!ExampleWind | method=lift-shader | tool=0.36.0
 ```
 
 Follow the [provenance specification](docs/provenance.md). Mark manual or different methods with `// cpp2cs-method:` and evidence. Mark adaptations with `// mod: <category> - <why>`. Mark reduced behavior with `// fallback:` and open gaps with `// unverified:`. Regenerate the ledger from source:
@@ -212,6 +214,10 @@ Use compiled implementations, not dummy DLLs. Omit both native files for an IL-o
 - `native_intentional`: every effective native exit raises the matching `NotImplementedException`, `NotSupportedException` or `PlatformNotSupportedException`, or the native throw is conditional and the managed body also implements a normal return path. Construction alone is not enough.
 - `native_conditional_throw`: exit 2 for a reachable stub that lacks the implemented return path. Review the normal path or incomplete exit evidence.
 - `third_party_uncalled_roots`: no game path. Check the secondary root path, if any. Add `--strict-third-party` to fail on these sites too.
+
+Use [`--scope-trims FILE`](skills/cpp2cs/references/reachability.md#scope-trims) for declared exclusions. The `scope_trimmed` section keeps the original bucket, rule and path. Other reachable stubs still block. With or without a manifest, `--strict-third-party` also blocks untrimmed uncalled stubs. JSON records the manifest hash in `input.scopeTrimsSha256`. TSV lists reachability items and trimmed rows only.
+
+Add `--zero-nie` for exit 2 on `NotImplementedException` throws, including subclasses, even in trimmed and uncalled methods. It checks all project and third-party assemblies, not just `--game-assemblies`. It skips assembly names `mscorlib`, `netstandard`, `System`, `System.*`, `Mono.*`, `UnityEngine`, `UnityEngine.*`, `Unity.*`, `UnityEditor` and `UnityEditor.*`. All DLLs remain in the reachability graph. JSON lists unsupported guards separately.
 
 The `[editor/test-framework]` label identifies Editor and test targets on stdout. It never exempts a reachable stub.
 

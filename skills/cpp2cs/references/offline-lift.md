@@ -31,7 +31,25 @@ Run `slice --method KEY` with the native pair. Repeat the option or use `--metho
 
 Add `--context` for field offsets, enum aliases, direct callee signatures, available parameter defaults and generated members. A default does not prove the argument at a call. Check each ABI position. Add `--pseudo` to read structured branches and simple loops. Follow explicit jumps, `native(...)`, raw guard paths and unknowns by RVA. Compare each generated child separately. For `MoveNext`, follow state dispatch through shared cleanup and exception paths. Inspect unassigned blocks. Do not guess a missing state.
 
+For MonoBehaviour, UI and gameplay code, check the [slice and bindings](#il2cpp-recovery-pitfalls-checklist) before writing a candidate or shim.
+
 For repeated checks, [preview edits in memory](parity.md#preview-method-edits). Pass complete files for previews. Submit a body or matching declaration with `apply --out work --method KEY --candidate FILE`. Use `--candidates FILE` for batches. Recheck the [whole selection](parity.md).
+
+## IL2CPP recovery pitfalls checklist
+
+**Slice first.** Never infer a fix from a symptom or field name. Inspect both sources before editing a recovered method or adding a shim:
+
+1. Run `cpp2cs slice --method KEY --pseudo --context` with the matching native pair. Trace each branch to its return, throw or side effect. Check uncertain operands in the raw instructions.
+2. Inspect the serialized prefab and scene instances, including variant and instance overrides. Resolve each object reference by local `fileID` or external `(guid, fileID)`. Follow a component's `m_GameObject` and the Transform parent chain. Check for runtime reassignment. Before `SetActive` or any hierarchy change, identify the actual target and affected children. Hiding a container can also hide the button that reopens it.
+
+Record the method key and resolved targets. If no serialized field participates, record that fact. If a binding or branch remains ambiguous, leave it open rather than guessing.
+
+- **Short circuits.** Test an item on both the positive list and the exclusion list. If a positive match returns early, verify that it skips the exclusion check. Start with an existing buff. Preserve `if (enabled) AddBuff(); else ClearBuffs();` when the slice shows exclusive arms. An unconditional clear before the add loses state.
+- **Null inputs.** Test null and empty collections separately. Distinguish a null dictionary from a missing key. Exercise prefabs with and without each optional button. Trace initialization and listener registration. Restore proven guards, not speculative defaults that hide a native trap.
+- **Enum-to-int erasure.** An integer in the slice does not prove how a key was formatted. Trace boxing and `ToString`. For each concatenated prefix, compare actual lookup and localization table entries. For a named value of an `int`-backed enum, `"Prefix_" + (int)enumVal` uses digits; `"Prefix_" + enumVal` uses the enum name. Test a value for which the two keys differ.
+- **Text ownership.** Write text on an inactive clone, then activate it. Localization in `Awake` must preserve the runtime write. Check whether the installed TMP version distinguishes this path via `TMP_Text.m_inputSource`; otherwise track writes explicitly. Do not infer ownership from nonempty prefab text. Clear localization keys on runtime-owned dynamic label clones before activation. Verify that locale changes preserve those labels and still update untouched localized labels.
+
+Keep [method evidence](provenance.md) for every workaround. Add `// temp-shim: <reason and removal test>` separately for transitional code. Before sign-off, replace or remove each workaround, rerun its test and search all candidate sources for the marker. Require zero matches. Removing only the tag does not close the gap.
 
 ## Model repair
 

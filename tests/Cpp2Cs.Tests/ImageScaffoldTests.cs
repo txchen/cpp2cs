@@ -257,6 +257,22 @@ public class ImageScaffoldTests
             Assert.Contains(report.Items, i => i.Method == "Dependent.dll!0x06000001" && i.Reason == "compile" &&
                 i.Diagnostics.Any(d => d.StartsWith("Expression proof:")));
             Assert.Contains(report.Items, i => i.Method == "Provider.dll!0x06000001" && i.Findings.Any(f => f.Code == "CONST_INT_RETURN_MISMATCH"));
+
+            string path = Path.Combine(root, "trims.json");
+            File.WriteAllText(path, """
+                {"schemaVersion":1,"trims":[
+                    {"method":"Provider.dll!Provider::Read()->System.Int32"},
+                    {"type":"Provider.dll!Provider"}
+                ]}
+                """);
+            string filtered = Path.Combine(root, "filtered");
+            Assert.Equal(2, Program.Main(["verify", "--binary", binary, "--metadata", metadata, "--assemblies", dir, "--reference", refs,
+                "--out", filtered, "--only-assemblies", "Provider,Dependent", "--scope-trims", path]));
+            var scoped = Reports.Load<Report>(Path.Combine(filtered, "needs-review.json"));
+            Assert.Contains(scoped.Items, i => i.Reason == "compile" && i.ScopeTrimmed == null);
+            var trimmed = Assert.Single(scoped.Items, i => i.Method == "Provider.dll!0x06000001").ScopeTrimmed!;
+            Assert.NotNull(trimmed.Rule.Method);
+            Assert.Contains(trimmed.Findings, f => f.Code == "CONST_INT_RETURN_MISMATCH");
             return 0;
         });
     }
@@ -355,12 +371,21 @@ public class ImageScaffoldTests
             Directory.CreateDirectory(supplied);
             File.Copy(Path.Combine(workspace, "verified", "Dependent.dll"), Path.Combine(supplied, "Dependent.dll"));
             Assert.Equal(0, Run("verify", "--assembly", "Dependent.dll", "--assemblies", supplied));
+            Assert.Null(Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).MetadataImages);
+            Assert.Equal(0, Run("verify", "--only-assemblies", "Dependent", "--assemblies", supplied));
+            var filtered = Reports.Load<Report>(Path.Combine(workspace, "needs-review.json"));
+            Assert.Equal(["Dependent.dll", "Provider.dll"], filtered.MetadataImages!.Order());
+            Assert.Equal(["Dependent.dll"], filtered.CandidateAssemblies!.Keys);
+            Assert.Equal(1, Run("verify", "--only-assemblies", "Dependent,"));
+            Assert.Equal(1, Run("verify", "--only-assemblies", "Unknown"));
+            Assert.Equal(1, Run("verify", ["--only-assemblies", "Dependent", .. selected]));
             Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
             Assert.Equal(0, Run("verify", "--assembly", "Dependent.dll", "--method", "Dependent.dll!0x06000001"));
             Assert.False(Directory.Exists(Path.Combine(workspace, "verified")));
             Assert.Equal("assemblies:Dependent.dll;method:Dependent.dll!0x06000001", Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Scope);
             Directory.Delete(workspace, true);
             Assert.Equal(0, Run("lift", "--assembly", "Provider.dll", "--assembly", "Dependent.dll"));
+            Assert.Equal(0, Run("verify", "--only-assemblies", "Provider, Dependent.dll"));
             Assert.Equal("assemblies:Dependent.dll,Provider.dll", Reports.Load<Report>(Path.Combine(workspace, "needs-review.json")).Scope);
             Directory.Delete(workspace, true);
             foreach (int offset in new[] { 36, 56 })

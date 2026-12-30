@@ -14,6 +14,7 @@ static class ParityCatalog
         new("META_ENUM_VALUE", "HIGH", "An enum member is missing or has a different underlying integer."),
         new("META_FIELD_TYPE", "HIGH", "A declared field is absent or its CLR signature differs."),
         new("META_SERIALIZABLE", "HIGH", "A non-enum type loses Serializable."),
+        new("META_SERIALIZED_FIELD_ORDER", "HIGH", "Unity serialized fields change declaration order."),
         new("META_SERIALIZE_FIELD", "HIGH", "A field loses SerializeField or SerializeReference."),
         new("META_ODIN_SERIALIZE", "HIGH", "A field or property loses Sirenix.Serialization.OdinSerializeAttribute."),
         new("META_FORMERLY_SERIALIZED", "LOW", "A former serialized name is missing from the field's attributes."),

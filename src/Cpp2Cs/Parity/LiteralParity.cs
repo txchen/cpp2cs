@@ -656,6 +656,26 @@ static class LiteralParity
 
     static BoundArgument[] Parameters(CallSite call) => [.. call.Arguments.Where(a => a.Role is not ("receiver" or "result")).OrderBy(a => a.Position)];
 
+    internal static bool MatchesReplace(CallSite original, IEnumerable<CallSite> candidates)
+    {
+        const string strings = "mscorlib.dll!System.String::Replace(System.String,System.String)->System.String";
+        const string chars = "mscorlib.dll!System.String::Replace(System.Char,System.Char)->System.String";
+        static (char, char)? Pair(CallSite call, string signature)
+        {
+            if (call.Candidates is not [var target] || CalleeEquivalence.NormalizeBcl(CallSite.Signature(target)) != signature) return null;
+            return Parameters(call) switch
+            {
+                [{ Value: { Kind: "usage" or "string", Text: [var a] } }, { Value: { Kind: "usage" or "string", Text: [var b] } }] when signature == strings => (a, b),
+                [{ Value: { Kind: "integer", Bits: <= char.MaxValue } x }, { Value: { Kind: "integer", Bits: <= char.MaxValue } y }] when signature == chars => ((char)x.Bits, (char)y.Bits),
+                _ => null
+            };
+        }
+        if (original.Candidates is not [var name] || !name.Contains("!System.String::Replace(", StringComparison.Ordinal)) return false;
+        string signature = CalleeEquivalence.NormalizeBcl(CallSite.Signature(name));
+        return signature is strings or chars && Pair(original, signature) is { } pair &&
+            candidates.Any(c => Pair(c, signature == strings ? chars : strings) == pair);
+    }
+
     static Use ParameterUse(Summary child, int i, Sources sources)
     {
         bool Includes(FrameValue? v) => sources.Alternatives(v).Any(a => a.Kind == "formal" && a.Bits == (ulong)i);
@@ -689,7 +709,7 @@ static class LiteralParity
         CalleeEquivalence.NormalizeBcl(ParentingCall.Normalize(name));
 
     static Summary Summarize(MethodContract body, Sources sources, Func<CallSite, Summary?> callee, IReadOnlySet<string> nativeTargets,
-        Func<string, int, bool> log, bool root, Func<FrameValue?, FrameValue?>? originalValue = null, ulong imageBase = 0, Func<Sink, bool>? terminal = null, HashSet<ulong>? consumed = null, BoundArgument[]? referenceFormals = null)
+        Func<string, int, bool> log, bool root, Func<FrameValue?, FrameValue?>? originalValue = null, ulong imageBase = 0, Func<Sink, bool>? terminal = null, HashSet<ulong>? consumed = null, BoundArgument[]? referenceFormals = null, IEnumerable<CallSite>? replacements = null)
     {
         FrameValue? Resolve(FrameValue? v) => originalValue == null ? v : originalValue(v);
         bool complete = body.CompleteExtent && !body.OpaqueHandler;
@@ -723,6 +743,7 @@ static class LiteralParity
             var args = Parameters(call);
             var child = callee(call);
             foreach (var receiver in call.Arguments.Where(a => a.Role == "receiver")) Record(Resolve(receiver.Value), Use.Functional, call.Site);
+            if (replacements != null && MatchesReplace(call, replacements)) continue;
             for (int i = 0; i < args.Length; i++)
             {
                 var value = Resolve(args[i].Value);
@@ -827,6 +848,30 @@ static class LiteralParity
         var sources = new Sources();
         bool Log(string target, int i) => Diagnostic(target, options) || diagnosticSlot?.Invoke(target, i) == true;
         var (actual, candidates) = Analyze(pe, expanded, root, true, sources, nativeTargets, options, Log);
+        var metadataReader = pe.GetMetadataReader();
+        var namesForBodies = new CallNames(metadataReader);
+        HashSet<MethodDefinitionHandle> visited = [];
+        void IncludeLambdas(MethodContract parent, CilBody decoded, int depth)
+        {
+            if (depth >= 3 || parent.Delegates.Length == 0) return;
+            foreach (var op in decoded.Instructions)
+            {
+                if (op is not { Op.Name: "ldftn" or "ldvirtftn", Member.Kind: HandleKind.MethodDefinition }) continue;
+                var handle = (MethodDefinitionHandle)op.Member;
+                var method = metadataReader.GetMethodDefinition(handle);
+                if (method.RelativeVirtualAddress == 0 || !GeneratedAliases.TryParseLambdaMethodName(metadataReader.GetString(method.Name), out _) ||
+                    !GeneratedAliases.IsLambdaContainerName(namesForBodies.Owner(method.GetDeclaringType())) ||
+                    !parent.Delegates.Any(d => d.Method == namesForBodies.Method(handle)) || !visited.Add(handle)) continue;
+                var body = CilBody.Read(pe.GetMethodBody(method.RelativeVirtualAddress), metadataReader);
+                var child = CilContract.Read(pe, handle, decoded: body);
+                var uses = Summarize(child, sources, _ => null, nativeTargets, Log, true);
+                if (!uses.Complete) continue;
+                foreach (var (value, site) in uses.Functional) actual.Functional.TryAdd(value, site);
+                foreach (var (value, site) in uses.Diagnostic) actual.Diagnostic.TryAdd(value, site);
+                IncludeLambdas(child, body, depth + 1);
+            }
+        }
+        IncludeLambdas(expanded[0].Contract, expanded[0].Decoded, 0);
         Dictionary<string, Dictionary<MethodDefinitionHandle, Summary?>> originals = [];
         var referenceTargets = original.Calls.Where(CarriesStrings).SelectMany(c => c.Candidates).Concat(original.StringSinks.Select(s => s.Target)).Select(n => ParentingCall.Normalize(CallSite.Signature(n))).ToHashSet();
         if (originalPe != null && referenceTargets.Any(n => n.StartsWith(original.Identity.Image + "!", StringComparison.Ordinal)))
@@ -918,7 +963,7 @@ static class LiteralParity
             }
             return result;
         }
-        var expected = Summarize(original, sources, OriginalUses, nativeTargets, Log, true, Resolve, imageBase, sinks.Contains, ConsumedResults(original));
+        var expected = Summarize(original, sources, OriginalUses, nativeTargets, Log, true, Resolve, imageBase, sinks.Contains, ConsumedResults(original), replacements: expanded[0].Contract.Calls);
         return Differences(original, expected, actual, sources, imageBase);
     }
 
@@ -927,7 +972,7 @@ static class LiteralParity
         bool Log(string target, int i) => Diagnostic(target, options) || diagnosticSlot?.Invoke(target, i) == true;
         var sources = new Sources();
         var targets = new HashSet<string>();
-        var expected = Summarize(original, sources, _ => null, targets, Log, true, v => v, imageBase);
+        var expected = Summarize(original, sources, _ => null, targets, Log, true, v => v, imageBase, replacements: candidate.Calls);
         var actual = Summarize(candidate, sources, _ => null, targets, Log, true);
         return Differences(original, expected, actual, sources, imageBase);
     }

@@ -3,7 +3,7 @@ name: cpp2cs
 description: Recover C# and DLLs from Unity IL2CPP, inspect native slices, lift offline or with model repair, preview method edits with check-method, verify CIL parity, trace reachable stubs and audit provenance. Repair exported Unity assets, audit player data and portability, or inspect, lift and verify DXBC shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Expect `0.35.1`. Work outside the checkout. Keep original inputs and existing candidates unchanged.
+Run `cpp2cs --version`. Expect `0.36.0`. Work outside the checkout. Keep original inputs and existing candidates unchanged.
 
 ## Choose a workflow
 
@@ -12,6 +12,7 @@ Run `cpp2cs --version`. Expect `0.35.1`. Work outside the checkout. Keep origina
 | Native image and metadata | Run `inspect --summary --json` on the matching pair. | [Inputs, dummy DLLs and scaffold](references/native-inputs.md) |
 | Recovery workspace | Run `lift --tier 1 --stats` offline. Add `--fill-stubs` for edited source. | [Lift, slice, apply and model repair](references/offline-lift.md) |
 | Open native method | Run `slice --method KEY --pseudo --context`. Follow `MoveNext` phases and check raw unknowns. | [Slice evidence and model repair](references/offline-lift.md#inspect-and-submit) |
+| Recovered MonoBehaviour, UI or gameplay edit | Inspect `cpp2cs slice` and serialized prefab and scene bindings before any edit or shim. | [IL2CPP recovery pitfalls](references/offline-lift.md#il2cpp-recovery-pitfalls-checklist) |
 | Repeated candidate checks | Use `check-method --stdio --in work/src`. Check `verified` separately from `parityClean`. | [Preview method edits](references/parity.md#preview-method-edits) |
 | Existing code or DLLs | Skip generation. Run `verify` on the full selection. | [Parity rules, reports and baselines](references/parity.md) |
 | Compiled implementations | Run `check-reachability --project DIR` with all implementation DLLs. | [Stub paths and custom roots](references/reachability.md) |
@@ -19,6 +20,8 @@ Run `cpp2cs --version`. Expect `0.35.1`. Work outside the checkout. Keep origina
 | Middleware or data | Test each observed decoder case before bulk recovery. | [Contracts, audio and silent degradation](references/middleware.md) |
 | Exported assets | Preview `repair-assets --dry-run`. Audit the staged copy. | [Original coverage, repair and portability](references/asset-repair.md) |
 | Shaders | Run `inspect-shaders --disasm`, then `lift-shader` and `verify-shaders`. | [DXBC, variants and coverage](references/shaders.md) |
+| Unity 6 project | Check sprite IDs, URP materials, quit handlers and remaining stubs. | [Static gates](references/unity-6-gates.md) |
+| Recovery wave or first Player boot | Test logic first. Tour offline saves at first boot. | [Fast checks and live tour](references/runtime-qa.md#fast-verification-loop) |
 | Release candidate | Exercise real inputs and scene transitions. | [Runtime QA and release checks](references/runtime-qa.md) |
 
 ## Evidence boundaries
@@ -26,7 +29,7 @@ Run `cpp2cs --version`. Expect `0.35.1`. Work outside the checkout. Keep origina
 - Use the same build, references and assembly selection throughout a workspace. A declaration DLL is not an implementation. Use a model only with authorization.
 - Use `--timings` on inspect, slice, lift, apply, check-method or verify to measure stages on stderr.
 - Report scope, DLL hashes, coverage and open obligations. A draft, clean compile, baseline or partial comparison is not proof. Only a clean full source check publishes verified output.
-- Require zero blocking stubs. Review unresolved roots and missing dependencies. A scene frontier is not a release gate. A clean shader build is not visual evidence.
+- Tag each temporary workaround with `// temp-shim:`. Require zero temporary workarounds and zero blocking stubs at sign-off. Review unresolved roots and missing dependencies. A scene frontier is not a release gate. A clean shader build is not visual evidence.
 - Keep line 1: `// cpp2cs: <origin> | method=<method> | tool=<version>`. It identifies the file, not each method. Mark different or manual work with `// cpp2cs-method:` and evidence. Use `// mod:`, `// fallback:` and `// unverified:` for changes, degradation and gaps. Prioritize risk, not zero manual files.
 
 **Exit codes:** 0 command contract met; 1 fix input or setup; 2 keep reports and review findings or gaps; 3 stop and report the operational failure.

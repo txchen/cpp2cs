@@ -8,6 +8,7 @@ public class PolicyTests
     [InlineData("Engine.Core.dll!Demo.Group`1<T>+Child::Copy<T>(T&,System.Int32[,])->T[]", true)]
     [InlineData("Engine.Core.dll!Demo.Group+<>c__DisplayClass2_0::<Read>b__1()->System.Void", true)]
     [InlineData("Engine.Core.dll!Demo.Group::.ctor()->System.Void", true)]
+    [InlineData("Engine.Core.dll!Demo.Group::global::System.Collections.IEnumerator.Reset()->System.Void", true)]
     [InlineData("Engine.Core!Demo.Group::Copy()->System.Void", false)]
     [InlineData("Engine.Core.dll!Demo.Group::Copy`()->System.Void", false)]
     [InlineData("Engine.Core.dll!Demo.Group::Copy(List`1<System.Int32&>)->T", false)]
@@ -21,6 +22,7 @@ public class PolicyTests
     [Fact]
     public void HashResolvedPolicyAndStableFacts()
     {
+        Assert.Equal("cpp2cs.m4.24", ParityOptions.PolicyVersion);
         string config = Path.GetTempFileName();
         try
         {

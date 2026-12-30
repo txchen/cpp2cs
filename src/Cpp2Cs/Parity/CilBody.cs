@@ -90,6 +90,57 @@ record CilBody(CilInstruction[] Instructions, string[] Locals, ExceptionRegion[]
         }
     }
 
+    public IEnumerable<CilInstruction> ThrowSources(MetadataReader reader, CallNames names, int maxStack)
+    {
+        // Follow the thrown stack slot back through all incoming branches, not just the last instruction.
+        Stack<(int Index, int Above)> pending = [];
+        foreach (var (index, op) in Instructions.Index())
+            if (op.Op == OpCodes.Throw) pending.Push((index, 0));
+        if (pending.Count == 0) yield break;
+
+        var branches = Instructions.Index().SelectMany(p => p.Item.Targets.Select(target => (target, p.Index)))
+            .ToLookup(p => p.target, p => p.Index);
+        IEnumerable<int> Predecessors(int index)
+        {
+            if (index > 0 && Instructions[index - 1].Op.FlowControl is FlowControl.Next or FlowControl.Call or
+                FlowControl.Meta or FlowControl.Break or FlowControl.Cond_Branch) yield return index - 1;
+            foreach (int from in branches[Instructions[index].Offset]) yield return from;
+        }
+
+        HashSet<(int Index, int Above)> seen = [];
+        while (pending.TryPop(out var state))
+        {
+            if (state.Above >= maxStack || !seen.Add(state)) continue;
+            foreach (int from in Predecessors(state.Index))
+            {
+                var op = Instructions[from];
+                if (op.Op.Name is "leave" or "leave.s" or "jmp") continue;
+                if (op.Op == OpCodes.Dup)
+                {
+                    pending.Push((from, Math.Max(0, state.Above - 1)));
+                    continue;
+                }
+                int pops, pushes;
+                if (op.Op.Name is "call" or "callvirt" or "newobj" or "calli")
+                {
+                    var signature = op.Op == OpCodes.Calli
+                        ? reader.GetStandaloneSignature((StandaloneSignatureHandle)op.Member).DecodeMethodSignature(names, default)
+                        : names.Signature(op.Member) ?? throw new BadImageFormatException("Invalid CIL call signature.");
+                    pops = signature.ParameterTypes.Length + (signature.Header.IsInstance && op.Op != OpCodes.Newobj ? 1 : 0)
+                        + (op.Op == OpCodes.Calli ? 1 : 0);
+                    pushes = op.Op == OpCodes.Newobj || signature.ReturnType != "System.Void" ? 1 : 0;
+                }
+                else
+                {
+                    pops = op.Op.StackBehaviourPop == StackBehaviour.Pop0 ? 0 : op.Op.StackBehaviourPop.ToString().Split('_').Length;
+                    pushes = op.Op.StackBehaviourPush == StackBehaviour.Push0 ? 0 : 1;
+                }
+                if (state.Above < pushes) yield return op;
+                else pending.Push((from, state.Above - pushes + pops));
+            }
+        }
+    }
+
     public bool IsNotImplementedStub(MetadataReader metadata)
     {
         if (Regions.Length != 0 || Instructions.Length == 0) return false;

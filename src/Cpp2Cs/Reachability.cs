@@ -8,7 +8,8 @@ static class Reachability
 {
     const string Game = "game_reachable_unrecovered", Intentional = "native_intentional", Other = "third_party_uncalled_roots";
     const string Conditional = "native_conditional_throw", Defensive = "third_party_defensive";
-    record Item(string Bucket, string Method, string[] Path);
+    const string Trimmed = "scope_trimmed", NotImplemented = "not_implemented_throws", NotSupported = "not_supported_throws";
+    record Item(string Bucket, string Method, string[] Path, string? OriginalBucket = null, ScopeTrim? Rule = null);
     readonly record struct Method(string Owner, string Name, int Arity, bool Instance, int ParameterCount, string Parameters, string Result)
     {
         public string Signature => $"{Owner}::{Name}({Parameters})->{Result}";
@@ -20,8 +21,11 @@ static class Reachability
     record Node(MethodAttributes Flags, bool Root, string? Exception, Site Site, Edge[] Edges);
     record TypeInfo(string? Base, string[] Interfaces, Method[] Methods);
 
-    sealed class Graph
+    sealed class Graph(bool zeroNie)
     {
+        readonly List<(Method Method, string Owner)> throws = [];
+        public readonly SortedSet<string> NotImplementedThrows = new(StringComparer.Ordinal);
+        public readonly SortedSet<string> NotSupportedThrows = new(StringComparer.Ordinal);
         public readonly HashSet<string> Images = new(StringComparer.Ordinal);
         public readonly Dictionary<Method, Node> Methods = [];
         public readonly SortedDictionary<string, string> Digests = new(StringComparer.Ordinal);
@@ -160,6 +164,12 @@ static class Reachability
                 i.EndsWith("!System.Collections.Generic.IEnumerable`1", StringComparison.Ordinal)) &&
             body.Instructions is [{ Op.Name: "newobj" }, { Op.Name: "throw" }] && body.IsNotImplementedStub(reader);
 
+        static bool IsFrameworkOrEngine(string name) =>
+            name is "mscorlib" or "netstandard" or "System" or "UnityEngine" or "UnityEditor" ||
+            name.StartsWith("System.", StringComparison.Ordinal) || name.StartsWith("Mono.", StringComparison.Ordinal) ||
+            name.StartsWith("UnityEngine.", StringComparison.Ordinal) || name.StartsWith("Unity.", StringComparison.Ordinal) ||
+            name.StartsWith("UnityEditor.", StringComparison.Ordinal);
+
         public void Load(string file)
         {
             byte[] bytes = File.ReadAllBytes(file);
@@ -167,7 +177,9 @@ static class Reachability
             if (!pe.HasMetadata) return;
             var reader = pe.GetMetadataReader();
             var names = new CallNames(reader);
-            string image = reader.GetString(reader.GetAssemblyDefinition().Name) + ".dll";
+            string assemblyName = reader.GetString(reader.GetAssemblyDefinition().Name);
+            string image = assemblyName + ".dll";
+            bool scanThrows = zeroNie && !IsFrameworkOrEngine(assemblyName);
             if (!Images.Add(image)) throw new InvalidDataException($"Duplicate assembly: {image}.");
             Digests.Add(image, Reports.Hash(bytes));
             Dictionary<EntityHandle, string> owners = [];
@@ -176,6 +188,12 @@ static class Reachability
                 var type = names.TypeInstance(h).Type;
                 if (owners.TryGetValue(type, out string? id)) return id;
                 return owners[type] = (type.Kind == HandleKind.TypeReference ? names.TypeImage(type) : image) + "!" + names.Owner(type);
+            }
+            ILookup<string, TypeReferenceHandle>? references = null;
+            string LoadedOwner(string name)
+            {
+                references ??= reader.TypeReferences.ToLookup(h => names.Owner(h));
+                return references[name].ToArray() is [var handle] ? Owner(handle) : image + "!" + name;
             }
             Dictionary<EntityHandle, Method> cache = [];
             Method Resolve(EntityHandle h)
@@ -223,7 +241,16 @@ static class Reachability
                     List<Edge> edges = [];
                     if (def.RelativeVirtualAddress != 0 && (def.ImplAttributes & MethodImplAttributes.CodeTypeMask) == MethodImplAttributes.IL)
                     {
-                        var body = CilBody.Read(pe.GetMethodBody(def.RelativeVirtualAddress), reader);
+                        var block = pe.GetMethodBody(def.RelativeVirtualAddress);
+                        var body = CilBody.Read(block, reader);
+                        if (scanThrows)
+                        {
+                            foreach (var source in body.ThrowSources(reader, names, block.MaxStack))
+                            {
+                                if (source.Op.Name == "newobj") throws.Add((key, Resolve(source.Member).Owner));
+                                else if (body.LoadedType(source, reader, names, h) is string loaded) throws.Add((key, LoadedOwner(loaded)));
+                            }
+                        }
                         if (key.Result != "System.Void" && (!def.Attributes.HasFlag(MethodAttributes.Virtual) ||
                             def.Attributes.HasFlag(MethodAttributes.Final) || type.Attributes.HasFlag(TypeAttributes.Sealed)) &&
                             ConcreteReturns(body, Resolve) is { Length: > 0 } returns) concreteReturns[key] = returns;
@@ -293,6 +320,22 @@ static class Reachability
             HashSet<string> seen = [];
             for (string? id = owner; id != null && seen.Add(id) && types.TryGetValue(id, out var type); id = type.Base)
                 yield return type;
+        }
+
+        public void ClassifyThrows()
+        {
+            foreach (var (method, owner) in throws)
+            {
+                foreach (string? type in Hierarchy(owner).Select(t => t.Base).Prepend(owner))
+                {
+                    if (type == null) break;
+                    string name = type[(type.IndexOf('!') + 1)..];
+                    if (name == "System.NotImplementedException") NotImplementedThrows.Add(method.ToString());
+                    else if (name is "System.NotSupportedException" or "System.PlatformNotSupportedException") NotSupportedThrows.Add(method.ToString());
+                    else continue;
+                    break;
+                }
+            }
         }
 
         public Dictionary<Method, string> AssetRoots(string project)
@@ -463,14 +506,16 @@ static class Reachability
         return matches;
     }
 
-    public static int Run(string directory, List<string> games, string? binary, string? metadata, bool strict, string? json, string? tsv, string? project, string? rootsFile = null)
+    public static int Run(string directory, List<string> games, string? binary, string? metadata, bool strict, string? json, string? tsv, string? project, string? rootsFile = null, string? scopeTrims = null, bool zeroNie = false)
     {
         if ((binary == null) != (metadata == null)) throw new InvalidDataException("Supply --binary and --metadata together.");
         if (games.Count == 0) games = ["Assembly-CSharp"];
         var images = games.Select(n => n.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? n : n + ".dll").ToHashSet(StringComparer.Ordinal);
-        var graph = new Graph();
+        byte[]? trimManifest = scopeTrims == null ? null : File.ReadAllBytes(scopeTrims);
+        var trims = trimManifest == null ? null : ScopeTrims.Load(trimManifest);
+        var graph = new Graph(zeroNie);
         var files = Directory.GetFiles(directory, "*.dll").Order(StringComparer.Ordinal).ToArray();
-        var paths = files.Append(binary).Append(metadata).Append(rootsFile).Where(p => p != null).Select(p => Path.GetFullPath(p!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var paths = files.Append(binary).Append(metadata).Append(rootsFile).Append(scopeTrims).Where(p => p != null).Select(p => Path.GetFullPath(p!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (project != null) project = Assets.AssetPaths.DirectoryInput(project);
         foreach (var path in new[] { json, tsv })
             if (path != null && (!paths.Add(Path.GetFullPath(path)) ||
@@ -479,6 +524,7 @@ static class Reachability
         foreach (string file in files) graph.Load(file);
         foreach (string name in images)
             if (!graph.Images.Contains(name)) throw new InvalidDataException($"Missing game assembly: {name}. Use --game-assemblies.");
+        if (zeroNie) graph.ClassifyThrows();
         graph.IndexDispatch();
         Dictionary<Method, string> mounts = project == null ? [] : graph.AssetRoots(project);
         bool IsGame(Method method) => images.Contains(method.Owner[..method.Owner.IndexOf('!')]);
@@ -528,38 +574,72 @@ static class Reachability
             bool intentional = match == NativeMatch.Throws ||
                 match == NativeMatch.Conditional && graph.Methods[stub].Site == Site.DefensiveThrow;
             string bucket = intentional ? Intentional : !reachable ? Other : match == NativeMatch.Conditional ? Conditional : Game;
-            items.Add(new(bucket, stub.ToString(), [.. path]));
-            Console.WriteLine($"[{(bucket == Intentional ? "native-intentional" : bucket)}]{label} {(path.Count == 0 ? stub + " (no root path)" : string.Join(" => ", path))}");
+            string method = stub.ToString();
+            string witness = path.Count == 0 ? method + " (no root path)" : string.Join(" => ", path);
+            if (bucket != Intentional && trims?.Trims.FirstOrDefault(rule => rule.Matches(method, stub.Owner)) is { } trim)
+            {
+                items.Add(new(Trimmed, method, [.. path], bucket, trim));
+                Console.WriteLine($"[{Trimmed}]{label} {bucket}: {witness} {trim.Reason}".TrimEnd());
+                continue;
+            }
+            items.Add(new(bucket, method, [.. path]));
+            Console.WriteLine($"[{(bucket == Intentional ? "native-intentional" : bucket)}]{label} {witness}");
         }
         var missing = graph.Methods.SelectMany(p => p.Value.Edges
             .Where(e => !graph.Images.Contains(e.Target.Owner[..e.Target.Owner.IndexOf('!')]))
             .Select(e => $"{p.Key} => {e.Target}")).Distinct().Order(StringComparer.Ordinal).ToArray();
         var counts = new[] { Game, Intentional, Conditional, Other }.ToDictionary(b => b, b => items.Count(i => i.Bucket == b));
         counts[Defensive] = defensive.Count;
+        if (trims != null) counts[Trimmed] = items.Count(i => i.Bucket == Trimmed);
+        if (zeroNie)
+        {
+            counts[NotImplemented] = graph.NotImplementedThrows.Count;
+            counts[NotSupported] = graph.NotSupportedThrows.Count;
+            foreach (var method in graph.NotImplementedThrows) Console.WriteLine($"[{NotImplemented}] {method}");
+        }
         counts["unresolved_roots"] = graph.Unresolved.Count;
         counts["ambiguous_listeners"] = graph.Ambiguous.Count;
         counts["missing_assembly_edges"] = missing.Length;
         foreach (var (bucket, count) in counts) Console.WriteLine($"{bucket}: {count}");
-        if (json != null) Reports.Save(json, new
+        if (json != null)
         {
-            schemaVersion = 1, counts, items,
-            input = new
+            var input = new Dictionary<string, object?>
             {
-                binarySha256, metadataSha256, rootsSha256, gameAssemblies = images.Order(StringComparer.Ordinal), strict,
-                projectRootsSha256 = project == null ? null : Reports.Digest(new
+                ["binarySha256"] = binarySha256, ["metadataSha256"] = metadataSha256, ["rootsSha256"] = rootsSha256,
+                ["gameAssemblies"] = images.Order(StringComparer.Ordinal), ["strict"] = strict,
+                ["projectRootsSha256"] = project == null ? null : Reports.Digest(new
                 {
                     roots = mounts.Select(p => $"{p.Value}: {p.Key}").Order(StringComparer.Ordinal), graph.Unresolved, graph.Ambiguous
                 })
-            },
-            candidateAssemblies = graph.Digests, third_party_defensive = defensive,
-            unresolved_roots = graph.Unresolved, ambiguous_listeners = graph.Ambiguous, missing_assembly_edges = missing
-        });
+            };
+            var report = new Dictionary<string, object>
+            {
+                ["schemaVersion"] = 1, ["counts"] = counts,
+                ["items"] = items.Where(i => i.Bucket != Trimmed).Select(i => new { i.Bucket, i.Method, i.Path }),
+                ["input"] = input, ["candidateAssemblies"] = graph.Digests,
+                [Defensive] = defensive.Select(i => new { i.Bucket, i.Method, i.Path }),
+                ["unresolved_roots"] = graph.Unresolved, ["ambiguous_listeners"] = graph.Ambiguous, ["missing_assembly_edges"] = missing
+            };
+            if (trims != null)
+            {
+                input["scopeTrimsSha256"] = Reports.Hash(trimManifest);
+                report[Trimmed] = items.Where(i => i.Bucket == Trimmed);
+            }
+            if (zeroNie)
+            {
+                report[NotImplemented] = graph.NotImplementedThrows;
+                report[NotSupported] = graph.NotSupportedThrows;
+            }
+            Reports.Save(json, report);
+        }
         if (tsv != null)
         {
             static string Cell(string text) => text.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
-            var rows = items.Select(i => $"{i.Bucket}\t{Cell(i.Method)}\t{Cell(string.Join(" => ", i.Path))}");
-            Workspace.WriteFile(tsv, System.Text.Encoding.UTF8.GetBytes(string.Join('\n', rows.Prepend("bucket\tmethod\tpath")) + "\n"));
+            string header = "bucket\tmethod\tpath" + (trims == null ? "" : "\toriginal_bucket\treason");
+            var rows = items.Select(i => $"{i.Bucket}\t{Cell(i.Method)}\t{Cell(string.Join(" => ", i.Path))}" +
+                (trims == null ? "" : $"\t{i.OriginalBucket}\t{Cell(i.Rule?.Reason ?? "")}"));
+            Workspace.WriteFile(tsv, System.Text.Encoding.UTF8.GetBytes(string.Join('\n', rows.Prepend(header)) + "\n"));
         }
-        return counts[Game] != 0 || counts[Conditional] != 0 || strict && counts[Other] != 0 ? 2 : 0;
+        return counts[Game] != 0 || counts[Conditional] != 0 || strict && counts[Other] != 0 || graph.NotImplementedThrows.Count != 0 ? 2 : 0;
     }
 }

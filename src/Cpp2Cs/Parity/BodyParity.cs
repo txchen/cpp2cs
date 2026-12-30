@@ -16,11 +16,11 @@ static class BodyParity
         return review with { Unresolved = [.. review.Unresolved, .. pending, .. family] };
     }
 
-    public static Review? Compare(string key, IMethodSymbol original, IMethodSymbol? actual, PEReader pe, string result, double? scalar, bool empty, bool provenBody, string? draft, Finding[] metadata, bool exactDeclarations = false)
+    public static Review? Compare(string key, IMethodSymbol original, IMethodSymbol? actual, PEReader pe, string result, double? scalar, bool empty, bool provenBody, string? draft, Finding[] metadata, bool exactDeclarations, string? pairingIssue)
     {
         List<string> open = [];
         List<Finding> findings = [.. metadata];
-        if (actual == null) open.Add("Pair the emitted method by signature.");
+        if (actual == null) open.Add(pairingIssue ?? "Pair the emitted method by signature.");
         else
         {
             var reader = pe.GetMetadataReader();

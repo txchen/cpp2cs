@@ -25,7 +25,7 @@ static class CliHelp
         }
         if (verb == "check-reachability")
         {
-            Console.WriteLine("cpp2cs check-reachability --dll-dir DIR [--project DIR] [--game-assemblies NAME[,NAME]...]... [--binary FILE --metadata FILE] [--roots-file FILE] [--strict-third-party] [--json FILE] [--tsv FILE]\nTrace unsupported and unimplemented exception sites from all game methods (default Assembly-CSharp). Add --project to include asset-mounted callbacks. Exit 2 for reachable stubs. Use --strict-third-party to include defensive throws, stripped package enumerators and uncalled third-party stubs.");
+            Console.WriteLine("cpp2cs check-reachability --dll-dir DIR [--project DIR] [--game-assemblies NAME[,NAME]...]... [--binary FILE --metadata FILE] [--roots-file FILE] [--scope-trims FILE] [--zero-nie] [--strict-third-party] [--json FILE] [--tsv FILE]\nTrace unsupported and unimplemented exception sites from all game methods (default Assembly-CSharp). Add --project to include asset-mounted callbacks. Exit 2 for untrimmed reachable stubs. Use --strict-third-party to include defensive throws, stripped package enumerators and all untrimmed third-party stubs.\nList exclusions in --scope-trims JSON. Matched stubs remain visible as scope_trimmed. JSON records input.scopeTrimsSha256.\nAdd --zero-nie for exit 2 on NotImplementedException throws, including trimmed and uncalled methods. It checks all project and third-party assemblies, not just --game-assemblies. It skips assembly names mscorlib, netstandard, System, System.*, Mono.*, UnityEngine, UnityEngine.*, Unity.*, UnityEditor and UnityEditor.*. All DLLs remain in the reachability graph.\nTSV lists reachability items and trimmed rows only. Use JSON for the separate throw lists.");
             return 0;
         }
         if (verb == "verify-shaders")
@@ -60,7 +60,7 @@ static class CliHelp
             "apply" => "--out DIR (--method KEY [--candidate FILE] | --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
             "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--fill-stubs] [--stats] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
             _ =>
-                "--out DIR [--method KEY | --type NAME... | --type-prefix PREFIX...] [--assemblies DIR] [--assembly-alias OldName=NewName]... [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
+                "[--only-assemblies NAME[,NAME]...] [--scope-trims FILE] --out DIR [--method KEY | --type NAME... | --type-prefix PREFIX...] [--assemblies DIR] [--assembly-alias OldName=NewName]... [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
         };
         if (verb is "inspect" or "slice" or "lift" or "apply" or "verify") usage += " [--timings]";
         Console.WriteLine(
@@ -77,7 +77,7 @@ static class CliHelp
         if (verb == "check-method")
             Console.WriteLine("Preview only. --references is an alias for --reference. Use one JSON object per line: check (method or methods, optional files or paths), reload (optional paths), slice (method) or quit. Paths start at SRC. --timings writes session totals to stderr.");
         if (verb == "verify")
-            Console.WriteLine("Compare integer offsets at calls. Check up to two levels of small same-assembly helpers for missing calls and optional extra game calls.");
+            Console.WriteLine("Use --only-assemblies instead of --assembly for a list of original images (.dll optional). Record all metadataImages.\nUse --scope-trims JSON for approved exclusions. Review scopeTrimmed findings and scopeTrimsSha256. Trims do not prove methods.\nCheck Unity serialized field order (META_SERIALIZED_FIELD_ORDER). Compare integer offsets at calls. Check up to two levels of small same-assembly helpers for missing calls and optional extra game calls.");
         return 0;
     }
 }

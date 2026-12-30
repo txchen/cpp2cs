@@ -6,6 +6,57 @@ namespace Cpp2Cs.Tests;
 
 public class ScopedVerifyTests
 {
+    [Theory]
+    [InlineData("""{"method":"Sample.dll!DoubleConstReturnSample::Read()->System.Double"}""")]
+    [InlineData("""{"type":"Sample.dll!DoubleConstReturnSample","reason":"Excluded by the caller"}""")]
+    public void TrimFindingsWithoutGrantingProof(string selector)
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            Small.Create(root);
+            string work = Path.Combine(root, "work"), path = Path.Combine(root, "trims.json");
+            string report = Path.Combine(work, "needs-review.json");
+            string[] args = ["--binary", Path.Combine(root, "small.dll"), "--metadata", Path.Combine(root, "global-metadata.dat"),
+                "--reference", Path.Combine(root, "refs"), "--dummy", Path.Combine(root, "dummy"), "--out", work];
+            Assert.Equal(0, Program.Main(["lift", .. args]));
+            string source = Directory.GetFiles(Path.Combine(work, "src"), "*.cs", SearchOption.AllDirectories).Single();
+            File.WriteAllText(source, File.ReadAllText(source).Replace("return 1d;", "return 2d;"));
+            Assert.Equal(2, Program.Main(["verify", .. args]));
+            var original = Reports.Load<Report>(report);
+            Assert.DoesNotContain("scopeTrim", File.ReadAllText(report));
+            File.WriteAllText(path, $$"""{"schemaVersion":1,"trims":[{{selector}}]}""");
+            Assert.Equal(0, Program.Main(["verify", .. args, "--scope-trims", path]));
+            var trimmed = Reports.Load<Report>(report);
+            Assert.Equal(original.PolicyHash, trimmed.PolicyHash);
+            Assert.Equal(Reports.Hash(File.ReadAllBytes(path)), trimmed.ScopeTrimsSha256);
+            Assert.Equal(1, trimmed.Coverage!["scope_trimmed"]);
+            var item = Assert.Single(trimmed.Items);
+            Assert.Empty(item.Findings);
+            Assert.Equal(Assert.Single(original.Items).Findings, item.ScopeTrimmed!.Findings);
+            Assert.Equal(0, trimmed.Passed);
+            Assert.False(Directory.Exists(Path.Combine(work, "verified")));
+            Assert.Equal(2, Program.Main(["verify", .. args]));
+            Assert.Equal(1, Program.Main(["verify", .. args, "--scope-trims", path, "--write-baseline", Path.Combine(root, "base.json")]));
+            File.WriteAllText(path, """{"schemaVersion":1,"trims":[{"type":"Bad"}]}""");
+            Assert.Equal(1, Program.Main(["verify", .. args, "--scope-trims", path]));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void TrimsNeverDischargeOpenObligations()
+    {
+        var rule = new ScopeTrim(NamespacePrefix: "Demo");
+        Assert.True(rule.Matches("", "Sample.dll!Demo.Tools.Box"));
+        Assert.False(rule.Matches("", "Sample.dll!Demonstration.Box"));
+        Finding finding = new("FIELD_MISSING", "MEDIUM", null, "field", "absent", new string('a', 64), false);
+        List<Review> items = [new(Small.Key, "parity", 0, null, [], [finding], ["Check the native extent."])];
+        Reports.Triage(items, [], false, null, new("", "", ""), "", true, _ => true, new(null, "", new() { [Small.Key] = rule }));
+        Assert.Equal("parity", items[0].Reason);
+        Assert.Equal(finding, Assert.Single(items[0].ScopeTrimmed!.Findings));
+    }
+
     static BinarySample MultiTypeSample()
     {
         var sample = new BinarySample();
@@ -211,6 +262,13 @@ public class ScopedVerifyTests
             var betaItem = Assert.Single(betaReport.Items);
             Assert.Equal("Sample.dll!0x06000002", betaItem.Method);
             Assert.Contains(betaItem.Findings, f => f.Code == "CONST_FLOAT_RETURN_MISMATCH");
+            Assert.False(Directory.Exists(Path.Combine(work, "verified")));
+
+            string trims = Path.Combine(root, "trims.json");
+            File.WriteAllText(trims, """{"schemaVersion":1,"trims":[{"namespacePrefix":"Demo"}]}""");
+            Assert.Equal(0, Program.Main(["verify", .. common, "--scope-trims", trims]));
+            var trimmed = Reports.Load<Report>(Path.Combine(work, "needs-review.json"));
+            Assert.Equal("Demo", Assert.Single(trimmed.Items).ScopeTrimmed!.Rule.NamespacePrefix);
             Assert.False(Directory.Exists(Path.Combine(work, "verified")));
 
             // Reject unknown --type, unmatched --type-prefix, conflicting --method, and --write-baseline with exit code 1.

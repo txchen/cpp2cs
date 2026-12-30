@@ -7,12 +7,16 @@ static partial class ManagedSelector
     [GeneratedRegex(@"\A[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.(?i:dll)\z", RegexOptions.CultureInvariant)]
     private static partial Regex ImageName();
 
-    [GeneratedRegex(@"\G(?:<>c(?:__DisplayClass\d+_\d+)?|<[\p{L}_][\w]*>(?:d__\d+|b__\d+(?:_\d+)?|g__[\p{L}_][\w]*\|\d+_\d+))", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\G(?:<>c(?:__DisplayClass\d+_\d+)?|<[\p{L}_][\w]*>(?:d__\d+|b__\d+(?:_\d+)?|g__[\p{L}_][\w]*\|\d+_\d+)" +
+        @"|(?<=\+)<<[\p{L}_]\w*>g__[\p{L}_]\w*\|[0-9]+(?:_[0-9]+)?>d)", RegexOptions.CultureInvariant)]
     private static partial Regex GeneratedName();
 
     public static bool Image(string name) => ImageName().IsMatch(name);
 
-    public static bool Method(string value)
+    public static bool Method(string value) => Parse(value, typeOnly: false);
+    public static bool Type(string value) => Parse(value, typeOnly: true);
+
+    static bool Parse(string value, bool typeOnly)
     {
         int at = value.IndexOf('!');
         if (at < 1 || !Image(value[..at])) return false;
@@ -85,7 +89,11 @@ static partial class ManagedSelector
             if (depth == 0) Take("&");
             return true;
         }
-        if (!Qualified(0) || !Take("::") || !(Take(".ctor") || Take(".cctor") || Qualified(0)) || !Take("(")) return false;
+        if (!Qualified(0)) return false;
+        if (typeOnly) return at == value.Length;
+        if (!Take("::")) return false;
+        Take("global::");
+        if (!(Take(".ctor") || Take(".cctor") || Qualified(0)) || !Take("(")) return false;
         if (!Take(")"))
         {
             do { if (!Type(0)) return false; } while (Take(","));

@@ -22,6 +22,22 @@ The `[editor/test-framework]` stdout label never changes the gate. Check stdout 
 
 The gate replaces a scene-only count. It cannot see all reflection, dynamically loaded code or serialized callbacks. Include all dependencies and test those paths at runtime. The native exemption applies only to this gate, not to `verify` publication.
 
+## Scope trims
+
+Use `--scope-trims FILE` only for approved exclusions. Keep the manifest outside the checkout. Use one selector per rule. Duplicate selectors are invalid even with different reasons. The first match wins.
+
+```json
+{"schemaVersion":1,"trims":[
+  {"method":"Library.dll!Tools.Panel::Show()->System.Void","reason":"No editor UI"},
+  {"type":"Library.dll!Tools.Preview"},
+  {"namespacePrefix":"Example.Editor"}
+]}
+```
+
+Copy exact method or type keys from the report. A namespace prefix matches whole segments across DLLs. The graph stays intact. JSON `scope_trimmed` and TSV retain each matching stub, its original bucket, path and reason. Other reachable or conditional stubs still block. Native intent and defensive exemptions stay separate. `--strict-third-party` still blocks untrimmed uncalled stubs. Check the manifest hash in `input.scopeTrimsSha256`. TSV lists reachability items and trimmed rows only. A manifest adds `original_bucket` and `reason` columns.
+
+Add `--zero-nie` for exit 2 on `NotImplementedException` throws, including subclasses. It checks all project and third-party assemblies, not just `--game-assemblies`. It skips assembly names `mscorlib`, `netstandard`, `System`, `System.*`, `Mono.*`, `UnityEngine`, `UnityEngine.*`, `Unity.*`, `UnityEditor` and `UnityEditor.*`. All DLLs remain in the reachability graph. JSON lists methods under `not_implemented_throws` and `not_supported_throws`. The latter includes platform guards and does not fail this extra check. The scan follows the thrown value through branches and object initializers. Supply DLLs for the full base chain. Construction alone does not count. Trims and missing root paths cannot exempt a throw. The ordinary reachability gate still applies.
+
 ## Coverage checks
 
 Runtime initialization hooks in loaded middleware are blocking roots. Add `--roots-file FILE` for data, event or reflection roots. Use one exact method signature per line, for example `Library.dll!Events::Fire()->System.Void`. Check `input`, `candidateAssemblies`, `unresolved_roots`, `ambiguous_listeners` and `missing_assembly_edges` in the JSON. An unresolved root cannot clear a release check. Supply the missing DLLs and test dynamic routes.

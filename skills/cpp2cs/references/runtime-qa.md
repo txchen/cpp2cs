@@ -1,5 +1,32 @@
 # Test scenes, progression, platform behavior and release boundaries
 
+## Fast verification loop
+
+1. **Logic edits:** Reproduce the failure in a headless, pure .NET test. Use fixed inputs to check branch outcomes, write order and state changes without Unity. Run the regression after each edit. For IL2CPP, [preview the edited methods](parity.md#preview-method-edits). Reserve engine behavior for the Editor and Player.
+2. **Each wave:** Combine import, compilation, binding checks and focused PlayMode tests in one Editor launch. Capture results for each stage. A skipped stage is not a pass. For Unity 6, include the [static gates](unity-6-gates.md).
+3. **Code-only changes:** Freeze the validated AssetBundles and their manifest. Build the Player incrementally against that set. Check bundle hashes before reuse. Rebuild affected bundles and dependencies if assets, shaders, serialization layouts, build settings, packages or the target change. Check the final shipping build separately.
+
+### First native Player tour
+
+Start a live visual tour as soon as the first native Player boots. Do not wait for full parity. Use disposable copies of compatible offline saves with cloud sync off.
+
+- Load separate saves for early, mid and late maps. At each stop, inspect the rendered map, open and close core UI panels, enter combat and return to the map. Compare sprites, localized text, particles and state changes with the expected behavior.
+- Quit normally. Capture the full log through process exit. Split it at the quit request. Require **0/0** `NullReferenceException` counts (live/quit) and apply the [Player log gate](#runtime-playerlog-gate-template). Missing shutdown evidence leaves the check open.
+- Record each stop, visual defect and blocked route privately. Repeat affected stops after fixes. A save jump does not prove progression between stops.
+
+### Close each wave
+
+Write a six-line retrospective, one line per item:
+
+1. Scope and intended behavior.
+2. First failing case and root cause.
+3. Change and supporting evidence.
+4. Checks run, time spent and coverage gaps.
+5. What slowed the work or let the defect escape.
+6. One process change and how to test it next wave.
+
+Request an independent, read-only review of the diff, original evidence and test coverage. Resolve findings and rerun affected checks before closing the wave.
+
 ## Non-Code Visual/Audio/Engine Parity Checklist
 
 Run the [silent-degradation recovery playbook](middleware.md#silent-degradation-recovery-playbook) before broad scene testing. Also check the following:

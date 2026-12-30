@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
@@ -7,6 +8,57 @@ namespace Cpp2Cs;
 
 static class FieldParity
 {
+    internal static Dictionary<string, string> BackingFields(PEReader pe, TypeDefinitionHandle owner)
+    {
+        var reader = pe.GetMetadataReader();
+        var type = reader.GetTypeDefinition(owner);
+        var names = new CallNames(reader);
+        var fields = type.GetFields().ToDictionary(h => reader.GetString(reader.GetFieldDefinition(h).Name));
+        FieldDefinitionHandle Accessor(MethodDefinitionHandle handle, bool setter)
+        {
+            if (handle.IsNil) return default;
+            var method = reader.GetMethodDefinition(handle);
+            if (method.RelativeVirtualAddress == 0 || method.GetDeclaringType() != owner) return default;
+            var body = CilBody.Read(pe.GetMethodBody(method.RelativeVirtualAddress), reader);
+            if (body.Regions.Length != 0) return default;
+            var ops = body.Instructions.Where(i => i.Op.Name != "nop").ToArray();
+            var member = (setter, ops) switch
+            {
+                (false, [{ Op.Name: "ldarg.0" }, { Op.Name: "ldfld" } load, { Op.Name: "ret" }]) => load.Member,
+                (false, [{ Op.Name: "ldsfld" } load, { Op.Name: "ret" }]) => load.Member,
+                (true, [{ Op.Name: "ldarg.0" }, { Op.Name: "ldarg.1" }, { Op.Name: "stfld" } store, { Op.Name: "ret" }]) => store.Member,
+                (true, [{ Op.Name: "ldarg.0" }, { Op.Name: "stsfld" } store, { Op.Name: "ret" }]) => store.Member,
+                _ => default
+            };
+            if (member.Kind == HandleKind.MemberReference)
+            {
+                var reference = reader.GetMemberReference((MemberReferenceHandle)member);
+                if (names.TypeInstance(reference.Parent).Type != owner ||
+                    !fields.TryGetValue(reader.GetString(reference.Name), out var definition)) return default;
+                member = definition;
+            }
+            if (member.Kind != HandleKind.FieldDefinition) return default;
+            var field = reader.GetFieldDefinition((FieldDefinitionHandle)member);
+            return field.GetDeclaringType() == owner && (field.Attributes & FieldAttributes.FieldAccessMask) == FieldAttributes.Private
+                ? (FieldDefinitionHandle)member : default;
+        }
+
+        Dictionary<string, string> aliases = [];
+        foreach (var handle in type.GetProperties())
+        {
+            var property = reader.GetPropertyDefinition(handle);
+            if (property.DecodeSignature(names, default).ParameterTypes.Length != 0) continue;
+            string before = $"<{reader.GetString(property.Name)}>k__BackingField";
+            if (fields.ContainsKey(before)) continue;
+            var access = property.GetAccessors();
+            var field = Accessor(access.Getter, false);
+            if (field.IsNil || !access.Setter.IsNil && Accessor(access.Setter, true) != field) continue;
+            aliases[before] = reader.GetString(reader.GetFieldDefinition(field).Name);
+        }
+        var shared = aliases.Values.CountBy(name => name).Where(p => p.Value > 1).Select(p => p.Key).ToHashSet();
+        return shared.Count == 0 ? aliases : aliases.Where(p => !shared.Contains(p.Value)).ToDictionary();
+    }
+
     public static Finding? MissingSetterStore(string key, ulong rva, PEReader expected, int expectedToken, PEReader candidate, int candidateToken)
     {
         string? Store(PEReader pe, int token)
@@ -36,6 +88,24 @@ static class FieldParity
         var method = reader.GetMethodDefinition(handle);
         var names = new CallNames(reader);
         string owner = names.Owner(method.GetDeclaringType());
+        var backing = contract.Fields.Where(f => f.Field.EndsWith(">k__BackingField", StringComparison.Ordinal)).ToArray();
+        if (backing.Length != 0)
+        {
+            Dictionary<string, Dictionary<string, string>> aliases = [];
+            FieldAccess Resolve(FieldAccess field)
+            {
+                if (field.DeclaringType is not string type || !field.Field.EndsWith(">k__BackingField", StringComparison.Ordinal)) return field;
+                if (!aliases.TryGetValue(type, out var fields))
+                {
+                    var definition = type == contract.Identity.DeclaringType ? method.GetDeclaringType() :
+                        reader.TypeDefinitions.FirstOrDefault(h => names.Owner(h) == type);
+                    aliases[type] = fields = definition.IsNil ? [] : BackingFields(pe, definition);
+                }
+                return fields.TryGetValue(field.Field, out var name) ? field with { Field = name } : field;
+            }
+            contract = contract with { Fields = [.. contract.Fields.Select(Resolve)] };
+        }
+        bool BackingWrite(FieldAccess field) => backing.Length != 0 && backing.Any(f => f.Site == field.Site && f.IsWrite);
         var sig = method.DecodeSignature(names, default);
         bool constructor = reader.StringComparer.Equals(method.Name, ".ctor") || reader.StringComparer.Equals(method.Name, ".cctor");
         bool lifecycle = sig.Header.IsInstance && sig.ReturnType == "System.Void" && sig.ParameterTypes.Length == 0 && reader.GetString(method.Name) is "Awake" or "Start" or "OnEnable" or "OnDisable" or "OnDestroy";
@@ -43,6 +113,9 @@ static class FieldParity
         {
             foreach (var f in contract.Fields)
             {
+                if (f.Receiver == "static" && f.DeclaringType?.EndsWith("+<>c", StringComparison.Ordinal) == true &&
+                    f.Field.StartsWith("<>9__", StringComparison.Ordinal) && f.Field.Length > 5 && char.IsAsciiDigit(f.Field[5]) &&
+                    f.Field.AsSpan(5).IndexOfAnyExcept("0123456789_") < 0) continue;
                 if (f.DeclaringType?.Contains("+<>c__DisplayClass", StringComparison.Ordinal) == true)
                 {
                     if (captureTypes != null && captureTypes.TryGetValue((f.DeclaringType, f.Field), out var type)) yield return f with { DeclaringType = type };
@@ -73,8 +146,8 @@ static class FieldParity
         var writes = constructor ? [] : CandidateFields()
             .Where(f => f.IsWrite && f.DeclaringType != null &&
                 (f.Receiver is "this" or "static" || f.Receiver.StartsWith("this.", StringComparison.Ordinal) || f.Receiver.StartsWith("arg", StringComparison.Ordinal) || ForeignWrite(f)) &&
-                (!IsCompilerGeneratedField(f.DeclaringType, f.Field) || ForeignWrite(f) && f.Field.EndsWith(">k__BackingField", StringComparison.Ordinal)))
-            .GroupBy(f => (f.Field, f.DeclaringType, IsStatic: f.Receiver == "static"))
+                (!IsCompilerGeneratedField(f.DeclaringType, f.Field) || f.Field.EndsWith(">k__BackingField", StringComparison.Ordinal)))
+            .GroupBy(f => (f.Field, f.DeclaringType, Receiver: BackingWrite(f) || f.Receiver == "static" ? f.Receiver : "instance"))
             .Select(g => g.OrderByDescending(f => f.Access == Iced.Intel.OpAccess.ReadWrite || f.Coalesced).ThenBy(f => f.Site).First())
             .ToArray();
         var rmwWrites = CandidateFields()
@@ -93,7 +166,7 @@ static class FieldParity
             if (expanded.All(b => b.Contract.CompleteExtent))
             {
                 foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r) && !ExplainedByStringLengthCall(expanded, r) &&
-                    !ExplainedByEngineGetter(expanded, r) && !ExplainedByGetterChain(expanded, r)))
+                    !ExplainedByConstant(expanded, r) && !ExplainedByEngineGetter(expanded, r, resolveOriginal) && !ExplainedByGetterChain(expanded, r)))
                 {
                     string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
                     findings.Add(new("FIELD_MISSING", reads.Length > 1 || lifecycle || pe.GetMethodBody(method.RelativeVirtualAddress).GetILReader().Length <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM", $"0x{read.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }), false));
@@ -101,7 +174,7 @@ static class FieldParity
                 foreach (var field in defaults)
                 {
                     if (expanded.Any(b => b.Contract.Fields.Any(f => f.IsWrite && f.Field == field.Field && f.DeclaringType == owner &&
-                        f.Receiver == field.Receiver && f.Value != "null")) || Setter(expanded, field)) continue;
+                        f.Receiver == field.Receiver && f.Value != "null")) || !BackingWrite(field) && Setter(expanded, field)) continue;
                     if (expanded.Any(b => b.Contract.Calls.Any(c => c.Candidates is [var target] &&
                         target.Contains($"!{owner}::.ctor(", StringComparison.Ordinal) && c.Arguments.Any(a => a.Value?.Origin == "this") &&
                         !expanded.Any(child => child.Path.Length > 0 && child.Path[^1].Caller == b.Contract && child.Path[^1].Offset == (int)c.Site)))) continue;
@@ -121,11 +194,19 @@ static class FieldParity
                     foreach (var write in writes)
                     {
                         bool foreign = ForeignWrite(write);
-                        if (foreign ? expanded.Any(b => b.Contract.Fields.Any(f => f.IsWrite && f.Receiver is not ("static" or "this") &&
-                                f.DeclaringType == write.DeclaringType && f.Field == write.Field))
-                            : CilClosure.ExplainsWrite(expanded, write)) continue;
-                        if (foreign && Setter(expanded, write)) continue;
-                        if (ExplainedByInlinedHelper(write, foreign ? [.. unexpandedNonNative.Where(t => !t.Contains("::get_", StringComparison.Ordinal))] : unexpandedNonNative, resolveOriginal)) continue;
+                        if (!foreign && BackingWrite(write))
+                        {
+                            if (expanded.Any(b => b.Contract.Fields.Any(f => f.IsWrite && f.Receiver == write.Receiver &&
+                                f.DeclaringType == write.DeclaringType && f.Field == write.Field && f.Type == write.Type))) continue;
+                        }
+                        else
+                        {
+                            if (foreign ? expanded.Any(b => b.Contract.Fields.Any(f => f.IsWrite && f.Receiver is not ("static" or "this") &&
+                                    f.DeclaringType == write.DeclaringType && f.Field == write.Field))
+                                : CilClosure.ExplainsWrite(expanded, write)) continue;
+                            if (foreign && Setter(expanded, write)) continue;
+                            if (ExplainedByInlinedHelper(write, foreign ? [.. unexpandedNonNative.Where(t => !t.Contains("::get_", StringComparison.Ordinal))] : unexpandedNonNative, resolveOriginal)) continue;
+                        }
                         string expected = $"{write.Receiver}: {write.DeclaringType}::{write.Field}";
                         string code = foreign ? "FIELD_MISSING" : "FIELD_WRITE_MISSING";
                         findings.Add(new(code, "HIGH", $"0x{write.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, code, expected }), false));
@@ -295,7 +376,7 @@ static class FieldParity
         foreach (var read in reads)
         {
             if (candidateReads.Contains((read.DeclaringType!, read.Field))) continue;
-            if (ExplainedByStringLengthCall(opaqueBodies, read) || ExplainedByEngineGetter(opaqueBodies, read)) continue;
+            if (ExplainedByConstant(opaqueBodies, read) || ExplainedByStringLengthCall(opaqueBodies, read) || ExplainedByEngineGetter(opaqueBodies, read)) continue;
             if (ExplainedByInlinedReadHelper(read, nonNative, resolveOriginal)) continue;
             string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
             findings.Add(new(
@@ -328,10 +409,39 @@ static class FieldParity
         return property != null && call.EndsWith($"!{field.Type}::get_{property}()->{field.Type}", StringComparison.Ordinal);
     }
 
-    internal static bool ExplainedByEngineGetter(IEnumerable<ExpandedBody> bodies, FieldAccess field)
+    static bool ExplainedByConstant(IEnumerable<ExpandedBody> bodies, FieldAccess field)
     {
-        if (field.Access != Iced.Intel.OpAccess.Read || field.DeclaringType?.StartsWith("UnityEngine.", StringComparison.Ordinal) != true ||
-            field.Receiver == "?") return false;
+        if (field.Receiver != "static" || field.Type != field.DeclaringType) return false;
+        if (field is { Type: "System.String", Field: "Empty" })
+            return bodies.Any(b => b.Contract.Usages.Any(u => u.Usage is { Kind: 5, Value: "" }));
+        if (field.Type != "System.Decimal" || field.Field is not ("Zero" or "One")) return false;
+        ulong value = field.Field == "Zero" ? 0UL : 1UL;
+        return bodies.SelectMany(b => b.Contract.Calls).Any(c => c.Candidates is [var target] &&
+            CalleeEquivalence.NormalizeBcl(target) == "mscorlib.dll!System.Decimal::.ctor(System.Int32)->System.Void" &&
+            c.Arguments is [{ Value: { Kind: "integer", Bits: var bits } }] && bits == value);
+    }
+
+    internal static bool ExplainedByEngineGetter(IEnumerable<ExpandedBody> bodies, FieldAccess field, Func<string, MethodContract?>? resolveOriginal = null)
+    {
+        if (field.Access != Iced.Intel.OpAccess.Read || field.DeclaringType == null || field.Receiver == "?") return false;
+        bool tmp = field.DeclaringType.StartsWith("TMPro.", StringComparison.Ordinal);
+        if (!tmp && !field.DeclaringType.StartsWith("UnityEngine.", StringComparison.Ordinal))
+        {
+            if (resolveOriginal == null) return false;
+            foreach (var body in bodies)
+            {
+                if (body.Path is not [.., var site] || body.Contract.Fields is not [var load] || load.IsWrite ||
+                    load.Receiver != field.Receiver || load.Type != field.Type || load.DeclaringType != field.DeclaringType ||
+                    body.Decoded.Instructions is not ([{ Op.Name: "ldarg.0" }, { Op.Name: "ldfld" }, { Op.Name: "ret" }] or
+                        [{ Op.Name: "ldsfld" }, { Op.Name: "ret" }]) ||
+                    !load.Field.StartsWith('<') || !load.Field.EndsWith(">k__BackingField", StringComparison.Ordinal) ||
+                    !site.Target.EndsWith($"!{field.DeclaringType}::get_{load.Field[1..^16]}()->{field.Type}", StringComparison.Ordinal)) continue;
+                if (resolveOriginal(site.Target) is { CompleteExtent: true, OpaqueHandler: false, Calls.Length: 0, Fields: [var original] } &&
+                    !original.IsWrite && original.Field == field.Field && original.Type == field.Type && original.DeclaringType == field.DeclaringType &&
+                    original.Receiver == (field.Receiver == "static" ? "static" : "this")) return true;
+            }
+            return false;
+        }
         if (field.Receiver == "static")
             return bodies.SelectMany(b => b.Contract.Calls).Any(c => c.Candidates is [var target] && UnityValueGetter(field, target));
         const string suffix = ">k__BackingField";
@@ -341,9 +451,11 @@ static class FieldParity
         else if (name.StartsWith("m_", StringComparison.Ordinal) && name.Length > 2)
             name = char.ToLowerInvariant(name[2]) + name[3..];
         else return false;
+        if (tmp && name == "fontColor") name = "color";
         string getter = $"!{field.DeclaringType}::get_{name}()->{field.Type}";
         return bodies.SelectMany(b => b.Contract.Calls).Any(c => c.Candidates is [var target] &&
-            (target.StartsWith("UnityEngine.", StringComparison.Ordinal) || target.StartsWith("Unity.RenderPipelines.", StringComparison.Ordinal)) &&
+            (tmp ? target.StartsWith("Unity.TextMeshPro.dll!", StringComparison.Ordinal) :
+                target.StartsWith("UnityEngine.", StringComparison.Ordinal) || target.StartsWith("Unity.RenderPipelines.", StringComparison.Ordinal)) &&
             target.EndsWith(getter, StringComparison.Ordinal) &&
             c.Arguments is [{ Role: "receiver", Value.Origin: { } origin }] && origin == field.Receiver);
     }

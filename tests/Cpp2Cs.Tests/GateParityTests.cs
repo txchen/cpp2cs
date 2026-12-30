@@ -27,6 +27,45 @@ public partial class GateParityTests
         return ((IAssemblySymbol)compilation.GetAssemblyOrModuleSymbol(reference)!).GetTypeByMetadataName("Sample")!;
     }
 
+    [Fact]
+    public void BackingFieldsRequireMatchingAccessorsTypesAndSerialization()
+    {
+        const string attribute = "namespace UnityEngine { public class SerializeField : System.Attribute {} }";
+        var expected = Type(Emit("Example", attribute + """
+            public class Sample { [field: UnityEngine.SerializeField] public int Size { get; set; } }
+            """));
+        Finding[] Check(string fields, string type = "int", string setter = "size = value;")
+        {
+            var bytes = Emit("Example", attribute + $$"""
+                public class Sample {
+                    {{fields}}
+                    public {{type}} Size { get => size; set { {{setter}} } }
+                }
+                """);
+            using var pe = new PEReader(new MemoryStream(bytes));
+            return TypeParity.Compare("test", expected, Type(bytes), candidate: pe);
+        }
+        const string storage = "[UnityEngine.SerializeField] private int size;";
+        Assert.Empty(Check(storage));
+        Assert.Equal("META_SERIALIZE_FIELD", Assert.Single(Check("private int size;")).Code);
+        Assert.Equal("META_FIELD_TYPE", Assert.Single(Check("[UnityEngine.SerializeField] private long size;", "long")).Code);
+        Assert.Contains(Check(storage + " private int other;", setter: "other = value;"), f => f.Code == "META_FIELD_TYPE");
+        Assert.Contains(Check(storage, setter: ""), f => f.Code == "META_FIELD_TYPE");
+    }
+
+    [Fact]
+    public void OnlyAliasTheSameUniversalRenderingType()
+    {
+        INamedTypeSymbol Build(string ns, string name) => Type(Emit("Example", $$"""
+            namespace UnityEngine.{{ns}} { public class {{name}} {} }
+            public class Sample { public UnityEngine.{{ns}}.{{name}}[] passes; }
+            """));
+        var expected = Build("Experimental.Rendering.Universal", "Pass");
+        Assert.Empty(TypeParity.Compare("test", expected, Build("Rendering.Universal", "Pass")));
+        Assert.Single(TypeParity.Compare("test", expected, Build("Rendering.Universal", "Other")));
+        Assert.Single(TypeParity.Compare("test", expected, Build("Rendering", "Pass")));
+    }
+
     static MethodContract Body() => new(Small.Key, "", 128, new("Sample.dll", "Sample", 0x06000001, 0, null)) { CompleteExtent = true };
     static Finding[] Compare(MethodContract native, byte[] bytes, string method, ParityOptions? options = null, params MetadataReference[] references)
     {
@@ -202,6 +241,80 @@ public partial class GateParityTests
         Assert.Empty(Compare(native, bytes, "Read"));
         Assert.Empty(Compare(native, bytes, "Near"));
         Assert.Contains(Compare(native, bytes, "Wrong"), f => f.Code == "CONST_FLOAT_MISSING" && f.Expected.Contains("0.2f"));
+    }
+
+    [Theory]
+    [InlineData("public struct Sample { public int Value; }", "No MethodDef row")]
+    [InlineData("public class Other {}", "No candidate type matches Sample.")]
+    public void KeepConstructorsWithoutEmittedMatchesUnpaired(string source, string issue)
+    {
+        Native(".ctor", "C3").Files((binary, metadata) =>
+        {
+            string root = Path.GetDirectoryName(binary)!;
+            string output = Path.Combine(root, "work");
+            string refs = Path.Combine(AppContext.BaseDirectory, "reference");
+            var reference = MetadataReference.CreateFromFile(Path.Combine(refs, "System.Runtime.dll"));
+            var tree = CSharpSyntaxTree.ParseText(source);
+            Assert.True(CSharpCompilation.Create("Sample", [tree], [reference], Options).Emit(Path.Combine(root, "Sample.dll")).Success);
+            Assert.Equal(2, Program.Main(["verify", "--binary", binary, "--metadata", metadata, "--assemblies", root,
+                "--reference", refs, "--out", output]));
+            var report = Reports.Load<Report>(Path.Combine(output, "needs-review.json"));
+            var item = Assert.Single(report.Items, i => i.Method == Small.Key);
+            Assert.Contains(item.Unresolved, message => message.Contains(issue));
+            Assert.Equal(0, report.Coverage!["paired"]);
+            return 0;
+        });
+    }
+
+    [CatalogTheory]
+    [InlineData("class Sample : Component", "META_SERIALIZED_FIELD_ORDER")]
+    [InlineData("class Sample : UnityEngine.ScriptableObject", "META_SERIALIZED_FIELD_ORDER")]
+    [InlineData("[System.Serializable] struct Sample", "META_SERIALIZED_FIELD_ORDER")]
+    public void CompareOnlyUnitySerializedFieldsInMetadataOrder(string declaration, string code)
+    {
+        const string first = "public int Z;";
+        const string last = "[UnityEngine.SerializeField] private int A; [UnityEngine.SerializeReference] object Node;";
+        const string ignored = """
+            public static int Static; public readonly int ReadOnly; int Private;
+            [System.NonSerialized] public int Runtime; public int[,] Grid; public System.Action Callback;
+            public System.Collections.Generic.Dictionary<int, int> Map;
+            """;
+        INamedTypeSymbol Build(string fields, string? header = null) => Type(Emit("Sample", $$"""
+            namespace UnityEngine {
+                public class MonoBehaviour {} public class ScriptableObject {}
+                public class SerializeField : System.Attribute {} public class SerializeReference : System.Attribute {}
+            }
+            class Component : UnityEngine.MonoBehaviour {}
+            {{header ?? declaration}} { {{fields}} }
+            """));
+        var before = Build(first + ignored + last);
+        Assert.Empty(TypeParity.Compare("key", before, Build(ignored + first + last)));
+        var change = Assert.Single(TypeParity.Compare("key", before, Build(last + ignored + first)));
+        Assert.Equal(code, change.Code);
+        Assert.Equal("A, Node, Z", change.Actual);
+        Assert.Empty(TypeParity.Compare("key", Build(first + last, "class Sample"), Build(last + first, "class Sample")));
+    }
+
+    [Theory]
+    [InlineData("Vector3", "Color")]
+    [InlineData("Vector3[]", "List<Color>")]
+    public void CompareNativeUnityFieldsWithoutSerializableAttributes(string point, string tint)
+    {
+        INamedTypeSymbol Build(string fields) => Type(Emit("Sample", $$"""
+            using System.Collections.Generic;
+            using UnityEngine;
+            namespace UnityEngine {
+                public class MonoBehaviour {}
+                public struct Vector3 {}
+                public struct Color {}
+            }
+            class Sample : MonoBehaviour { {{fields}} }
+            """));
+        string position = $"public {point} Position;";
+        string color = $"public {tint} Tint;";
+        var change = Assert.Single(TypeParity.Compare("key", Build(position + color), Build(color + position)));
+        Assert.Equal("META_SERIALIZED_FIELD_ORDER", change.Code);
+        Assert.Equal("Tint, Position", change.Actual);
     }
 
     [Fact]
