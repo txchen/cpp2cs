@@ -2,7 +2,14 @@ namespace Cpp2Cs;
 
 static class Arm64Call
 {
-    const int X0 = 199, Q0 = 104, Sp = 4, Lr = 2;
+    internal const int Q0 = 104;
+    internal const int X0 = 199;
+    const int Sp = 4, Lr = 2;
+
+    internal static int GuestRegister(uint register) => register switch
+    {
+        29 => 1, 30 => Lr, _ => X0 + (int)register
+    };
 
     static (int First, int Width, int Count) Slots(ValueLayout value)
     {

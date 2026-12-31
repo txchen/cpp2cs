@@ -14,7 +14,8 @@ enum BinaryFormat
 readonly record struct ImageSegment(ulong Address, MappedFile File, int Offset, int Length, ulong Size,
     bool Readable, bool Writable, bool Executable)
 {
-    public ReadOnlySpan<byte> Bytes => File.Bytes.Slice(Offset, Length);
+    public byte[]? Rebased { get; init; }
+    public ReadOnlySpan<byte> Bytes => Rebased ?? File.Bytes.Slice(Offset, Length);
 }
 
 interface IBinaryImage
@@ -54,7 +55,7 @@ static class BinaryImages
 
     public static IBinaryImage Open(MappedFile bytes) =>
         bytes.Bytes.StartsWith("\u007fELF"u8) ? new ElfImage(bytes) :
-        bytes.Bytes is [0xcf, 0xfa, 0xed, 0xfe, ..] ? new MachOImage(bytes) : new PeImage(bytes);
+        bytes.Bytes is [0xcf, 0xfa, 0xed, 0xfe, ..] or [0xca, 0xfe, 0xba, 0xbe or 0xbf, ..] ? new MachOImage(bytes) : new PeImage(bytes);
 }
 
 sealed class PeImage : IBinaryImage

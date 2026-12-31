@@ -3,7 +3,7 @@ using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace Cpp2Cs;
 
-sealed class MachOImage : IBinaryImage
+sealed partial class MachOImage : IBinaryImage
 {
     readonly List<ImageSegment> segments = [];
     readonly Dictionary<string, ulong> symbols = [];
@@ -12,9 +12,47 @@ sealed class MachOImage : IBinaryImage
     public ulong Base { get; }
     public FunctionExtent[] Extents => [];
 
+    static (int Offset, int Size) ArmSlice(ReadOnlySpan<byte> file)
+    {
+        if (file.Length < 8 || ReadUInt32BigEndian(file) is not (0xcafebabe or 0xcafebabf))
+            return (0, file.Length);
+        bool wide = file[3] == 0xbf;
+        int stride = wide ? 32 : 20;
+        uint count = ReadUInt32BigEndian(file[4..]);
+        if (count > 4096 || count > (file.Length - 8) / stride)
+            throw new InvalidDataException("Invalid universal Mach-O architecture table.");
+        List<(int Offset, int Size)> slices = [];
+        int selected = -1, priority = 0;
+        for (int i = 0; i < count; i++)
+        {
+            var row = file[(8 + i * stride)..];
+            ulong offset = wide ? ReadUInt64BigEndian(row[8..]) : ReadUInt32BigEndian(row[8..]);
+            ulong size = wide ? ReadUInt64BigEndian(row[16..]) : ReadUInt32BigEndian(row[12..]);
+            uint align = ReadUInt32BigEndian(row[(wide ? 24 : 16)..]);
+            if (offset < 8 + count * (uint)stride || offset > (ulong)file.Length || size == 0 ||
+                size > (ulong)file.Length - offset || align > 31 || offset % (1UL << (int)align) != 0)
+                throw new InvalidDataException("Invalid universal Mach-O slice.");
+            slices.Add(((int)offset, (int)size));
+            if (ReadUInt32BigEndian(row) != 0x0100000c) continue;
+            int rank = (ReadUInt32BigEndian(row[4..]) & 0xffffff) == 0 ? 2 : 1;
+            if (rank > priority) (selected, priority) = (i, rank);
+            else if (rank == priority) selected = -1;
+        }
+        int end = 0;
+        foreach (var slice in slices.OrderBy(s => s.Offset))
+        {
+            if (slice.Offset < end) throw new InvalidDataException("Overlapping universal Mach-O slices.");
+            end = slice.Offset + slice.Size;
+        }
+        return selected >= 0 ? slices[selected] : throw new InvalidDataException("No unique arm64 Mach-O slice.");
+    }
+
     public MachOImage(MappedFile file)
     {
-        var bytes = file.Bytes;
+        var slice = ArmSlice(file.Bytes);
+        var bytes = file.Bytes.Slice(slice.Offset, slice.Size);
+        List<ImageSegment> loadOrder = [];
+        ReadOnlySpan<byte> fixups = [];
         if (bytes.Length < 32 || ReadUInt32LittleEndian(bytes) != 0xfeedfacf ||
             ReadUInt32LittleEndian(bytes[4..]) != 0x0100000c)
             throw new InvalidDataException("Expected a 64-bit arm64 Mach-O image.");
@@ -30,6 +68,14 @@ sealed class MachOImage : IBinaryImage
                 throw new InvalidDataException("Invalid Mach-O command size.");
             var command = commands[..(int)length];
             commands = commands[(int)length..];
+            if (ReadUInt32LittleEndian(command) == 0x80000034)
+            {
+                if (length != 16 || !fixups.IsEmpty) throw InvalidFixups();
+                uint start = ReadUInt32LittleEndian(command[8..]), lengthInFile = ReadUInt32LittleEndian(command[12..]);
+                if (lengthInFile < 28 || (ulong)start + lengthInFile > (uint)bytes.Length) throw InvalidFixups();
+                fixups = bytes.Slice((int)start, (int)lengthInFile);
+                continue;
+            }
             if (ReadUInt32LittleEndian(command) == 2)
             {
                 if (length != 24) throw new InvalidDataException("Invalid LC_SYMTAB.");
@@ -58,13 +104,15 @@ sealed class MachOImage : IBinaryImage
             ulong address = ReadUInt64LittleEndian(command[24..]), memory = ReadUInt64LittleEndian(command[32..]);
             ulong offset = ReadUInt64LittleEndian(command[40..]), data = ReadUInt64LittleEndian(command[48..]);
             uint flags = ReadUInt32LittleEndian(command[60..]);
+            uint segmentFlags = ReadUInt32LittleEndian(command[68..]);
             if (address > ulong.MaxValue - memory || offset > (ulong)bytes.Length ||
                 data > (ulong)bytes.Length - offset || data > memory)
                 throw new InvalidDataException("Invalid Mach-O segment bounds.");
-            if (flags != 0 && memory != 0)
-                segments.Add(new(address, file, (int)offset, (int)data, memory, (flags & 1) != 0,
-                    (flags & 2) != 0, (flags & 4) != 0));
+            loadOrder.Add(new(address, file, slice.Offset + (int)offset, (int)data, memory,
+                (flags & 1) != 0, (flags & 2) != 0 && (segmentFlags & 0x10) == 0, (flags & 4) != 0));
         }
+        foreach (var segment in loadOrder)
+            if (segment.Size != 0 && (segment.Readable || segment.Writable || segment.Executable)) segments.Add(segment);
         segments.Sort((a, b) => a.Address.CompareTo(b.Address));
         if (!commands.IsEmpty || !segments.Any(s => s.Executable))
             throw new InvalidDataException("Invalid Mach-O image.");
@@ -72,6 +120,16 @@ sealed class MachOImage : IBinaryImage
         for (int i = 1; i < segments.Count; i++)
             if (segments[i].Address - segments[i - 1].Address < segments[i - 1].Size)
                 throw new InvalidDataException("Overlapping Mach-O segments.");
+        if (!fixups.IsEmpty)
+        {
+            int end = 0;
+            foreach (var segment in segments.Where(s => s.Length != 0).OrderBy(s => s.Offset))
+            {
+                if (segment.Offset < end) throw InvalidFixups();
+                end = segment.Offset + segment.Length;
+            }
+            ApplyFixups(fixups, loadOrder);
+        }
     }
 
     public ReadOnlySpan<byte> Read(ulong address, int size, SectionCharacteristics required, bool literal = false)
@@ -114,5 +172,6 @@ sealed class MachOImage : IBinaryImage
         symbols.TryGetValue(name, out ulong address) && address != 0 ? address : null;
     public EhCallSite[] LandingPads(ulong functionStart) => [];
     public EhTryBlock[] TryBlocks(ulong functionStart) => [];
-    public HashSet<ulong> ImportSlots(string name, Func<string, bool> acceptModule) => [];
+    public HashSet<ulong> ImportSlots(string name, Func<string, bool> acceptModule) =>
+        imports.TryGetValue(name, out var slots) ? new(slots) : [];
 }

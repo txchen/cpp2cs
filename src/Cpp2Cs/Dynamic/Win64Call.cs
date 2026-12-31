@@ -1,10 +1,27 @@
+using Iced.Intel;
+
 namespace Cpp2Cs;
 
 static class Win64Call
 {
-    const int Rax = 35, Rsp = 44, Xmm0 = 122;
-    const int Rcx = 38, Rdx = 40, R8 = 106, R9 = 107;
+    internal const int Xmm0 = 122;
+    const int Rax = 35, Rsp = 44;
+    internal const int Rcx = 38, Rdx = 40, R8 = 106, R9 = 107;
     static readonly int[] Arguments = [Rcx, Rdx, R8, R9];
+
+    internal static Register ArgumentRegister(int id) => id switch
+    {
+        Rcx => Register.RCX, Rdx => Register.RDX, R8 => Register.R8, R9 => Register.R9,
+        _ => throw new InvalidDataException("unknown_layout")
+    };
+
+    internal static int GuestRegister(Register register) => register switch
+    {
+        Register.RAX => Rax, Register.RBP => 36, Register.RBX => 37, Register.RCX => Rcx,
+        Register.RDI => 39, Register.RDX => Rdx, Register.RSI => 43, Register.RSP => Rsp,
+        >= Register.R8 and <= Register.R15 => R8 + (register - Register.R8),
+        _ => 0
+    };
 
     internal static bool Indirect(ValueLayout layout) => layout.Size != 0 && Win64.HiddenBuffer(layout.Size);
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.38.0
+
+- Extend `verify-dynamic` to read constant data and follow concrete virtual calls through guest class tables on Win64 and ARM64.
+- Generate and compare zero-based rectangular arrays of rank 2 and 3. Report element coordinates. Model `il2cpp_array_new_full` and named scalar math functions.
+- Select arm64 slices in universal Mach-O images. Decode 64-bit and arm64e chained rebases for registration and emulation. Unicorn 2 remains optional.
+
 ## 0.37.0
 
 - Add `verify-dynamic` for Win64 PE, AArch64 ELF and arm64 Mach-O. Compare returns and mutations for static and instance methods. Report reduced counterexamples with field and array paths.

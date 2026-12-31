@@ -47,7 +47,7 @@ public class DynamicTests
         Skip("external_call");
         sample.Code("0F05C3");
         Skip("unsupported_instruction");
-        sample.Code("8B0500000000C3");
+        sample.Code("8B0500001000C3");
         Skip("global_access");
         sample.Code("89C8C3");
         sample.Native.Tables[5][24] = 0x86;
@@ -78,7 +78,7 @@ public class DynamicTests
         foreach (var (op, reason) in new (uint, string)[]
         {
             (0x94000001, "external_call"), (0xd63f0000, "external_call"), (0xd4000001, "unsupported_instruction"),
-            (0x90000000, "global_access"), (0x58000000, "global_access"), (0x14000100, "incomplete_extent"),
+            (0x90000000, "global_access"), (0x587fffe0, "global_access"), (0x14000100, "incomplete_extent"),
             (0xffffffff, "unsupported_instruction")
         })
         {

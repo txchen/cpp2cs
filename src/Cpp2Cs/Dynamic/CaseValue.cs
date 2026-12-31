@@ -2,18 +2,31 @@ using System.Runtime.InteropServices;
 
 namespace Cpp2Cs;
 
-sealed record CaseValue(byte[] Data, CaseValue[]? Items = null, bool IsNull = false)
+sealed record CaseValue(byte[] Data, CaseValue[]? Items = null, bool IsNull = false, int[]? Shape = null)
 {
     public static readonly CaseValue Null = new([], IsNull: true);
     public static CaseValue Text(string text) => new(MemoryMarshal.AsBytes(text.AsSpan()).ToArray());
     public string AsString() => new(MemoryMarshal.Cast<byte, char>(Data));
+
+    public int[] Indices(int index)
+    {
+        if (Shape == null) return [index];
+        var result = new int[Shape.Length];
+        for (int i = Shape.Length - 1; i >= 0; i--)
+        {
+            result[i] = index % Shape[i];
+            index /= Shape[i];
+        }
+        return result;
+    }
 
     public string Format(ValueLayout layout)
     {
         if (IsNull) return "null";
         if (layout.Code == 14) return "utf16:" + Convert.ToHexString(Data);
         if (layout.Element is { } element)
-            return "[" + string.Join(",", Items!.Select(item => item.Format(element))) + "]";
+            return (Shape == null ? "" : string.Join("x", Shape)) +
+                "[" + string.Join(",", Items!.Select(item => item.Format(element))) + "]";
         if (layout.Code == 0x12)
             return "{" + string.Join(",", layout.Fields.Select((f, i) => f.Name + ":" + Items![i].Format(f.Layout))) + "}";
         return Convert.ToHexString(layout.Clean(Data));
@@ -33,10 +46,12 @@ record Observation(CaseValue Result, CaseValue[] Inputs)
             if (layout.Code == 14) return left.Data.AsSpan().SequenceEqual(right.Data) ? null : Here();
             if (layout.Element is { } element)
             {
+                if (left.Shape != null && !left.Shape.AsSpan().SequenceEqual(right.Shape))
+                    return new(path + ".Shape", string.Join("x", left.Shape), string.Join("x", right.Shape!));
                 if (left.Items!.Length != right.Items!.Length)
                     return new(path + ".Length", left.Items.Length.ToString(), right.Items.Length.ToString());
                 for (int i = 0; i < left.Items.Length; i++)
-                    if (Find(element, left.Items[i], right.Items[i], $"{path}[{i}]") is { } diff) return diff;
+                    if (Find(element, left.Items[i], right.Items[i], $"{path}[{string.Join(",", left.Indices(i))}]") is { } diff) return diff;
                 return null;
             }
             if (!layout.Reference && comparison.Equal(layout, left.Data, right.Data)) return null;

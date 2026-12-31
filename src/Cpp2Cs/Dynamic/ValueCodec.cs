@@ -29,7 +29,8 @@ sealed record ValueCodec(Func<CaseValue, object?> Decode, Func<object?, CaseValu
         if (layout.Code == 1) return Empty;
         if (layout.Code == 14 && type == typeof(string))
             return new(v => v.IsNull ? null : v.AsString(), o => o == null ? CaseValue.Null : CaseValue.Text((string)o));
-        if (layout.Element is { } element && type.IsSZArray)
+        if (layout.Element is { } element && type.IsArray &&
+            (layout.Rank > 1 ? type.GetArrayRank() == layout.Rank : type.IsSZArray))
         {
             var itemType = type.GetElementType()!;
             var codec = Bind(itemType, element, classify);
@@ -37,8 +38,8 @@ sealed record ValueCodec(Func<CaseValue, object?> Decode, Func<object?, CaseValu
             {
                 if (value.IsNull) return null;
                 var items = value.Items!;
-                var array = Array.CreateInstance(itemType, items.Length);
-                for (int i = 0; i < items.Length; i++) array.SetValue(codec.Decode(items[i]), i);
+                var array = Array.CreateInstance(itemType, value.Shape ?? [items.Length]);
+                for (int i = 0; i < items.Length; i++) array.SetValue(codec.Decode(items[i]), value.Indices(i));
                 return array;
             }
             CaseValue Encode(object? value)
@@ -46,7 +47,18 @@ sealed record ValueCodec(Func<CaseValue, object?> Decode, Func<object?, CaseValu
                 if (value == null) return CaseValue.Null;
                 var array = (Array)value;
                 if (array.Length > 65536 || array.GetType() != type) throw new InvalidOperationException("Unsupported managed array.");
-                return new([], array.Cast<object?>().Select(codec.Encode).ToArray());
+                int[]? shape = null;
+                if (layout.Rank > 1)
+                {
+                    shape = new int[layout.Rank];
+                    for (int i = 0; i < shape.Length; i++)
+                    {
+                        if (array.GetLowerBound(i) != 0) throw new InvalidOperationException("Nonzero array lower bound.");
+                        shape[i] = array.GetLength(i);
+                        if (shape[i] > 65536) throw new InvalidOperationException("Unsupported managed array dimension.");
+                    }
+                }
+                return new([], array.Cast<object?>().Select(codec.Encode).ToArray(), Shape: shape);
             }
             return new(Decode, Encode);
         }

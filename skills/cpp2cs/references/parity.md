@@ -10,9 +10,11 @@ For timing comparisons, keep the inputs, candidate and scope fixed. Add `--timin
 
 ## Compare method behavior
 
-Use `verify-dynamic` for Win64 PE, AArch64 ELF or thin arm64 Mach-O. Use a matching native pair. **Confirm trust in managed DLLs, sources and dependencies before classification.** Classification can compile and load assemblies. It does not invoke the candidate or load Unicorn. Execution runs managed code in-process without a managed timeout.
+Use `verify-dynamic` for Win64 PE, AArch64 ELF or arm64 Mach-O (thin or universal). Use a matching native pair. **Confirm trust in managed DLLs, sources and dependencies before classification.** Classification can compile and load assemblies. It does not invoke the candidate or load Unicorn. Execution runs managed code in-process without a managed timeout.
 
-Select static or instance methods with bounded direct calls. Compare return values and changes to receivers, by-reference values, plain objects and one-dimensional arrays. Include strings and nested plain objects up to three class levels. Void methods need observable state. Only named initialization, allocation and string helpers have guest models. Expect skips for recursion, virtual dispatch, ICalls and unknown layouts.
+Compare returns and changes to receivers, by-reference values, plain objects, vectors and zero-based rectangular arrays of rank 2 or 3. Read `arg[0][1,2]` as row 1, column 2 of the first argument. Include strings and nested plain objects up to three class levels. Void methods need observable state.
+
+Select bounded direct calls or virtual calls with one proven concrete receiver and slot. The guest can read mapped constants and model named initialization, allocation, string and scalar math helpers. Check `global_access` for mutable or unresolved image data. Expect skips for recursion, ambiguous dispatch, ICalls and unknown layouts.
 
 1. Run `cpp2cs verify-dynamic --binary image --metadata global-metadata.dat --assemblies work/build --assembly Sample.dll --classify-only`. For source, substitute `--in work/src` and supply target references and dummies. Check `skippedByReason` with `--json FILE`.
 2. Select an eligible key with `--method 'Sample.dll!0x06000001'`. Remove `--classify-only`. Supply Unicorn 2 with `--unicorn PATH` if discovery fails. Keep `--require-coverage` for a fixed method set. It rejects skips and empty scopes.

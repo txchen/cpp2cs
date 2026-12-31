@@ -91,7 +91,15 @@ static class CaseGenerator
                 if (layout.Element is { } element)
                 {
                     int length = n < 18 ? (n - 1) % 9 : random.Next(9);
-                    return new([], Enumerable.Range(0, length).Select(_ => Create(element)).ToArray());
+                    int[]? shape = null;
+                    if (layout.Rank > 1)
+                    {
+                        shape = n >= 18 ? Enumerable.Range(0, layout.Rank).Select(_ => random.Next(4)).ToArray()
+                            : length < 2 ? Enumerable.Repeat(length, layout.Rank).ToArray()
+                            : layout.Rank == 2 ? [2, 3] : [2, 2, 2];
+                        length = shape.Aggregate(1, (a, b) => a * b);
+                    }
+                    return new([], Enumerable.Range(0, length).Select(_ => Create(element)).ToArray(), Shape: shape);
                 }
                 return new([], layout.Fields.Select(f => Create(f.Layout)).ToArray());
             }
@@ -129,7 +137,7 @@ static class CaseGenerator
                     if (Try(new(value.Data[..i]))) break;
                 return;
             }
-            if (layout.Element != null)
+            if (layout.Element != null && value.Shape == null)
             {
                 for (int i = 0; i < value.Items!.Length; i++)
                     if (Try(new([], value.Items[..i]))) break;

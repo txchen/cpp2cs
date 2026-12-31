@@ -18,8 +18,10 @@ sealed unsafe class Sandbox : IDisposable
     readonly int pc;
     readonly bool arm;
     readonly GuestHeap heap;
-    readonly Dictionary<ulong, GuestHelper> hooks = [];
+    readonly HashSet<ulong> hooks = [];
     readonly HashSet<ulong> extraPages = [];
+    readonly List<(ulong Start, ulong End)> imageRanges = [];
+    Leaf? active;
     readonly IBinaryImage image;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     delegate void CodeHook(nint engine, ulong address, uint size, nint data);
@@ -40,6 +42,7 @@ sealed unsafe class Sandbox : IDisposable
         try
         {
             MapImage(image);
+            api.Check(api.Map(engine, GuestHeap.ClassStart, GuestHeap.Capacity, Read));
             api.Check(api.Map(engine, GuestHeap.Start, GuestHeap.Capacity, Read | Write));
             api.Check(api.Map(engine, Stack, StackSize, Read | Write));
             api.Check(api.Map(engine, Sentinel, Page, Read | Execute));
@@ -63,7 +66,7 @@ sealed unsafe class Sandbox : IDisposable
         {
             ulong segmentEnd = checked(segment.Address + segment.Size);
             if (segment.Address < Sentinel + Page && segmentEnd > Stack - Page ||
-                segment.Address < GuestHeap.Start + GuestHeap.Capacity + Page && segmentEnd > GuestHeap.Start - Page)
+                segment.Address < GuestHeap.Start + GuestHeap.Capacity + Page && segmentEnd > GuestHeap.ClassStart - Page)
                 throw new InvalidDataException("Image overlaps guest memory.");
             if (segment.Length == 0 || !segment.Executable && (!segment.Readable || segment.Writable)) continue;
             ulong start = segment.Address & ~(Page - 1);
@@ -72,7 +75,11 @@ sealed unsafe class Sandbox : IDisposable
             if (segment.Address < dataEnd || start < end && flags != previous)
                 throw new InvalidDataException("Overlapping guest pages with incompatible permissions.");
             start = Math.Max(start, end);
-            if (limit > start) api.Check(api.Map(engine, start, limit - start, flags));
+            if (limit > start)
+            {
+                api.Check(api.Map(engine, start, limit - start, flags));
+                imageRanges.Add((start, limit));
+            }
             WriteMemory(segment.Address, segment.Bytes);
             dataEnd = segment.Address + (uint)segment.Length;
             end = Math.Max(limit, end);
@@ -121,14 +128,33 @@ sealed unsafe class Sandbox : IDisposable
         return value;
     }
 
-    internal ulong Argument(int index) => Register(arm ? 199 + index : index == 0 ? 38 : 40);
-    internal void Return(ulong value) => WriteRegister(arm ? 199 : 35, BitConverter.GetBytes(value));
+    internal ulong Argument(int index) => Register(arm ? Arm64Call.X0 + index : index switch
+    {
+        0 => Win64Call.Rcx, 1 => Win64Call.Rdx, 2 => Win64Call.R8, _ => throw new ArgumentOutOfRangeException(nameof(index))
+    });
+
+    internal int FloatRegister => arm ? Arm64Call.Q0 : Win64Call.Xmm0;
+    internal void Return(ulong value) => WriteRegister(arm ? Arm64Call.X0 : 35, BitConverter.GetBytes(value));
 
     void Intercept(nint handle, ulong address, uint size, nint data)
     {
         try
         {
-            hooks[address](this, heap);
+            if (active == null) return;
+            if (active.VirtualSites.TryGetValue(address, out var site))
+            {
+                ulong klass = heap.Class(active.Inputs[site.Input]);
+                if (Word(Argument(0)) != klass || Register(site.Register) != (site.Memory ? klass : site.Target))
+                    throw new InvalidOperationException("Unexpected virtual call target.");
+                return;
+            }
+            if (!active.Helpers.TryGetValue(address, out var helper)) return;
+            helper(this, heap);
+            if (active.ImportReturns.TryGetValue(address, out ulong continuation))
+            {
+                WriteRegister(pc, BitConverter.GetBytes(continuation));
+                return;
+            }
             ulong target;
             if (arm) target = Register(2);
             else
@@ -148,9 +174,13 @@ sealed unsafe class Sandbox : IDisposable
 
     void Prepare(Leaf leaf)
     {
-        foreach (var (address, helper) in leaf.Helpers)
+        if (active != null && !ReferenceEquals(active, leaf))
+            foreach (ulong slot in active.Classes.Keys)
+                WriteMemory(slot, BitConverter.GetBytes(image.IsWritableRange(slot, 8) ? 0UL : image.Word(slot)));
+        active = leaf;
+        foreach (var address in leaf.Helpers.Keys.Concat(leaf.VirtualSites.Keys))
         {
-            if (!hooks.TryAdd(address, helper)) continue;
+            if (!hooks.Add(address)) continue;
             nint hook;
             api.Check(api.Hook(engine, &hook, 4, Marshal.GetFunctionPointerForDelegate(intercept), 0, address, address));
         }
@@ -159,7 +189,8 @@ sealed unsafe class Sandbox : IDisposable
             if (image.IsWritableRange(address, 8))
             {
                 ulong page = address & ~(Page - 1);
-                if (extraPages.Add(page)) api.Check(api.Map(engine, page, Page, Read));
+                if (extraPages.Add(page) && !imageRanges.Any(range => page >= range.Start && page < range.End))
+                    api.Check(api.Map(engine, page, Page, Read));
             }
             WriteMemory(address, BitConverter.GetBytes(heap.Class(layout)));
         }
@@ -169,7 +200,7 @@ sealed unsafe class Sandbox : IDisposable
     {
         api.Check(api.Restore(engine, initial));
         WriteMemory(Stack, EmptyStack);
-        heap.Reset();
+        heap.Reset(leaf.Vtables);
         fault = null;
         Prepare(leaf);
         var args = inputs.Select((v, i) => heap.Encode(leaf.Inputs[i], v)).ToArray();

@@ -221,6 +221,41 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
         return found;
     }
 
+    HashSet<int>? parentTypes;
+
+    HashSet<int> ParentTypes()
+    {
+        HashSet<int> parents = [];
+        foreach (var type in metadata.Types)
+        {
+            if (type.Parent < 0) continue;
+            ulong descriptor = Descriptor(type.Parent);
+            byte code = (byte)(Integer(descriptor + 8) >> 16);
+            if (code is 0x11 or 0x12 or 0x15) parents.Add(Definition(descriptor));
+        }
+        return parents;
+    }
+
+    internal int? ConcreteVirtualMethod(int owner, int slot)
+    {
+        var type = metadata.Types[owner];
+        if (metadata.Version is < 27 or > 31 || slot == ushort.MaxValue || (type.Flags & 0xa0) != 0 ||
+            (type.Flags & 0x100) == 0 && (parentTypes ??= ParentTypes()).Contains(owner)) return null;
+        int? target = null;
+        for (int i = type.Methods.Start; i < type.Methods.Start + type.Methods.Count; i++)
+        {
+            var row = metadata.Methods[i];
+            if (row.Slot != slot || (row.Flags & 0x50) != 0x40) continue;
+            if (target != null || row.Owner != owner || (row.Flags & 0x400) != 0 || row.Container >= 0) return null;
+            target = i;
+        }
+        if (target == null) return null;
+        if (type.Vtable.Count == 0) return type.Interfaces.Count == 0 ? target : null;
+        if (slot >= type.Vtable.Count) return null;
+        uint raw = metadata.Vtable[type.Vtable.Start + slot];
+        return metadata.CanonicalUsageKind((int)(raw >> 29)) == 3 && (raw & 0x1ffffffe) >> 1 == target ? target : null;
+    }
+
     (int Method, int Slot, bool BlockedNewSlot)? ResolveVirtualMethod(int typeIdx, string[] typeArgs, string sig, string[] methodArgs, int stopAtIdx = -1)
     {
         int current = typeIdx;

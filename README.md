@@ -30,18 +30,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.37.0-$rid.tar.gz"
+archive="cpp2cs-v0.38.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.37.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.38.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.37.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.38.0 --source ./packages
 ```
 
 ### Agent skill
@@ -187,7 +187,7 @@ Check `compiled`, then `parityClean`, then `verified`. No HIGH finding does not 
 
 **Use only trusted DLLs, sources and dependencies, even for classification.** `verify-dynamic` executes candidate managed code in-process. The instruction limit applies to the native emulator only. A managed loop can hang the CLI. This command does not publish verified output or replace `verify`.
 
-Use Win64 PE, AArch64 ELF or thin arm64 Mach-O with matching metadata. Start with `--classify-only`. It can compile and load assemblies but does not invoke the candidate. Then install Unicorn 2 separately (`brew install unicorn` on macOS) and run the comparison:
+Use Win64 PE, AArch64 ELF or thin or universal arm64 Mach-O with matching metadata. Start with `--classify-only`. It can compile and load assemblies but does not invoke the candidate. Then install Unicorn 2 separately (`brew install unicorn` on macOS) and run the comparison:
 
 ```sh
 cpp2cs verify-dynamic --binary image --metadata global-metadata.dat --assemblies work/build --assembly Sample.dll --classify-only
@@ -197,7 +197,9 @@ cpp2cs verify-dynamic --binary image --metadata global-metadata.dat --assemblies
 
 Use `--in work/src` instead of `--assemblies work/build` to compile sources in memory. Repeat `--reference DIR` and `--dummy DIR` for the target compiler inputs. Set `--unicorn PATH` or `CPP2CS_UNICORN_LIBRARY` if the system loader cannot find the shared library. Other commands and `--classify-only` do not load it.
 
-Compare static and instance methods with bounded direct calls. Test scalars, enums, blittable structs, plain objects up to three levels deep, one-dimensional arrays and strings. Check the return value and changes to receivers, by-reference values, objects and arrays. A void method needs observable state. The emulator models selected initialization, allocation and string helpers by name. It skips indirect calls, virtual dispatch, engine ICalls and unsupported layouts.
+Compare static and instance methods with bounded calls. Test scalars, enums, blittable structs, plain objects up to three levels deep, strings, vectors and zero-based rectangular arrays of rank 2 or 3. Check the return value and changes to receivers, by-reference values, objects and arrays. A void method needs observable state. A path such as `arg[0][1,2]` identifies the first differing element.
+
+The emulator reads file-backed constants and follows a virtual call only when the receiver and slot identify one concrete target. It models named initialization, allocation, string and scalar math helpers. It skips mutable globals, unresolved calls, engine ICalls and unsupported layouts. On Mach-O it selects the arm64 slice and decodes supported chained rebases.
 
 Each method gets boundary inputs followed by seeded random inputs. The default limit is 100,000 native instructions per case. Float comparison treats NaNs as equal and ignores the sign of zero. Struct padding does not affect the result. Set `--float-ulp` or `--float-epsilon` to allow a difference. The [report](docs/architecture.md#dynamic-differential-verification) includes skip reasons and a reduced counterexample for each mismatch. Exit 2 means a mismatch, execution failure or coverage gap with `--require-coverage`.
 

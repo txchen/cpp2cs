@@ -135,7 +135,19 @@ sealed class ManagedRunner : AssemblyLoadContext, IDisposable
 
     static string Key(string signature) => signature[(signature.IndexOf('!') + 1)..];
 
-    static string? Verify(PEReader pe, MethodDefinitionHandle root)
+    static int Receiver(CilInstruction[] instructions, int call)
+    {
+        if (call == 0 || instructions.Any(i => i.Targets.Contains(instructions[call].Offset) ||
+            i.Op.Name is "starg" or "starg.s" or "ldarga" or "ldarga.s")) return -1;
+        var load = instructions[call - 1];
+        return load.Op.Name switch
+        {
+            "ldarg.0" => 0, "ldarg.1" => 1, "ldarg.2" => 2, "ldarg.3" => 3,
+            "ldarg" or "ldarg.s" => (int)load.Bits, _ => -1
+        };
+    }
+
+    static string? Verify(PEReader pe, MethodDefinitionHandle root, Leaf leaf, Dictionary<string, MethodDefinitionHandle> methods)
     {
         var reader = pe.GetMetadataReader();
         var names = new CallNames(reader);
@@ -159,8 +171,9 @@ sealed class ManagedRunner : AssemblyLoadContext, IDisposable
             if (body.IsNotImplementedStub(reader) || body.Instructions is [{ Op.Name: "ldnull" }, { Op.Name: "throw" }])
                 return "managed_stub";
             if (body.Regions.Length != 0) return "unsupported_instruction";
-            foreach (var op in body.Instructions)
+            for (int i = 0; i < body.Instructions.Length; i++)
             {
+                var op = body.Instructions[i];
                 if (op.Op.Name is "ldsfld" or "ldsflda" or "stsfld") return "global_access";
                 if (op.Op.Name == "box") return "allocation";
                 if (op.Op.Name is "calli" or "jmp" or "ldftn" or "ldvirtftn") return "external_call";
@@ -170,18 +183,45 @@ sealed class ManagedRunner : AssemblyLoadContext, IDisposable
                 if (op.Member.Kind == HandleKind.MethodDefinition)
                 {
                     var callee = (MethodDefinitionHandle)op.Member;
-                    if (op.Op.Name == "callvirt" && reader.GetMethodDefinition(callee).Attributes.HasFlag(MethodAttributes.Virtual))
-                        return "virtual_dispatch";
+                    var definition = reader.GetMethodDefinition(callee);
+                    if (op.Op.Name == "callvirt" && definition.Attributes.HasFlag(MethodAttributes.Virtual))
+                    {
+                        var type = definition.GetDeclaringType();
+                        if (!leaf.VirtualMethods.Contains(Leaf.VirtualKey(names.Method(callee)!)) ||
+                            !reader.GetTypeDefinition(type).Attributes.HasFlag(TypeAttributes.Sealed) &&
+                            !definition.Attributes.HasFlag(MethodAttributes.Final) &&
+                            reader.TypeDefinitions.Any(h => reader.GetTypeDefinition(h).BaseType == type)) return "virtual_call";
+                    }
                     if (Visit(callee, depth + 1) is { } reason) return reason;
                     continue;
                 }
                 string target = names.Method(op.Member) ?? "";
+                if (op.Member.Kind == HandleKind.MemberReference &&
+                    reader.GetMemberReference((MemberReferenceHandle)op.Member).Parent is { Kind: HandleKind.TypeSpecification } parent &&
+                    reader.GetBlobReader(reader.GetTypeSpecification((TypeSpecificationHandle)parent).Signature).ReadSignatureTypeCode() == SignatureTypeCode.Array &&
+                    reader.GetString(reader.GetMemberReference((MemberReferenceHandle)op.Member).Name) is "Get" or "Set" or "Address" or ".ctor")
+                    continue;
                 if (target.Contains("!System.NotImplementedException::.ctor(", StringComparison.Ordinal))
                     return "managed_stub";
                 if (target.Split('!')[0] is not ("mscorlib.dll" or "System.Runtime.dll" or "System.Private.CoreLib.dll" or "netstandard.dll"))
                     return "external_call";
                 string key = Key(target);
-                if (key is "System.Object::.ctor()->System.Void" or "System.String::get_Length()->System.Int32" or
+                if (op.Op.Name == "callvirt" && id == root && key is
+                    "System.Object::GetHashCode()->System.Int32" or "System.Object::ToString()->System.String")
+                {
+                    int input = Receiver(body.Instructions, i);
+                    if ((uint)input >= leaf.Inputs.Length || leaf.Inputs[input].Code != 0x12) return "virtual_call";
+                    string signature = leaf.Inputs[input].Name + key["System.Object".Length..];
+                    if (!methods.TryGetValue(signature, out var handle) || handle.IsNil ||
+                        !leaf.VirtualMethods.Contains(Leaf.VirtualKey(names.Method(handle)!))) return "virtual_call";
+                    var implementation = reader.GetMethodDefinition(handle);
+                    if ((implementation.Attributes & (MethodAttributes.NewSlot | MethodAttributes.Virtual)) != MethodAttributes.Virtual ||
+                        !reader.GetTypeDefinition(implementation.GetDeclaringType()).Attributes.HasFlag(TypeAttributes.Sealed)) return "virtual_call";
+                    if (Visit(handle, depth + 1) is { } reason) return reason;
+                    continue;
+                }
+                if (key is "System.Array::GetLength(System.Int32)->System.Int32" or "System.Array::get_Rank()->System.Int32" or
+                    "System.Array::get_Length()->System.Int32" or "System.Object::.ctor()->System.Void" or "System.String::get_Length()->System.Int32" or
                     "System.String::get_Chars(System.Int32)->System.Char" or
                     "System.String::op_Equality(System.String,System.String)->System.Boolean" or
                     "System.String::op_Inequality(System.String,System.String)->System.Boolean" or
@@ -224,7 +264,7 @@ sealed class ManagedRunner : AssemblyLoadContext, IDisposable
         if (!index.Methods.TryGetValue(Key(signature), out var id) || id.IsNil ||
             metadata.GetMethodDefinition(id).Attributes.HasFlag(MethodAttributes.Static) == leaf.Instance)
             return "missing_candidate";
-        if (Verify(index.Pe, id) is { } reason) return reason;
+        if (Verify(index.Pe, id, leaf, index.Methods) is { } reason) return reason;
         try
         {
             var assembly = LoadFromAssemblyName(new AssemblyName(name));
