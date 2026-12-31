@@ -65,7 +65,8 @@ sealed partial class UnityAssetAudit
         var assemblies = files.Where(path => path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase))
             .Select(path => (Directory: Path.GetDirectoryName(path)!, Name: AssemblyName(path))).ToArray();
         eventAssemblies.UnionWith(assemblies.Select(entry => entry.Name));
-        var packages = BuiltInPackageGuids.SelectProjectPackageFiles(root, packageCache);
+        var packages = BuiltInPackageGuids.SelectProjectPackageFiles(root, packageCache).Distinct().ToArray();
+        packageScripts = IndexPackageScripts(packages);
         foreach (string path in files.Where(path => Ends(path, ".dll")).Concat(packages))
         {
             if (Ends(path, ".asmdef")) eventAssemblies.Add(AssemblyName(path));
@@ -236,6 +237,8 @@ sealed partial class UnityAssetAudit
             return;
         }
         CheckCrossPlatformAssets(path, extension, text);
+        if (extension is ".unity" or ".prefab" && packageScripts.Count > 0 && text.Contains("m_Script:"))
+            CheckPackageFields(text, Add);
         if (extension == ".asset" && (text.Contains("m_Texture:") || text.Contains("texture:"))) CheckColorLookup(text, Add);
         if (extension is ".unity" or ".prefab" && text.Contains("m_RenderingLayerMask:")) CheckLights(text, Add);
         if (extension == ".anim")

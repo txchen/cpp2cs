@@ -1,4 +1,6 @@
+using System.IO.Compression;
 using System.Text.Json;
+using Cpp2Cs.Assets;
 using Xunit;
 
 namespace Cpp2Cs.Tests;
@@ -33,6 +35,244 @@ public sealed class AssetMetadataAuditTests : IDisposable
         Assert.Equal(items.GetArrayLength() == 0 ? 0 : 2, exit);
         return [.. items.EnumerateArray().Where(i => i.GetProperty("code").GetString() == code)
             .Select(i => i.GetProperty("detail").GetString()!)];
+    }
+
+    [Fact]
+    public void DecodeAlphaAcrossPngRowFiltersAndDataChunks()
+    {
+        string path = Path.Combine(root, "Filters.png");
+        using var output = new MemoryStream();
+        output.Write(ImageCodecs.EncodePng(2, 5, new byte[10], true).AsSpan(0, 33));
+        using var data = new MemoryStream();
+        using (var zlib = new ZLibStream(data, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            // Filtered RGBA rows alternate between alpha [0, 20] and [20, 0].
+            zlib.Write([0, 0, 0, 0, 0, 0, 0, 0, 20]);
+            zlib.Write([1, 0, 0, 0, 20, 0, 0, 0, 236]);
+            zlib.Write([2, 0, 0, 0, 236, 0, 0, 0, 20]);
+            zlib.Write([3, 0, 0, 0, 20, 0, 0, 0, 236]);
+            zlib.Write([4, 0, 0, 0, 236, 0, 0, 0, 20]);
+        }
+        var bytes = data.ToArray();
+        ImageCodecs.WriteChunk(output, "IDAT"u8, bytes.AsSpan(0, 5));
+        ImageCodecs.WriteChunk(output, "IDAT"u8, bytes.AsSpan(5));
+        ImageCodecs.WriteChunk(output, "IEND"u8, []);
+        File.WriteAllBytes(path, output.ToArray());
+        Assert.Equal(new byte[] { 0x66, 0x02 }, ImageCodecs.ReadPngVisibility(path, 2, 5, 8, 6));
+    }
+
+    byte[]? Visibility(int width, int height, byte depth, byte color, byte[] rows, byte[] transparency, byte interlace = 0)
+    {
+        string path = Path.Combine(root, "Mask.png");
+        using var output = new MemoryStream();
+        var header = ImageCodecs.EncodePng(width, height, new byte[width * height], true);
+        output.Write(header.AsSpan(0, 8));
+        header[24] = depth;
+        header[25] = color;
+        header[28] = interlace;
+        ImageCodecs.WriteChunk(output, "IHDR"u8, header.AsSpan(16, 13));
+        if (color == 3) ImageCodecs.WriteChunk(output, "PLTE"u8, [0, 0, 0, 255, 255, 255]);
+        if (transparency.Length != 0) ImageCodecs.WriteChunk(output, "tRNS"u8, transparency);
+        using var data = new MemoryStream();
+        using (var zlib = new ZLibStream(data, CompressionLevel.Fastest, leaveOpen: true))
+            zlib.Write(rows);
+        ImageCodecs.WriteChunk(output, "IDAT"u8, data.ToArray());
+        ImageCodecs.WriteChunk(output, "IEND"u8, []);
+        File.WriteAllBytes(path, output.ToArray());
+        return ImageCodecs.ReadPngVisibility(path, width, height, depth, color);
+    }
+
+    [Fact]
+    public void DecodePaletteAndColorKeyTransparency()
+    {
+        Assert.Equal(new byte[] { 2 }, Visibility(2, 1, 1, 3, [0, 0x40], [0]));
+        Assert.Equal(new byte[] { 1 }, Visibility(2, 1, 8, 0, [0, 7, 9], [0, 9]));
+        Assert.Equal(new byte[] { 2 }, Visibility(2, 1, 8, 2, [0, 1, 2, 3, 1, 2, 4], [0, 1, 0, 2, 0, 3]));
+        Assert.Equal(new byte[] { 255 }, Visibility(8, 1, 1, 0, [0, 0], []));
+    }
+
+    [Fact]
+    public void CompareBothBytesOfSixteenBitAlpha()
+    {
+        Assert.Equal(new byte[] { 2 }, Visibility(2, 1, 16, 4, [0, 0, 0, 8, 8, 0, 0, 8, 9], []));
+    }
+
+    [Fact]
+    public void DecodeAllSevenAdam7Passes()
+    {
+        // Each pass contributes one or more rows to a diagonal from top left to bottom right.
+        byte[] rows = [
+            0, 1,
+            0, 0,
+            0, 0, 1,
+            0, 0, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0
+        ];
+        Assert.Equal(new byte[] { 0x10, 0x11, 0x11, 0 }, Visibility(5, 5, 8, 0, rows, [0, 0], 1));
+    }
+
+    [Theory]
+    [InlineData(1, 8, 0, "")]
+    [InlineData(1, 9, 1, "")]
+    [InlineData(0, 255, 0, "")]
+    [InlineData(1, 255, 0, "textureType: 0")]
+    [InlineData(1, 255, 1, "textureType: 8")]
+    [InlineData(1, 255, 0, "alphaSource: 2")]
+    [InlineData(1, 0, 1, "alphaSource: 0")]
+    [InlineData(1, 255, 0, "", 3)]
+    public void CheckTightOutlineAtVisibleEdge(int mesh, byte alpha, int expected, string setting, int mode = 1)
+    {
+        Texture("Icon", $$"""
+              {{setting}}
+              spriteMode: {{mode}}
+              spriteMeshType: {{mesh}}
+              spriteSheet:
+                outline:
+                - - {x: -1, y: -2}
+                  - {x: 2, y: -2}
+                  - {x: 2, y: 2}
+                  - {x: -1, y: 2}
+                physicsShape:
+                - - {x: -2, y: -2}
+                  - {x: 2, y: -2}
+                  - {x: 2, y: 2}
+                  - {x: -2, y: 2}
+            """);
+        byte[] pixels = new byte[16];
+        pixels[0] = alpha;
+        pixels[5] = 255;
+        File.WriteAllBytes(Path.Combine(Project, "Assets/Icon.png"), ImageCodecs.EncodePng(4, 4, pixels, true));
+        var details = Findings("SPRITE_OUTLINE_CLIPPED");
+        Assert.Equal(expected, details.Length);
+        if (expected != 0) Assert.Contains("(0, 0)", details[0]);
+    }
+
+    [Fact]
+    public void DetectNotchInsideFullBoundsAndCombineOverlappingContoursPerSprite()
+    {
+        Texture("Sheet", """
+              spriteMode: 2
+              spriteSheet:
+                sprites:
+                - serializedVersion: 2
+                  name: "Notched" # sprite
+                  rect:
+                    serializedVersion: 2
+                    x: 1
+                    y: 1
+                    width: 4
+                    height: 4
+                  pivot: {x: 0, y: 1}
+                  outline:
+                  - - {x: -2, y: -2}
+                    - {x: 2, y: -2}
+                    - {x: 2, y: 2}
+                    - {x: 0, y: 2}
+                    - {x: 0, y: 0}
+                    - {x: -1, y: 0}
+                    - {x: -1, y: 2}
+                    - {x: -2, y: 2}
+                - name: Overlap
+                  rect: {x: 5, y: 1, width: 4, height: 4}
+                  outline:
+                  - - {x: -2, y: -1}
+                    - {x: 1, y: -1}
+                    - {x: 1, y: 1}
+                    - {x: -2, y: 1}
+                  - - {x: -1, y: -1}
+                    - {x: 1.5, y: -1}
+                    - {x: 1.5, y: 1}
+                    - {x: -1, y: 1}
+                outline: []
+            """);
+        byte[] pixels = new byte[9 * 7];
+        pixels[3 * 9 + 2] = 255;
+        pixels[0] = 255;
+        pixels.AsSpan(2 * 9 + 5, 4).Fill(255);
+        File.WriteAllBytes(Path.Combine(Project, "Assets/Sheet.png"), ImageCodecs.EncodePng(9, 7, pixels, true));
+        var detail = Assert.Single(Findings("SPRITE_OUTLINE_CLIPPED"));
+        Assert.Contains("Sprite Notched outline", detail);
+        Assert.Contains("(2, 3)", detail);
+    }
+
+    [Theory]
+    [InlineData("prefab", "Library/PackageCache")]
+    [InlineData("unity", "Packages")]
+    public void CompareOnlyTopLevelFieldsOfResolvedPackageScripts(string extension, string packages)
+    {
+        string folder = $"{packages}/com.example.render";
+        Write($"{folder}/View.cs.meta", $"guid: {Guid}\n");
+        Write($"{folder}/View.cs", """
+            using UnityEngine;
+            using UnityEngine.Serialization;
+            public class View : ViewBase
+            {
+                [SerializeField, FormerlySerializedAs("oldScale")] private float scale;
+                [SerializeReference] private object settings;
+                public int mode;
+            #if EXAMPLE_FEATURE
+                public int conditional;
+            #endif
+                public static int shared;
+                [System.NonSerialized] public int transient;
+                private bool privateFlag;
+            }
+            """);
+        Write($"{folder}/ViewBase.cs", "public class ViewBase : UnityEngine.MonoBehaviour { public int inherited; }");
+        Write($"Assets/View.{extension}", $$"""
+            --- !u!114 &123
+            MonoBehaviour:
+              m_ObjectHideFlags: 0
+              m_CorrespondingSourceObject: {fileID: 0}
+              m_PrefabInstance: {fileID: 0}
+              m_PrefabAsset: {fileID: 0}
+              m_GameObject: {fileID: 1}
+              m_Enabled: 1
+              m_EditorHideFlags: 0
+              m_Script: {fileID: 11500000, guid: {{Guid}}, type: 3}
+              m_Name:
+              m_EditorClassIdentifier:
+              oldScale: 2
+              scale: 2
+              inherited: 1
+              settings:
+                nested: 1
+              mode: 3
+              conditional: 1
+              customRule: 1
+              shared: 1
+              transient: 1
+              privateFlag: 1
+            --- !u!114 &124
+            MonoBehaviour:
+              m_Script: {fileID: 0}
+              unrelated: 1
+            """);
+        var details = Findings("PREFAB_UNCONSUMED_PACKAGE_FIELD");
+        Assert.Equal(4, details.Length);
+        foreach (string field in new[] { "customRule", "shared", "transient", "privateFlag" })
+            Assert.Contains(details, d => d.Contains($"&123 sets View.{field},"));
+    }
+
+    [Theory]
+    [InlineData("class View : MissingBase { }", "")]
+    [InlineData("class View : MonoBehaviour { }", "class View : OtherBase { }")]
+    [InlineData("partial class View : MonoBehaviour { }", "#if OPTIONAL\npartial class View { public int unknown; }\n#endif")]
+    [InlineData("#if OPTIONAL\nclass View : MonoBehaviour { public int unknown; }\n#else\nclass View : MonoBehaviour { }\n#endif", "")]
+    public void SkipUncertainPackageFields(string source, string other)
+    {
+        Write("Packages/com.example/View.cs.meta", $"guid: {Guid}\n");
+        Write("Packages/com.example/View.cs", source);
+        Write("Packages/com.example/Z.cs", other);
+        Write("Assets/View.prefab", $$"""
+            --- !u!114 &123
+            MonoBehaviour:
+              m_Script: {fileID: 11500000, guid: {{Guid}}, type: 3}
+              unknown: 1
+            """);
+        Assert.Empty(Findings("PREFAB_UNCONSUMED_PACKAGE_FIELD"));
     }
 
     [Theory]

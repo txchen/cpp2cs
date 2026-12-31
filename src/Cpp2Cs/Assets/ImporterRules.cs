@@ -64,6 +64,8 @@ public sealed partial class ImporterRules
         if (!text.Contains("TextureImporter:", StringComparison.Ordinal)) return;
         Importer(text, "TextureImporter", root =>
         {
+            if (path.EndsWith(".png.meta", StringComparison.OrdinalIgnoreCase))
+                UnityAssetAudit.CheckSpriteOutlines(path, root, finding);
             if (pmaTextures.Contains(path) && Regex.IsMatch(root, @"(?m)^  alphaIsTransparency:[ \t]*1[ \t]*\r?$"))
                 finding(path, "SPINE_PMA_ALPHA_IS_TRANSPARENCY", "The premultiplied atlas page enables alphaIsTransparency.");
             if (Regex.IsMatch(root, @"(?m)^  textureShape:[ \t]*[48][ \t]*\r?$") &&

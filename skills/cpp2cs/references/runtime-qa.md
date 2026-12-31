@@ -6,6 +6,10 @@
 2. **Each wave:** Combine import, compilation, binding checks and focused PlayMode tests in one Editor launch. Capture results for each stage. A skipped stage is not a pass. For Unity 6, include the [static gates](unity-6-gates.md).
 3. **Code-only changes:** Freeze the validated AssetBundles and their manifest. Build the Player incrementally against that set. Check bundle hashes before reuse. Rebuild affected bundles and dependencies if assets, shaders, serialization layouts, build settings, packages or the target change. Check the final shipping build separately.
 
+### Fast input bridge
+
+For each UI regression, feed press, hold and release frames through an input shim you control, such as a test implementation of `Rewired_Core`. Let the real input loop drive focus, UI events and callbacks. Wait through cutscenes. Assert the resulting screen and gameplay state. Do not call handlers directly or force progression. Keep the bridge test-only. Reserve slow browser or full-Player UI automation for one final release gate on the shipping build.
+
 ### First native Player tour
 
 Start a live visual tour as soon as the first native Player boots. Do not wait for full parity. Use disposable copies of compatible offline saves with cloud sync off.
@@ -45,6 +49,8 @@ Sweep reachable routes from normal spawns through slopes, narrow passages, doors
 ## Final Pre-Gold-Master Red-Team Checklist
 
 Record the tested build, coverage and failures for each step. Repeat failed cases after repair.
+
+Before sign-off, review every `// mod:` that changes UI or behavior against the original bindings and code. Remove temporary overrides. Record approval and a passing regression for each retained difference. Rerun the [shader closeout gate](shaders.md#shader-recovery-verification-gate) on the final project.
 
 1. **Asset-mounted reachability.** Run the [zero-stub gate](reachability.md#zero-stub-gate) with `--project` and all implementation DLLs. Require zero `game_reachable_unrecovered` and `native_conditional_throw`. Review every native exemption.
 2. **Spawnable Prefab Instantiation & Destroy Sweep.** Instantiate and activate every spawnable prefab in PlayMode. Let it update, then destroy it and wait for teardown. Require zero exceptions from `Awake` through `OnDestroy`.

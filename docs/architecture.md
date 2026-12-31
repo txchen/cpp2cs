@@ -161,6 +161,7 @@ With `--original`, the audit adds `originalCoverage`. Count named player contain
 | SCRIPT_REMAP | UNRESOLVED_SCRIPT_GUID |
 | SHADER_REFERENCE_TYPE | No separate audit code |
 | No automatic repair | SHADER_PROPERTY_TYPE_MISMATCH |
+| No automatic repair | SPRITE_OUTLINE_CLIPPED, PREFAB_UNCONSUMED_PACKAGE_FIELD |
 | No automatic repair | LUT_INVALID_IMPORT_SETTINGS, TEXTURE_LINEAR_MARKED_SRGB, RENDERING_LAYER_MASK_ZERO |
 | SPRITE_PADDING | SPRITE_ATLAS_PADDING_LOST |
 | OGG_HEADER_CRC | AUDIO_OGG_CHANNEL_OR_CRC |
@@ -182,6 +183,8 @@ With `--original`, the audit adds `originalCoverage`. Count named player contain
 
 Report metadata drift at the binding site. Include priority in `detail`, not a new schema field. Require one live Texture2D importer per GUID. Ignore missing settings and disabled platform overrides.
 
+- `SPRITE_OUTLINE_CLIPPED` (HIGH): Report one visible pixel outside the union of a tight sprite's outline polygons. Sample pixel centers at alpha above 8/255. Use bottom-left PNG coordinates and rect-centered vertices. Include polygon edges. Treat `alphaSource: 0` as opaque. Skip non-sprite textures, polygon sprites, grayscale-derived alpha, full-rect meshes and absent outlines.
+- `PREFAB_UNCONSUMED_PACKAGE_FIELD` (HIGH): Match a prefab or scene MonoBehaviour to a unique installed package source by script GUID and file ID. Compare top-level YAML keys with serialized fields, inherited fields and `FormerlySerializedAs` names. Skip Unity headers and unresolved, duplicate or partial classes in the source hierarchy.
 - `LUT_INVALID_IMPORT_SETTINGS` (HIGH): A ColorLookup volume component binds a texture with nonzero `sRGBTexture`, `enableMipMap`, `textureCompression` or `textureType`. Keep component references within one YAML document.
 - `TEXTURE_LINEAR_MARKED_SRGB` (MEDIUM): Require `m_ActiveColorSpace: 1` in `ProjectSettings/ProjectSettings.asset` and `sRGBTexture: 1` on a known data slot in `m_TexEnvs`. Check only importers with `textureType` absent or set to 0, 2 or 8. Unity imports NormalMap and other linear-only types as linear regardless of this flag. Do not infer texture use from its filename.
 - `RENDERING_LAYER_MASK_ZERO` (MEDIUM): Require explicit `m_RenderingLayerMask: 0` on a scene or prefab Light. Ignore disabled components and inactive GameObjects, including their children.

@@ -56,6 +56,8 @@ For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `
 
 ### Metadata drift
 
+- **HIGH `SPRITE_OUTLINE_CLIPPED`:** A tight `.png.meta` outline misses a pixel center with alpha above 8/255. Check the union of all polygons inside the sprite rect. A bounding box can touch all four edges and still miss pixels. Use the reported bottom-left PNG coordinates. Restore the outline or use a full rect where appropriate. Keep IDs, pivot and physics shapes intact.
+- **HIGH `PREFAB_UNCONSUMED_PACKAGE_FIELD`:** A prefab or scene sets a field that the installed package MonoBehaviour cannot deserialize. Compare the original component with the package source before resaving in Unity. Restore the behavior or migrate the binding. Do not just delete the key. The check needs a unique script GUID and a resolved source hierarchy in `Packages`, `Library/PackageCache` or `--package-cache DIR`. A built-in GUID or DLL alone does not provide field coverage.
 - **HIGH `LUT_INVALID_IMPORT_SETTINGS`:** Follow the ColorLookup reference to its Texture2D. Set `textureType`, `sRGBTexture`, `enableMipMap` and `textureCompression` to zero. Check default and active platform settings.
 - **MEDIUM `TEXTURE_LINEAR_MARKED_SRGB`:** In Linear projects, inspect `_BumpMap`, `_NormalMap`, `_Mask`, `_AlphaMask`, `_BleedMask`, `_RoughTex`, `_MetallicGlossMap`, `_OcclusionMap`, `_Distortion_Map` and `_Noise*`. Disable sRGB for data. Check for shared color bindings before changing a texture.
 - **MEDIUM `RENDERING_LAYER_MASK_ZERO`:** Find the active Light in the scene or prefab. Restore the intended rendering layer bits. Confirm that the light reaches the expected renderers.

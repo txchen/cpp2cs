@@ -2,6 +2,10 @@
 
 Run these checks on the staged project alongside [asset repair and audit](asset-repair.md). They include manual checks that `audit-assets` does not certify. Record the files checked and any gaps. Inspect binary assets with a serialized asset reader or the Editor. Do not count skipped files as clean.
 
+## Before reimport
+
+Run `cpp2cs audit-assets --project DIR` with the target package versions. Resolve [clipped sprite outlines and unconsumed package fields](asset-repair.md#metadata-drift) before opening scenes. Compare any custom engine or URP fields with the original bindings. A clean import log cannot show that Unity used them. Reimport and rerun the audit. Require zero unexplained findings for both checks.
+
 ## Multi-sprite atlas fileIDs
 
 1. Index each multi-sprite texture by its `.meta` GUID. Collect the raw signed `internalID` of each sprite. Keep the exact decimal text or use signed 64-bit integers. Floating-point conversion can change an ID.

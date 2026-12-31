@@ -187,7 +187,9 @@ static class ShimAudit
         return (byGuid, readFields);
     }
 
-    static bool IsSerializedField(IFieldSymbol field)
+    internal static bool IsUnityHeader(string name) => UnityHeaderFields.Contains(name);
+
+    internal static bool IsSerializedField(IFieldSymbol field, bool allowUnresolvedAttributes = false)
     {
         if (field.IsStatic || field.IsConst || field.IsReadOnly)
             return false;
@@ -195,6 +197,11 @@ static class ShimAudit
         foreach (var attr in field.GetAttributes())
         {
             string? name = attr.AttributeClass?.ToDisplayString();
+            if (allowUnresolvedAttributes && attr.AttributeClass is { TypeKind: TypeKind.Error } missing)
+            {
+                if (missing.Name is "NonSerialized" or "NonSerializedAttribute") return false;
+                if (missing.Name is "SerializeField" or "SerializeReference") hasSerialize = true;
+            }
             if (name == "System.NonSerializedAttribute") return false;
             if (name is "UnityEngine.SerializeField" or "UnityEngine.SerializeReference")
                 hasSerialize = true;

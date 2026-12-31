@@ -4,9 +4,9 @@ using System.Text;
 
 namespace Cpp2Cs.Assets;
 
-static class ImageCodecs
+static partial class ImageCodecs
 {
-    const int MaxDimension = 16384;
+    internal const int MaxDimension = 16384;
 
     static readonly uint[] CrcTable = BuildCrcTable();
 
@@ -115,7 +115,7 @@ static class ImageCodecs
         return output.ToArray();
     }
 
-    static void WriteChunk(Stream output, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
+    internal static void WriteChunk(Stream output, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
     {
         Span<byte> len = stackalloc byte[4];
         BinaryPrimitives.WriteUInt32BigEndian(len, (uint)data.Length);

@@ -23,11 +23,13 @@ Compare program indices, keywords when present, and pass states. Follow each pac
 
 ## Shader Recovery Verification Gate
 
-After each reconstruction, check the ten default rules. Run `cpp2cs verify-shaders --project DIR [--dxbc FILE] [--check-constants] [--json FILE] [--tsv FILE] [--strict]`. **Zero Metal or Vulkan compile errors do not prove visual fidelity.**
+After each reconstruction, check the ten default rules. Run `cpp2cs verify-shaders --project DIR [--dxbc FILE] [--check-constants] [--require-coverage] [--json FILE] [--tsv FILE] [--strict]`. **Zero Metal or Vulkan compile errors do not prove visual fidelity.**
+
+**Mandatory closeout:** Rerun both commands against the original export and final project. Require exit 0 and review all findings and coverage gaps. A source-only or earlier run does not count.
 
 ```sh
 cpp2cs inspect-shaders --in raw-project/Assets --disasm --out shaders.json
-cpp2cs verify-shaders --project repaired-project --dxbc shaders.json --json findings.json --tsv findings.tsv
+cpp2cs verify-shaders --project repaired-project --dxbc shaders.json --check-constants --require-coverage --json findings.json --tsv findings.tsv
 ```
 
 Use the root containing `Assets/`. Keep the two optional reports outside it. Without `--dxbc`, label the run source-only. Check `matchedDxbc` against the intended scope and resolve `incompletePasses` before signing off. The checker matches unique GUIDs or exact names. Check `matchedGroups` for distinct program sets. Duplicate names can have more than one group. Trace forwarded texture arguments through includes and macros. Constant checks ignore integer opcodes and proven dead lanes. Inspection lists programs separately from passes. Review mixed variants manually. Check unresolved includes, external helpers and `UsePass` in the target project.
@@ -48,7 +50,7 @@ Read `incompletePasses` as a coverage warning, not a count of skipped passes. If
 | `SHADER_MISSING_FORWARD_PLUS` | HIGH. For `m_RenderingMode: 2`, check `#pragma multi_compile _ _CLUSTER_LIGHT_LOOP`, `LIGHT_LOOP_BEGIN` and the original `_ADDITIONAL_LIGHTS` variants. Confirm the active renderer. |
 | `SHADER_UNDECLARED_MATERIAL_KEYWORD` | MEDIUM. Follow `m_Shader` to the matching GUID. Compare `m_ValidKeywords` with `shader_feature*` and `multi_compile*` pragmas including local includes. Engine globals do not need per-material declarations. |
 
-Exit **0** means no HIGH finding. Exit **2** means at least one HIGH finding or, with `--strict`, any finding. Read JSON `items` or TSV columns `code`, `severity`, `path`, `shader` and `detail`. Correct inputs on exit 1. Investigate tool or I/O failures on exit 3. Rerun after repairs and compare target GPU output.
+Exit **0** means the selected gates passed. Exit **2** means a HIGH finding, any finding with `--strict`, or a coverage failure with `--require-coverage`. Read JSON `items` or TSV columns `code`, `severity`, `path`, `shader` and `detail`. Correct inputs on exit 1. Investigate tool or I/O failures on exit 3. Rerun after repairs and compare target GPU output.
 
 ## Coverage ledger
 
