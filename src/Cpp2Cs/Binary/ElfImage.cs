@@ -34,7 +34,9 @@ sealed class ElfImage : IBinaryImage
     readonly Dictionary<ulong, ulong> relocations;
     readonly Dictionary<ulong, EhCallSite[]> landingPads;
 
-    public BinaryFormat Format => BinaryFormat.Elf64SysV;
+    public BinaryFormat Format { get; }
+    public IEnumerable<ImageSegment> Segments => segments.Select(s => new ImageSegment(s.VAddr, bytes,
+        (int)s.FileOffset, (int)s.FileSize, s.MemSize, (s.Flags & PfR) != 0, (s.Flags & PfW) != 0, (s.Flags & PfX) != 0));
     public ulong Base { get; }
     public FunctionExtent[] Extents { get; }
 
@@ -47,8 +49,12 @@ sealed class ElfImage : IBinaryImage
         if (span[4] != 2 || span[5] != 1 || span[6] != 1)
             throw new InvalidDataException("Unsupported ELF format: expected 64-bit little-endian ELF.");
         ushort machine = BinaryPrimitives.ReadUInt16LittleEndian(span[18..]);
-        if (machine != 62)
-            throw new InvalidDataException($"Unsupported ELF machine {machine}: expected AMD64 (62).");
+        Format = machine switch
+        {
+            62 => BinaryFormat.Elf64SysV,
+            183 => BinaryFormat.Elf64Arm,
+            _ => throw new InvalidDataException($"Unsupported ELF machine {machine}: expected AMD64 or AArch64.")
+        };
 
         ulong phOff = BinaryPrimitives.ReadUInt64LittleEndian(span[32..]);
         ulong shOff = BinaryPrimitives.ReadUInt64LittleEndian(span[40..]);
@@ -77,7 +83,7 @@ sealed class ElfImage : IBinaryImage
         ReadSymbolsAndRelocations(span, sections);
 
         landingPads = [];
-        Extents = ReadEhFrame(span, sections);
+        Extents = Format == BinaryFormat.Elf64SysV ? ReadEhFrame(span, sections) : [];
         parts = Extents.SelectMany(e => e.Fragments.Select(f => (Part: f, Owner: e))).OrderBy(p => p.Part.Begin).ToArray();
         starts = parts.Select(p => p.Part.Begin).ToArray();
     }
@@ -178,8 +184,9 @@ sealed class ElfImage : IBinaryImage
                 ulong stValue = BinaryPrimitives.ReadUInt64LittleEndian(span[(pos + 8)..]);
                 string name = ReadCString(strTable, stName);
                 entries[(int)i] = (name, stValue, stShndx);
-                if (name.Length != 0 && stShndx != 0 && stValue != 0)
-                    symbols.TryAdd(name, stValue);
+                if (name.Length != 0 && stShndx != 0 && stValue != 0 &&
+                    !symbols.TryAdd(name, stValue) && Format == BinaryFormat.Elf64Arm && symbols[name] != stValue)
+                    symbols[name] = 0;
             }
             symTables[s] = entries;
         }
@@ -200,6 +207,15 @@ sealed class ElfImage : IBinaryImage
                 uint rType = (uint)rInfo;
                 ulong symIndex = rInfo >> 32;
 
+                if (Format == BinaryFormat.Elf64Arm)
+                    rType = rType switch
+                    {
+                        257 => RX8664Direct64,
+                        1025 => RX8664GlobDat,
+                        1026 => RX8664JumpSlot,
+                        1027 => RX8664Relative,
+                        _ => 0
+                    };
                 if (rType == RX8664Relative)
                 {
                     // ElfImage maps segments at linked virtual addresses (load bias = 0).
@@ -601,8 +617,9 @@ sealed class ElfImage : IBinaryImage
         }
     }
 
+    public IReadOnlyDictionary<string, ulong> Symbols => symbols;
     public ulong? TryResolveSymbol(string name) =>
-        symbols.TryGetValue(name, out ulong address) ? address : null;
+        symbols.TryGetValue(name, out ulong address) && address != 0 ? address : null;
 
     public EhCallSite[] LandingPads(ulong functionStart) =>
         landingPads.TryGetValue(functionStart, out var sites) ? sites : [];

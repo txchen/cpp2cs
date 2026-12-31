@@ -11,11 +11,11 @@ public sealed class ElfAndEhTests
     [Theory]
     [InlineData("32bit")]
     [InlineData("big-endian")]
-    [InlineData("aarch64")]
+    [InlineData("unknown-machine")]
     [InlineData("truncated")]
     [InlineData("no-load")]
     [InlineData("bad-phdr")]
-    public void RejectNonAmd64OrCorruptElf(string fault)
+    public void RejectUnsupportedOrCorruptElf(string fault)
     {
         byte[] elf = new byte[256];
         "\u007fELF"u8.CopyTo(elf);
@@ -23,7 +23,7 @@ public sealed class ElfAndEhTests
         elf[5] = fault == "big-endian" ? (byte)2 : (byte)1;
         elf[6] = 1;
         BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(16), 3); // ET_DYN
-        BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(18), fault == "aarch64" ? (ushort)183 : (ushort)62);
+        BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(18), fault == "unknown-machine" ? (ushort)0xffff : (ushort)62);
         BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(20), 1);
         BinaryPrimitives.WriteUInt64LittleEndian(elf.AsSpan(32), fault == "bad-phdr" ? 9999UL : 64UL);
         BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(54), 56);

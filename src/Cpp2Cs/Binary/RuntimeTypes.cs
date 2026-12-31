@@ -360,7 +360,8 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
 
     public PInvokeInfo? PInvoke(int index, PhysicalMethod? physical = null)
     {
-        if (((System.Reflection.MethodAttributes)metadata.Methods[index].Flags & System.Reflection.MethodAttributes.PinvokeImpl) == 0 ||
+        if (pe.Format is BinaryFormat.Elf64Arm or BinaryFormat.MachOArm ||
+            ((System.Reflection.MethodAttributes)metadata.Methods[index].Flags & System.Reflection.MethodAttributes.PinvokeImpl) == 0 ||
             (uint)index >= registration.Entries.Length || registration.Entries[index] == 0) return null;
         return imports.GetOrAdd(index, m => PInvokeMetadata.For(pe,
             (physical ?? PhysicalMethods.Trace(pe, registration.Entries[m], nativeEntries.Value)).Instructions,
@@ -518,13 +519,14 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
 
     public int? ValueSize(int definition) => (metadata.Types[definition].Bits & 1) == 0 ? null : DeclarationSize(definition);
 
-    public int? DeclarationSize(int definition)
+    public int? DeclarationSize(int definition) => InstanceSize(definition) is int boxed && boxed > 16 ? boxed - 16 : null;
+
+    public int? InstanceSize(int definition)
     {
         ulong sizes = registration.TypeSizes;
         ulong row = pe.Word(sizes + 8u * (uint)definition);
         if (row == 0) return null;
-        int boxed = Integer(row);
-        return boxed <= 16 ? null : boxed - 16;
+        return Integer(row);
     }
 
     public (int Owner, int Instance)? InterfaceType(int type)

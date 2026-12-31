@@ -13,6 +13,7 @@
 ## Highlights
 
 - Read Windows PE64 and Linux ELF64 SysV images with IL2CPP metadata (v27–v31, v39 and v108), native EH landing pads (including PE64 MSVC FH4 try/catch metadata) and P/Invoke evidence directly. Emit declaration DLLs with `dummy` without Cpp2IL or Unity Editor.
+- [Compare native and managed results](#compare-method-behavior) with optional Unicorn 2 emulation. Use only trusted candidates. The managed code runs in-process.
 - Compare CIL against native evidence with 81 reporting codes (including `BRANCH_POLARITY_MISMATCH`, `COMPARE_DIRECTION_MISMATCH` and `ARITHMETIC_OP_MISMATCH` for inverted boolean guards, flipped numeric comparisons and `+`/`-` or `*`/`/` operator flips). Scope iterative checks with `verify --type` or `--type-prefix`. Query scene-rooted stub frontiers (`inspect --project`) and SDK coupling closures (`inspect --coupling`).
 - Run `lift --tier 1` offline to recover Tier-0 bodies and small Win64 branches and switches. Add `--fill-stubs` to change only exact placeholders. Each new body must compile, match its CIL proof and pass the parity and evidence checks.
 - Reuse a logged-in `codex`, `claude` or `pi` CLI, select one with `auto`, or use local `ollama`. No additional API key is needed. Submit your own edits with `apply`.
@@ -29,18 +30,18 @@ Download your `.tar.gz` and `SHA256SUMS.txt` from the same [release](https://git
 ```sh
 # Set rid=linux-x64 on Linux.
 rid=osx-arm64
-archive="cpp2cs-v0.36.0-$rid.tar.gz"
+archive="cpp2cs-v0.37.0-$rid.tar.gz"
 awk -v file="$archive" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "$archive"
 ```
 
-On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.36.0`.
+On Linux, use `sha256sum -c -` in place of `shasum -a 256 -c -`. Install `Cpp2Cs` on your `PATH` as `cpp2cs`. Run `cpp2cs --version` and check for `0.37.0`.
 
 ### .NET 11 global tool
 
 Download the release `.nupkg` into `packages/` and check its SHA-256 against the release manifest. With the .NET 11 SDK, run:
 
 ```sh
-dotnet tool install --global Cpp2Cs --version 0.36.0 --source ./packages
+dotnet tool install --global Cpp2Cs --version 0.37.0 --source ./packages
 ```
 
 ### Agent skill
@@ -182,6 +183,24 @@ Send one JSON object per line. Read one reply before sending the next request.
 
 Check `compiled`, then `parityClean`, then `verified`. No HIGH finding does not prove a method. Read the [protocol and evidence limits](docs/architecture.md#method-check-session). Save accepted edits separately or use `apply`. Run full `verify` on the saved source.
 
+### Compare method behavior
+
+**Use only trusted DLLs, sources and dependencies, even for classification.** `verify-dynamic` executes candidate managed code in-process. The instruction limit applies to the native emulator only. A managed loop can hang the CLI. This command does not publish verified output or replace `verify`.
+
+Use Win64 PE, AArch64 ELF or thin arm64 Mach-O with matching metadata. Start with `--classify-only`. It can compile and load assemblies but does not invoke the candidate. Then install Unicorn 2 separately (`brew install unicorn` on macOS) and run the comparison:
+
+```sh
+cpp2cs verify-dynamic --binary image --metadata global-metadata.dat --assemblies work/build --assembly Sample.dll --classify-only
+cpp2cs verify-dynamic --binary image --metadata global-metadata.dat --assemblies work/build \
+  --method 'Sample.dll!0x06000001' --cases 100 --seed 1 --require-coverage --json dynamic.json
+```
+
+Use `--in work/src` instead of `--assemblies work/build` to compile sources in memory. Repeat `--reference DIR` and `--dummy DIR` for the target compiler inputs. Set `--unicorn PATH` or `CPP2CS_UNICORN_LIBRARY` if the system loader cannot find the shared library. Other commands and `--classify-only` do not load it.
+
+Compare static and instance methods with bounded direct calls. Test scalars, enums, blittable structs, plain objects up to three levels deep, one-dimensional arrays and strings. Check the return value and changes to receivers, by-reference values, objects and arrays. A void method needs observable state. The emulator models selected initialization, allocation and string helpers by name. It skips indirect calls, virtual dispatch, engine ICalls and unsupported layouts.
+
+Each method gets boundary inputs followed by seeded random inputs. The default limit is 100,000 native instructions per case. Float comparison treats NaNs as equal and ignores the sign of zero. Struct padding does not affect the result. Set `--float-ulp` or `--float-epsilon` to allow a difference. The [report](docs/architecture.md#dynamic-differential-verification) includes skip reasons and a reduced counterexample for each mismatch. Exit 2 means a mismatch, execution failure or coverage gap with `--require-coverage`.
+
 ### Source provenance
 
 `scaffold`, `lift` and `lift-shader` write one provenance comment on line 1, not one per method. C# uses the image name and native TypeDef token. HLSL uses the shader GUID or name. For example, these are the first lines of two different files:
@@ -305,6 +324,7 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 | `check-method` | Preview method families on a fixed snapshot. Use `--stdio` for repeated checks. |
 | `check-reachability` | Trace game methods and optional asset callbacks to throwing stubs across managed DLLs. |
 | `verify` | Check source or supplied assemblies against native evidence. |
+| `verify-dynamic` | Compare returns and mutations against trusted managed code in-process. |
 | `repair-assets` | Repair a separate copy of an exported project. |
 | `inspect-shaders` | Inspect serialized shader state and embedded DXBC. |
 | `lift-shader` | Lift inspected vertex, pixel or compute DXBC to named HLSL. |

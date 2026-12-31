@@ -30,7 +30,7 @@ public class PublishedBinaryTests
             string binary = Path.Combine(root, "Cpp2Cs");
             File.Copy(Environment.GetEnvironmentVariable("CPP2CS_PUBLISHED_BINARY")!, binary);
             string extract = Path.Combine(root, "extract");
-            async Task<string> Run(string[] args, string? url = null)
+            async Task<string> Run(string[] args, string? url = null, int expectedExit = 0)
             {
                 var start = new ProcessStartInfo(binary) { WorkingDirectory = root, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
                 foreach (string arg in args) start.ArgumentList.Add(arg);
@@ -53,8 +53,8 @@ public class PublishedBinaryTests
                     if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
                 }
                 string output = await stdout, errors = await stderr;
-                Assert.True(child.ExitCode == 0, $"{args[0]} exited with {child.ExitCode}: {errors}\n{output}");
-                return output;
+                Assert.True(child.ExitCode == expectedExit, $"{args[0]} exited with {child.ExitCode}: {errors}\n{output}");
+                return expectedExit == 0 ? output : errors;
             }
             Assert.Equal(typeof(Program).Assembly.GetName().Version!.ToString(3), (await Run(["--version"])).Trim());
             Small.Create(Path.Combine(root, "small"));
@@ -62,6 +62,12 @@ public class PublishedBinaryTests
             await Run(["lift", .. inputs]);
             await Run(["verify", .. inputs]);
             Assert.True(File.Exists(Path.Combine(root, "small-work", "verified", "Sample.dll")));
+
+            string[] dynamicArgs = ["verify-dynamic", "--binary", "small/small.dll", "--metadata", "small/global-metadata.dat",
+                "--assemblies", "small-work/verified", "--unicorn", "missing-library"];
+            Assert.Contains("Install Unicorn 2", await Run(dynamicArgs, expectedExit: 1));
+            Assert.Contains("Eligible:", await Run([.. dynamicArgs, "--classify-only"]));
+            Assert.Empty(Directory.EnumerateFiles(extract, "*unicorn*", SearchOption.AllDirectories));
 
             var (sample, declarations) = RepairFixture.Create();
             File.WriteAllBytes(Path.Combine(root, "repair.dll"), sample.Image);

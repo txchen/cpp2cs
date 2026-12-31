@@ -1,9 +1,9 @@
 ---
 name: cpp2cs
-description: Recover C# and DLLs from Unity IL2CPP, inspect native slices, lift offline or with model repair, preview method edits with check-method, verify CIL parity, trace reachable stubs and audit provenance. Repair exported Unity assets, audit player data and portability, or inspect, lift and verify DXBC shaders for Mono, IL2CPP and standalone projects.
+description: Recover C# and DLLs from Unity IL2CPP, inspect native slices, lift offline or with model repair, preview method edits with check-method, verify CIL parity, compare returns and mutations with verify-dynamic and Unicorn, trace reachable stubs and audit provenance. Repair exported Unity assets, audit player data and portability, or inspect, lift and verify DXBC shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Expect `0.36.0`. Work outside the checkout. Keep original inputs and existing candidates unchanged.
+Run `cpp2cs --version`. Expect `0.37.0`. Work outside the checkout. Keep original inputs and existing candidates unchanged.
 
 ## Choose a workflow
 
@@ -15,6 +15,7 @@ Run `cpp2cs --version`. Expect `0.36.0`. Work outside the checkout. Keep origina
 | Recovered MonoBehaviour, UI or gameplay edit | Inspect `cpp2cs slice` and serialized prefab and scene bindings before any edit or shim. | [IL2CPP recovery pitfalls](references/offline-lift.md#il2cpp-recovery-pitfalls-checklist) |
 | Repeated candidate checks | Use `check-method --stdio --in work/src`. Check `verified` separately from `parityClean`. | [Preview method edits](references/parity.md#preview-method-edits) |
 | Existing code or DLLs | Skip generation. Run `verify` on the full selection. | [Parity rules, reports and baselines](references/parity.md) |
+| Dynamic comparison | Confirm trust in sources, DLLs and dependencies before `verify-dynamic --classify-only`. It can load assemblies. | [Unicorn comparison and counterexamples](references/parity.md#compare-method-behavior) |
 | Compiled implementations | Run `check-reachability --project DIR` with all implementation DLLs. | [Stub paths and custom roots](references/reachability.md) |
 | Mixed or manual source | Run `provenance --fail-on-missing`. | [Annotations and method sidecars](references/provenance.md) |
 | Middleware or data | Test each observed decoder case before bulk recovery. | [Contracts, audio and silent degradation](references/middleware.md) |

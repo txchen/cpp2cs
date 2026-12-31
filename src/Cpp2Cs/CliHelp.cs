@@ -11,7 +11,7 @@ static class CliHelp
     public static int Overview()
     {
         Console.WriteLine(
-            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | check-method | verify | provenance | check-reachability | inspect-shaders | lift-shader | verify-shaders | repair-assets | audit-assets\nUse VERB --help for options."
+            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | check-method | verify | verify-dynamic | provenance | check-reachability | inspect-shaders | lift-shader | verify-shaders | repair-assets | audit-assets\nUse VERB --help for options."
         );
         return 0;
     }
@@ -56,6 +56,7 @@ static class CliHelp
             "dummy" => "--out DIR",
             "scaffold" => "--out DIR [--script-identity-map]",
             "slice" => "[--method KEY]... [--methods-file FILE] [--out DIR] [--compact] [--pseudo] [--context]",
+            "verify-dynamic" => "(--assemblies DIR | --in DIR) [--method KEY] [--cases 100] [--seed 1] [--max-instructions 100000] [--float-ulp 0] [--float-epsilon 0] [--unicorn PATH] [--json FILE] [--classify-only] [--require-coverage]",
             "check-method" => "(--in SRC | --assemblies DIR) (--stdio | --method KEY) [--assembly-alias OldName=NewName]... [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls] [--timings]",
             "apply" => "--out DIR (--method KEY [--candidate FILE] | --candidates FILE) [--config FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
             "lift" => "--out DIR [--method KEY] [--tier 0|1|2] [--fill-stubs] [--stats] [--chat-client auto|codex|pi|claude|ollama|openai|ASSEMBLY_PATH#FULL_TYPE] [--model ID] [--cache FILE] [--attempts 2|3] [--config FILE] [--script-identity-map] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
@@ -74,6 +75,8 @@ static class CliHelp
             Console.WriteLine("Use --timings for stage times in milliseconds on stderr.");
         if (verb == "lift")
             Console.WriteLine("Use --tier 0 for offline leaves or --tier 1 for offline structured bodies. Use --tier 0 --fill-stubs or --tier 1 --fill-stubs to replace only existing placeholders. Chat repair requires --tier 1 or 2 and --chat-client.\nOffline --stats counts one rejection per concrete method not lifted. Declaration checks can remain open for lifted bodies.");
+        if (verb == "verify-dynamic")
+            Console.WriteLine("Use only trusted sources, assemblies and dependencies, even with --classify-only. Classification can compile and load assemblies. It does not invoke candidates or load Unicorn.\nCompare returns and mutations on Win64 PE, AArch64 ELF and arm64 Mach-O. Support bounded direct calls, structs, plain objects, arrays and strings. Execution requires Unicorn 2 and runs managed code in-process without a timeout. --require-coverage rejects skips and empty scopes.");
         if (verb == "check-method")
             Console.WriteLine("Preview only. --references is an alias for --reference. Use one JSON object per line: check (method or methods, optional files or paths), reload (optional paths), slice (method) or quit. Paths start at SRC. --timings writes session totals to stderr.");
         if (verb == "verify")

@@ -29,6 +29,7 @@ public static class Program
         ["apply"] = "--timings --assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity --check-extra-game-calls",
         ["check-reachability"] = "--dll-dir --project --game-assemblies --binary --metadata --json --tsv --strict-third-party --roots-file --scope-trims --zero-nie",
         ["check-method"] = "--stdio --method --in --assemblies --assembly --assembly-alias --references --config --include-debug --check-float-multiplicity --check-extra-game-calls --timings",
+        ["verify-dynamic"] = "--assembly --method --assemblies --in --cases --seed --max-instructions --float-ulp --float-epsilon --unicorn --json --classify-only --require-coverage",
         ["verify"] = "--timings --scope-trims --only-assemblies --assembly-alias --assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
     };
 
@@ -99,7 +100,7 @@ public static class Program
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key == "--json" && verb is not ("audit-assets" or "inspect") || key is not ("--stdio" or "--summary" or "--compact" or "--context" or "--pseudo" or "--timings" or "--stats" or "--require-coverage" or "--require-original-coverage" or "--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--zero-nie" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
+            if (key == "--json" && verb is not ("audit-assets" or "inspect") || key is not ("--classify-only" or "--stdio" or "--summary" or "--compact" or "--context" or "--pseudo" or "--timings" or "--stats" or "--require-coverage" or "--require-original-coverage" or "--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--zero-nie" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -234,7 +235,7 @@ public static class Program
         timings?.Start(TimingStage.Load);
         using var binary = new MappedFile(Need("--binary"), snapshot: session != null);
         using var metadata = new MappedFile(Need("--metadata"), snapshot: session != null);
-        var imageFile = BinaryImages.Open(binary);
+        var imageFile = verb == "verify-dynamic" ? BinaryImages.Open(binary) : BinaryImages.OpenAmd64(binary);
         var catalog = new Metadata(metadata);
         if (Arg("--only-assemblies") is string selection)
         {
@@ -258,6 +259,8 @@ public static class Program
         }
         if (verb == "inspect" && values.ContainsKey("--json")) throw new InvalidDataException("Use --json with --summary.");
         var runtime = new RuntimeTypes(imageFile, catalog, registration);
+        if (verb == "verify-dynamic")
+            return DynamicCommand.Run(values, assemblies, references, dummies, imageFile, catalog, registration, runtime);
         if (verb == "dummy")
             return DummyCommand.Run(Need("--out"), assemblies, catalog, runtime);
         timings?.Start(TimingStage.Native);

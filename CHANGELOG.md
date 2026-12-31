@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.37.0
+
+- Add `verify-dynamic` for Win64 PE, AArch64 ELF and arm64 Mach-O. Compare returns and mutations for static and instance methods. Report reduced counterexamples with field and array paths.
+- Follow bounded direct calls. Model scalar and struct values, plain objects, arrays, strings and selected runtime helpers. Support Darwin arm64 argument packing. Ignore struct padding.
+- Require trusted sources, DLLs and dependencies even for classification. Managed code runs in-process.
+- Load Unicorn 2 only for native execution. Use `--classify-only` to review eligibility without the library. Static checks and single-file packages do not require Unicorn.
+
 ## 0.36.0
 
 - Add a Unity 6 recovery gates reference to the `cpp2cs` skill.

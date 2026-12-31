@@ -8,6 +8,16 @@ Use `verify --only-assemblies Sample,Tools` instead of repeated `--assembly` for
 
 For timing comparisons, keep the inputs, candidate and scope fixed. Add `--timings` to `verify` or `apply`. Read the JSON line on stderr. Compare `loadMs`, `nativeMs`, `compileMs` (Roslyn emit), `parityMs`, `otherMs` and `totalMs`. Check the same coverage and findings before comparing times.
 
+## Compare method behavior
+
+Use `verify-dynamic` for Win64 PE, AArch64 ELF or thin arm64 Mach-O. Use a matching native pair. **Confirm trust in managed DLLs, sources and dependencies before classification.** Classification can compile and load assemblies. It does not invoke the candidate or load Unicorn. Execution runs managed code in-process without a managed timeout.
+
+Select static or instance methods with bounded direct calls. Compare return values and changes to receivers, by-reference values, plain objects and one-dimensional arrays. Include strings and nested plain objects up to three class levels. Void methods need observable state. Only named initialization, allocation and string helpers have guest models. Expect skips for recursion, virtual dispatch, ICalls and unknown layouts.
+
+1. Run `cpp2cs verify-dynamic --binary image --metadata global-metadata.dat --assemblies work/build --assembly Sample.dll --classify-only`. For source, substitute `--in work/src` and supply target references and dummies. Check `skippedByReason` with `--json FILE`.
+2. Select an eligible key with `--method 'Sample.dll!0x06000001'`. Remove `--classify-only`. Supply Unicorn 2 with `--unicorn PATH` if discovery fails. Keep `--require-coverage` for a fixed method set. It rejects skips and empty scopes.
+3. Record the input hashes, scope, seed, cases, instruction limit and float tolerances. On exit 2, separate failed execution from mismatches. Replay with the same options. Read `methods[].counterexample.path` for the first differing return, field or element. Compare `nativeOutput` and `managedOutput` there. Scalars use little-endian hex. Strings use `utf16:` and hex. Null differs from empty. The case index identifies the original input before reduction. A matching sample is not a proof. Finish with static verification where supported.
+
 ## Preview method edits
 
 Start `cpp2cs check-method --stdio --in work/src` with the same native pair, assembly selection, references and policy as `verify`. For fixed DLLs, replace `--in work/src` with `--assemblies DIR` and omit edits and reloads.

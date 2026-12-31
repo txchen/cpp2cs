@@ -477,7 +477,7 @@ static class Reachability
         using var data = new MappedFile(metadata);
         binaryHash = Reports.Hash(native.Bytes);
         metadataHash = Reports.Hash(data.Bytes);
-        var image = BinaryImages.Open(native);
+        var image = BinaryImages.OpenAmd64(native);
         var catalog = new Metadata(data);
         var registration = Registrations.Find(image, catalog);
         var runtime = new RuntimeTypes(image, catalog, registration);
