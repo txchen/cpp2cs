@@ -11,7 +11,7 @@ static class CliHelp
     public static int Overview()
     {
         Console.WriteLine(
-            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | check-method | verify | verify-dynamic | provenance | check-reachability | inspect-shaders | lift-shader | verify-shaders | repair-assets | audit-assets\nUse VERB --help for options."
+            "cpp2cs inspect | dummy | scaffold | slice | lift | apply | check-method | verify | ledger | verify-dynamic | provenance | check-reachability | inspect-shaders | lift-shader | verify-shaders | repair-assets | audit-assets\nUse VERB --help for options."
         );
         return 0;
     }
@@ -50,6 +50,16 @@ static class CliHelp
                 : "cpp2cs audit-assets --project DIR [--original DIR] [--require-original-coverage] [--built-data DIR] [--package-cache DIR] [--shim-dir DIR]... [--addressables-spec FILE] [--write-manifest FILE | --verify-manifest FILE] [--portability] [--report FILE | --report - | --json]\nUse --report - or --json for read-only JSON on stdout. Add --portability for WebGL and mobile scripts.\nCheck texture expansion and block alignment, Unity object construction, finalizer APIs, localization GUIDs, WAV sample loops and shader textures (--original). Read bundle data in bounded slices.");
             return 0;
         }
+        if (verb == "ledger")
+        {
+            Console.WriteLine("""
+                cpp2cs ledger validate --ledger FILE
+                cpp2cs ledger record --ledger FILE --from DIR (--token TOKEN --fingerprint HASH --status STATUS --reason TEXT [--category TAG] | --from-tsv FILE)
+                cpp2cs ledger prune --ledger FILE --from DIR
+                Use a verify --ledger report. STATUS: intentional-port, verified-equivalent or detector-edge.
+                """);
+            return 0;
+        }
         string usage = verb switch
         {
             "inspect" => "[--project DIR [--out DIR]] [--coupling PREFIX]... [--summary [--json]]",
@@ -64,6 +74,7 @@ static class CliHelp
                 "[--only-assemblies NAME[,NAME]...] [--scope-trims FILE] --out DIR [--method KEY | --type NAME... | --type-prefix PREFIX...] [--assemblies DIR] [--assembly-alias OldName=NewName]... [--config FILE] [--baseline FILE] [--write-baseline FILE] [--include-debug] [--check-float-multiplicity] [--check-extra-game-calls]",
         };
         if (verb is "inspect" or "slice" or "lift" or "apply" or "verify") usage += " [--timings]";
+        if (verb is "verify" or "check-method") usage += " [--ledger FILE [--fail-on-expired]" + (verb == "check-method" ? " [--out DIR]" : "") + "]";
         Console.WriteLine(
             $"cpp2cs {verb} --binary FILE --metadata FILE {(verb == "dummy" ? "" : "[--reference DIR] [--dummy DIR] ")}{(verb == "slice" ? "" : "[--assembly NAME]... ")}{usage}"
         );

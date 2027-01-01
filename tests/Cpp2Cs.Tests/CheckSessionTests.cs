@@ -33,6 +33,46 @@ public class CheckSessionTests
     static string Edit(string source) => JsonSerializer.Serialize(new { op = "check", method = Small.Key, files = new Dictionary<string, string> { [FileKey] = source } });
 
     [Fact]
+    public void LedgerGatesOnlyThePreviewAndResetsScopeBetweenRequests()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            string root = dir.FullName, work = Path.Combine(root, "work"), src = Path.Combine(work, "src");
+            Small.Create(root);
+            string[] args = ["--binary", Path.Combine(root, "small.dll"), "--metadata", Path.Combine(root, "global-metadata.dat"),
+                "--dummy", Path.Combine(root, "dummy"), "--reference", Path.Combine(root, "refs")];
+            Assert.Equal(0, Program.Main(["lift", .. args, "--out", work]));
+            string file = Path.Combine(src, FileKey), original = File.ReadAllText(file);
+            File.WriteAllText(file, original.Replace("return 1d;", "return 2d;"));
+            string ledger = Path.Combine(root, "reviews.json");
+            string[] preview = [.. args, "--in", src, "--method", Small.Key];
+            var prior = Assert.Single(Run(preview, [], 2));
+            Assert.False(prior.TryGetProperty("ledger", out _));
+            Reports.Save(ledger, new Ledger(1, []));
+            Assert.Equal(2, Program.Main(["verify", .. args, "--out", work, "--ledger", ledger]));
+            var finding = Assert.Single(Reports.Load<LedgerReport>(Path.Combine(work, LedgerReport.FileName)).Findings);
+            Assert.Equal(0, Program.Main(["ledger", "record", "--from", work, "--ledger", ledger, "--token", finding.Token,
+                "--fingerprint", finding.Fingerprint, "--status", "verified-equivalent", "--reason", "Reviewed fixed test value."]));
+            string[] options = ["--ledger", ledger, "--out", root];
+            var fresh = Assert.Single(Run([.. preview, .. options], []));
+            Assert.False(fresh.GetProperty("verified").GetBoolean());
+            Assert.False(fresh.GetProperty("parityClean").GetBoolean());
+            Assert.Equal("VERIFIED_EQUIVALENT", fresh.GetProperty("findings")[0].GetProperty("ledgerStatus").GetString());
+            Assert.Equal(finding.CandidateIlHash, fresh.GetProperty("findings")[0].GetProperty("candidateIlHash").GetString());
+            var replies = Run([.. args, "--in", src, "--stdio", .. options],
+                [Check, Edit(original.Replace("return 1d;", "return 3d;")), Edit(original), Edit("#error invalid"), Check], 2);
+            int Count(int n, string bucket) => replies[n].GetProperty("ledger").GetProperty("counts").GetProperty(bucket).GetInt32();
+            Assert.Equal(1, Count(1, "UNREVIEWED"));
+            Assert.Equal(1, Count(2, "EXPIRED"));
+            Assert.Equal(1, Count(3, "OUT_OF_SCOPE"));
+            Assert.Equal(1, Count(4, "VERIFIED_EQUIVALENT"));
+            Assert.Equal(1, Reports.Load<LedgerReport>(Path.Combine(root, LedgerReport.FileName)).Counts["VERIFIED_EQUIVALENT"]);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
     public void SessionKeepsSourceAndNativeInputsFixedUntilExplicitReload()
     {
         var dir = Directory.CreateTempSubdirectory();

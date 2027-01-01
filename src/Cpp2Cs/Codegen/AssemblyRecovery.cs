@@ -37,7 +37,7 @@ static class AssemblyRecovery
         return body.Calls.Length != 0 ? "unsupported_call_shape" : "unsupported_body";
     }
 
-    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null, IReadOnlyList<string>? typeFilters = null, IReadOnlyList<string>? typePrefixFilters = null, bool fillStubs = false, int deterministicTier = 0, bool stats = false, StageTimings? timings = null, CheckMethodCommand? session = null, VerifyScope? verifyScope = null)
+    public static int Run(string verb, string dir, string? scope, string? supplied, bool scripts, ParityOptions parityOptions, string? baselinePath, string? baselineOutput, Input input, List<string> references, List<string> dummies, IBinaryImage pe, Metadata catalog, Registration reg, RuntimeTypes runtime, RepairSession? repair = null, Dictionary<string, string>? submission = null, SortedSet<string>? assemblies = null, IReadOnlyList<string>? typeFilters = null, IReadOnlyList<string>? typePrefixFilters = null, bool fillStubs = false, int deterministicTier = 0, bool stats = false, StageTimings? timings = null, CheckMethodCommand? session = null, VerifyScope? verifyScope = null, LedgerAudit? ledger = null)
     {
         bool hasTypeFilter = typeFilters is { Count: > 0 } || typePrefixFilters is { Count: > 0 };
         bool isScoped = session != null || scope != null || hasTypeFilter;
@@ -240,7 +240,7 @@ static class AssemblyRecovery
             return new(key, compileErrors == null && pairedMethods.Contains(key), direct, genericBodies.Contains(index),
                 body is { OpaqueHandler: true } or { CompleteExtent: false, Entry: not 0 }, declaration);
         }
-        void SaveReport(int total, int proven)
+        int? SaveReport(int total, int proven)
         {
             var candidates = targets.Values.Where(i => snapshot.ContainsKey(SourcePaths.Escape(i.Name)))
                 .OrderBy(i => i.Name, StringComparer.Ordinal)
@@ -267,9 +267,9 @@ static class AssemblyRecovery
                 else if (tiers.GetValueOrDefault(key) != "unclassified") reasons.Add("open_obligation");
                 else reasons.Add(Rejection(contracts.GetValueOrDefault(key)?[0]));
             }
-            Reports.SaveRecovery(report, new(1, input, policy, reportScope, total, proven, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()),
+            return Reports.SaveRecovery(report, new(1, input, policy, reportScope, total, proven, items.OrderBy(i => i.Method, StringComparer.Ordinal).ToArray()),
                 candidates, declarations, available, direct, shared, pairedMethods.Count, partial, incomplete, completedChecks.Select(c => c.Code),
-                stats ? reasons.CountBy(r => r).OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary() : null, verifyScope);
+                stats ? reasons.CountBy(r => r).OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary() : null, verifyScope, ledger);
         }
         var suppliedBytes = supplied == null ? null : targets.Values.ToDictionary(i => SourcePaths.Escape(i.Name), i => File.ReadAllBytes(Path.Combine(supplied, SourcePaths.Escape(parityOptions.CandidateImage(i.Name)))));
         var cardTable = new Lazy<ulong?>(() => mark.Value is ulong entry ? RuntimeExports.CardTable(pe, entry, entries) : null);
@@ -286,6 +286,7 @@ static class AssemblyRecovery
         CheckSources? candidateSources = null;
         if (session != null)
         {
+            ledger = session.Ledger;
             timings ??= new StageTimings();
             selectedMethods = [];
             if (supplied == null)
@@ -1224,6 +1225,12 @@ static class AssemblyRecovery
                             return !generatedMatches.ContainsKey(methodKey) && actualType.GetMembers(method.MetadataName).Length == 1 ? method.MetadataName : null;
                         }
                         var findings = TypeParity.Compare(key, originalType, actualType, code => completedChecks.Add((key, code)), aliases.Types, PairedLambda, parityOptions.AssemblyAliases, managedPe);
+                        if (!probe && ledger != null)
+                        {
+                            ledger.Scanned(key, typeName, "<type>");
+                            if (findings.Length != 0)
+                                ledger.Subject(key, $"{image.Name}!{typeName}::<type>", CandidateIlHash.Type(shimReader, actualType.MetadataToken));
+                        }
                         List<string> issues = [.. propertyIssues.GetValueOrDefault(i) ?? []];
                         if (verb == "verify" || shimMethods != null)
                         {
@@ -1287,7 +1294,11 @@ static class AssemblyRecovery
                     if (!probe)
                     {
                         if (actual == null) pairedMethods.Remove(key);
-                        else pairedMethods.Add(key);
+                        else
+                        {
+                            pairedMethods.Add(key);
+                            ledger?.Scanned(key, ownerName, catalog.Methods[j].Name);
+                        }
                     }
                     if (actual != null && plumbing.Contains(key))
                     {
@@ -1405,6 +1416,12 @@ static class AssemblyRecovery
                     review = BodyParity.RequireEvidence(review, key, draft, pending, familyObligations.GetValueOrDefault(key) ?? []);
                     if (review != null)
                     {
+                        if (!probe && ledger != null && review.Findings.Length != 0)
+                        {
+                            string signature = runtime.OpenMethod(j);
+                            string hash = actual == null ? Reports.Digest(new { missing = signature }) : CandidateIlHash.Compute(managedPe, actual.MetadataToken);
+                            ledger.Subject(key, signature, hash);
+                        }
                         bool debug = parityOptions.Downgrade(runtime.Method(j), method.Name, !method.IsStatic && method.Parameters.Length == 0 && method.ReturnsVoid);
                         items.Add(review with { Findings = debug ? [.. review.Findings.Select(f => f with { Severity = "LOW" })] : review.Findings });
                     }
@@ -1465,6 +1482,7 @@ static class AssemblyRecovery
                 applyModel = true;
                 previous = new(builtReferences, StringComparer.OrdinalIgnoreCase);
                 ResetBuild();
+                ledger?.Reset();
                 foreach (var name in names) Build(name);
                 if (supplied == null && compileErrors == null)
                     foreach (var (name, compilation) in compiled)
@@ -1503,6 +1521,7 @@ static class AssemblyRecovery
             if (items.Count == 0) throw new InvalidDataException("Unknown method key.");
             Directory.CreateDirectory(dir);
             lifted.Clear();
+            ledger?.Reset();
             SaveReport(items.Count, 0);
             return 2;
         }
@@ -1534,8 +1553,8 @@ static class AssemblyRecovery
         if (scripts) Reports.Save(Path.Combine(dir, "script-identity-map.json"), ScriptIdentityMap.Create(compiled.Select(p => (targets[p.Key].Name, p.Value))));
         repair?.Cancellation.ThrowIfCancellationRequested();
         lifted.RemoveWhere(key => IsDeclaration(catalog.Methods[indices[key]]));
-        SaveReport(count, passed);
-        if ((verb == "verify" || repair != null) && supplied == null && !isScoped && count == indices.Count && passed == count && items.Count == 0) Workspace.Publish(dir, snapshot);
+        int? gate = SaveReport(count, passed);
+        if (gate is null or 0 && (verb == "verify" || repair != null) && supplied == null && !isScoped && count == indices.Count && passed == count && items.Count == 0) Workspace.Publish(dir, snapshot);
         if (hasTypeFilter)
             Console.WriteLine($"scoped verify: {selectedTypes!.Count} types ({count}/{indices.Count} methods); verified/ publication disabled");
         if (verb == "lift" && repair == null)
@@ -1548,6 +1567,7 @@ static class AssemblyRecovery
                 Console.Error.WriteLine($"Candidate not accepted: {key}");
             return keepEdits && acceptedCandidates.Count == submission.Count && !items.Any(r => candidateMethods!.Contains(r.Method)) ? 0 : 2;
         }
+        if (gate != null) return items.Any(i => i.Reason == "compile") ? 2 : gate.Value;
         return verb == "scaffold" || items.All(i => i.Reason == "scope_trimmed") ? 0 : 2;
     }
 

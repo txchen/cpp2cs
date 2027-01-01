@@ -17,7 +17,13 @@ record Finding(
     string Actual,
     string Fingerprint,
     bool Baselined
-);
+)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LedgerStatus { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CandidateIlHash { get; init; }
+}
 
 record TrimmedFindings(ScopeTrim Rule, Finding[] Findings);
 
@@ -172,10 +178,11 @@ static class Reports
     public static void Save(string path, object value) =>
         Workspace.WriteFile(path, JsonSerializer.SerializeToUtf8Bytes(value, Options));
 
-    public static void SaveRecovery(string path, Report report, Dictionary<string, string> candidates,
+    public static int? SaveRecovery(string path, Report report, Dictionary<string, string> candidates,
         int declarations, int available, int direct, int generic, int paired, int partial, int incomplete,
-        IEnumerable<string> checks, Dictionary<string, int>? rejections, VerifyScope? scope = null)
+        IEnumerable<string> checks, Dictionary<string, int>? rejections, VerifyScope? scope = null, LedgerAudit? ledger = null)
     {
+        var audit = ledger?.Reconcile(report.Items, scope);
         var coverage = new Dictionary<string, int>
         {
             ["selected"] = report.Checked, ["declaration_only"] = declarations,
@@ -188,16 +195,18 @@ static class Reports
             coverage["scope_trimmed"] = report.Items.Sum(i => i.ScopeTrimmed?.Findings.Length ?? 0);
         var rules = checks.CountBy(code => code).ToDictionary();
         foreach (string code in ParityCatalog.Rules.Keys) rules.TryAdd(code, 0);
-        Save(path, report with
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(report with
         {
             MetadataImages = scope?.MetadataImages, ScopeTrimsSha256 = scope?.ScopeTrimsSha256,
             CandidateAssemblies = candidates, Coverage = coverage,
             RuleComparisons = rules.OrderBy(p => p.Key, StringComparer.Ordinal).ToDictionary(), LiftRejections = rejections
-        });
+        }, Options);
+        Workspace.WriteFile(path, bytes);
         Console.WriteLine("coverage: " + string.Join("; ", coverage.Select(p => $"{p.Key} {p.Value}")) +
             $"; rules without recorded comparisons {rules.Count(p => p.Value == 0)}");
         if (rejections != null) Console.WriteLine("lift rejections: " + (rejections.Count == 0 ? "none" :
             string.Join("; ", rejections.Select(p => $"{p.Key} {p.Value}"))));
+        return audit == null ? null : ledger!.Save(audit, Hash(bytes));
     }
 
     public static void Invalidate(string path, Report prior, IEnumerable<string> methods)
@@ -310,35 +319,46 @@ static class Reports
     public static void CheckBaselineDestination(string destination, string dir, string? method, bool scopedTypes = false)
     {
         if (method != null || scopedTypes) throw new InvalidDataException("Baseline creation requires all methods.");
+        CheckDestination(destination, dir, "baseline");
+    }
+
+    public static string CheckDestination(string destination, string dir, string kind)
+    {
         string path = Path.GetFullPath(destination);
         if (
             !Directory.Exists(Path.GetDirectoryName(path))
             || Directory.Exists(path)
             || Path.EndsInDirectorySeparator(path)
         )
-            throw new InvalidDataException("Select a baseline file in an existing directory.");
+            throw new InvalidDataException($"Select a {kind} file in an existing directory.");
         static bool Reserved(string workspace, string file)
         {
             string first = Path.GetRelativePath(workspace, file).Split(Path.DirectorySeparatorChar)[0];
-            return new[] { "verified", "build", "src", "drafts", "needs-review.json", "script-identity-map.json", "accepted-bodies.json", "cache.sqlite" }.Contains(first, StringComparer.OrdinalIgnoreCase);
+            return new[] { "verified", "build", "src", "drafts", "needs-review.json", LedgerReport.FileName, "script-identity-map.json", "accepted-bodies.json", "cache.sqlite" }.Contains(first, StringComparer.OrdinalIgnoreCase);
         }
-        string workspace = CanonicalDirectory(dir);
-        string CanonicalFile(string file) => Path.Combine(CanonicalDirectory(Path.GetDirectoryName(file)!), Path.GetFileName(file));
-        if (Reserved(dir, path) || Reserved(workspace, CanonicalFile(path)) || File.Exists(path) && File.ResolveLinkTarget(path, true) is { } target && Reserved(workspace, CanonicalFile(target.FullName)))
-            throw new InvalidDataException("Select a baseline file outside workspace outputs.");
+        string workspace = CanonicalPath(dir);
+        string file = Path.Combine(CanonicalPath(Path.GetDirectoryName(path)!), Path.GetFileName(path));
+        string target = CanonicalPath(file);
+        if (Reserved(dir, path) || Reserved(workspace, file) || Reserved(workspace, target) ||
+            target.Equals(CanonicalPath(Path.Combine(workspace, LedgerReport.FileName)), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"Select a {kind} file outside workspace outputs.");
+        return target;
     }
 
-    static string CanonicalDirectory(string directory, int links = 0)
+    static string CanonicalPath(string path, int links = 0)
     {
-        string full = Path.GetFullPath(directory), resolved = Path.GetPathRoot(full)!;
+        string full = Path.GetFullPath(path), resolved = Path.GetPathRoot(full)!;
         foreach (string part in full[resolved.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
         {
-            resolved = Path.Combine(resolved, part);
-            if (Directory.Exists(resolved) && Directory.ResolveLinkTarget(resolved, true) is { } target)
+            string next = Path.Combine(resolved, part);
+            FileSystemInfo info = Directory.Exists(next) ? new DirectoryInfo(next) : new FileInfo(next);
+            if (info.LinkTarget is not string link)
             {
-                if (links >= 40) throw new InvalidDataException("Too many directory links in the baseline path.");
-                resolved = CanonicalDirectory(target.FullName, links + 1);
+                resolved = next;
+                continue;
             }
+            if (links >= 40) throw new InvalidDataException("Too many links in the file path.");
+            resolved = CanonicalPath(Path.GetFullPath(link, resolved), links + 1);
         }
         return resolved;
     }

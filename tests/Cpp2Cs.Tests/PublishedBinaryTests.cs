@@ -63,6 +63,11 @@ public class PublishedBinaryTests
             await Run(["verify", .. inputs]);
             Assert.True(File.Exists(Path.Combine(root, "small-work", "verified", "Sample.dll")));
 
+            File.WriteAllText(Path.Combine(root, "reviews.json"), """{"version":1,"entries":[]}""");
+            await Run(["ledger", "validate", "--ledger", "reviews.json"]);
+            Assert.Contains("UNREVIEWED 0", await Run(["verify", .. inputs, "--ledger", "reviews.json"]));
+            Assert.True(File.Exists(Path.Combine(root, "small-work", "ledger-report.json")));
+
             string[] dynamicArgs = ["verify-dynamic", "--binary", "small/small.dll", "--metadata", "small/global-metadata.dat",
                 "--assemblies", "small-work/verified", "--unicorn", "missing-library"];
             Assert.Contains("Install Unicorn 2", await Run(dynamicArgs, expectedExit: 1));

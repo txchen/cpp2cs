@@ -161,6 +161,19 @@ Recover middleware decoders and shims before large gameplay batches. Run whole-a
 
 Review raw Unity object null tests (`UNITY_OBJECT_NULL_COALESCING`), discarded status checks (`RETURN_VALUE_IGNORED`), lost constructor defaults (`CTOR_MISSING_INIT`) and writes through other objects (`FIELD_MISSING`). The verifier matches known Unity static values to their getters, not to arbitrary values of the same type.
 
+### Audit individual findings
+
+Start a new `reviews.json` with `{"version":1,"entries":[]}`. Add `--ledger reviews.json` to `verify` or `check-method`. Inspect `ledger-report.json` and the evidence in `needs-review.json`. Record only findings you reviewed.
+
+```sh
+cpp2cs ledger record --ledger reviews.json --from work --token 0x06000001 \
+  --fingerprint "$fingerprint" --status intentional-port --reason "Use the platform save API."
+cpp2cs ledger validate --ledger reviews.json
+cpp2cs ledger prune --ledger reviews.json --from work
+```
+
+Run `verify` again after recording decisions. A completed audit exits 2 for new fingerprints or changed method IL. Add `--fail-on-expired` to block on resolved findings too. Pruning keeps unscanned entries. **Audit success does not prove parity** or authorize publication. Omit `--ledger` for the original proof gate. See [statuses and reviewed TSV](skills/cpp2cs/references/parity.md#audit-fingerprints).
+
 ### Preview method edits
 
 Start one read-only session for a recovery workspace:
@@ -326,6 +339,7 @@ The gate checks stages independently. A missing package vertex entry such as `Ve
 | `check-method` | Preview method families on a fixed snapshot. Use `--stdio` for repeated checks. |
 | `check-reachability` | Trace game methods and optional asset callbacks to throwing stubs across managed DLLs. |
 | `verify` | Check source or supplied assemblies against native evidence. |
+| `ledger` | Validate, record or prune individual parity decisions. |
 | `verify-dynamic` | Compare returns and mutations against trusted managed code in-process. |
 | `repair-assets` | Repair a separate copy of an exported project. |
 | `inspect-shaders` | Inspect serialized shader state and embedded DXBC. |

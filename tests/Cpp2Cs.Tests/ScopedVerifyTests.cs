@@ -57,7 +57,7 @@ public class ScopedVerifyTests
         Assert.Equal(finding, Assert.Single(items[0].ScopeTrimmed!.Findings));
     }
 
-    static BinarySample MultiTypeSample()
+    internal static BinarySample MultiTypeSample()
     {
         var sample = new BinarySample();
         // Type 0: Demo.Alpha (method 0: Value() -> double 1.0, nested child index 2)

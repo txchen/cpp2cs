@@ -1,3 +1,4 @@
+using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using Microsoft.CodeAnalysis.CSharp;
 
@@ -34,17 +35,17 @@ static class ScalarCheck
                 bytes = edit.Bytes;
             }
             var (open, paired) = Compare(g, bytes, declaration.References.Any() ? declaration : null, imageFile, runtime, parityOptions,
-                () => contract.Value, [], timings, checkBody: true, log: false, expected);
+                () => contract.Value, [], timings, checkBody: true, log: false, expected, session.Ledger);
             return new([coverage with { Paired = paired }], open == null ? 1 : 0, open == null ? [] : [open], []);
         });
     }
 
     public static (Review? Open, bool Paired) Compare(Getter g, byte[] assembly, CSharpCompilation? expectedDeclaration,
         IBinaryImage imageFile, RuntimeTypes runtime, ParityOptions parityOptions, Func<MethodContract> extract,
-        HashSet<string> compared, StageTimings? timings, bool checkBody, bool log, Lazy<byte[]?>? expectedImage = null)
+        HashSet<string> compared, StageTimings? timings, bool checkBody, bool log, Lazy<byte[]?>? expectedImage = null, LedgerAudit? ledger = null)
     {
         using var timing = timings?.Measure(TimingStage.Parity);
-        double? actual = Managed.Constant(assembly, g, out var obligation, out var declarationObligation);
+        double? actual = Managed.Constant(assembly, g, out var obligation, out var declarationObligation, out var handle);
         bool paired = actual != null;
         Finding[] bodyFindings = [];
         if (checkBody && actual == null)
@@ -57,6 +58,7 @@ static class ScalarCheck
             if (member != null)
             {
                 paired = true;
+                if (ledger != null) handle = MetadataTokens.MethodDefinitionHandle(member.MetadataToken & 0xffffff);
                 MethodContract contract;
                 using (timings?.Measure(TimingStage.Native)) contract = extract();
                 bodyFindings = MethodParity.Compare(contract, imageFile.Base, candidatePe, member, null, parityOptions, null, (_, _) => false, code => compared.Add(code), signature => signature == runtime.Method(0), sameVirtualSlot: runtime.SameVirtualSlot, isDevirtualized: runtime.IsDevirtualizedCall, abi: Abi.For(imageFile.Format));
@@ -65,6 +67,16 @@ static class ScalarCheck
             }
         }
         double expectedValue = g.Value;
+        bool mismatch = actual.HasValue && BitConverter.DoubleToInt64Bits(actual.Value) != BitConverter.DoubleToInt64Bits(expectedValue);
+        if (ledger != null && paired)
+        {
+            ledger.Scanned(g.Key, runtime.Name(0), g.Name);
+            if (bodyFindings.Length != 0 || mismatch)
+            {
+                using var pe = new PEReader(new MemoryStream(assembly));
+                ledger.Subject(g.Key, runtime.OpenMethod(0), CandidateIlHash.Compute(pe, MetadataTokens.GetToken(handle)));
+            }
+        }
         if (declarationObligation == null && actual != null && (expectedDeclaration == null || !Managed.SameGlobals(expectedImage == null ? Managed.EmitDeclaration(expectedDeclaration, timings) : expectedImage.Value, assembly)))
         {
             declarationObligation = expectedDeclaration == null
@@ -80,7 +92,7 @@ static class ScalarCheck
         compared.Add("EXTRA_CRITICAL_CALL");
         compared.Add(ScalarParity.Code(g.Result));
         Review? open = null;
-        if (BitConverter.DoubleToInt64Bits(actual.Value) != BitConverter.DoubleToInt64Bits(expectedValue))
+        if (mismatch)
         {
             string code = ScalarParity.Code(g.Result),
                 expected = Managed.Number(expectedValue),

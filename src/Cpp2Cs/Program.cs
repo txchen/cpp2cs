@@ -28,9 +28,10 @@ public static class Program
         ["lift"] = "--timings --assembly --out --method --tier --fill-stubs --stats --chat-client --model --cache --attempts --config --script-identity-map --include-debug --check-float-multiplicity --check-extra-game-calls",
         ["apply"] = "--timings --assembly --out --method --candidate --candidates --config --include-debug --check-float-multiplicity --check-extra-game-calls",
         ["check-reachability"] = "--dll-dir --project --game-assemblies --binary --metadata --json --tsv --strict-third-party --roots-file --scope-trims --zero-nie",
-        ["check-method"] = "--stdio --method --in --assemblies --assembly --assembly-alias --references --config --include-debug --check-float-multiplicity --check-extra-game-calls --timings",
+        ["ledger"] = "--ledger",
+        ["check-method"] = "--ledger --fail-on-expired --stdio --method --in --assemblies --assembly --assembly-alias --references --config --include-debug --check-float-multiplicity --check-extra-game-calls --timings",
         ["verify-dynamic"] = "--assembly --method --assemblies --in --cases --seed --max-instructions --float-ulp --float-epsilon --unicorn --json --classify-only --require-coverage",
-        ["verify"] = "--timings --scope-trims --only-assemblies --assembly-alias --assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
+        ["verify"] = "--ledger --fail-on-expired --timings --scope-trims --only-assemblies --assembly-alias --assembly --out --method --type --type-prefix --assemblies --config --baseline --write-baseline --include-debug --check-float-multiplicity --check-extra-game-calls",
     };
 
     public static int Main(string[] args)
@@ -87,20 +88,30 @@ public static class Program
             throw new InvalidDataException("Select a supported verb. Use --help.");
         string verb = args[0],
             grammar = verb is "provenance" or "repair-assets" or "audit-assets" or "inspect-shaders" or "lift-shader" or "verify-shaders" or "check-reachability" ? options : (verb == "dummy" ? "--binary --metadata " : "--binary --metadata --reference --dummy ") + options;
-        if (args is [_, "--help"]) return CliHelp.Usage(verb);
+        if (args is [_, "--help"] or ["ledger", _, "--help"]) return CliHelp.Usage(verb);
+        if (verb == "ledger")
+            grammar = args.ElementAtOrDefault(1) switch
+            {
+                "validate" => "--ledger",
+                "prune" => "--ledger --from",
+                "record" when args.Contains("--from-tsv") => "--ledger --from --from-tsv",
+                "record" => "--ledger --from --token --fingerprint --status --reason --category",
+                _ => throw new InvalidDataException("Use ledger validate, record or prune.")
+            };
+        if (verb == "check-method" && args.Contains("--ledger")) grammar += " --out";
         Dictionary<string, string> values = [];
         SortedSet<string> assemblies = new(StringComparer.Ordinal);
         List<string> gameAssemblies = [], assemblyAliases = [];
         List<string> inputs = [], couplings = [], shimDirs = [], sliceMethods = [], verifyTypes = [], verifyTypePrefixes = [];
         List<string> references = [],
             dummies = [];
-        for (int n = 1; n < args.Length; n++)
+        for (int n = verb == "ledger" ? 2 : 1; n < args.Length; n++)
         {
             string key = args[n];
             if (!grammar.Split(' ').Contains(key))
                 throw new InvalidDataException($"Unsupported option: {key}.");
             string value = "true";
-            if (key == "--json" && verb is not ("audit-assets" or "inspect") || key is not ("--classify-only" or "--stdio" or "--summary" or "--compact" or "--context" or "--pseudo" or "--timings" or "--stats" or "--require-coverage" or "--require-original-coverage" or "--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--zero-nie" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
+            if (key == "--json" && verb is not ("audit-assets" or "inspect") || key is not ("--fail-on-expired" or "--classify-only" or "--stdio" or "--summary" or "--compact" or "--context" or "--pseudo" or "--timings" or "--stats" or "--require-coverage" or "--require-original-coverage" or "--fail-on-missing" or "--fail-on-hand" or "--check-constants" or "--strict" or "--strict-third-party" or "--zero-nie" or "--script-identity-map" or "--include-debug" or "--check-float-multiplicity" or "--check-extra-game-calls" or "--dry-run" or "--fill-stubs" or "--disasm" or "--all" or "--all-programs" or "--json" or "--portability" or "--restore-compression"))
             {
                 if (++n == args.Length || args[n].StartsWith("--"))
                     throw new InvalidDataException($"Missing value for {key}.");
@@ -140,6 +151,18 @@ public static class Program
         }
         string? Arg(string key) => values.GetValueOrDefault(key);
         string Need(string key) => Arg(key) ?? throw new InvalidDataException($"Missing {key}.");
+        if (verb == "ledger") return LedgerCommand.Run(args[1], values);
+        LedgerAudit? ledger = null;
+        if (Arg("--ledger") is string ledgerPath)
+        {
+            string output = verb == "verify" ? Need("--out") : Arg("--out") ?? ".";
+            string path = Reports.CheckDestination(ledgerPath, output, "ledger");
+            if (Arg("--write-baseline") is string target &&
+                path.Equals(Reports.CheckDestination(target, output, "baseline"), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Use separate ledger and baseline paths.");
+            ledger = new(Ledger.Load(path), output, Arg("--fail-on-expired") != null);
+        }
+        else if (Arg("--fail-on-expired") != null) throw new InvalidDataException("--fail-on-expired requires --ledger.");
         if (verb == "provenance")
             return Provenance.Run(inputs, Arg("--out"), Arg("--json"), values.ContainsKey("--fail-on-missing"), values.ContainsKey("--fail-on-hand"), Arg("--methods-out"));
         if (verb == "check-reachability")
@@ -229,7 +252,7 @@ public static class Program
         {
             if (values.ContainsKey("--stdio") == values.ContainsKey("--method")) throw new InvalidDataException("Use --stdio or --method KEY.");
             if (values.ContainsKey("--in") == values.ContainsKey("--assemblies")) throw new InvalidDataException("Use --in SRC or --assemblies DIR.");
-            session = new(Arg("--in") is string root ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) : null, Arg("--method"), []);
+            session = new(Arg("--in") is string root ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) : null, Arg("--method"), [], ledger);
         }
         using var timings = values.ContainsKey("--timings") ? new StageTimings() : null;
         timings?.Start(TimingStage.Load);
@@ -327,7 +350,7 @@ public static class Program
                 return AssemblyRecovery.Run("verify", session.Root ?? Need("--assemblies"), null, Arg("--assemblies"), false, parityOptions,
                     null, null, batchInput, references, dummies, imageFile, catalog, registration, runtime,
                     assemblies: assemblies, timings: timings, session: session);
-            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs, deterministicTier: offlineTier1 ? 1 : 0, stats: values.ContainsKey("--stats"), timings: timings, verifyScope: verifyScope);
+            return AssemblyRecovery.Run(verb, Need("--out"), Arg("--method"), Arg("--assemblies"), Arg("--script-identity-map") != null, parityOptions, Arg("--baseline"), Arg("--write-baseline"), batchInput, references, dummies, imageFile, catalog, registration, runtime, repair, submissions, assemblies, verifyTypes, verifyTypePrefixes, fillStubs, deterministicTier: offlineTier1 ? 1 : 0, stats: values.ContainsKey("--stats"), timings: timings, verifyScope: verifyScope, ledger: ledger);
         }
         if (g == null)
         {
@@ -417,14 +440,15 @@ public static class Program
                 if (review != null) rejections[review.Reason == "compile" ? "compile_failed" : "open_obligation"] = 1;
                 else if (fillStubs && !filled) rejections["not_filled"] = 1;
             }
-            Reports.SaveRecovery(report, new(1, input, policy, scope, 1, review == null ? 1 : 0, [.. items]),
-                candidates, 0, 1, 1, 0, paired ? 1 : 0, paired && review != null ? 1 : 0, 0, compared, rejections, verifyScope);
+            int? gate = Reports.SaveRecovery(report, new(1, input, policy, scope, 1, review == null ? 1 : 0, [.. items]),
+                candidates, 0, 1, 1, 0, paired ? 1 : 0, paired && review != null ? 1 : 0, 0, compared, rejections, verifyScope, ledger);
             if (rejections != null)
                 Console.WriteLine($"{(fillStubs ? "filled stubs" : "lifted bodies")}: {(rejections.Count == 0 ? 1 : 0)} (reverted 0)");
-            if (review == null) publish?.Invoke();
+            if (review == null && gate is null or 0) publish?.Invoke();
             Console.WriteLine(
                 $"checked 1; passed {(review == null ? 1 : 0)}; findings {items.Sum(i => i.Findings.Length)}"
             );
+            if (gate != null && review?.Reason != "compile") return gate.Value;
             return items.All(i => i.Reason == "scope_trimmed") ? 0 : 2;
         }
         CSharpCompilation? expectedDeclaration = null;
@@ -547,7 +571,7 @@ public static class Program
         candidates[g.Image] = Reports.Hash(assembly);
         var (open, matched) = ScalarCheck.Compare(g, assembly, expectedDeclaration, imageFile, runtime, parityOptions,
             () => new Slice(imageFile, catalog, registration, runtime, parityOptions.VectorConsumers.ToHashSet(StringComparer.Ordinal)).Extract(g.Key)[0],
-            compared, timings, verb is "lift" or "verify" or "apply", log: true);
+            compared, timings, verb is "lift" or "verify" or "apply", log: true, ledger: ledger);
         if (supplied) ClearApproval();
         paired = matched;
         provider?.Dispose();

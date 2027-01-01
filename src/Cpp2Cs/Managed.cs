@@ -133,12 +133,12 @@ static class Managed
         return DeclarationMetadata.Matches(original, actual, globalsOnly: true);
     }
 
-    public static double? Constant(byte[] assembly, Getter g, out string obligation, out string? declarationObligation)
+    public static double? Constant(byte[] assembly, Getter g, out string obligation, out string? declarationObligation, out MethodDefinitionHandle handle)
     {
         declarationObligation = null;
         obligation = "Pair the original declaration with a managed method.";
         using var pe = new PEReader(new MemoryStream(assembly));
-        var handle = Method(pe, g, allowPrivateHelpers: true);
+        handle = Method(pe, g, allowPrivateHelpers: true);
         var reader = pe.GetMetadataReader();
         foreach (var attribute in reader.GetAssemblyDefinition().GetCustomAttributes())
         {

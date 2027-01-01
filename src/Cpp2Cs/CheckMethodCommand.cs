@@ -13,8 +13,16 @@ readonly record struct MethodCoverage(string Method, bool Paired,
 
 sealed record CheckOutcome(MethodCoverage[] Coverage, int Passed, Review[] Items, string[] Diagnostics);
 
-sealed record CheckMethodCommand(string? Root, string? Method, Dictionary<string, byte[]> References)
+sealed record CheckMethodCommand(string? Root, string? Method, Dictionary<string, byte[]> References, LedgerAudit? Ledger = null)
 {
+    sealed record CheckFinding(string Method, string Code, string Severity, string Message, string? Site, string Fingerprint,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? LedgerStatus,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CandidateIlHash);
+
+    sealed record CheckReply(JsonElement? Id, bool Ok, string Snapshot, string Policy, bool Compiled, IEnumerable<string> Diagnostics,
+        bool ParityClean, bool Verified, MethodCoverage[] Coverage, IEnumerable<CheckFinding> Findings, object Obligations, object Timings,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] object? Ledger);
+
     static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     public int Run(Dictionary<string, CheckProject> projects, Slice slices, ulong imageBase, StageTimings timings,
@@ -98,16 +106,26 @@ sealed record CheckMethodCommand(string? Root, string? Method, Dictionary<string
                     Dictionary<string, string>? files = null;
                     if (request.TryGetProperty("files", out var map))
                         files = map.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString() ?? throw new InvalidDataException("Supply full source text."));
+                    Ledger?.Reset();
                     var result = check(keys, sources.Update(files, List("paths"), reload: false));
-                    var findings = result.Items.SelectMany(i => i.Findings.Select(f => new { i.Method, f.Code, f.Severity,
-                        message = $"Expected {f.Expected}; actual {f.Actual}.", f.Site, f.Fingerprint })).ToArray();
+                    if (result.Diagnostics.Length != 0 && result.Items.Length == 0) Ledger?.Reset();
+                    var audit = Ledger?.Reconcile(result.Items);
                     var obligations = result.Items.SelectMany(i => i.Unresolved.Select(message => new { i.Method, message }));
                     bool compiled = result.Diagnostics.Length == 0;
-                    bool parityClean = compiled && findings.All(f => f.Severity != "HIGH");
+                    bool parityClean = compiled && result.Items.All(i => i.Findings.All(f => f.Severity != "HIGH"));
                     bool verified = compiled && result.Items.Length == 0 && result.Passed == result.Coverage.Length && result.Passed != 0;
-                    response = JsonSerializer.Serialize(new { id, ok = true, snapshot, policy = ParityOptions.PolicyVersion,
-                        compiled, diagnostics = result.Diagnostics.Take(20), parityClean, verified, result.Coverage, findings, obligations, timings = Times() }, Json);
                     status = verified ? 0 : 2;
+                    var findings = result.Items.SelectMany(i => i.Findings.Select(f => new CheckFinding(i.Method, f.Code, f.Severity,
+                        $"Expected {f.Expected}; actual {f.Actual}.", f.Site, f.Fingerprint, f.LedgerStatus, f.CandidateIlHash)));
+                    object? summary = null;
+                    if (audit != null)
+                    {
+                        int gate = Ledger!.Save(audit);
+                        status = compiled ? gate : 2;
+                        summary = new { audit.Counts, exitCode = status };
+                    }
+                    response = JsonSerializer.Serialize(new CheckReply(id, true, snapshot, ParityOptions.PolicyVersion, compiled,
+                        result.Diagnostics.Take(20), parityClean, verified, result.Coverage, findings, obligations, Times(), summary), Json);
                 }
             }
             catch (Exception ex)
@@ -123,7 +141,13 @@ sealed record CheckMethodCommand(string? Root, string? Method, Dictionary<string
             return status;
         }
         if (Method != null) return Process(JsonSerializer.Serialize(new { op = "check", method = Method }));
-        while (Console.ReadLine() is string line && Process(line) != -1) { }
-        return 0;
+        int exit = 0;
+        while (Console.ReadLine() is string line)
+        {
+            int status = Process(line);
+            if (status == -1) break;
+            if (Ledger != null && status != 0) exit = status;
+        }
+        return exit;
     }
 }

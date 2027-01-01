@@ -8,6 +8,15 @@ Use `verify --only-assemblies Sample,Tools` instead of repeated `--assembly` for
 
 For timing comparisons, keep the inputs, candidate and scope fixed. Add `--timings` to `verify` or `apply`. Read the JSON line on stderr. Compare `loadMs`, `nativeMs`, `compileMs` (Roslyn emit), `parityMs`, `otherMs` and `totalMs`. Check the same coverage and findings before comparing times.
 
+## Audit fingerprints
+
+1. Start a new ledger with `{"version":1,"entries":[]}`. Keep it outside the workspace outputs. Add `--ledger reviews.json` to `verify --out work`. Read `work/ledger-report.json` and inspect each live finding in `work/needs-review.json`.
+2. Use `cpp2cs ledger record --ledger reviews.json --from work --token TOKEN --fingerprint HASH --status STATUS --reason TEXT [--category TAG]`. Select `intentional-port`, `verified-equivalent` or `detector-edge`. Explain the decision. For a reviewed batch, replace all decision options with `--from-tsv FILE`. Use one row per decision: `token`, `fingerprint`, `status`, `reason`, optional `category`, in that order, separated by tabs. The header is optional.
+3. Run `cpp2cs ledger validate --ledger reviews.json`. Repeat the scan. A new fingerprint is `UNREVIEWED` even in a reviewed method. Changed IL with the same fingerprint is `STALE`. Either blocks exit 0. Review again before updating a decision.
+4. Inspect `EXPIRED` entries. Use `--fail-on-expired` to block on them. Run `cpp2cs ledger prune --ledger reviews.json --from work` to remove them. It keeps `OUT_OF_SCOPE` entries.
+
+For a preview, add `--ledger reviews.json --out preview` to `check-method`. Check `ledger.counts` separately from `verified`. An audit pass is not proof. Use a fresh `verify` report for recording and pruning. Omit `--ledger` for the normal verification exit policy.
+
 ## Compare method behavior
 
 Use `verify-dynamic` for Win64 PE, AArch64 ELF or arm64 Mach-O (thin or universal). Use a matching native pair. **Confirm trust in managed DLLs, sources and dependencies before classification.** Classification can compile and load assemblies. It does not invoke the candidate or load Unicorn. Execution runs managed code in-process without a managed timeout.
