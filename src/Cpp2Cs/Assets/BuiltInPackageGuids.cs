@@ -162,12 +162,13 @@ static class BuiltInPackageGuids
 
     internal sealed record PackageDependency(string Version, string? Hash, bool IsGit);
 
-    public static bool TryReadDependencies(string projectRoot, out Dictionary<string, PackageDependency> dependencies)
+    public static bool TryReadDependencies(string projectRoot, out Dictionary<string, PackageDependency> dependencies, bool manifestOnly = false)
     {
         dependencies = new Dictionary<string, PackageDependency>(StringComparer.OrdinalIgnoreCase);
         string packages = Path.Combine(projectRoot, "Packages");
         foreach (string path in new[] { Path.Combine(packages, "packages-lock.json"), Path.Combine(packages, "manifest.json") })
         {
+            if (manifestOnly && !path.EndsWith("manifest.json", StringComparison.Ordinal)) continue;
             if (!File.Exists(path)) continue;
             JsonDocument document;
             try { document = JsonDocument.Parse(File.ReadAllText(path)); }
@@ -216,7 +217,7 @@ static class BuiltInPackageGuids
         return false;
     }
 
-    static (string? Name, string? Version) ReadPackageJson(string packageDir)
+    internal static (string? Name, string? Version) ReadPackageJson(string packageDir)
     {
         string path = Path.Combine(packageDir, "package.json");
         if (!File.Exists(path)) return (null, null);
@@ -264,33 +265,48 @@ static class BuiltInPackageGuids
         return false;
     }
 
-    public static IEnumerable<string> SelectCacheFiles(string cacheRoot, Dictionary<string, PackageDependency>? dependencies)
+    internal const string CommonPackage = "com.unity.2d.common";
+
+    internal sealed record PackageFolder(string Directory, string Name, string? Version, string[] Files)
     {
-        var all = AssetPaths.Entries(cacheRoot, package: true).Where(File.Exists).ToArray();
-        if (dependencies == null) return all;
+        public string FolderKey => Path.GetFileName(Directory);
+    }
 
-        // Support passing a single package directory directly when package.json is at cacheRoot.
-        var (rootName, rootVersion) = ReadPackageJson(cacheRoot);
-        if (rootName != null)
+    static IEnumerable<PackageFolder> PackageFolders(string root, bool cache)
+    {
+        var all = AssetPaths.Entries(root, package: true).Where(File.Exists).ToArray();
+        if (cache && ReadPackageJson(root) is ({ } name, var version))
         {
-            if (dependencies.TryGetValue(rootName, out var expected) &&
-                PackageMatches(Path.GetFileName(cacheRoot), rootName, rootVersion, rootName, expected))
-                return all;
-            return [];
+            yield return new(root, name, version, all);
+            yield break;
         }
-
-        var folders = all
-            .GroupBy(path => Path.GetRelativePath(cacheRoot, path).Split(Path.DirectorySeparatorChar, 2)[0], StringComparer.Ordinal)
-            .Select(group =>
+        string Folder(string path) =>
+            Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar, 2) is [var folder, _] ? folder : "";
+        foreach (var group in all.GroupBy(Folder).OrderBy(group => group.Key, StringComparer.Ordinal))
+        {
+            if (group.Key.Length == 0)
             {
-                string folderPath = Path.Combine(cacheRoot, group.Key);
-                var (pkgName, pkgVersion) = ReadPackageJson(folderPath);
-                string resolvedName = pkgName ?? group.Key.Split('@', 2)[0];
-                return (FolderKey: group.Key, Name: resolvedName, Version: pkgVersion, Files: group.ToArray());
-            })
-            .ToLookup(entry => entry.Name, StringComparer.OrdinalIgnoreCase);
+                yield return new(root, root, null, group.ToArray());
+                continue;
+            }
+            string directory = Path.Combine(root, group.Key);
+            var (pkgName, pkgVersion) = ReadPackageJson(directory);
+            string[] parts = group.Key.Split('@', 2);
+            if (pkgVersion == null && parts.Length == 2 && IsSemver(parts[1])) pkgVersion = parts[1];
+            yield return new(directory, pkgName ?? parts[0], pkgVersion, group.ToArray());
+        }
+    }
 
-        List<string> selected = [];
+    public static IEnumerable<string> SelectCacheFiles(string cacheRoot, Dictionary<string, PackageDependency>? dependencies) =>
+        SelectCachePackages(cacheRoot, dependencies).SelectMany(package => package.Files);
+
+    static IEnumerable<PackageFolder> SelectCachePackages(string cacheRoot, Dictionary<string, PackageDependency>? dependencies,
+        bool includeTransitiveCommon = false)
+    {
+        var packages = PackageFolders(cacheRoot, cache: true);
+        if (dependencies == null) return packages;
+        var folders = packages.ToLookup(package => package.Name, StringComparer.OrdinalIgnoreCase);
+        List<PackageFolder> selected = [];
         foreach (var (name, dep) in dependencies)
         {
             var candidates = folders[name].ToArray();
@@ -298,19 +314,23 @@ static class BuiltInPackageGuids
                 !dep.IsGit &&
                 c.FolderKey.Equals(name + "@" + dep.Version, StringComparison.OrdinalIgnoreCase) &&
                 (c.Version == null || !IsSemver(dep.Version) || c.Version.Equals(dep.Version, StringComparison.OrdinalIgnoreCase)));
-            if (exact.Files != null)
+            if (exact != null)
             {
-                selected.AddRange(exact.Files);
+                selected.Add(exact);
                 continue;
             }
             var matching = candidates.Where(c => PackageMatches(c.FolderKey, c.Name, c.Version, name, dep)).ToArray();
-            if (matching is [var only])
-                selected.AddRange(only.Files);
+            if (matching is [var only]) selected.Add(only);
         }
+        if (includeTransitiveCommon && !dependencies.ContainsKey(CommonPackage) && folders[CommonPackage].ToArray() is [var installed])
+            selected.Add(installed);
         return selected;
     }
 
-    public static IEnumerable<string> SelectProjectPackageFiles(string projectRoot, string? packageCache)
+    public static IEnumerable<string> SelectProjectPackageFiles(string projectRoot, string? packageCache) =>
+        SelectProjectPackages(projectRoot, packageCache).SelectMany(package => package.Files);
+
+    internal static PackageFolder[] SelectProjectPackages(string projectRoot, string? packageCache)
     {
         string packagesDir = Path.Combine(projectRoot, "Packages");
         string libraryDir = Path.Combine(projectRoot, "Library");
@@ -320,15 +340,12 @@ static class BuiltInPackageGuids
                 throw new InvalidDataException("Use package directories without links.");
 
         var deps = TryReadDependencies(projectRoot, out var declared) ? declared : null;
-        if (Directory.Exists(packagesDir))
-            foreach (string f in AssetPaths.Entries(packagesDir, package: true).Where(File.Exists))
-                yield return f;
-        if (Directory.Exists(localCache))
-            foreach (string f in SelectCacheFiles(localCache, deps))
-                yield return f;
-        if (packageCache != null)
-            foreach (string f in SelectCacheFiles(packageCache, deps))
-                yield return f;
+        bool manifestOnly = !File.Exists(Path.Combine(packagesDir, "packages-lock.json"));
+        List<PackageFolder> packages = [];
+        if (Directory.Exists(packagesDir)) packages.AddRange(PackageFolders(packagesDir, cache: false));
+        if (Directory.Exists(localCache)) packages.AddRange(SelectCachePackages(localCache, deps, manifestOnly));
+        if (packageCache != null) packages.AddRange(SelectCachePackages(packageCache, deps, manifestOnly));
+        return packages.DistinctBy(package => package.Name, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     public static void AddDeclared(string projectRoot, HashSet<string> target)

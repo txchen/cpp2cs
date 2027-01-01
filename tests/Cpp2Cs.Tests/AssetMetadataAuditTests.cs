@@ -5,7 +5,7 @@ using Xunit;
 
 namespace Cpp2Cs.Tests;
 
-public sealed class AssetMetadataAuditTests : IDisposable
+public sealed partial class AssetMetadataAuditTests : IDisposable
 {
     const string Guid = "1234567890abcdef1234567890abcdef";
     const string Reference = "{fileID: 2800000, guid: " + Guid + ", type: 3}";
@@ -26,15 +26,16 @@ public sealed class AssetMetadataAuditTests : IDisposable
         Write($"Assets/{name}.png.meta", $"guid: {Guid}\nTextureImporter:\n{fields}\n");
     }
 
-    string[] Findings(string code)
+    string[] Findings(string code) => [.. Audit().Where(i => i.Code == code).Select(i => i.Detail)];
+
+    (string Code, string Detail)[] Audit(params string[] options)
     {
         string path = Path.Combine(root, "audit.json");
-        int exit = Program.Main(["audit-assets", "--project", Project, "--report", path]);
+        int exit = Program.Main(["audit-assets", "--project", Project, "--report", path, .. options]);
         using var json = JsonDocument.Parse(File.ReadAllBytes(path));
         var items = json.RootElement.GetProperty("items");
         Assert.Equal(items.GetArrayLength() == 0 ? 0 : 2, exit);
-        return [.. items.EnumerateArray().Where(i => i.GetProperty("code").GetString() == code)
-            .Select(i => i.GetProperty("detail").GetString()!)];
+        return [.. items.EnumerateArray().Select(i => (i.GetProperty("code").GetString()!, i.GetProperty("detail").GetString()!))];
     }
 
     [Fact]

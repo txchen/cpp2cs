@@ -6,6 +6,17 @@ Run these checks on the staged project alongside [asset repair and audit](asset-
 
 Run `cpp2cs audit-assets --project DIR` with the target package versions. Resolve [clipped sprite outlines and unconsumed package fields](asset-repair.md#metadata-drift) before opening scenes. Compare any custom engine or URP fields with the original bindings. A clean import log cannot show that Unity used them. Reimport and rerun the audit. Require zero unexplained findings for both checks.
 
+## URP 2D migration
+
+Before importing legacy scenes, run `cpp2cs audit-assets --project DIR --report audit.json`. Keep the report outside the project. Use the embedded package or the matching package cache. Add `--package-cache DIR` for an external cache. Record the URP version and source location. Missing source is a coverage gap, not evidence that migration is safe.
+
+- **`URP_FREEFORM_TESSELLATION_DISABLED`:** Match 2D Common to the runtime assembly's version threshold. Confirm that `GenerateShapeMesh` calls the tessellator. Check the solid center as well as the border.
+- **`URP_LIGHT2D_FALLOFF_OFFSET_IGNORED`:** Trace the offset to mesh positions or the shader vertex calculation. Test horizontal and vertical offsets separately. Check both batched and unbatched rendering.
+- **`URP_POINT_LIGHT_COOKIE_MIGRATION_LOSS`:** Compare the sprite GUID and file ID before and after deserialization. Preserve the existing cookie when the deprecated slot is empty. Changing the version alone can bypass other upgrades.
+- **`URP_RENDERER_FEATURE_UNBOUND`:** Restore each feature slot and script (HIGH). Resolve its active shader and material references (MEDIUM). Inspect local sub-assets and external feature assets. Check each quality level in the Player.
+
+Repeat the audit after reimport. Require zero unexplained findings for all four codes. Verify the rendered result separately; the audit cannot detect a feature removed from the list without a trace.
+
 ## Multi-sprite atlas fileIDs
 
 1. Index each multi-sprite texture by its `.meta` GUID. Collect the raw signed `internalID` of each sprite. Keep the exact decimal text or use signed 64-bit integers. Floating-point conversion can change an ID.

@@ -125,9 +125,15 @@ Check these import and lighting findings before testing scenes:
 
 | Audit code | What to check |
 |---|---|
+| `URP_FREEFORM_TESSELLATION_DISABLED` | HIGH: Check 2D Common and the runtime assembly's `USING_2DCOMMON` definition. Freeform lights need a filled interior. |
+| `URP_LIGHT2D_FALLOFF_OFFSET_IGNORED` | HIGH: Restore the nonzero horizontal or vertical offset in the mesh or light shader. |
+| `URP_POINT_LIGHT_COOKIE_MIGRATION_LOSS` | HIGH: Preserve the Point light's sprite when the package upgrades legacy data. |
+| `URP_RENDERER_FEATURE_UNBOUND` | HIGH: Restore the renderer feature or its script. MEDIUM: Resolve shader or material GUIDs on active features. |
 | `LUT_INVALID_IMPORT_SETTINGS` | HIGH: A URP ColorLookup texture needs `sRGBTexture`, `enableMipMap`, `textureCompression` and `textureType` set to zero. |
 | `TEXTURE_LINEAR_MARKED_SRGB` | MEDIUM: In a Linear project, disable sRGB for data textures bound to normal, mask, noise and other non-color slots. Check shared color uses first. |
 | `RENDERING_LAYER_MASK_ZERO` | MEDIUM: An active scene or prefab Light has an explicit zero mask. Restore the intended rendering layers. |
+
+Run these [URP 2D migration checks](skills/cpp2cs/references/unity-6-gates.md#urp-2d-migration) before Unity resaves the project. Supply the matching package sources in `Packages`, `Library/PackageCache` or with `--package-cache DIR`. The audit cannot infer a custom upgrade path from a version number.
 
 See the [silent-degradation recovery playbook](skills/cpp2cs/references/middleware.md#silent-degradation-recovery-playbook) for decoder, audio and project settings checks.
 

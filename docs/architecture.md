@@ -163,6 +163,7 @@ With `--original`, the audit adds `originalCoverage`. Count named player contain
 | SHADER_REFERENCE_TYPE | No separate audit code |
 | No automatic repair | SHADER_PROPERTY_TYPE_MISMATCH |
 | No automatic repair | SPRITE_OUTLINE_CLIPPED, PREFAB_UNCONSUMED_PACKAGE_FIELD |
+| No automatic repair | URP_FREEFORM_TESSELLATION_DISABLED, URP_LIGHT2D_FALLOFF_OFFSET_IGNORED, URP_POINT_LIGHT_COOKIE_MIGRATION_LOSS, URP_RENDERER_FEATURE_UNBOUND |
 | No automatic repair | LUT_INVALID_IMPORT_SETTINGS, TEXTURE_LINEAR_MARKED_SRGB, RENDERING_LAYER_MASK_ZERO |
 | SPRITE_PADDING | SPRITE_ATLAS_PADDING_LOST |
 | OGG_HEADER_CRC | AUDIO_OGG_CHANNEL_OR_CRC |
@@ -186,9 +187,15 @@ Report metadata drift at the binding site. Include priority in `detail`, not a n
 
 - `SPRITE_OUTLINE_CLIPPED` (HIGH): Report one visible pixel outside the union of a tight sprite's outline polygons. Sample pixel centers at alpha above 8/255. Use bottom-left PNG coordinates and rect-centered vertices. Include polygon edges. Treat `alphaSource: 0` as opaque. Skip non-sprite textures, polygon sprites, grayscale-derived alpha, full-rect meshes and absent outlines.
 - `PREFAB_UNCONSUMED_PACKAGE_FIELD` (HIGH): Match a prefab or scene MonoBehaviour to a unique installed package source by script GUID and file ID. Compare top-level YAML keys with serialized fields, inherited fields and `FormerlySerializedAs` names. Skip Unity headers and unresolved, duplicate or partial classes in the source hierarchy.
+- `URP_FREEFORM_TESSELLATION_DISABLED` (HIGH): Report each Freeform Light2D (type 1) when URP 17 lacks `com.unity.2d.common` or the active `GenerateShapeMesh` has no tessellation call. Check manifest and lock dependencies, including transitive packages. Evaluate `USING_2DCOMMON` with the enclosing runtime assembly's version definition, not the Editor assembly's.
+- `URP_LIGHT2D_FALLOFF_OFFSET_IGNORED` (HIGH): Require a nonzero x or y in the same Freeform component. Inspect LightUtility and the 2D light shader, including package includes. A field declaration or a Light2D bounds adjustment does not move the falloff.
+- `URP_POINT_LIGHT_COOKIE_MIGRATION_LOSS` (HIGH): For Point lights (type 3) with a nonzero cookie file ID, check direct writes in `Light2D.OnAfterDeserialize`. Evaluate recognized Point, version and sprite guards. Treat an absent component version as zero. A copy from the same sprite is not a loss. Skip unknown branches.
+- `URP_RENDERER_FEATURE_UNBOUND`: Resolve each renderer data slot by local file ID or external GUID and file ID. Report null or broken slots and script references as HIGH. Check non-null shader and material GUIDs on active features as MEDIUM. Exclude built-in resources and unlisted sub-assets.
 - `LUT_INVALID_IMPORT_SETTINGS` (HIGH): A ColorLookup volume component binds a texture with nonzero `sRGBTexture`, `enableMipMap`, `textureCompression` or `textureType`. Keep component references within one YAML document.
 - `TEXTURE_LINEAR_MARKED_SRGB` (MEDIUM): Require `m_ActiveColorSpace: 1` in `ProjectSettings/ProjectSettings.asset` and `sRGBTexture: 1` on a known data slot in `m_TexEnvs`. Check only importers with `textureType` absent or set to 0, 2 or 8. Unity imports NormalMap and other linear-only types as linear regardless of this flag. Do not infer texture use from its filename.
 - `RENDERING_LAYER_MASK_ZERO` (MEDIUM): Require explicit `m_RenderingLayerMask: 0` on a scene or prefab Light. Ignore disabled components and inactive GameObjects, including their children.
+
+Match Light2D and renderer data by runtime script identity. Resolve each package from `Packages`, then `Library/PackageCache`, then `--package-cache`. Without URP source, check local slots but do not report unresolved external GUIDs. The URP checks use text YAML and installed package source. Missing source, binary assets and custom migration logic outside the recognized paths require separate review. These checks do not change the managed parity catalog.
 
 Use PNG and TGA dimensions. Limit the point-filter heuristic to 512 pixels per side. Check active platform settings for DXT, BC or Crunch dimensions not divisible by four. Flag uncompressed color art when the original used block compression or when no source matches and the image has at least 1,048,576 pixels. Exclude known UI and font textures, sprites, normal maps, readable textures and data lookups from the expansion rule. Follow scene and prefab UI bindings through material GUIDs to shader GUIDs for the PerRendererData check.
 

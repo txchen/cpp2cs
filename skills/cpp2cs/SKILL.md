@@ -21,7 +21,7 @@ Run `cpp2cs --version`. Expect `0.38.0`. Work outside the checkout. Keep origina
 | Middleware or data | Test each observed decoder case before bulk recovery. | [Contracts, audio and silent degradation](references/middleware.md) |
 | Exported assets | Preview `repair-assets --dry-run`. Audit the staged copy. | [Original coverage, repair and portability](references/asset-repair.md) |
 | Shaders | Run `inspect-shaders --disasm`, then `lift-shader` and `verify-shaders`. | [DXBC, variants and coverage](references/shaders.md) |
-| Unity 6 project | Check sprite IDs, URP materials, quit handlers and remaining stubs. | [Static gates](references/unity-6-gates.md) |
+| Unity 6 project | Check URP 2D migration, sprite IDs, materials, quit handlers and remaining stubs. | [Static gates](references/unity-6-gates.md) |
 | Recovery wave or first Player boot | Test logic first. Tour offline saves at first boot. | [Fast checks and live tour](references/runtime-qa.md#fast-verification-loop) |
 | Release candidate | Exercise real inputs and scene transitions. | [Runtime QA and release checks](references/runtime-qa.md) |
 

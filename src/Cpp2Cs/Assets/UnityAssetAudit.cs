@@ -39,7 +39,7 @@ sealed partial class UnityAssetAudit
     sealed record SceneObject(string Kind, string Body);
     sealed record AnimationTarget(string Site, INamedTypeSymbol?[] Components);
 
-    internal static ILookup<string, string> AssetsByGuid(string[] files) =>
+    internal static ILookup<string, string> AssetsByGuid(IEnumerable<string> files) =>
         files.Where(path => path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase) &&
             (File.Exists(path[..^5]) || Directory.Exists(path[..^5])))
             .Select(path => (Guid: MetaGuid.Match(File.ReadAllText(path)).Groups[1].Value, Path: path[..^5]))
@@ -65,8 +65,10 @@ sealed partial class UnityAssetAudit
         var assemblies = files.Where(path => path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase))
             .Select(path => (Directory: Path.GetDirectoryName(path)!, Name: AssemblyName(path))).ToArray();
         eventAssemblies.UnionWith(assemblies.Select(entry => entry.Name));
-        var packages = BuiltInPackageGuids.SelectProjectPackageFiles(root, packageCache).Distinct().ToArray();
+        var folders = BuiltInPackageGuids.SelectProjectPackages(root, packageCache);
+        var packages = folders.SelectMany(p => p.Files).ToArray();
         packageScripts = IndexPackageScripts(packages);
+        urp = ReadUrpPackage(root, folders);
         foreach (string path in files.Where(path => Ends(path, ".dll")).Concat(packages))
         {
             if (Ends(path, ".asmdef")) eventAssemblies.Add(AssemblyName(path));
@@ -237,7 +239,9 @@ sealed partial class UnityAssetAudit
             return;
         }
         CheckCrossPlatformAssets(path, extension, text);
-        if (extension is ".unity" or ".prefab" && packageScripts.Count > 0 && text.Contains("m_Script:"))
+        if (extension == ".asset" && urp != null && text.Contains("m_RendererFeatures:"))
+            CheckRendererFeatures(text, Add);
+        if (extension is ".unity" or ".prefab" && (packageScripts.Count > 0 || urp != null) && text.Contains("m_Script:"))
             CheckPackageFields(text, Add);
         if (extension == ".asset" && (text.Contains("m_Texture:") || text.Contains("texture:"))) CheckColorLookup(text, Add);
         if (extension is ".unity" or ".prefab" && text.Contains("m_RenderingLayerMask:")) CheckLights(text, Add);

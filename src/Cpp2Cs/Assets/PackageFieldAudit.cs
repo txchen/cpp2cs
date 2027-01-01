@@ -10,7 +10,7 @@ sealed partial class UnityAssetAudit
     sealed record PackageScript(string Name, Lazy<HashSet<string>?> Fields);
     readonly Dictionary<string, PackageScript> packageScripts;
     static readonly Regex PackageScriptReference = new(
-        $@"(?m)^  m_Script: *\{{ *fileID: *11500000, *guid: *({GuidPattern}), *type: *3 *\}}");
+        $@"(?m)^  m_Script: *\{{\s*fileID:\s*11500000,\s*guid:\s*({GuidPattern}),\s*type:\s*3\s*\}}");
     static readonly Regex SerializedKey = new(@"(?m)^  ([\p{L}_][\w]*):");
 
     Dictionary<string, PackageScript> IndexPackageScripts(string[] files)
@@ -80,8 +80,11 @@ sealed partial class UnityAssetAudit
             int end = i + 1 < headers.Count ? headers[i + 1].Index : text.Length;
             int start = header.Index + header.Length;
             var reference = PackageScriptReference.Match(text, start, end - start);
-            if (!reference.Success || !packageScripts.TryGetValue(reference.Groups[1].Value, out var script) ||
-                script.Fields.Value is not { } fields) continue;
+            if (!reference.Success) continue;
+            string guid = reference.Groups[1].Value;
+            if (urp != null && guid.Equals(urp.LightGuid, StringComparison.OrdinalIgnoreCase))
+                CheckLight2D(header.Groups[2].Value, text[start..end], urp, add);
+            if (!packageScripts.TryGetValue(guid, out var script) || script.Fields.Value is not { } fields) continue;
             foreach (Match key in SerializedKey.Matches(text[start..end]))
             {
                 string field = key.Groups[1].Value;
