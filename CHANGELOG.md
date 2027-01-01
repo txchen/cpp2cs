@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.40.0
+
+- Use `audit-assets --original` to compare script execution orders, TMP font metrics, quality tiers, URP renderer settings and material texture bindings with the original player data.
+- Check enabled material keywords against the bound shader and its includes, even without player data.
+- Add skill links for migration checks and fingerprint reviews.
+
 ## 0.39.0
 
 - Add `--ledger` to `verify` and `check-method`. Flag stale decisions when the candidate IL hash changes. Use `ledger validate`, `ledger record` and `ledger prune` to manage decisions.
