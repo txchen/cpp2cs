@@ -97,6 +97,8 @@ static class DynamicCommand
             }
             catch (Exception ex) when (ex is InvalidOperationException or TargetInvocationException or TypeInitializationException)
             {
+                if (ex is InvalidOperationException { Message: "unmodeled_access" })
+                    return new(key, "skipped:unmodeled_access", index + 1);
                 return new(key, "failed", index + 1, ex.GetBaseException().Message);
             }
             index++;

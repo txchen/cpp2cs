@@ -21,7 +21,7 @@ sealed record ValueCodec(Func<CaseValue, object?> Decode, Func<object?, CaseValu
 
     static readonly ValueCodec Empty = new(_ => null, _ => new([]));
 
-    public static ValueCodec Bind(Type type, ValueLayout layout, bool classify)
+    public static ValueCodec Bind(Type type, ValueLayout layout, bool classify, Func<Type, bool>? safeInitialization = null)
     {
         if (type.FullName != layout.Name || type.IsByRefLike ||
             (layout.Image != null && type.Assembly.GetName().Name != Path.GetFileNameWithoutExtension(layout.Image)))
@@ -33,7 +33,7 @@ sealed record ValueCodec(Func<CaseValue, object?> Decode, Func<object?, CaseValu
             (layout.Rank > 1 ? type.GetArrayRank() == layout.Rank : type.IsSZArray))
         {
             var itemType = type.GetElementType()!;
-            var codec = Bind(itemType, element, classify);
+            var codec = Bind(itemType, element, classify, safeInitialization);
             object? Decode(CaseValue value)
             {
                 if (value.IsNull) return null;
@@ -62,24 +62,27 @@ sealed record ValueCodec(Func<CaseValue, object?> Decode, Func<object?, CaseValu
             }
             return new(Decode, Encode);
         }
-        if (type.TypeInitializer != null && layout.Image != null) throw new InvalidDataException("global_access");
+        if (layout.Code == 0x12 && type.TypeInitializer != null && safeInitialization?.Invoke(type) != true)
+            throw new InvalidDataException("global_access");
         if (layout.Composite || layout.Code == 0x12)
         {
             const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
             if (layout.Composite ? !type.IsValueType || type.IsAutoLayout || type.IsEnum :
-                type.BaseType != typeof(object) || type.IsAbstract || type.IsValueType ||
-                type.GetMethod("Finalize", instance, Type.EmptyTypes)?.DeclaringType != typeof(object) ||
-                type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static).Any(f => !f.IsLiteral))
+                type.IsAbstract || type.IsValueType || typeof(Delegate).IsAssignableFrom(type) ||
+                type.GetMethod("Finalize", instance, Type.EmptyTypes)?.DeclaringType != typeof(object))
                 throw new InvalidDataException("unknown_layout");
-            var fields = type.GetFields(instance);
-            if (fields.Length != layout.Fields.Length) throw new InvalidDataException("unknown_layout");
+            if (layout.Composite && type.GetFields(instance).Length != layout.Fields.Length)
+                throw new InvalidDataException("unknown_layout");
             var members = layout.Fields.Select(field =>
             {
-                var actual = fields.SingleOrDefault(f => f.Name == field.Name);
+                var owner = type;
+                while (owner != null && field.Owner != null && (owner.FullName != field.Owner ||
+                    owner.Assembly.GetName().Name != field.Assembly)) owner = owner.BaseType;
+                var actual = owner?.GetField(field.Name, instance | BindingFlags.DeclaredOnly);
                 if (actual == null || actual.Attributes.HasFlag(FieldAttributes.HasFieldMarshal) ||
                     layout.Composite && Marshal.OffsetOf(type, field.Name) != field.Offset)
                     throw new InvalidDataException("unknown_layout");
-                return (Field: actual, Codec: Bind(actual.FieldType, field.Layout, classify));
+                return (Field: actual, Codec: Bind(actual.FieldType, field.Layout, classify, safeInitialization));
             }).ToArray();
             if (layout.Code == 0x12)
             {
@@ -110,14 +113,26 @@ sealed record ValueCodec(Func<CaseValue, object?> Decode, Func<object?, CaseValu
     }
 }
 
-record ManagedMethod(MethodInfo Method, ValueCodec[] Inputs, ValueCodec Result)
+record ManagedMethod(MethodBase Method, ValueCodec[] Inputs, ValueCodec Result)
 {
     public Observation Run(CaseValue[] data, Leaf leaf)
     {
         object?[] values = data.Select((v, i) => Inputs[i].Decode(v)).ToArray();
-        var args = leaf.Instance ? values[1..] : values;
-        var result = Result.Encode(Method.Invoke(leaf.Instance ? values[0] : null, args));
-        if (leaf.Instance) args.CopyTo(values, 1);
-        return new(result, values.Select((v, i) => leaf.Inputs[i].Mutable ? Inputs[i].Encode(v) : data[i]).ToArray());
+        int start = leaf.Instance ? 1 : 0;
+        var args = values[start..leaf.ArgumentCount];
+        var saved = leaf.Statics.Select(s => s.Field.GetValue(null)).ToArray();
+        try
+        {
+            for (int i = 0; i < saved.Length; i++) leaf.Statics[i].Field.SetValue(null, values[leaf.ArgumentCount + i]);
+            var result = Result.Encode(Method.Invoke(leaf.Instance ? values[0] : null, args));
+            args.CopyTo(values, start);
+            for (int i = 0; i < saved.Length; i++) values[leaf.ArgumentCount + i] = leaf.Statics[i].Field.GetValue(null);
+            return new(result, values.Select((v, i) => i >= leaf.ArgumentCount || leaf.Inputs[i].Mutable
+                ? Inputs[i].Encode(v) : data[i]).ToArray());
+        }
+        finally
+        {
+            for (int i = 0; i < saved.Length; i++) leaf.Statics[i].Field.SetValue(null, saved[i]);
+        }
     }
 }

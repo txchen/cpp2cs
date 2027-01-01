@@ -69,8 +69,8 @@ record Observation(CaseValue Result, CaseValue[] Inputs)
         if (Find(leaf.Result, Result, other.Result, "return") is { } result) return result;
         for (int i = 0; i < Inputs.Length; i++)
         {
-            if (!leaf.Inputs[i].Mutable) continue;
-            string path = i == 0 && leaf.Instance ? "this" : $"arg[{i - (leaf.Instance ? 1 : 0)}]";
+            if (i < leaf.ArgumentCount && !leaf.Inputs[i].Mutable) continue;
+            string path = i >= leaf.ArgumentCount ? leaf.Statics[i - leaf.ArgumentCount].Path : i == 0 && leaf.Instance ? "this" : $"arg[{i - (leaf.Instance ? 1 : 0)}]";
             if (Find(leaf.Inputs[i], Inputs[i], other.Inputs[i], path) is { } diff) return diff;
         }
         return null;

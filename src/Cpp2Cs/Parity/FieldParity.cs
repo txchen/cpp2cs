@@ -163,13 +163,43 @@ static class FieldParity
         {
             var nativeCalls = contract.Calls.SelectMany(c => c.Candidates).Select(s => ParentingCall.Normalize(CallSite.Signature(s))).ToHashSet(StringComparer.Ordinal);
             var expanded = CilClosure.Read(pe, handle, nativeCalls).ToArray();
-            if (expanded.All(b => b.Contract.CompleteExtent))
+            bool complete = expanded.All(b => b.Contract.CompleteExtent);
+            if (!complete && expanded.FirstOrDefault()?.Contract is { CompleteExtent: true } root)
+            {
+                // A separately matched call cannot account for an additional store in its caller.
+                var matched = CilClosure.MatchedSites(contract, root, exactReceiver: true);
+                var inline = expanded.Where(b => b.Path.Length == 0 || !matched.Contains((ulong)b.Path[0].Offset)).ToArray();
+                var edges = inline.Where(b => b.Path.Length != 0).Select(b => (b.Path[^1].Caller, (ulong)b.Path[^1].Offset)).ToHashSet();
+                foreach (var write in writes.Where(w => w.Value != null && w.Access == Iced.Intel.OpAccess.Write &&
+                    (w.Receiver == "this" && w.DeclaringType != owner || w.Receiver.StartsWith("arg", StringComparison.Ordinal) && !w.Receiver.Contains('.'))))
+                {
+                    bool OnReceiver(CallSite c) => c.Arguments.Any(a => a.Value?.Origin == write.Receiver);
+                    if (!root.Calls.Any(c => matched.Contains(c.Site) && OnReceiver(c) && c.Candidates is [var target] &&
+                        contract.Calls.Any(n => OnReceiver(n) && n.Candidates is [var name] && CallSite.Signature(name) == target))) continue;
+                    bool UncheckedCall(ExpandedBody body, CallSite call)
+                    {
+                        if (call.Candidates.Length != 1) return true;
+                        if (edges.Contains((body.Contract, call.Site))) return false;
+                        if (body.Path.Length != 0) return true;
+                        return !matched.Contains(call.Site) &&
+                            (OnReceiver(call) || call.Arguments.Any(a => a.Value?.Origin is null or "" or "?"));
+                    }
+                    if (inline.Any(b => !b.Contract.CompleteExtent || b.Contract.Calls.Any(c => UncheckedCall(b, c)))) continue;
+                    if (CilClosure.ExplainsWrite(inline, write) || Setter(inline, write)) continue;
+                    string expected = $"{write.Receiver}: {write.DeclaringType}::{write.Field} = {write.Value}";
+                    findings.Add(new("FIELD_WRITE_MISSING", "HIGH", $"0x{write.Site - imageBase:X8}", expected, "absent",
+                        Reports.Fingerprint(new[] { contract.Key, "FIELD_WRITE_MISSING", expected }), false));
+                }
+            }
+            if (complete)
             {
                 foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r) && !ExplainedByStringLengthCall(expanded, r) &&
                     !ExplainedByConstant(expanded, r) && !ExplainedByEngineGetter(expanded, r, resolveOriginal) && !ExplainedByGetterChain(expanded, r)))
                 {
                     string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
-                    findings.Add(new("FIELD_MISSING", reads.Length > 1 || lifecycle || pe.GetMethodBody(method.RelativeVirtualAddress).GetILReader().Length <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM", $"0x{read.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }), false));
+                    string? chain = MissingStringChain(contract, expanded[0].Contract, read);
+                    if (chain != null) expected += $" in {chain}";
+                    findings.Add(new("FIELD_MISSING", chain != null || reads.Length > 1 || lifecycle || pe.GetMethodBody(method.RelativeVirtualAddress).GetILReader().Length <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM", $"0x{read.Site - imageBase:X8}", expected, "absent", Reports.Fingerprint(new[] { contract.Key, "FIELD_MISSING", expected }), false));
                 }
                 foreach (var field in defaults)
                 {
@@ -378,10 +408,12 @@ static class FieldParity
             if (candidateReads.Contains((read.DeclaringType!, read.Field))) continue;
             if (ExplainedByConstant(opaqueBodies, read) || ExplainedByStringLengthCall(opaqueBodies, read) || ExplainedByEngineGetter(opaqueBodies, read)) continue;
             if (ExplainedByInlinedReadHelper(read, nonNative, resolveOriginal)) continue;
+            string? chain = MissingStringChain(contract, directOpaque, read);
             string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
+            if (chain != null) expected += $" in {chain}";
             findings.Add(new(
                 "FIELD_MISSING",
-                reads.Length > 1 || lifecycle || ilLen <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM",
+                chain != null || reads.Length > 1 || lifecycle || ilLen <= 20 || contract.FieldTests.Any(t => t.Read == read.Site) ? "HIGH" : "MEDIUM",
                 $"0x{read.Site - imageBase:X8}",
                 expected,
                 "absent",
@@ -389,6 +421,26 @@ static class FieldParity
                 false));
         }
         return [.. findings];
+    }
+
+    internal static string? MissingStringChain(MethodContract native, MethodContract cil, FieldAccess read)
+    {
+        if (!cil.CompleteExtent || read.Receiver != "this" || native.Calls.Length < 3 ||
+            !native.Calls.Any(c => c.Result?.Type == "System.String" && c.Arguments.Any(a => a.Type == read.Type && a.Value?.Origin == read.Receiver + "." + read.Field))) return null;
+        var stages = native.Calls.Where(c => c.Result?.Type == "System.String" && c.Candidates is [var name] &&
+            name.StartsWith(native.Identity.Image + "!", StringComparison.Ordinal) &&
+            c.Arguments is [{ Type: "System.String" }, ..]).ToArray();
+        foreach (var middle in stages.Where(c => c.Arguments.Any(a => a.Type == read.Type && a.Value?.Origin == read.Receiver + "." + read.Field)))
+        {
+            if (stages.FirstOrDefault(c => middle.Arguments[0].Value?.Origin == $"result:{c.Site:X}") is not { } first ||
+                first.Arguments[0].Value?.Origin is not { } source || !source.StartsWith("arg", StringComparison.Ordinal) ||
+                stages.FirstOrDefault(c => c.Arguments[0].Value?.Origin == $"result:{middle.Site:X}") is not { } last ||
+                !cil.Calls.Any(c => c.Arguments.Any(a => a.Type == "System.String" && a.Value?.Origin == source))) continue;
+            string[] names = [CallSite.Signature(first.Candidates[0]), CallSite.Signature(middle.Candidates[0]), CallSite.Signature(last.Candidates[0])];
+            if (names.Distinct().Count() == 3 && !cil.Calls.Any(c => c.Candidates.Any(n => names.Contains(CallSite.Signature(n)))))
+                return string.Join(" => ", names);
+        }
+        return null;
     }
 
     internal static bool UnityValueGetter(FieldAccess field, string call)
@@ -574,7 +626,7 @@ static class FieldParity
             }
         }
         List<Finding> findings = [];
-        foreach (var group in contract.Fields.Where(f => f.Receiver == receiver && (!staticConstructor || f.DeclaringType == contract.Identity.DeclaringType) && f.Access == Iced.Intel.OpAccess.Write).GroupBy(f => f.Field))
+        foreach (var group in contract.Fields.Where(f => f.Receiver == receiver && (f.DeclaringType == null && !staticConstructor || f.DeclaringType == contract.Identity.DeclaringType) && f.Access == Iced.Intel.OpAccess.Write).GroupBy(f => f.Field))
         {
             var actual = stores.GetValueOrDefault(group.Key) ?? [];
             var expected = group.OrderBy(f => f.Site).ToArray();

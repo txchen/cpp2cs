@@ -1838,7 +1838,8 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                 {
                     string result = closedSig?.Result ?? types.Type(method.Result);
                     string storage = closedSig == null ? types.StorageType(method.Result) : Storage(result);
-                    var returned = frame.Value(result is "System.Double" or "System.Single" ? Register.XMM0 : Register.RAX);
+                    var returned = result == "System.Boolean" ? frame.LowByteBoolValue(Register.AL) ?? frame.Value(Register.RAX) :
+                        frame.Value(result is "System.Double" or "System.Single" ? Register.XMM0 : Register.RAX);
                     string? expression = result == "System.Void" ? "" : returned?.Kind switch
                     {
                         "scalar" when result == "System.Double" && returned.Text.EndsWith('d') || result == "System.Single" && returned.Text.EndsWith('f') => returned.Text,
@@ -2010,7 +2011,15 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                         return;
                     }
                 }
-                if (types.FieldAt(t, i.MemoryDisplacement64, isStaticField) is not { } field) return;
+                var declared = types.FieldAt(t, i.MemoryDisplacement64, isStaticField);
+                if (declared == null && !isStaticField && memWidth == 4 && receiver.Origin == "this" && memory[0].Access == OpAccess.Write &&
+                    types.FieldInHierarchy(t, i.MemoryDisplacement64, false) is (var baseOwner, var inherited) &&
+                    types.StorageType(inherited.Type) == "System.Single")
+                {
+                    t = baseOwner;
+                    declared = inherited;
+                }
+                if (declared is not { } field) return;
                 string fieldStorageType = types.StorageType(field.Type);
                 string? value = null;
                 if (i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Memory && i.Op1Kind is OpKind.Immediate8 or OpKind.Immediate16 or OpKind.Immediate32 or OpKind.Immediate32to64)

@@ -19,6 +19,50 @@ record ExpandedBody(ExpansionSite[] Path, MethodContract Contract, CopiedField[]
 
 static class CilClosure
 {
+    internal static HashSet<ulong> MatchedSites(MethodContract native, MethodContract cil, bool exactReceiver)
+    {
+        string? Receiver(MethodContract body, CallSite call, bool managed)
+        {
+            var receiver = call.Arguments.FirstOrDefault(a => a.Role == "receiver" && (a.Position == 0 || a.IsImplicit));
+            if (!exactReceiver) return receiver?.Value?.Origin == "this" ? "this" : "other";
+            if (receiver == null) return "static";
+            if (receiver.Value?.Origin is not { Length: > 0 } origin || origin == "?") return null;
+            if (origin is "this" || origin.StartsWith("arg", StringComparison.Ordinal) ||
+                origin.StartsWith("this.", StringComparison.Ordinal) || origin.StartsWith("static.", StringComparison.Ordinal)) return origin;
+            var producer = body.Calls.FirstOrDefault(c => origin == (managed ? $"call:{c.Site}" : $"result:{c.Site:X}"));
+            if (producer?.Candidates is not [var target]) return null;
+            string signature = CallSite.Signature(target);
+            return body.Calls.Count(c => c.Candidates is [var name] && CallSite.Signature(name) == signature) == 1 ? signature : null;
+        }
+
+        var counts = native.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null)
+            .CountBy(c => (CallSite.Signature(c.Candidates[0]), Receiver(native, c, false))).ToDictionary();
+        return cil.Calls.Where(c => c.Candidates.Length == 1)
+            .GroupBy(c => (CallSite.Signature(c.Candidates[0]), Receiver: Receiver(cil, c, true)))
+            .Where(g => g.Key.Receiver != null && counts.GetValueOrDefault(g.Key) >= g.Count())
+            .SelectMany(g => g.Select(c => c.Site)).ToHashSet();
+    }
+
+    internal static bool CoversHelpers(MethodContract native, MethodContract cil, ExpandedBody[]? expanded,
+        Func<CallSite, bool, bool> needsBody, Func<CallSite, bool> suppliesEffect)
+    {
+        var matched = MatchedSites(native, cil, exactReceiver: false);
+        bool Covered(MethodContract body, bool root)
+        {
+            if (!body.CompleteExtent || body.OpaqueHandler) return false;
+            foreach (var call in body.Calls)
+            {
+                if (call.Candidates.Length != 1 || !root && suppliesEffect(call)) return false;
+                if (root && matched.Contains(call.Site)) continue;
+                var child = expanded?.FirstOrDefault(b => b.Path.Length != 0 &&
+                    ReferenceEquals(b.Path[^1].Caller, body) && (ulong)b.Path[^1].Offset == call.Site);
+                if (child != null ? !Covered(child.Contract, false) : needsBody(call, root)) return false;
+            }
+            return true;
+        }
+        return Covered(expanded is [var root, ..] ? root.Contract : cil, true);
+    }
+
     public static bool ExplainsRead(IEnumerable<ExpandedBody> bodies, FieldAccess field) => bodies.Any(b =>
         b.Contract.Fields.Any(f => f.Access is Iced.Intel.OpAccess.Read or Iced.Intel.OpAccess.ReadWrite &&
             f.Receiver == field.Receiver && f.Field == field.Field && f.Type == field.Type &&

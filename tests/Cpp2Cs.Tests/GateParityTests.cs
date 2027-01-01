@@ -75,6 +75,38 @@ public partial class GateParityTests
     }
 
     [Theory]
+    [InlineData("loop")]
+    [InlineData("tail call")]
+    [InlineData("throw")]
+    [InlineData("true or throw")]
+    [InlineData("normal")]
+    public void ConstantFalseStubCannotReplaceSubstantialBooleanControlFlow(string exit)
+    {
+        var bytes = Emit("Sample", "public class Sample { public bool Check() => false; }");
+        var native = Body() with
+        {
+            Predicates = [new(147, null, Mnemonic.Jne, 148, 149, [])],
+            Flow = [
+                new(128, [.. Enumerable.Range(128, 20).Select(n => (ulong)n)], [new("taken", 148, []), new("otherwise", 149, [])]),
+                new(148, [148], []),
+                new(149, [149], exit switch
+                {
+                    "loop" => [new("taken", 128, []), new("otherwise", 150, [])],
+                    "tail call" => [new("tail call", 512, [])],
+                    "throw" or "true or throw" => [new("taken", 151, []), new("otherwise", 150, [])],
+                    _ => [new("goto", 150, [])]
+                }),
+                new(150, [150], []),
+                new(151, [151], [])
+            ],
+            Returns = exit == "tail call" ? [new(148, "System.Boolean", "0")] :
+                [new(148, "System.Boolean", exit == "true or throw" ? "1" : "0"), new(150, "System.Boolean", "1")]
+        };
+        var finding = Assert.Single(Compare(native, bytes, "Check"), f => f.Code == "BOOL_RETURN_MISMATCH");
+        Assert.Equal(exit == "normal" ? "0, 1" : "computed return", finding.Expected);
+    }
+
+    [Theory]
     [InlineData("async System.Threading.Tasks.Task", "await System.Threading.Tasks.Task.Yield();", "System.Void")]
     [InlineData("System.Collections.IEnumerator", "yield return null;", "System.Boolean")]
     public void VerifyRenumberedMoveNextIndependentlyOfKickoff(string result, string suspend, string moveResult)

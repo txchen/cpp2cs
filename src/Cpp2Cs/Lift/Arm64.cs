@@ -162,7 +162,17 @@ static class Arm64
                     if (pointer) assigned = access.Pointer(address);
                     unusedPages.Remove(rn);
                 }
-                else if ((op & 0xffc00000) == 0xf9400000) assigned = source.Load(offset);
+                else if ((op & 0x3b000000) == 0x39000000)
+                {
+                    bool pointer = (op & 0xffc00000) == 0xf9400000;
+                    if (vector && (op & 0x00800000) != 0)
+                    {
+                        width = 16;
+                        offset = (op >> 10 & 4095) * 16;
+                    }
+                    assigned = access.Project(source, offset, width, pointer);
+                    if (pointer && assigned.Kind == Origin.Unknown) assigned = source.Load(offset);
+                }
                 if (pair ? (op & 0x800000) != 0 : (op & 0x01000400) == 0x400) registers[rn] = default;
                 if (vector || !load && (pair || (op & 0x00800000) == 0)) continue;
                 if (pair) registers[op >> 10 & 31] = default;

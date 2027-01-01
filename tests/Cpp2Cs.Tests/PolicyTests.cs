@@ -22,7 +22,7 @@ public class PolicyTests
     [Fact]
     public void HashResolvedPolicyAndStableFacts()
     {
-        Assert.Equal("cpp2cs.m4.24", ParityOptions.PolicyVersion);
+        Assert.Equal("cpp2cs.m4.25", ParityOptions.PolicyVersion);
         string config = Path.GetTempFileName();
         try
         {

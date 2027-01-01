@@ -59,7 +59,7 @@ static class ScalarCheck
                 paired = true;
                 MethodContract contract;
                 using (timings?.Measure(TimingStage.Native)) contract = extract();
-                bodyFindings = MethodParity.Compare(contract, imageFile.Base, candidatePe, member, null, parityOptions, null, (_, _) => false, code => compared.Add(code), signature => signature == runtime.Method(0), sameVirtualSlot: runtime.SameVirtualSlot, isDevirtualized: runtime.IsDevirtualizedCall);
+                bodyFindings = MethodParity.Compare(contract, imageFile.Base, candidatePe, member, null, parityOptions, null, (_, _) => false, code => compared.Add(code), signature => signature == runtime.Method(0), sameVirtualSlot: runtime.SameVirtualSlot, isDevirtualized: runtime.IsDevirtualizedCall, abi: Abi.For(imageFile.Format));
                 if (parityOptions.Downgrade(runtime.Method(0), g.Name, false))
                     bodyFindings = [.. bodyFindings.Select(f => f with { Severity = "LOW" })];
             }

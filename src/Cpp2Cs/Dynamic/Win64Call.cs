@@ -23,7 +23,7 @@ static class Win64Call
         _ => 0
     };
 
-    internal static bool Indirect(ValueLayout layout) => layout.Size != 0 && Win64.HiddenBuffer(layout.Size);
+    internal static bool Indirect(ValueLayout layout) => layout.Composite && Win64.HiddenBuffer(layout.Size);
 
     public static CallPlan Build(ValueLayout[] inputs, ValueLayout result)
     {

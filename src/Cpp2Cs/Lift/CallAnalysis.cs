@@ -439,7 +439,6 @@ static class CallAnalysis
             }
             if (op.Code == Code.Mov_r64_rm64 && op.Op1Kind == OpKind.Memory && op.SegmentPrefix == Register.None && op.MemoryIndex == Register.None && op.MemoryDisplacement64 == staticFieldsOffset && frame.Value(op.MemoryBase) is { Kind: "type" } klass) fieldReceiver = new("static fields", klass.Text, Origin: "static");
             frame.Step(op, types.Slot, literals.GetValueOrDefault(op.IP), MethodAt, abi, outgoingStackBytes);
-            if (op.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && op.Op0Register == op.Op1Register) frame.Assign(op.Op0Register, new("zero vector", "0"));
             if (fieldReceiver != null) frame.Assign(op.Op0Register, fieldReceiver);
             if (instance is { Kind: "receiver" or "native result" } && callback != null) frame.Replace(instance, callback);
             if (returned != null) frame.Assign(Register.RAX, returned);

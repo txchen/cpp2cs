@@ -8,6 +8,7 @@ sealed unsafe class Sandbox : IDisposable
     const int ArmPc = 260, Rip = 41;
     const uint Read = 1, Write = 2, Execute = 4;
     const ulong Page = 4096;
+    const int MemoryReadWrite = (1 << 10) | (1 << 11);
     const ulong Stack = 0x700000000000;
     const int StackSize = 128 * 1024;
     internal const ulong StackTop = Stack + StackSize;
@@ -25,6 +26,9 @@ sealed unsafe class Sandbox : IDisposable
     readonly IBinaryImage image;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     delegate void CodeHook(nint engine, ulong address, uint size, nint data);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate void MemoryHook(nint engine, int type, ulong address, int size, long value, nint data);
+    readonly MemoryHook memory;
     readonly CodeHook intercept;
     Exception? fault;
 
@@ -34,6 +38,7 @@ sealed unsafe class Sandbox : IDisposable
         this.image = image;
         heap = new(this);
         intercept = Intercept;
+        memory = CheckMemory;
         arm = image.Format is BinaryFormat.Elf64Arm or BinaryFormat.MachOArm;
         pc = arm ? ArmPc : Rip;
         nint handle;
@@ -44,6 +49,9 @@ sealed unsafe class Sandbox : IDisposable
             MapImage(image);
             api.Check(api.Map(engine, GuestHeap.ClassStart, GuestHeap.Capacity, Read));
             api.Check(api.Map(engine, GuestHeap.Start, GuestHeap.Capacity, Read | Write));
+            nint hook;
+            api.Check(api.Hook(engine, &hook, MemoryReadWrite, Marshal.GetFunctionPointerForDelegate(memory),
+                0, GuestHeap.ClassStart, GuestHeap.Start + GuestHeap.Capacity - 1));
             api.Check(api.Map(engine, Stack, StackSize, Read | Write));
             api.Check(api.Map(engine, Sentinel, Page, Read | Execute));
             nint context;
@@ -136,6 +144,17 @@ sealed unsafe class Sandbox : IDisposable
     internal int FloatRegister => arm ? Arm64Call.Q0 : Win64Call.Xmm0;
     internal void Return(ulong value) => WriteRegister(arm ? Arm64Call.X0 : 35, BitConverter.GetBytes(value));
 
+    void CheckMemory(nint handle, int type, ulong address, int size, long value, nint data)
+    {
+        const int memoryWrite = 17;
+        if (heap.Allowed(address, size, type == memoryWrite)) return;
+        if (type != memoryWrite && active != null &&
+            (size == 1 && active.Initialized.Contains(address) ||
+             size == 8 && (active.Classes.ContainsKey(address) || active.Literals.ContainsKey(address)))) return;
+        fault = new InvalidOperationException("unmodeled_access");
+        api.Stop(handle);
+    }
+
     void Intercept(nint handle, ulong address, uint size, nint data)
     {
         try
@@ -175,8 +194,11 @@ sealed unsafe class Sandbox : IDisposable
     void Prepare(Leaf leaf)
     {
         if (active != null && !ReferenceEquals(active, leaf))
-            foreach (ulong slot in active.Classes.Keys)
+        {
+            foreach (ulong slot in active.Classes.Keys.Concat(active.Literals.Keys))
                 WriteMemory(slot, BitConverter.GetBytes(image.IsWritableRange(slot, 8) ? 0UL : image.Word(slot)));
+            foreach (ulong flag in active.Initialized) WriteMemory(flag, [0]);
+        }
         active = leaf;
         foreach (var address in leaf.Helpers.Keys.Concat(leaf.VirtualSites.Keys))
         {
@@ -184,16 +206,24 @@ sealed unsafe class Sandbox : IDisposable
             nint hook;
             api.Check(api.Hook(engine, &hook, 4, Marshal.GetFunctionPointerForDelegate(intercept), 0, address, address));
         }
-        foreach (var (address, layout) in leaf.Classes)
+        foreach (ulong address in leaf.Classes.Keys.Concat(leaf.Literals.Keys).Concat(leaf.Initialized))
         {
-            if (image.IsWritableRange(address, 8))
+            if (!image.IsWritableRange(address, 1)) continue;
+            ulong page = address & ~(Page - 1);
+            if (extraPages.Add(page) && !imageRanges.Any(range => page >= range.Start && page < range.End))
             {
-                ulong page = address & ~(Page - 1);
-                if (extraPages.Add(page) && !imageRanges.Any(range => page >= range.Start && page < range.End))
-                    api.Check(api.Map(engine, page, Page, Read));
+                api.Check(api.Map(engine, page, Page, Read));
+                nint hook;
+                api.Check(api.Hook(engine, &hook, MemoryReadWrite, Marshal.GetFunctionPointerForDelegate(memory),
+                    0, page, page + Page - 1));
             }
-            WriteMemory(address, BitConverter.GetBytes(heap.Class(layout)));
         }
+        foreach (ulong flag in leaf.Initialized) WriteMemory(flag, [1]);
+        foreach (var (address, layout) in leaf.Classes)
+            WriteMemory(address, BitConverter.GetBytes(heap.Class(layout)));
+        heap.InitializeClasses(leaf);
+        foreach (var (address, text) in leaf.Literals)
+            WriteMemory(address, BitConverter.GetBytes(heap.NewString(CaseValue.Text(text).Data)));
     }
 
     public Observation Run(ulong entry, Leaf leaf, CaseValue[] inputs, int budget)
@@ -204,13 +234,16 @@ sealed unsafe class Sandbox : IDisposable
         fault = null;
         Prepare(leaf);
         var args = inputs.Select((v, i) => heap.Encode(leaf.Inputs[i], v)).ToArray();
+        var globals = heap.PrepareStatics(leaf, args);
         leaf.Plan.Prepare(this, args);
         int error = api.Start(engine, entry, Sentinel, 0, checked((nuint)budget));
         if (fault != null) throw new InvalidOperationException(fault.Message, fault);
         api.Check(error);
         if (Register(pc) != Sentinel) throw new InvalidOperationException("Instruction budget exhausted before return.");
         var result = heap.Decode(leaf.Result, leaf.Plan.Result(this));
-        return new(result, args.Select((a, i) => leaf.Inputs[i].Mutable ? heap.Decode(leaf.Inputs[i], a) : inputs[i]).ToArray());
+        for (int i = 0; i < globals.Length; i++)
+            args[leaf.ArgumentCount + i] = Bytes(globals[i], leaf.Statics[i].Layout.Size);
+        return new(result, args.Select((a, i) => i >= leaf.ArgumentCount || leaf.Inputs[i].Mutable ? heap.Decode(leaf.Inputs[i], a) : inputs[i]).ToArray());
     }
 
     public void Dispose()
@@ -218,5 +251,6 @@ sealed unsafe class Sandbox : IDisposable
         if (initial != 0) api.Free(initial);
         api.Close(engine);
         GC.KeepAlive(intercept);
+        GC.KeepAlive(memory);
     }
 }

@@ -53,6 +53,16 @@ static class AlignedCallParity
         return head;
     }
 
+    static bool DistinctDirectTargets(MethodContract body, CallSite[] calls, IEnumerable<CallSite> unresolved)
+    {
+        var instructions = body.Blocks.SelectMany(b => b.Instructions).ToDictionary(i => i.IP);
+        return instructions.TryGetValue(calls[0].Site, out var target) && target.FlowControl == Iced.Intel.FlowControl.Call &&
+            calls.All(c => instructions.TryGetValue(c.Site, out var op) && op.FlowControl == Iced.Intel.FlowControl.Call &&
+                op.NearBranchTarget == target.NearBranchTarget) &&
+            unresolved.All(c => instructions.TryGetValue(c.Site, out var op) &&
+                op.FlowControl == Iced.Intel.FlowControl.Call && op.NearBranchTarget != target.NearBranchTarget);
+    }
+
     static bool MayAliasUnresolved(CallSite unresolved, string key, string keyPrefix)
     {
         if (unresolved.Candidates.Length == 0) return true;
@@ -95,6 +105,17 @@ static class AlignedCallParity
         return (Format(delta.Value), Format(actual));
     }
 
+    static bool AlignedStackCall(MethodContract native, CallSite call, MethodContract cil, CallSite peer)
+    {
+        var before = TruthArms.At(native, call.Site);
+        var after = TruthArms.At(cil, peer.Site);
+        if (before == after) return true;
+        if (before != null && after != null) return false;
+        return (before ?? after)?.Predicate.EndsWith(UnityObjectImplicitBool, StringComparison.Ordinal) == true &&
+            call.Arguments.Count(a => a is { Position: >= 4, Type: "System.Boolean", Value: { Kind: "integer", Bits: <= 1 } } &&
+                peer.Arguments.Any(b => b.Position == a.Position && b.Type == a.Type && b.Value is { Kind: "integer" } v && v.Bits == a.Value.Bits)) >= 2;
+    }
+
     public static IEnumerable<Finding> Compare(MethodContract original, MethodContract candidate, ulong imageBase, ParityOptions? options = null)
     {
         if (!original.CompleteExtent || !candidate.CompleteExtent || original.OpaqueHandler || candidate.OpaqueHandler) yield break;
@@ -114,26 +135,44 @@ static class AlignedCallParity
         foreach (var group in left)
         {
             if (group.Key == null) continue;
+            string keyPrefix = MethodPrefix(group.Key);
+            bool isClosedGenericStatic = hasStrictUnresolvedLeft && group.Count() == 1 &&
+                group.First() is { GenericArguments.Length: > 0 } single &&
+                !single.Arguments.Any(a => a.Role == "receiver") &&
+                original.Usages.Count(u => u.Usage.Kind == 6 && u.Usage.Value.StartsWith(group.Key + " ", StringComparison.Ordinal)) <= 1;
+            bool MayAlias(CallSite unresolved) => !(isClosedGenericStatic && unresolved.Candidates.Length == 0) &&
+                MayAliasUnresolved(unresolved, group.Key, keyPrefix);
+            bool aliases = unresolvedLeft.Any(MayAlias);
+            if (group.Count() == 1 && group.First() is { Result: not null } singleCall &&
+                singleCall.Arguments.Any(a => a is { Position: >= 4, Type: "System.Single", Value: { Kind: "scalar", Bits: 0 } }) &&
+                !singleCall.Arguments.Any(a => a.Role == "result") &&
+                right[group.Key].ToArray() is [var singlePeer] &&
+                singleCall.Arguments.Where(a => a.Role != "receiver").Select(a => (a.Position, a.Type))
+                    .SequenceEqual(singlePeer.Arguments.Where(a => a.Role != "receiver").Select(a => (a.Position, a.Type))) &&
+                (!aliases || !unresolvedLeft.Any(c => c.Candidates.Length != 0 && MayAlias(c)) &&
+                    DistinctDirectTargets(original, [singleCall], unresolvedLeft.Where(MayAlias))) &&
+                AlignedStackCall(original, singleCall, candidate, singlePeer))
+            {
+                foreach (var slot in singleCall.Arguments.Where(a => a is { Position: >= 4, Type: "System.Single", Value: { Kind: "scalar", Bits: 0 } }))
+                {
+                    if (singlePeer.Arguments.FirstOrDefault(a => a.Position == slot.Position && a.Type == slot.Type)?.Value is not
+                        { Kind: "scalar field", Origin: var origin, Bits: var read } ||
+                        !candidate.Fields.Any(f => f.Site == read && !f.IsWrite && f.Type == slot.Type && f.Receiver + "." + f.Field == origin)) continue;
+                    string expected = $"{group.Key} slot {slot.Position}: 0f";
+                    yield return new("CALL_FLOAT_ARG_MISMATCH", "HIGH", $"0x{singleCall.Site - imageBase:X8}", expected, origin,
+                        Reports.Fingerprint(new[] { original.Key, "CALL_FLOAT_ARG_MISMATCH", expected, origin }), false);
+                }
+            }
             bool allowOnlyEnumCheck = false;
             CallSite[]? normalOrder = null;
             if (hasStrictUnresolvedLeft)
             {
-                string keyPrefix = MethodPrefix(group.Key);
-                bool isClosedGenericStatic = group.Count() == 1 &&
-                    group.First() is { GenericArguments.Length: > 0 } single &&
-                    !single.Arguments.Any(a => a.Role == "receiver") &&
-                    original.Usages.Count(u => u.Usage.Kind == 6 && u.Usage.Value.StartsWith(group.Key + " ", StringComparison.Ordinal)) <= 1;
-                if (unresolvedLeft.Any(u => !(isClosedGenericStatic && u.Candidates.Length == 0) && MayAliasUnresolved(u, group.Key, keyPrefix)))
+                if (aliases)
                 {
                     if (group.Count() < 2 || group.Any(c => c.Slot != null || c.Result == null) ||
                         !group.First().Arguments.Any(a => a.IsEnum)) continue;
                     normalOrder = TruthArms.NormalOrder(original, [.. group], original.Entry);
-                    if (normalOrder == null) continue;
-                    var instructions = original.Blocks.SelectMany(b => b.Instructions).ToDictionary(i => i.IP);
-                    if (!instructions.TryGetValue(normalOrder[0].Site, out var target) || target.FlowControl != Iced.Intel.FlowControl.Call ||
-                        normalOrder.Any(c => !instructions.TryGetValue(c.Site, out var op) || op.NearBranchTarget != target.NearBranchTarget) ||
-                        unresolvedLeft.Any(c => !instructions.TryGetValue(c.Site, out var op) || op.FlowControl != Iced.Intel.FlowControl.Call ||
-                            op.NearBranchTarget == target.NearBranchTarget)) continue;
+                    if (normalOrder == null || !DistinctDirectTargets(original, normalOrder, unresolvedLeft)) continue;
                 }
                 allowOnlyEnumCheck = true;
             }

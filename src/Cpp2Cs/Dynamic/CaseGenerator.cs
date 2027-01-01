@@ -56,15 +56,17 @@ static class CaseGenerator
 
     public static IEnumerable<CaseValue[]> Generate(Leaf leaf, int cases, int seed)
     {
-        if (!leaf.Inputs.Any(v => v.Reference))
+        if (!leaf.Constructor && !leaf.Inputs.Any(v => v.Reference))
         {
             foreach (var values in Generate(leaf.Inputs, cases, seed))
                 yield return values.Select(b => new CaseValue(b)).ToArray();
             yield break;
         }
         var random = new Random(seed);
-        for (int n = 0; n < cases; n++)
+        int boundaries = Math.Min(18, cases);
+        for (int index = 0; index < cases; index++)
         {
+            int n = leaf.HasExceptionTrap && index < boundaries ? (index + 1) % boundaries : index;
             int lane = 0;
             CaseValue Create(ValueLayout layout, bool required = false)
             {
@@ -103,7 +105,14 @@ static class CaseGenerator
                 }
                 return new([], layout.Fields.Select(f => Create(f.Layout)).ToArray());
             }
-            yield return leaf.Inputs.Select((input, i) => Create(input, i == 0 && leaf.Instance)).ToArray();
+            var inputs = leaf.Inputs.Select((input, i) => Create(input, i == 0 && leaf.Instance)).ToArray();
+            if (leaf.Constructor)
+            {
+                var receiver = leaf.Inputs[0];
+                inputs[0] = receiver.Composite ? new(new byte[receiver.Size]) :
+                    new([], receiver.Fields.Select(f => f.Layout.Reference ? CaseValue.Null : new(new byte[f.Layout.Size])).ToArray());
+            }
+            yield return inputs;
         }
     }
 

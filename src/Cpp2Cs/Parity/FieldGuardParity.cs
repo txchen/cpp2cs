@@ -26,6 +26,63 @@ static class FieldGuardParity
         return writes is [var write] ? test.Read < write.Site : null;
     }
 
+    internal static IEnumerable<Finding> EqualitySet(MethodContract native, MethodContract cil, CilBody body, ulong imageBase)
+    {
+        if (!cil.CompleteExtent || cil.OpaqueHandler) return [];
+        return EqualityPairs(native, cil, body, imageBase, cil.FieldTests);
+    }
+
+    internal static IEnumerable<Finding> EarlyEqualityExit(MethodContract native, MethodContract cil, CilBody body, ulong imageBase)
+    {
+        if (body.Regions.Length == 0 || cil.FieldTests.Length == 0 || body.Regions.Any(r => r.Kind == System.Reflection.Metadata.ExceptionRegionKind.Filter) ||
+            cil.Unknowns.Any(o => !body.Regions.Any(r => (ulong)r.HandlerOffset == o.Site))) return [];
+        int boundary = body.Regions.Min(r => Math.Min(r.TryOffset, r.HandlerOffset));
+        var il = body.Instructions;
+        foreach (var test in cil.FieldTests)
+        {
+            int index = Array.FindIndex(il, i => (ulong)i.Offset == test.Site);
+            if (index < 3 || index + 2 >= il.Length || il[index + 2].Offset >= boundary ||
+                il[index - 3] is not { Op.Name: "ldarg.0" } || il[index - 2].Op.Name != "ldfld" ||
+                (ulong)il[index - 2].Offset != test.Read || il[index - 1].Int32Constant == null ||
+                il[index] is not { Op.Name: "beq" or "beq.s", Targets: [var next] } ||
+                il[index + 1].Op.Name != "ret" || il[index + 2].Offset != next ||
+                il.Any(i => i.Targets.Any(t => t <= i.Offset && t < next))) continue;
+            if (cil.Fields.Any(f => f.Receiver + "." + f.Field == test.Field && f.Site != test.Read)) continue;
+            return EqualityPairs(native, cil, body, imageBase, [test]);
+        }
+        return [];
+    }
+
+    static IEnumerable<Finding> EqualityPairs(MethodContract native, MethodContract cil, CilBody body, ulong imageBase, FieldTest[] tests)
+    {
+        if (!native.CompleteExtent || tests.Length == 0 || body.Instructions.Any(i => i.Op.Name is "switch" or "calli")) yield break;
+        var matched = CilClosure.MatchedSites(native, cil, exactReceiver: true);
+        if (cil.Calls.Any(c => c.Candidates.Length != 1 || !matched.Contains(c.Site) && c.Arguments.Any(a => a.Value?.Origin == "this"))) yield break;
+        foreach (var block in native.Blocks)
+        {
+            if (block.Instructions is not [.., { Code: Code.Mov_r32_rm32 } load, { Mnemonic: Mnemonic.Cmp } first,
+                    { Mnemonic: Mnemonic.Jne } branch] || first.Op0Register != load.Op0Register || first.Op1Kind is not (OpKind.Immediate8to32 or OpKind.Immediate32) ||
+                native.Blocks.FirstOrDefault(b => b.Start == branch.NearBranchTarget) is not { Instructions: [{ Mnemonic: Mnemonic.Cmp } second, { Mnemonic: Mnemonic.Sete } set], Edges: [var join] } ||
+                second.Op0Register != load.Op0Register || second.Op1Kind is not (OpKind.Immediate8to32 or OpKind.Immediate32) || set.Op0Kind != OpKind.Register ||
+                native.Blocks.FirstOrDefault(b => b.Start == branch.NextIP) is not { Instructions: [{ Code: Code.Mov_r32_imm32, Immediate32: 1 } yes, { Mnemonic: Mnemonic.Jmp }], Edges: [var same] } ||
+                yes.Op0Register.GetFullRegister() != set.Op0Register.GetFullRegister() || same.Target != join.Target ||
+                native.Blocks.FirstOrDefault(b => b.Start == join.Target) is not { Instructions: [{ Mnemonic: Mnemonic.Test } test, { Mnemonic: Mnemonic.Je or Mnemonic.Jne }] } ||
+                test.Op0Register != set.Op0Register || test.Op1Register != set.Op0Register ||
+                native.Fields.FirstOrDefault(f => f.Site == load.IP && f.Receiver == "this" && f.StorageType == "System.Int32") is not { } field) continue;
+            int kept = unchecked((int)first.GetImmediate(1)), missing = unchecked((int)second.GetImmediate(1));
+            string path = field.Receiver + "." + field.Field;
+            if (missing is < 2 or > 0x0fffffff || kept == missing ||
+                !cil.Fields.Any(f => f.DeclaringType == field.DeclaringType && f.Field == field.Field && f.Type == field.Type && f.Receiver == field.Receiver) ||
+                !tests.Any(t => t.Field == path && t.Type == field.Type && t.Constant == kept.ToString()) ||
+                cil.FieldTests.Any(t => t.Field == path && t.Type == field.Type && t.Constant == missing.ToString()) ||
+                cil.Fields.Any(f => f.Receiver == field.Receiver && f.Field == field.Field && !cil.FieldTests.Any(t => t.Read == f.Site)) ||
+                native.FieldTests.Any(t => t.Field == path && t.Constant == missing.ToString())) continue;
+            string expected = $"{path}: equality with {kept} or {missing}";
+            yield return new("FIELD_ID_COMPARE_MISSING", "HIGH", $"0x{second.IP - imageBase:X8}", expected, $"missing {missing}",
+                Reports.Fingerprint(new[] { native.Key, "FIELD_ID_COMPARE_MISSING", expected }), false);
+        }
+    }
+
     public static IEnumerable<Finding> Compare(MethodContract original, MethodContract candidate, ulong imageBase)
     {
         if (!original.CompleteExtent || !candidate.CompleteExtent || original.OpaqueHandler || candidate.OpaqueHandler) yield break;

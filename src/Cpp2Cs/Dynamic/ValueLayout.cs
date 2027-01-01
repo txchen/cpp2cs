@@ -1,9 +1,11 @@
 namespace Cpp2Cs;
 
-record ValueField(string Name, int Offset, ValueLayout Layout);
+record ValueField(string Name, int Offset, ValueLayout Layout, string? Owner = null, string? Assembly = null);
 record ValueLayout(string Name, int Size, byte Code, ValueField[] Fields, string? Image = null,
     int InstanceSize = 0, ValueLayout? Element = null, bool ByRef = false, int Rank = 0, int Definition = -1)
 {
+    public int TypeArgument { get; init; } = -1;
+    public MemberRow? Singleton { get; init; }
     public bool Reference => Code is 14 or 0x12 or 0x14 or 0x1d;
     public bool Mutable => ByRef || Code is 0x12 or 0x14 or 0x1d;
     public ValueLayout Argument => ByRef ? new(Name, 8, 0x10, []) : this;
@@ -42,10 +44,36 @@ record ValueLayout(string Name, int Size, byte Code, ValueField[] Fields, string
         return result;
     }
 
+    public static ValueLayout Descriptor(Metadata metadata, RuntimeTypes types, Usage usage)
+    {
+        var type = types.DeclarationSignature(usage.Index);
+        if (type.Code is 14 or 0x14 or 0x1d) return Resolve(metadata, types, usage.Index);
+        int owner = type.Definition;
+        if (owner < 0 || type.Code is 0x13 or 0x1e) throw new InvalidDataException("global_access");
+        var row = metadata.Types[owner];
+        if (type.Code == 0x12 && row.Container < 0 && (row.Flags & 0xa0) == 0 && row.Parent >= 0 &&
+            types.InstanceSize(owner) is >= 16 and <= 4112)
+            return Resolve(metadata, types, usage.Index);
+        bool Closed(StorageType t) => t.Code is not (0x13 or 0x1e or 0x10 or 0xf) &&
+            (t.Code is not (0x11 or 0x12) || metadata.Types[t.Definition].Container < 0) &&
+            (t.Arguments == null || t.Arguments.All(Closed));
+        if (!Closed(type)) throw new InvalidDataException("generic_method");
+        string image = metadata.Images[metadata.TypeImages[owner]].Name;
+        ValueLayout descriptor = new(usage.Value, 8, 0, [], image, Definition: owner);
+        if (type is not { Code: 0x15, Arguments: [{ Code: 0x12 } arg] } || (row.Bits & 1) != 0) return descriptor;
+        var storage = Enumerable.Range(0, row.Fields.Count).Where(i =>
+            (types.Attributes(metadata.Fields[row.Fields.Start + i].Type) & 0x50) == 0x10).ToArray();
+        if (storage is not [int index] || types.FieldOffset(owner, index) != 0) return descriptor;
+        var field = metadata.Fields[row.Fields.Start + index];
+        if ((types.Attributes(field.Type) & 0x20) != 0 ||
+            types.DeclarationSignature(field.Type) is not { Code: 0x13, Definition: 0 }) return descriptor;
+        return descriptor with { TypeArgument = arg.Definition, Singleton = field };
+    }
+
     public static ValueLayout Resolve(Metadata metadata, RuntimeTypes types, int type)
     {
         int remaining = 256;
-        ValueLayout Read(StorageType signature, string name, int depth, int objects, bool insideStruct)
+        ValueLayout Read(StorageType signature, string name, int depth, bool insideStruct)
         {
             if (depth > 16 || --remaining < 0) throw new InvalidDataException("unknown_layout");
             byte code = signature.Code;
@@ -62,13 +90,14 @@ record ValueLayout(string Name, int Size, byte Code, ValueField[] Fields, string
             if (size != 0) return new(name, size, code, []);
             if (code == 1 && depth == 0) return new(name, 0, code, []);
             if (code == 14) return new(name, 8, code, []);
+            if (code == 0x1c && name == "System.Object") return new(name, 8, 0x12, [], InstanceSize: 16);
             if (code is 0x14 or 0x1d)
             {
                 int rank = code == 0x1d ? 1 : signature.Rank;
                 if (code == 0x14 && (rank is not (2 or 3) || signature.Sizes is { Length: > 0 } ||
                     signature.LowerBounds?.Any(n => n != 0) == true))
                     throw new InvalidDataException("unsupported_array");
-                var element = Read(signature.Arguments![0], name[..^(rank + 1)], depth + 1, objects, false);
+                var element = Read(signature.Arguments![0], name[..^(rank + 1)], depth + 1, false);
                 if (element.Element != null) throw new InvalidDataException("unsupported_array");
                 return new(name, 8, code, [], Element: element, Rank: rank);
             }
@@ -83,36 +112,26 @@ record ValueLayout(string Name, int Size, byte Code, ValueField[] Fields, string
             string image = metadata.Images[metadata.TypeImages[owner]].Name;
             bool poco = code == 0x12;
             if (row.Container >= 0) throw new InvalidDataException("generic_method");
-            if (poco)
-            {
-                if (++objects > 3) throw new InvalidDataException("object_depth_exceeded");
-                if (name.StartsWith("UnityEngine.", StringComparison.Ordinal) ||
-                    (row.Flags & 0xa0) != 0 || row.Parent < 0 || types.Type(row.Parent) != "System.Object")
-                    throw new InvalidDataException("unsupported_class");
-            }
+            if (poco && ((row.Flags & 0xa0) != 0 || row.Parent < 0))
+                throw new InvalidDataException("unsupported_class");
             if ((row.Bits & 1) != (poco ? 0u : 1u) || types.InstanceSize(owner) is not int boxed ||
                 boxed is < 16 or > 4112) throw new InvalidDataException("unknown_layout");
-            int length = poco ? boxed : boxed - 16;
+            if (poco) return new(name, 8, code, [], image, boxed, Definition: owner);
+            int length = boxed - 16;
             List<ValueField> fields = [];
             for (int i = 0; i < row.Fields.Count; i++)
             {
                 var field = metadata.Fields[row.Fields.Start + i];
-                if (types.IsStaticField(field.Type))
-                {
-                    if (poco && (types.Attributes(field.Type) & 0x40) == 0)
-                        throw new InvalidDataException("global_access");
-                    continue;
-                }
-                var layout = Read(types.DeclarationSignature(field.Type), types.Type(field.Type), depth + 1, objects, !poco);
+                if (types.IsStaticField(field.Type)) continue;
+                var layout = Read(types.DeclarationSignature(field.Type), types.Type(field.Type), depth + 1, true);
                 int offset = types.FieldOffset(owner, i);
-                if (offset < (poco ? 16 : 0) || offset > length - layout.Size)
+                if (offset < 0 || offset > length - layout.Size)
                     throw new InvalidDataException("unknown_layout");
                 fields.Add(new(field.Name, offset, layout));
             }
             fields.Sort((a, b) => a.Offset.CompareTo(b.Offset));
-            if ((!poco && fields.Count == 0) || fields.Zip(fields.Skip(1)).Any(p => p.First.Offset + p.First.Layout.Size > p.Second.Offset))
+            if (fields.Count == 0 || fields.Zip(fields.Skip(1)).Any(p => p.First.Offset + p.First.Layout.Size > p.Second.Offset))
                 throw new InvalidDataException("unknown_layout");
-            if (poco) return new(name, 8, code, [.. fields], image, length, Definition: owner);
             if ((row.Bits & 2) != 0)
             {
                 if (fields is not [{ Offset: 0, Layout: var value }] || value.Code is < 4 or > 11 || length != value.Size)
@@ -123,8 +142,8 @@ record ValueLayout(string Name, int Size, byte Code, ValueField[] Fields, string
         }
         var signature = types.DeclarationSignature(type);
         string name = types.Type(type);
-        if (signature.Code != 0x10) return Read(signature, name, 0, 0, false);
-        var value = Read(signature.Arguments![0], name[..^1], 0, 0, false);
+        if (signature.Code != 0x10) return Read(signature, name, 0, false);
+        var value = Read(signature.Arguments![0], name[..^1], 0, false);
         if (value.Reference || value.Size == 0) throw new InvalidDataException("non_blittable");
         return value with { ByRef = true };
     }

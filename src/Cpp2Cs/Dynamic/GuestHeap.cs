@@ -12,12 +12,29 @@ sealed class GuestHeap(Sandbox guest)
     readonly Dictionary<ulong, ValueLayout> layouts = [];
     readonly Dictionary<ulong, (ulong Class, int Length, ulong Bounds, int[]? Shape)> objects = [];
     Dictionary<int, Dictionary<int, ulong>> tables = [];
+    readonly byte[] permissions = new byte[2 * Capacity + 4096];
+    const byte Read = 1, Write = 2;
+
+    void Allow(ulong address, int size, byte access = Read | Write) =>
+        permissions.AsSpan((int)(address - ClassStart), size).Fill(access);
+
+    internal bool Allowed(ulong address, int size, bool write)
+    {
+        if (size <= 0 || address < ClassStart || address > Start + Capacity - (uint)size) return false;
+        byte required = write ? Write : Read;
+        foreach (byte flags in permissions.AsSpan((int)(address - ClassStart), size))
+            if ((flags & required) == 0) return false;
+        return true;
+    }
+
     int classBytes;
     int cursor;
 
     public void Reset(Dictionary<int, Dictionary<int, ulong>>? vtables = null)
     {
         if (classBytes > 0) guest.WriteMemory(ClassStart, Zeroes.AsSpan(0, classBytes));
+        permissions.AsSpan(0, classBytes).Clear();
+        permissions.AsSpan(Capacity + 4096, cursor).Clear();
         classBytes = 0;
         tables = vtables ?? [];
         if (cursor > 0) guest.WriteMemory(Start, Zeroes.AsSpan(0, cursor));
@@ -44,27 +61,76 @@ sealed class GuestHeap(Sandbox guest)
         if (size > Capacity - classBytes) throw new InvalidOperationException("Guest class budget exhausted.");
         address = ClassStart + (uint)classBytes;
         classBytes += size;
+        Allow(address + 0x132, 1, Read);
         if (slots != null)
             foreach (var (slot, target) in slots)
-                guest.WriteMemory(address + VtableOffset + 16u * (uint)slot, BitConverter.GetBytes(target));
+            {
+                ulong entry = address + VtableOffset + 16u * (uint)slot;
+                Allow(entry, 16, Read);
+                guest.WriteMemory(entry, BitConverter.GetBytes(target));
+            }
         classes.Add(key, address);
         layouts.Add(address, layout);
         return address;
+    }
+
+    public void InitializeClasses(Leaf leaf)
+    {
+        foreach (var (slot, offset) in leaf.ClassChecks)
+        {
+            ulong address = Class(leaf.Classes[slot]) + offset;
+            if (offset == 0x133) Allow(address, 1, Read);
+            else
+            {
+                Allow(address, 4, Read);
+                guest.WriteMemory(address, BitConverter.GetBytes(1));
+            }
+        }
+    }
+
+    public ulong[] PrepareStatics(Leaf leaf, byte[][] args)
+    {
+        var addresses = new ulong[leaf.Statics.Length];
+        Dictionary<int, ulong> blocks = [];
+        for (int i = 0; i < addresses.Length; i++)
+        {
+            var slot = leaf.Statics[i];
+            if (!blocks.TryGetValue(slot.Owner, out ulong block))
+            {
+                blocks.Add(slot.Owner, block = Allocate(4096));
+                ulong pointer = Class(leaf.Classes.Values.First(c => c.Definition == slot.Owner)) + leaf.StaticOffset!.Value;
+                Allow(pointer, 8, Read);
+                guest.WriteMemory(pointer, BitConverter.GetBytes(block));
+            }
+            addresses[i] = block + (uint)slot.Offset;
+            Allow(addresses[i], slot.Layout.Size);
+            guest.WriteMemory(addresses[i], args[leaf.ArgumentCount + i]);
+        }
+        return addresses;
     }
 
     ulong Object(ulong klass, int size, int length, ulong bounds = 0, int[]? shape = null)
     {
         ulong address = Allocate(size);
         objects.Add(address, (klass, length, bounds, shape));
+        Allow(address, 8, Read);
         guest.WriteMemory(address, BitConverter.GetBytes(klass));
         return address;
     }
 
     public ulong New(ulong klass, bool array, ulong length)
     {
-        if (!layouts.TryGetValue(klass, out var layout) || layout.Code != (array ? 0x1d : 0x12))
+        if (layouts.TryGetValue(klass, out var layout) && layout.Code == 0)
+            throw new InvalidOperationException("unmodeled_access");
+        if (layout == null || layout.Code != (array ? 0x1d : 0x12))
             throw new InvalidOperationException("Unknown guest class.");
-        if (!array) return Object(klass, layout.InstanceSize, 0);
+        if (!array)
+        {
+            if (layout.InstanceSize < 16) throw new InvalidOperationException("unmodeled_access");
+            ulong address = Object(klass, layout.InstanceSize, 0);
+            foreach (var field in layout.Fields) Allow(address + (uint)field.Offset, field.Layout.Size);
+            return address;
+        }
         return NewArray(klass, layout, length, null);
     }
 
@@ -100,8 +166,11 @@ sealed class GuestHeap(Sandbox guest)
             throw new InvalidOperationException("Guest array length exceeds the budget.");
         ulong bounds = shape == null ? 0 : Allocate(16 * shape.Length);
         ulong address = Object(klass, 32 + (int)length * stride, (int)length, bounds, shape);
+        Allow(address + 16, 16, Read);
+        Allow(address + 32, (int)length * stride);
         if (shape != null)
         {
+            Allow(bounds, 16 * shape.Length, Read);
             guest.WriteMemory(address + 16, BitConverter.GetBytes(bounds));
             for (uint i = 0; i < shape.Length; i++)
                 guest.WriteMemory(bounds + 16 * i, BitConverter.GetBytes((ulong)shape[i]));
@@ -114,6 +183,7 @@ sealed class GuestHeap(Sandbox guest)
     {
         int length = text.Length / 2;
         ulong address = Object(Class(StringLayout), 22 + text.Length, length);
+        Allow(address + 16, 6 + text.Length, Read);
         guest.WriteMemory(address + 16, BitConverter.GetBytes(length));
         if (length != 0) guest.WriteMemory(address + 20, text);
         return address;
@@ -124,6 +194,7 @@ sealed class GuestHeap(Sandbox guest)
         if (layout.ByRef)
         {
             ulong storage = Allocate(layout.Size);
+            Allow(storage, layout.Size);
             guest.WriteMemory(storage, value.Data);
             return BitConverter.GetBytes(storage);
         }

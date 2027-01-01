@@ -81,7 +81,11 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
         return methods[index] = MemberReference(Definition(m.Owner), Text(m.Name), MethodSignature(m));
     }
 
-    byte[] Build(bool compilerContracts = false, bool attributeGetters = false, bool allowUnresolvedImports = false, bool allowOmittedAttributes = false, List<string>? unresolvedImports = null)
+    internal static byte[] EmitRuntimeReference(ImageRow image, Metadata catalog, RuntimeTypes runtime) =>
+        new NativeAssembly(image, catalog, runtime).Build(allowUnresolvedImports: true, runtimeReference: true);
+
+    byte[] Build(bool compilerContracts = false, bool attributeGetters = false, bool allowUnresolvedImports = false,
+        bool allowOmittedAttributes = false, List<string>? unresolvedImports = null, bool runtimeReference = false)
     {
         var a = catalog.Assemblies[image.Assembly];
         var mvid = builder.ReserveGuid();
@@ -91,7 +95,20 @@ sealed partial class NativeAssembly(ImageRow image, Metadata catalog, RuntimeTyp
         var indices = Indices(image.Types).ToArray();
         bool hasModule = indices.Length > 0 && catalog.Types[indices[0]].Name == "<Module>";
         if (!hasModule) builder.AddTypeDefinition(0, default, Text("<Module>"), default, MetadataTokens.FieldDefinitionHandle(1), MetadataTokens.MethodDefinitionHandle(1));
-        foreach (int i in indices) types[i] = MetadataTokens.TypeDefinitionHandle(i - image.Types.Start + (hasModule ? 1 : 2));
+        // CoreCLR requires enclosing TypeDefs before their nested types.
+        if (runtimeReference)
+        {
+            int Depth(int i)
+            {
+                int depth = 0;
+                while ((i = runtime.Declaring(i)) >= 0)
+                    if (++depth > 128) throw Invalid("nested types");
+                return depth;
+            }
+            indices = indices.OrderBy(Depth).ToArray();
+        }
+        for (int n = 0; n < indices.Length; n++)
+            types[indices[n]] = MetadataTokens.TypeDefinitionHandle(n + (hasModule ? 1 : 2));
         if (compilerContracts) PrepareContracts(indices);
         var fieldDefaults = catalog.FieldDefaults.ToDictionary(d => d.Member);
         var parameterDefaults = catalog.ParameterDefaults.ToDictionary(d => d.Member);

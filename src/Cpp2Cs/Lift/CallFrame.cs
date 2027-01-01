@@ -20,8 +20,8 @@ sealed class CallFrame
     long? depth = 0;
     long? frameOffset;
     public Instruction? Flags { get; private set; }
-    static bool IsTrackedLowByteArgRegister(Register reg) =>
-        reg is Register.CL or Register.DL or Register.R8L or Register.R9L or Register.DIL or Register.SIL;
+    static bool IsTrackedLowByteRegister(Register reg) =>
+        reg is Register.AL or Register.CL or Register.DL or Register.R8L or Register.R9L or Register.DIL or Register.SIL;
 
     public static string UsageKind(int kind) => kind switch
     {
@@ -132,7 +132,7 @@ sealed class CallFrame
     }
 
     public FrameValue? Value(Register register) => registers.GetValueOrDefault(register.GetFullRegister());
-    FrameValue? LowByteBoolValue(Register register)
+    public FrameValue? LowByteBoolValue(Register register)
     {
         var full = register.GetFullRegister();
         if (byteRegisters.TryGetValue(full, out var low)) return low;
@@ -293,7 +293,12 @@ sealed class CallFrame
         FrameValue? value = null;
         if (i.Mnemonic is Mnemonic.Mov or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Movaps)
         {
-            if (literal != null) value = new("scalar", literal.Text, literal.Bits, LiteralSite: literal.Site);
+            if (activeAbi is Win64 && i.Mnemonic == Mnemonic.Movss && i.Op0Kind == OpKind.Memory && i.Op1Kind == OpKind.Register &&
+                Value(i.Op1Register)?.Kind == "zero vector") value = new("scalar", "0f");
+            else if (i.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register &&
+                Value(i.Op1Register)?.Kind == "zero vector" && Value(i.Op0Register)?.Kind != "zero vector")
+                value = new("scalar", i.Mnemonic == Mnemonic.Movss ? "0f" : "0d");
+            else if (literal != null) value = new("scalar", literal.Text, literal.Bits, LiteralSite: literal.Site);
             else if (i.Mnemonic == Mnemonic.Mov && i.Op1Kind == OpKind.Register && i.Op1Register == Register.RSP && depth.HasValue && i.Op0Kind == OpKind.Register && i.Op0Register.GetFullRegister() != Register.RBP) value = new("buffer", $"stack[{depth.Value}]");
             else if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() >= 4) value = Value(i.Op1Register);
             else if (i.Op1Kind == OpKind.Register && i.Op1Register.GetSize() == 1 && i.Op1Register is not (Register.AH or Register.BH or Register.CH or Register.DH)) value = LowByteBoolValue(i.Op1Register);
@@ -359,9 +364,10 @@ sealed class CallFrame
             value = NegatedValue(Value(i.Op0Register));
         else if (i.Mnemonic == Mnemonic.Sub && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && i.Op0Register.GetSize() >= 4 && Value(i.Op0Register) is { Kind: "integer", Bits: 0 })
             value = NegatedValue(Value(i.Op1Register));
-        else if (i.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && i.Op0Kind == OpKind.Register && !(i.Op1Kind == OpKind.Register && i.Op0Register == i.Op1Register))
-            value = NegatedValue(Value(i.Op0Register), i.IP);
-        else if (i.Mnemonic == Mnemonic.Xor && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && i.Op0Register == i.Op1Register && (i.Op0Register.GetSize() >= 4 || IsTrackedLowByteArgRegister(i.Op0Register))) value = new("integer", "0");
+        else if (i.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && i.Op0Kind == OpKind.Register)
+            value = i.Op1Kind == OpKind.Register && i.Op0Register == i.Op1Register
+                ? new("zero vector", "0") : NegatedValue(Value(i.Op0Register), i.IP);
+        else if (i.Mnemonic == Mnemonic.Xor && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Register && i.Op0Register == i.Op1Register && (i.Op0Register.GetSize() >= 4 || IsTrackedLowByteRegister(i.Op0Register))) value = new("integer", "0");
         foreach (var r in info.GetInfo(i).GetUsedRegisters())
         {
             if (r.Access is OpAccess.Read or OpAccess.CondRead) continue;
@@ -410,7 +416,7 @@ sealed class CallFrame
             wordRegisters[i.Op0Register.GetFullRegister()] = value;
             return;
         }
-        if (IsTrackedLowByteArgRegister(i.Op0Register))
+        if (IsTrackedLowByteRegister(i.Op0Register))
         {
             if (value.Kind == "integer" && value.Bits <= 1)
                 byteRegisters[i.Op0Register.GetFullRegister()] = new("integer", value.Bits == 0 ? "0" : "1", value.Bits);

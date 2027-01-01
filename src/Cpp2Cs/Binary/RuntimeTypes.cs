@@ -586,12 +586,15 @@ sealed class RuntimeTypes(IBinaryImage pe, Metadata metadata, Registration regis
         return (type.Bits & 1) != 0 && !IsStaticField(metadata.Fields[type.Fields.Start + member].Type) ? checked(offset - 16) : offset;
     }
 
-    public (int Owner, MemberRow Field)? ReferenceFieldAt(int owner, ulong offset, bool isStatic)
+    public (int Owner, MemberRow Field)? ReferenceFieldAt(int owner, ulong offset, bool isStatic) =>
+        FieldInHierarchy(owner, offset, isStatic) is { } match && IsReference(match.Field.Type) ? match : null;
+
+    public (int Owner, MemberRow Field)? FieldInHierarchy(int owner, ulong offset, bool isStatic)
     {
         for (int depth = 0; depth < 32 && metadata.Types[owner].Container < 0; depth++)
         {
             if (FieldAt(owner, offset, isStatic) is { } field)
-                return IsReference(field.Type) ? (owner, field) : null;
+                return (owner, field);
             int parent = metadata.Types[owner].Parent;
             if (isStatic || parent < 0 || (metadata.Types[owner].Bits & 1) != 0) break;
             var descriptor = Descriptor(parent);

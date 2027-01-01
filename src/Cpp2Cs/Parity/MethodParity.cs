@@ -7,7 +7,7 @@ namespace Cpp2Cs;
 
 static class MethodParity
 {
-    public static Finding[] Compare(MethodContract original, ulong imageBase, PEReader pe, IMethodSymbol method, RegistrationTable? table, ParityOptions options, FamilyComparison? family, Func<string, int, bool> diagnosticSlot, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null, Func<MethodContract, FieldAccess[]>? staticRootedFields = null, Func<string, string, bool>? isDevirtualized = null)
+    public static Finding[] Compare(MethodContract original, ulong imageBase, PEReader pe, IMethodSymbol method, RegistrationTable? table, ParityOptions options, FamilyComparison? family, Func<string, int, bool> diagnosticSlot, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null, Func<MethodContract, FieldAccess[]>? staticRootedFields = null, Func<string, string, bool>? isDevirtualized = null, IAbiLowering? abi = null)
     {
         original = options.MapCalls(original);
         int token = method.MetadataToken;
@@ -19,8 +19,14 @@ static class MethodParity
         var decoded = CilBody.Read(body, reader);
         var candidate = CilContract.Read(pe, handle, decoded: decoded);
         bool reuse = decoded.Locals.Length != 0 || decoded.Instructions.Any(i => i.Op.Name is "dup" or "starg" or "starg.s");
+        abi ??= new Win64();
         var returnFindings = ReturnParity.Compare(original, candidate);
         List<Finding> findings = [.. ExtentParity.Compare(original, body.GetILReader().Length), .. EffectParity.Compare(original, candidate, imageBase, reuse), .. AwaitPhaseOrderParity.Compare(original, candidate, decoded, imageBase, sameVirtualSlot), .. FieldGuardParity.Compare(original, candidate, imageBase), .. NullFallthroughParity.Compare(original, candidate, decoded, imageBase, pe), .. ScalarMathParity.Compare(original, candidate, imageBase), .. ArrayIndexParity.Compare(original, candidate, imageBase), .. SwitchFieldWriteParity.Compare(original, candidate, imageBase), .. VectorAxisCompareParity.Compare(original, candidate, imageBase), .. CollectionAddParity.Compare(original, candidate, imageBase), .. TailMergeCallArgParity.Compare(original, candidate, imageBase, sameVirtualSlot), .. returnFindings, .. (returnFindings.Length == 0 ? TailMergeReturnParity.Compare(original, candidate, imageBase, sameVirtualSlot) : []), .. GuardReturnParity.Compare(original, candidate, imageBase, sameVirtualSlot), .. DiscardedQueryParity.Compare(original, candidate, imageBase, sameVirtualSlot, decoded), .. BoolTailParity.Compare(original, candidate), .. BranchPolarityParity.Compare(original, candidate, decoded, imageBase, sameVirtualSlot), .. LiteralParity.Floats(original, candidate, imageBase, options.CheckFloatMultiplicity, pe, decoded)];
+        if (BranchPolarityParity.SpriteChoice(original, candidate, decoded, imageBase, abi) is { } sprite) findings.Add(sprite);
+        findings.AddRange(candidate.OpaqueHandler
+            ? FieldGuardParity.EarlyEqualityExit(original, candidate, decoded, imageBase)
+            : FieldGuardParity.EqualitySet(original, candidate, decoded, imageBase));
+        findings.AddRange(ScalarMathParity.MissingScale(original, candidate, decoded, imageBase, abi));
         findings.AddRange(UnityNullParity.Compare(original, candidate, reader, method, decoded));
         findings.AddRange(NumericTestParity.Compare(original, candidate, imageBase));
         if (method.Parameters is [{ Type.SpecialType: SpecialType.System_Int32 }]) findings.AddRange(DispatchParity.Compare(original, decoded, !method.IsStatic));
@@ -57,7 +63,13 @@ static class MethodParity
         }
         if (original.DelegateInvokes.Length != 0) findings.AddRange(DelegateInvokeParity.Compare(original, candidate, imageBase, pe, token, resolveOriginal));
         if (original.TryBlocks.Length != 0) findings.AddRange(CatchHandlerParity.Compare(original, imageBase, pe, handle, decoded, sameVirtualSlot));
-        if (original.CompleteExtent && !original.OpaqueHandler && original.Flow.Sum(b => b.Sites.Length) >= 20 && (original.Predicates.Length != 0 || original.Calls.Length != 0) && original.Returns.Any(r => r.Value == null) && method.ReturnType.SpecialType is SpecialType.System_Boolean or SpecialType.System_Int32 && ScalarParity.Read(body.GetILReader(), method.ReturnType.SpecialType == SpecialType.System_Boolean ? "System.Boolean" : "System.Int32") is double value)
+        if (returnFindings.Length == 0 && original.CompleteExtent && !original.OpaqueHandler &&
+            method.ReturnType.SpecialType is SpecialType.System_Boolean or SpecialType.System_Int32 &&
+            (original.Predicates.Length != 0 || original.Calls.Length != 0) && original.Flow.Sum(b => b.Sites.Length) >= 20 &&
+            ScalarParity.Read(body.GetILReader(), method.ReturnType.SpecialType == SpecialType.System_Boolean ? "System.Boolean" : "System.Int32") is double value &&
+            (original.Returns.Any(r => r.Value == null) || original.Returns.Select(r => r.Value).Distinct().Skip(1).Any() ||
+             original.Flow.Any(b => b.Edges.Any(e => e.Kind == "tail call" && !original.Flow.Any(t => t.Start == e.Target))) ||
+             method.ReturnType.SpecialType == SpecialType.System_Boolean && original.Returns.Any(r => r.Value == (value == 0 ? "1" : "0"))))
         {
             string code = method.ReturnType.SpecialType == SpecialType.System_Boolean ? "BOOL_RETURN_MISMATCH" : "CONST_INT_RETURN_MISMATCH";
             findings.Add(new(code, "HIGH", null, "computed return", Managed.Number(value), Reports.Fingerprint(new[] { original.Key, code, Managed.Number(value) }), false));

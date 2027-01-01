@@ -63,14 +63,20 @@ sealed class DynamicSample : IDisposable
     void Value(string type)
     {
         bool enumeration = type == "Choice";
-        string[] names = enumeration ? ["value__"] : type == "Vector2" ? ["X", "Y"] : ["X", "Y", "Z"];
+        string[] names = type switch
+        {
+            "Choice" => ["value__"], "Vector2" => ["X", "Y"],
+            "Color" or "Color32" => ["r", "g", "b", "a"], "Rect" => ["x", "y", "width", "height"],
+            _ => ["X", "Y", "Z"]
+        };
+        int width = type == "Color32" ? 1 : 4;
         sample.Tables[19].AddRange(Words(sample.Name(type), 0, 0, -1, 2, -1, -1, 0x109, 0, 1, 0, 0,
             0, 0, 0, 0, 0, names.Length, 0, 0, enumeration ? 3 : 1, 0x02000002));
         sample.Set(20, 12, 2);
         sample.Data(264, 1);
         sample.Word(176, 4);
         sample.Pointer(360, 416);
-        sample.Data(416, 0, 0, enumeration ? 0x80006 : 0xc0006);
+        sample.Data(416, 0, 0, enumeration ? 0x80006 : width == 1 ? 0x50006 : 0xc0006);
         sample.Word(208, 2);
         sample.Pointer(216, 512);
         sample.Pointer(520, 544);
@@ -78,11 +84,11 @@ sealed class DynamicSample : IDisposable
         sample.Pointer(232, 576);
         sample.Pointer(576, 304);
         sample.Pointer(584, 592);
-        sample.Data(592, 16 + names.Length * 4);
+        sample.Data(592, 16 + names.Length * width);
         for (int i = 0; i < names.Length; i++)
         {
             sample.Tables[11].AddRange(Words(sample.Name(names[i]), 3, 0x04000001 + i));
-            sample.Data(544 + i * 4, 16 + i * 4);
+            sample.Data(544 + i * 4, 16 + i * width);
         }
     }
 

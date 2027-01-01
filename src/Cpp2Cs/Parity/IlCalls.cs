@@ -74,6 +74,11 @@ static class IlCalls
             required = required.Where(g => !direct.Fields.Any(f => FieldParity.UnityValueGetter(f, g.Key))).ToArray();
         if (contract.CompleteExtent && direct.Calls.Any(c => c.Candidates is [var target] && CalleeEquivalence.IsAwaitableStart(target)))
             required = required.Where(g => !CalleeEquivalence.IsAwaitableStartEffect(g.Key)).ToArray();
+        var nativeTargets = required.Select(g => g.Key).ToHashSet();
+        ExpandedBody[]? expanded = null;
+        ExpandedBody[] Expand() => expanded ??= CilClosure.Read(pe, handle, nativeTargets).ToArray();
+        if (repeated.Length == 0 && CallMultiplicity.PositionReadback(contract, direct, imageBase, Expand) is { } position)
+            repeated = [position];
         if (contract.OpaqueHandler || !direct.CompleteExtent || direct.Calls.Any(c => c.Candidates.Length != 1))
             return [.. repeated, .. CompareOpaqueVirtualCalls(contract, imageBase, pe, handle, decoded, required, options, sameVirtualSlot, resolveOriginal, isDevirtualized, candidateAssembly)];
         var calls = direct.Calls.SelectMany(c => c.Candidates).Select(ParentingCall.Normalize).ToHashSet();
@@ -84,9 +89,7 @@ static class IlCalls
         var effects = direct.Calls.Select(c => c.Candidates[0]).ToHashSet();
         bool completeEffects = true;
         IEnumerable<Finding> stringFindings = [];
-        var nativeTargets = required.Select(g => g.Key).ToHashSet();
         bool CandidateOnly(string name) => name.StartsWith(direct.Identity.Image + "!", StringComparison.Ordinal) && !IsArrayIntrinsic(name) && !nativeTargets.Contains(ParentingCall.Normalize(name)) && originalMethod?.Invoke(name) != true;
-        ExpandedBody[]? expanded = null;
         bool checkStrings = LiteralParity.NeedsStrings(contract, originalPe != null);
         bool completeCoverage = true;
         bool hasEmptyArrayAlloc = CalleeEquivalence.HasEmptyArrayAllocation(decoded);
@@ -97,7 +100,7 @@ static class IlCalls
                 : LiteralParity.Strings(contract, direct, imageBase, options, diagnosticSlot);
         else if (checkStrings || calls.Any(Local) && (calls.Any(CandidateOnly) || nativeTargets.Except(calls).Any()))
         {
-            expanded = CilClosure.Read(pe, handle, nativeTargets).ToArray();
+            expanded = Expand();
             static bool Complete(ExpandedBody b) => b.Contract.CompleteExtent && b.Contract.Calls.All(c => c.Candidates.Length == 1);
             bool IsStubThrowCtor(ExpandedBody b, CallSite c) =>
                 b.Path.Length != 0 && b.Decoded.IsNotImplementedStub(reader) &&
@@ -134,7 +137,7 @@ static class IlCalls
             }
         }
         var il = StraightLine(decoded);
-        List<Finding> findings = [.. repeated, .. completeCoverage ? ComponentParity.Compare(contract, direct, calls, imageBase) : [], .. AlignedCallParity.Compare(contract, aligned, imageBase, options), .. stringFindings];
+        List<Finding> findings = [.. repeated, .. ComponentParity.Compare(contract, direct, calls, imageBase, completeCoverage, Expand), .. AlignedCallParity.Compare(contract, aligned, imageBase, options), .. stringFindings];
         void Add(string code, string severity, ulong ip, string expected, string actual) => findings.Add(new(code, severity, $"0x{ip - imageBase:X8}", expected, actual, Reports.Fingerprint(new[] { contract.Key, code, expected, actual }), false));
         var names = rootNames;
         CalleeEquivalence.AddConstrainedCalls(decoded, reader, names, calls);
@@ -171,7 +174,11 @@ static class IlCalls
         bool stub = il is [{ Op: var ret }] && ret == OpCodes.Ret || il is [_, { Op: var throws }] && throws == OpCodes.Throw;
         if (completeCoverage && required.Length != 0 && contract.Calls.All(c => c.Result != null && c.Candidates.Length == 1)) compared?.Invoke("CALLEE_MISSING");
         foreach (var group in required)
-            if (completeCoverage && !Matches(group)) Add("CALLEE_MISSING", stub || Critical(group.Key) ? "HIGH" : "MEDIUM", group.First().Site, group.Key, "absent");
+        {
+            if (!completeCoverage || Matches(group)) continue;
+            string? transform = group.Count() == 1 ? MissingTransform(group.First(), group.Key, contract, direct, calls) : null;
+            Add("CALLEE_MISSING", stub || Critical(group.Key) || transform != null ? "HIGH" : "MEDIUM", group.First().Site, transform ?? group.Key, "absent");
+        }
         if (contract.Calls.All(c => c.IsRuntimeHelper || c.Result != null && c.Candidates.Length == 1))
         {
             if (completeEffects) compared?.Invoke("EXTRA_CRITICAL_CALL");
@@ -216,6 +223,34 @@ static class IlCalls
         if ((table?.Entries ?? RegistrationOrder.Native(contract)) is { } native && RegistrationOrder.Managed(il, names, native) is { } managed && !native.SequenceEqual(managed))
             Add(native.Length == managed.Length ? "DELEGATE_ORDER_MISMATCH" : "DELEGATE_MISSING", "HIGH", contract.Entry, System.Text.Json.JsonSerializer.Serialize(native), System.Text.Json.JsonSerializer.Serialize(managed));
         return findings.ToArray();
+    }
+
+    internal static string? MissingTransform(CallSite call, string target, MethodContract native, MethodContract cil, HashSet<string> closure)
+    {
+        if (NormalizeBcl(target) == "mscorlib.dll!System.String::Substring(System.Int32,System.Int32)->System.String" &&
+            call.Arguments is [{ Value.Origin: var source }, { Value: { Kind: "integer", Bits: 0 } }, { Value: { Kind: "integer", Bits: > 0 and < int.MaxValue } length }] &&
+            !closure.Any(t => t.Contains("!System.String::Substring(", StringComparison.Ordinal)) &&
+            native.Calls.FirstOrDefault(c => source == $"result:{c.Site:X}") is { Candidates: [var getter], Arguments: [{ Value.Origin: var receiver }] } &&
+            getter.Contains("::get_", StringComparison.Ordinal) && receiver.StartsWith("this.", StringComparison.Ordinal))
+        {
+            string setter = CallSite.Signature(getter).Replace("::get_", "::set_", StringComparison.Ordinal)
+                .Replace("()->System.String", "(System.String)->System.Void", StringComparison.Ordinal);
+            var writes = native.Calls.Where(c => c.Candidates is [var name] && CallSite.Signature(name) == setter &&
+                c.Arguments is [{ Value.Origin: var root }, _] && root == receiver).ToArray();
+            if (writes.Length == 2 && writes.Any(c => c.Arguments[1].Value?.Origin == $"result:{call.Site:X}") &&
+                cil.Calls.Count(c => c.Candidates is [var name] && name == setter && c.Arguments.FirstOrDefault()?.Value?.Origin == receiver) == 1)
+                return $"{target} (0, {length.Bits}) on {receiver}";
+        }
+        if (target == "UnityEngine.CoreModule.dll!UnityEngine.Mathf::Min(System.Int32,System.Int32)->System.Int32" &&
+            call.Arguments is [{ Value: { Kind: "integer", Bits: > 0 and < int.MaxValue } bound }, { Value: { Kind: "index offset", Origin: var input, Text: "+1" } }] &&
+            native.Calls.FirstOrDefault(c => input == $"result:{c.Site:X}") is { Candidates: [var producer], Result.Type: "System.Int32" } &&
+            cil.Calls.Where(c => c.Candidates is [var name] && name == CallSite.Signature(producer)).ToArray() is [var direct] &&
+            cil.Calls.Any(c => c.Candidates is [var name] && NormalizeBcl(name) == "mscorlib.dll!System.Int32::ToString()->System.String" &&
+                c.Arguments.FirstOrDefault()?.Value?.IntegerValue?.Origin == $"call:{direct.Site}") &&
+            !closure.Any(t => t.Contains("::Min(", StringComparison.Ordinal) || t.Contains("::Clamp(", StringComparison.Ordinal)) &&
+            !cil.NumericCompares.Any(c => c.IntConstant == (long)bound.Bits))
+            return $"{target} ({bound.Bits}, {CallSite.Signature(producer)} + 1)";
+        return null;
     }
 
     static MethodContract ReconcileForwarders(MethodContract native, MethodContract cil, Func<string, MethodContract?> resolve)

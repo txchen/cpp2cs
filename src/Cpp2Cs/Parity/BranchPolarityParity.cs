@@ -568,6 +568,55 @@ static class BranchPolarityParity
         return [.. result];
     }
 
+    internal static Finding? SpriteChoice(MethodContract native, MethodContract cil, CilBody body, ulong imageBase, IAbiLowering abi)
+    {
+        var sprite = abi.Argument(1, false).Register;
+        const string setter = "UnityEngine.UI.dll!UnityEngine.UI.Image::set_sprite(UnityEngine.Sprite)->System.Void";
+        const string compare = "mscorlib.dll!System.String::CompareTo(System.String)->System.Int32";
+        const string equal = "mscorlib.dll!System.String::op_Equality(System.String,System.String)->System.Boolean";
+        if (!native.CompleteExtent || native.OpaqueHandler || !cil.CompleteExtent ||
+            native.Calls.Where(c => c.Candidates is [setter]).ToArray() is not [var sink] ||
+            cil.Calls.Where(c => c.Candidates is [setter]).ToArray() is not [var use] ||
+            native.Blocks.FirstOrDefault(b => b.Instructions.Any(i => i.IP == sink.Site)) is not { } merge ||
+            merge.Instructions.TakeWhile(i => i.IP != sink.Site).Any(i => i.Mnemonic is not (Mnemonic.Mov or Mnemonic.Xor) ||
+                i.Op0Kind != OpKind.Register || i.Op0Register.GetFullRegister() == sprite)) return null;
+
+        var arms = native.Blocks.Where(b => b.Edges is [var e] && e.Target == merge.Start).ToArray();
+        if (arms.Length != 2) return null;
+        FieldAccess? Load(BasicBlock block) =>
+            block.Instructions is [{ Code: Code.Mov_r64_rm64 } mov, ..] && mov.Op0Register == sprite &&
+            block.Instructions.Skip(1).All(i => i.Mnemonic == Mnemonic.Jmp)
+                ? native.Fields.FirstOrDefault(f => f.Site == mov.IP && f.Receiver == "this" && f.Type == "UnityEngine.Sprite") : null;
+        if (Load(arms[0]) is not { } a || Load(arms[1]) is not { } b || a.Field == b.Field || a.DeclaringType != b.DeclaringType) return null;
+
+        var il = body.Instructions;
+        int end = Array.FindIndex(il, i => (ulong)i.Offset == use.Site);
+        if (end < 7 || il[(end - 7)..end] is not [var test, { Op.Name: "brtrue.s" or "brtrue" or "brfalse" or "brfalse.s", Targets: [var taken] } branch,
+            { Op.Name: "ldarg.0" }, { Op.Name: "ldfld" } left, { Op.Name: "br" or "br.s", Targets: [var exit] },
+            { Op.Name: "ldarg.0" } rightStart, { Op.Name: "ldfld" } right] || taken != rightStart.Offset || exit != il[end].Offset ||
+            cil.Calls.FirstOrDefault(c => c.Site == (ulong)test.Offset) is not { Candidates: [var predicate], Arguments: [{ Value.Origin: var arg }, { Value: { Kind: "usage", Text: var literal } }] } ||
+            CalleeEquivalence.NormalizeBcl(predicate) != equal || !arg.StartsWith("arg", StringComparison.Ordinal)) return null;
+        var comparisons = native.Calls.Where(c => c.Candidates is [var name] && CalleeEquivalence.NormalizeBcl(name) == compare &&
+            c.Arguments is [{ Value.Origin: var root }, { Value: { Kind: "usage", Text: var text } }] && root == arg && text == literal);
+        if (comparisons.ToArray() is not [var call] ||
+            native.Blocks.FirstOrDefault(x => x.Instructions.Any(i => i.IP == call.Site)) is not { Instructions: [.., var invoke,
+                { Mnemonic: Mnemonic.Test, Op0Register: Register.EAX, Op1Register: Register.EAX }, { Mnemonic: Mnemonic.Je or Mnemonic.Jne } jump] } guard ||
+            invoke.IP != call.Site) return null;
+
+        var blocks = native.Flow.ToDictionary(x => x.Start);
+        bool Reaches(ulong start, FieldAccess f) => MayReach(blocks, start, f.Site, guard.Start);
+        var (yes, no) = jump.Mnemonic == Mnemonic.Je ? (jump.NearBranchTarget, jump.NextIP) : (jump.NextIP, jump.NearBranchTarget);
+        if (Reaches(yes, a) == Reaches(yes, b) || Reaches(yes, a) != Reaches(no, b) || Reaches(yes, b) != Reaches(no, a)) return null;
+        var (expected, other) = Reaches(yes, a) ? (a, b) : (b, a);
+        var (whenTrue, whenFalse) = branch.Op == OpCodes.Brtrue || branch.Op == OpCodes.Brtrue_S ? (right, left) : (left, right);
+        bool Matches(CilInstruction i, FieldAccess f) => cil.Fields.Any(g => g.Site == (ulong)i.Offset && g.Receiver == f.Receiver &&
+            g.DeclaringType == f.DeclaringType && g.Field == f.Field && g.Type == f.Type);
+        if (!Matches(whenTrue, other) || !Matches(whenFalse, expected)) return null;
+        string before = $"{arg} == {literal}: {setter} from this.{expected.Field}";
+        return new("BRANCH_POLARITY_MISMATCH", "HIGH", $"0x{jump.IP - imageBase:X8}", before, $"this.{other.Field}",
+            Reports.Fingerprint(new[] { native.Key, "BRANCH_POLARITY_MISMATCH", before, other.Field }), false);
+    }
+
     internal static bool MayReach(Dictionary<ulong, ContractBlock> blocks, ulong start, ulong targetSite, ulong stopBlock)
     {
         HashSet<ulong> visited = [];

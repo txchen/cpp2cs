@@ -17,6 +17,8 @@ static class ReturnParity
             if (!blocks.TryGetValue(start, out var block)) return null;
             if (block.Edges.Length == 0)
             {
+                if (type == "System.Boolean" && body.Predicates.Any(p => p.IsNullTrap &&
+                    (p.Condition == Iced.Intel.Mnemonic.Je ? p.Taken : p.Fallthrough) == start)) continue;
                 var result = body.Returns.FirstOrDefault(r => r.Site == block.Sites.LastOrDefault());
                 if (result?.Type != type || IntegralValue.Read(storage, result.Value) is not decimal value) return null;
                 values.Add(start, value);

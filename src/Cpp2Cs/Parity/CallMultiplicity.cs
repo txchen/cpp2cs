@@ -4,6 +4,54 @@ namespace Cpp2Cs;
 
 static class CallMultiplicity
 {
+    internal static Finding? PositionReadback(MethodContract native, MethodContract cil, ulong imageBase, Func<ExpandedBody[]>? expand = null)
+    {
+        const string transform = "UnityEngine.CoreModule.dll!UnityEngine.Component::get_transform()->UnityEngine.Transform";
+        const string setter = "UnityEngine.CoreModule.dll!UnityEngine.Transform::set_position(UnityEngine.Vector3)->System.Void";
+        const string getter = "UnityEngine.CoreModule.dll!UnityEngine.Transform::get_position()->UnityEngine.Vector3";
+        if (native.OpaqueHandler || !cil.CompleteExtent || cil.OpaqueHandler ||
+            native.Calls.Where(c => c.Candidates is [setter]).ToArray() is not [var first, var second] ||
+            cil.Calls.Where(c => c.Candidates is [setter]).ToArray() is not [var only] ||
+            ControlFlow.HasCycle(native.Flow) || ControlFlow.HasCycle(cil.Flow) ||
+            cil.Calls.Any(c => c.Candidates is not [var name] || name.Contains("::SetPositionAndRotation(", StringComparison.Ordinal))) return null;
+        if (!native.CompleteExtent && !native.Fragments.Any(f => first.Site >= imageBase + f.Begin && second.Site < imageBase + f.End &&
+            first.Site < second.Site)) return null;
+        static string? Receiver(CallSite call) => call.Arguments.FirstOrDefault(a => a.Role == "receiver")?.Value?.Origin;
+        static bool OnSelf(MethodContract m, CallSite write, bool managed) => m.Calls.Any(c => c.Candidates is [transform] &&
+            Receiver(c) == "this" && Receiver(write) == (managed ? $"call:{c.Site}" : $"result:{c.Site:X}"));
+        if (!OnSelf(native, first, false) || !OnSelf(native, second, false) || !OnSelf(cil, only, true) ||
+            native.Calls.Where(c => c.Candidates is [getter] && Receiver(c) == Receiver(second)).ToArray() is not [var read]) return null;
+
+        var blocks = native.Flow.ToDictionary(b => b.Start);
+        bool Dominates(ulong start, ulong end)
+        {
+            var from = native.Flow.FirstOrDefault(b => b.Sites.Contains(start));
+            if (from == null || !BranchPolarityParity.MayReach(blocks, native.Entry, end, ulong.MaxValue)) return false;
+            return from.Sites.Contains(end) ? start < end : !BranchPolarityParity.MayReach(blocks, native.Entry, end, from.Start);
+        }
+        if (!Dominates(read.Site, second.Site) || !native.Calls.Any(c => c.Candidates is [var name] && Receiver(c) == "this" &&
+            c.Result?.Type == "System.Void" && cil.Calls.Any(p => p.Candidates.Contains(CallSite.Signature(name)) && Receiver(p) == "this") &&
+            Dominates(first.Site, c.Site) && Dominates(c.Site, read.Site))) return null;
+        var flow = cil.Flow.ToDictionary(b => b.Start);
+        bool OnWritePath(CallSite call)
+        {
+            var block = cil.Flow.FirstOrDefault(b => b.Sites.Contains(call.Site));
+            var write = cil.Flow.FirstOrDefault(b => b.Sites.Contains(only.Site));
+            return block == null || write == null ||
+                BranchPolarityParity.MayReach(flow, block.Start, only.Site, ulong.MaxValue) ||
+                BranchPolarityParity.MayReach(flow, write.Start, call.Site, ulong.MaxValue);
+        }
+        bool NeedsBody(CallSite c, bool root) => c.Candidates is [var name] && name != setter && name != transform && name != getter &&
+            !name.StartsWith("UnityEngine.CoreModule.dll!UnityEngine.Vector3::op_", StringComparison.Ordinal) &&
+            name != "UnityEngine.CoreModule.dll!UnityEngine.Object::op_Implicit(UnityEngine.Object)->System.Boolean" &&
+            (!root || OnWritePath(c));
+        if (!CilClosure.CoversHelpers(native, cil, expand?.Invoke(), NeedsBody, c => c.Candidates is [var name] &&
+            (name == setter || name.Contains("::SetPositionAndRotation(", StringComparison.Ordinal)))) return null;
+        string expected = $"{setter}: two writes to this.transform with a position read between them";
+        return new("CALLEE_MISSING", "HIGH", $"0x{second.Site - imageBase:X8}", expected, "1 call",
+            Reports.Fingerprint(new[] { native.Key, "CALLEE_MISSING", expected }), false);
+    }
+
     public static Finding[] Compare(MethodContract native, ulong imageBase, MethodContract cil, CilBody body, CallNames names, ParityOptions? options)
     {
         if (!native.CompleteExtent || native.Calls.Length < 2 || native.Flow.Length == 0) return [];
