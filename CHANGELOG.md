@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.39.0
+
+- Add `--ledger` to `verify` and `check-method`. Flag stale decisions when the candidate IL hash changes. Use `ledger validate`, `ledger record` and `ledger prune` to manage decisions.
+- Reduce false positives for guarded dictionary reads, scalar math, remainders and null checks. Regenerate parity baselines for normalization revision 5.
+- Extend static parity and dynamic checks for constructors, derived classes, structs and static singletons.
+- Audit tight sprite outlines and serialized package fields. Check Unity 6 URP 2D projects for disabled Freeform tessellation, ignored falloff offsets, lost Point light cookies and broken renderer feature bindings.
+
 ## 0.38.0
 
 - Extend `verify-dynamic` to read constant data and follow concrete virtual calls through guest class tables on Win64 and ARM64.
