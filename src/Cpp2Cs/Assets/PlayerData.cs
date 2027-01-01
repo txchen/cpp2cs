@@ -37,7 +37,7 @@ sealed record RuntimeInitCallback(string Assembly, string Namespace, string Clas
 
 sealed record SerializedFieldValue(string Kind, string YamlValue, int PPtrFileId = 0);
 
-sealed class PlayerData
+sealed partial class PlayerData
 {
     static readonly Dictionary<uint, string> CommonStrings = new()
     {
@@ -70,7 +70,7 @@ sealed class PlayerData
         [1121] = "m_PrefabInstance", [1138] = "m_PrefabAsset", [1152] = "FileSize", [1161] = "Hash128"
     };
 
-    readonly record struct TypeTreeNode(string Type, string Name, int MetaFlag);
+    readonly record struct TypeTreeNode(string Type, string Name, int MetaFlag, TypeTreeNode[]? Children = null, int Size = -1);
     readonly record struct TypeEntry(int ClassId, TypeTreeNode[]? Nodes);
     readonly record struct PendingBehaviour(long PathId, string ScriptFile, long ScriptId, Dictionary<string, SerializedFieldValue>? Fields);
 
@@ -167,6 +167,7 @@ sealed class PlayerData
             else if (mb.Fields is { Count: > 0 }) data.MonoBehaviours.Add(key, mb.Fields);
         }
         data.AmbiguousMatches += ambiguous.Count;
+        data.ResolveMigrationAssets();
         data.objectNames.Clear();
         data.objectNames.TrimExcess();
         data.monoScripts.Clear();
@@ -256,7 +257,7 @@ sealed class PlayerData
 
         var r = new SpriteReader(file.Slice(48, metadataSize), big);
         string unityVersion = r.TerminatedString();
-        r.Take(4);      // targetPlatform
+        int platform = r.Int();
         bool enableTypeTree = r.Byte() != 0;
 
         int typeCount = r.Count(23);
@@ -274,7 +275,7 @@ sealed class PlayerData
                 var rawNodes = r.Take(nodeCount * 32);
                 var strBuf = r.Take(stringLen).Span;
                 r.Array(4); // m_TypeDependencies
-                if (classId == 114 && nodeCount != 0) nodes = ParseTypeTree(rawNodes.Span, strBuf, nodeCount, big);
+                if ((classId == 114 || auditIds != null && classId == 47) && nodeCount != 0) nodes = ParseTypeTree(rawNodes.Span, strBuf, nodeCount, big);
             }
             types[i] = new(classId, nodes);
         }
@@ -320,8 +321,11 @@ sealed class PlayerData
             var type = types[obj.TypeIndex];
             try
             {
-                if (type.ClassId == 114 && type.Nodes == null) continue;
-                int length = type.ClassId is 28 or 89 or 147 or 300 or 115 or 114 ? obj.Size : Math.Min(obj.Size, 260);
+                bool strippedBehaviour = type.ClassId == 114 && type.Nodes == null;
+                if (strippedBehaviour && auditIds == null) continue;
+                int length = strippedBehaviour ? Math.Min(obj.Size, 2048) :
+                    type.ClassId is 28 or 89 or 147 or 300 or 115 or 114 || auditIds != null && type.ClassId is 21 or 47 or 116
+                        ? obj.Size : Math.Min(obj.Size, 260);
                 var slice = file.Slice(dataOffset + obj.Offset, length);
                 var reader = new SpriteReader(slice, big);
                 switch (type.ClassId)
@@ -339,12 +343,30 @@ sealed class PlayerData
                         RuntimeInits.AddRange(ReadRuntimeInitManager(reader));
                         break;
                     case 115: // MonoScript
-                        if (TryReadMonoScript(reader, out string asm, out string cls, out string ns))
-                            monoScripts[(sourceName, obj.PathId)] = (PlayerAssetChecks.NormalizeAssemblyName(asm), cls, ns);
+                        if (TryReadMonoScript(reader, out string asm, out string cls, out string ns, out int order))
+                        {
+                            var identity = (PlayerAssetChecks.NormalizeAssemblyName(asm), cls, ns);
+                            monoScripts[(sourceName, obj.PathId)] = identity;
+                            if (auditIds != null && asm.Length != 0) scriptOrders[new(sourceName, obj.PathId)] = order;
+                        }
                         break;
                     case 114: // MonoBehaviour
-                        if (ReadMonoBehaviour(reader, sourceName, obj.PathId, type.Nodes!, scriptFiles) is { } mb)
+                        if (type.Nodes != null && ReadMonoBehaviour(reader, sourceName, obj.PathId, type.Nodes, scriptFiles) is { } mb)
                             pendingMonoBehaviours.Add(mb);
+                        if (auditIds != null)
+                            ReadMigrationAsset(new(slice, big), sourceName, obj.PathId, scriptFiles, unityVersion, type.Nodes);
+                        break;
+                    case 116 when auditIds != null:
+                        ReadMonoManager(reader, sourceName, scriptFiles, unityVersion);
+                        break;
+                    case 47 when auditIds != null:
+                        ReadQuality(reader, sourceName, scriptFiles, unityVersion, platform, type.Nodes);
+                        break;
+                    case 21 when auditIds != null:
+                        string material = ReadString(reader);
+                        if (material.Length == 0) break;
+                        objectNames[(sourceName, obj.PathId)] = material;
+                        ReadMaterial(reader, sourceName, scriptFiles, unityVersion, material);
                         break;
                     default:
                         // Capture m_Name for other named assets (Sprites, Materials, TextAssets, etc.)
@@ -373,19 +395,27 @@ sealed class PlayerData
         return s;
     }
 
-    static TypeTreeNode[] ParseTypeTree(ReadOnlySpan<byte> raw, ReadOnlySpan<byte> strBuf, int count, bool big)
+    static TypeTreeNode[] ParseTypeTree(ReadOnlySpan<byte> raw, ReadOnlySpan<byte> strBuf, int count, bool big, int level = 1)
     {
         List<TypeTreeNode> nodes = [];
         for (int i = 0; i < count; i++)
         {
             var n = raw.Slice(i * 32, 32);
-            if (n[2] != 1) continue;
+            if (n[2] != level) continue;
             uint typeOff = big ? BinaryPrimitives.ReadUInt32BigEndian(n[4..]) : BinaryPrimitives.ReadUInt32LittleEndian(n[4..]);
             uint nameOff = big ? BinaryPrimitives.ReadUInt32BigEndian(n[8..]) : BinaryPrimitives.ReadUInt32LittleEndian(n[8..]);
             int metaFlag = big ? BinaryPrimitives.ReadInt32BigEndian(n[20..]) : BinaryPrimitives.ReadInt32LittleEndian(n[20..]);
             string name = ResolveTypeString(strBuf, nameOff);
             if (nodes.Count == 0 && name is "m_GameObject" or "m_Enabled" or "m_Script" or "m_Name") continue;
-            nodes.Add(new(ResolveTypeString(strBuf, typeOff), name, metaFlag));
+            TypeTreeNode[]? children = null;
+            if (level == 1 && name is "m_FaceInfo" or "m_QualitySettings")
+            {
+                int end = i + 1;
+                while (end < count && raw[end * 32 + 2] > level) end++;
+                children = ParseTypeTree(raw[((i + 1) * 32)..], strBuf, end - i - 1, big, name == "m_FaceInfo" ? 2 : 4);
+            }
+            int size = big ? BinaryPrimitives.ReadInt32BigEndian(n[12..]) : BinaryPrimitives.ReadInt32LittleEndian(n[12..]);
+            nodes.Add(new(ResolveTypeString(strBuf, typeOff), name, metaFlag, children, size));
         }
         return [.. nodes];
     }
@@ -400,13 +430,14 @@ sealed class PlayerData
         return end < 0 ? "" : Encoding.UTF8.GetString(local.Slice(start, end));
     }
 
-    static bool TryReadMonoScript(SpriteReader r, out string assemblyName, out string className, out string ns)
+    static bool TryReadMonoScript(SpriteReader r, out string assemblyName, out string className, out string ns, out int order)
     {
+        order = 0;
         assemblyName = ""; className = ""; ns = "";
         try
         {
             ReadString(r); // m_Name
-            r.Int();       // m_ExecutionOrder
+            order = r.Int();
             r.Take(16);    // m_PropertiesHash
             className = ReadString(r);
             ns = ReadString(r);

@@ -111,10 +111,10 @@ static class AssetCommands
             {
                 items.Add(new(Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/'), id, detail));
             }
-            var audit = repair ? null : new UnityAssetAudit(root, files, addressablesSpec, Add, packageCache);
+            var audit = repair ? null : new UnityAssetAudit(root, files, addressablesSpec, Add, packageCache, playerOriginal);
             if (audit != null)
             {
-                ShaderAudit.Check(files, Add, audit.Sources, root, original, ui.Shaders);
+                ShaderAudit.Check(files, Add, audit.Sources, root, original, ui.Shaders, audit);
                 if (portability) PortabilityAudit.Check(root, audit.Sources, Add);
             }
             var shaderSources = repair ? GuidRemap.ShaderSources(rawFiles) : null;

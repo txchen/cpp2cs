@@ -4,7 +4,7 @@
 
 `repair-assets` and `audit-assets` work on IL2CPP recoveries, Mono games and standalone Unity projects. They do not require native IL2CPP binaries or Unity Editor.
 
-For a read-only audit, skip step 1. Use `cpp2cs audit-assets --project DIR --report -` or `--json`. Parse stdout as one AssetReport on exit 0 or 2. Do not combine stdout with `--write-manifest`. Add `--original DIR` for texture format evidence. Add `--portability` before WebGL, Android or iOS work.
+For a read-only audit, skip step 1. Use `cpp2cs audit-assets --project DIR --report -` or `--json`. Parse stdout as one AssetReport on exit 0 or 2. Do not combine stdout with `--write-manifest`. Add `--original DIR` for [retail migration](#retail-migration) and texture format checks. Add `--portability` before WebGL, Android or iOS work.
 
 1. Run `cpp2cs repair-assets --raw raw-project --out repaired-project --code work/src --identity-map work/script-identity-map.json --original player-data [--guid-remap remaps.json] --report repairs.json`. Select a new or empty output directory. Pass `--dry-run` (omitting `--out`) to preview every repair in `--report repairs.json` without copying or modifying project files. Use source from the same recovery as the map. Omit the code options to keep existing scripts. Omit the original directory to skip Sprite padding, HDR EXR decoding, TMP atlas reconstruction, ResourceManager path restoration and MonoBehaviour field restoration.
 2. Run `cpp2cs audit-assets --project repaired-project [--original player-data] [--built-data built-player-data] [--package-cache DIR] [--shim-dir Assets/Shims] [--addressables-spec spec.json] [--write-manifest manifest.json | --verify-manifest manifest.json] --report audit.json`. Keep the audit report outside the project. Pass `--package-cache DIR` to index external UPM package `.asmdef`, `.cs.meta` and `.dll.meta` files when `Library/PackageCache` is absent. On exit 2, use each item's project-relative path to locate the finding.
@@ -54,6 +54,19 @@ For LZMA bundles, unpack the data with Unity `WebExtract`. Give the serialized `
 | Manual or agent triage | `SPINE_PMA_ALPHA_IS_TRANSPARENCY`, `TEXTURE3D_ZERO_FLIPBOOK`, `WAV_INVALID_HEADER`, `SHIM_SCRIPT_AMBIGUOUS`, `SHIM_FIELD_UNREAD`, `CLIP_TRANSITION_EARLY_END`, `MANIFEST_FILE_MISSING`, `MANIFEST_HASH_MISMATCH`, `MANIFEST_UNEXPECTED_FILE` |
 | Manual or agent triage | `UNITY_OBJECT_NEW`, `UNITY_FINALIZER_API`, `SHADER_NON_MODIFIABLE_TEXTURE_MISSING`, `LOCALIZATION_SHARED_DATA_MISSING`, `PHYSICS2D_BARE_EDGE_SEAMS`, `TMP_CJK_MISSING_GLYPHS` |
 | [URP 2D migration](unity-6-gates.md#urp-2d-migration) | `URP_FREEFORM_TESSELLATION_DISABLED`, `URP_LIGHT2D_FALLOFF_OFFSET_IGNORED`, `URP_POINT_LIGHT_COOKIE_MIGRATION_LOSS`, `URP_RENDERER_FEATURE_UNBOUND` |
+| [Retail migration](#retail-migration) | `MONOSCRIPT_EXECUTION_ORDER_DRIFT`, `TMP_FONT_FACEINFO_DRIFT`, `QUALITY_PIPELINE_ASSET_DRIFT`, `MATERIAL_SHADER_KEYWORD_DRIFT` |
+| [Metadata drift](#metadata-drift) | `SPRITE_OUTLINE_CLIPPED`, `PREFAB_UNCONSUMED_PACKAGE_FIELD`, `LUT_INVALID_IMPORT_SETTINGS`, `TEXTURE_LINEAR_MARKED_SRGB`, `RENDERING_LAYER_MASK_ZERO` |
+
+### Retail migration
+
+Run `cpp2cs audit-assets --project DIR --original PLAYER_DATA --require-original-coverage --report audit.json`. Use the same player build and matching package sources. Check [original coverage](#check-original-coverage) before triage.
+
+- `MONOSCRIPT_EXECUTION_ORDER_DRIFT`: Compare the signed order in the matching source metadata. For absent metadata, check removed scripts and DLL replacements before restoring an order.
+- `TMP_FONT_FACEINFO_DRIFT`: Check the named face and each changed metric. Test line breaks and baselines with the actual font size. A valid atlas does not prove correct layout.
+- `QUALITY_PIPELINE_ASSET_DRIFT`: Check every enabled tier on the player platform. Follow the reported pipeline to its actual HDR setting, renderer list and default slot. Keep platform-specific tiers separate.
+- `MATERIAL_SHADER_KEYWORD_DRIFT`: Check the shader and include pragmas for each enabled keyword. Compare texture slots with the original material. The keyword check also runs without `--original`.
+
+Review unsupported layouts and ambiguous matches separately. The stripped layout checks target Unity 2020.3, TMP 1.1.0 and URP asset version 6. Check binary pipelines, binary renderers and shader variants with missing includes manually. Rerun the audit after repairs.
 
 ### Metadata drift
 
@@ -87,7 +100,6 @@ When porting 2D Unity builds from Windows x64 to arm64 or WebGL (Wasm), audit th
 - **Shader textures:** Supply original `.shader` and `.shader.meta` files under `--original`. Preserve each non-modifiable property and texture reference.
 - **WAV:** For PCM and IEEE float, check complete frames and `smpl` bounds: `start < end <= dataBytes / blockAlign`.
 
-- **`audit-assets` vs `repair-assets`:** `audit-assets` is strictly read-only and exits 2 when findings exist. `repair-assets` stages a copy and fixes supported defects (exiting 0). `repair-assets --dry-run` checks the exact repair pipeline without copying or modifying files. With `--original`, `audit-assets` also reports `TMP_ATLAS_MISSING`, `RESOURCE_PATH_MISPLACED` and `MONOBEHAVIOUR_FIELD_DROPPED`.
 - **Runtime `AddComponent` animation receivers:** `audit-assets` suppresses `ANIM_EVENT_MISSING_RECEIVER` when project C# scripts attach a compatible receiver via `AddComponent` (or a generic wrapper around `AddComponent`). Remaining items indicate a missing method name or an incompatible parameter signature.
 - **Missing `Library/PackageCache`:** `audit-assets` recognizes built-in script GUIDs for `com.unity.ugui` and `com.unity.textmeshpro` when the project declares those packages. For other packages, point `--package-cache` to a project's `Library/PackageCache` after Unity resolves its dependencies, or to a symlink-free package directory with `package.json`. Avoid Editor directories that contain symlinks. The audit resolves the `--package-cache` path. It rejects any symlink or other reparse point it encounters during the scan, before it filters packages by dependency. Within the project, `Packages`, `Library` and `Library/PackageCache` must not be symlinks.
 - **Stale material properties:** Switching a material away from a shader such as `Standard` leaves unused entries in `m_SavedProperties`. When the active shader body is complete, `MATERIAL_SHADER_PROP_MISSING` reports only undeclared properties that the shader code or bracketed render state actually references. When body evidence is incomplete (for example, an unresolved `#include` or `UsePass`), it falls back to reporting undeclared saved properties without proving use.

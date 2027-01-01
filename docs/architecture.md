@@ -164,6 +164,7 @@ With `--original`, the audit adds `originalCoverage`. Count named player contain
 | No automatic repair | SHADER_PROPERTY_TYPE_MISMATCH |
 | No automatic repair | SPRITE_OUTLINE_CLIPPED, PREFAB_UNCONSUMED_PACKAGE_FIELD |
 | No automatic repair | URP_FREEFORM_TESSELLATION_DISABLED, URP_LIGHT2D_FALLOFF_OFFSET_IGNORED, URP_POINT_LIGHT_COOKIE_MIGRATION_LOSS, URP_RENDERER_FEATURE_UNBOUND |
+| No automatic repair | MONOSCRIPT_EXECUTION_ORDER_DRIFT, TMP_FONT_FACEINFO_DRIFT, QUALITY_PIPELINE_ASSET_DRIFT, MATERIAL_SHADER_KEYWORD_DRIFT |
 | No automatic repair | LUT_INVALID_IMPORT_SETTINGS, TEXTURE_LINEAR_MARKED_SRGB, RENDERING_LAYER_MASK_ZERO |
 | SPRITE_PADDING | SPRITE_ATLAS_PADDING_LOST |
 | OGG_HEADER_CRC | AUDIO_OGG_CHANNEL_OR_CRC |
@@ -182,6 +183,15 @@ With `--original`, the audit adds `originalCoverage`. Count named player contain
 | No automatic repair | DUMMY_SHADER_PRESENT, MATERIAL_SHADER_PROP_MISSING, TILE_EMPTY_SPRITE, SHADER_FIND_MISSING, SHADER_RUNTIME_KEYWORD_STRIPPED, MATERIAL_ALPHATEST_CUTOFF_ONE, SHADER_DOUBLE_VERTEX_COLOR, SHADER_SPRITE_MISSING_RENDERER_COLOR, SHADER_UI_MISSING_PER_RENDERER_DATA |
 | No automatic repair | ANIM_EVENT_MISSING_RECEIVER, UNITY_EVENT_BROKEN_BINDING, UNITY_EVENT_MISSING_ASSEMBLY, CONTROLLER_BROKEN_REF, ADDRESSABLE_GUID_MISSING, QUALITY_STANDALONE_MISMATCH, RUNTIME_INIT_ON_LOAD_MISSING |
 | No automatic repair | SPINE_PMA_ALPHA_IS_TRANSPARENCY, TEXTURE3D_ZERO_FLIPBOOK, WAV_INVALID_HEADER, SHIM_SCRIPT_AMBIGUOUS, SHIM_FIELD_UNREAD, CLIP_TRANSITION_EARLY_END, MANIFEST_FILE_MISSING, MANIFEST_HASH_MISMATCH, MANIFEST_UNEXPECTED_FILE |
+
+The retail migration checks use the audit reader only. Resolve player pointers by serialized file and path ID. Keep the bundle node in the file identity. Use the target platform in the serialized header, not the host OS. Compare text YAML within one document. Select embedded packages before the local cache and the external cache. Do not write package paths outside the project in reports.
+
+- `MONOSCRIPT_EXECUTION_ORDER_DRIFT` (HIGH): Read MonoScript (115) orders. Use the MonoManager (116) script list when available. Match assembly, namespace and class to a source file and its MonoImporter. Report changed orders, including changes from zero. Report missing source metadata separately for nonzero orders. Skip conflicting orders and duplicate source identities.
+- `TMP_FONT_FACEINFO_DRIFT`: Match a TMP_FontAsset by script identity and unique player name. Compare point size, scale, line height, ascent and descent (HIGH), cap line, mean line and baseline (MEDIUM). Ignore differences up to the greater of 0.0001 and 0.001% of the absolute player value. Group changes by face.
+- `QUALITY_PIPELINE_ASSET_DRIFT` (HIGH): Read QualitySettings (47). Exclude tiers disabled for the player platform. Match by name, then by position for a renamed tier in equal-length lists. Compare the platform default, resolve the custom pipeline or graphics fallback, then compare HDR, default renderer, renderer names and types by slot. A pipeline rename alone is not evidence of drift.
+- `MATERIAL_SHADER_KEYWORD_DRIFT` (MEDIUM): Match each material shader by GUID and file ID. Check enabled keywords against the union of the program and include declarations. Exclude Unity built-ins, dummy shaders, unresolved includes and UsePass. With player data, compare unique Material (21) names and texture slots. Check null bindings and resolved texture names. Do not compare player path IDs to project file IDs.
+
+Read supported type-tree fields for nested face data, pipelines and fixed-size quality fields. For stripped data, use the Unity 2020.3 MonoManager and QualitySettings layouts, TMP serialization 1.1.0 and URP asset version 6. Read at most 2048 bytes of a stripped MonoBehaviour. A decoded container does not guarantee support for every object layout.
 
 Report metadata drift at the binding site. Include priority in `detail`, not a new schema field. Require one live Texture2D importer per GUID. Ignore missing settings and disabled platform overrides.
 

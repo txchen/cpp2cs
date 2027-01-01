@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -89,24 +88,22 @@ public static class ShaderAudit
         Check(files, finding, CSharpCompilation.Create("ShaderSources", files.Where(path => Ends(path, ".cs"))
             .Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), path: path))), null);
 
-    internal static void Check(string[] files, Action<string, string, string> finding, CSharpCompilation sources, string? root, string? original = null, HashSet<string>? uiShaders = null)
+    internal static void Check(string[] files, Action<string, string, string> finding, CSharpCompilation sources, string? root, string? original = null, HashSet<string>? uiShaders = null, UnityAssetAudit? audit = null)
     {
         var paths = files.ToHashSet(StringComparer.Ordinal);
-        string[] packages = root == null ? [] : InstalledPackageFiles(root).ToArray();
+        var folders = audit?.Packages ?? (root == null ? [] : BuiltInPackageGuids.SelectProjectPackages(root, null));
+        var packages = folders.SelectMany(p => p.Files).ToArray();
         paths.UnionWith(packages);
         var shaders = files.Where(path => Ends(path, ".shader")).AsParallel().Select(path => ReadShader(path, paths)).ToArray();
         uiShaders ??= UnityAssetAudit.UiBindings(files).Shaders;
         var bound = shaders.Where(s => uiShaders.Contains(s.Guid)).GroupBy(s => s.Guid, StringComparer.OrdinalIgnoreCase)
             .Where(g => g.Count() == 1).Select(g => g.Single().Path).ToHashSet(StringComparer.Ordinal);
         if (original != null) CheckTextures(original, shaders, paths, finding);
-        var shaderNames = shaders.Select(s => s.Name)
-            .Concat(packages.Where(path => Ends(path, ".shader")).Select(path => ReadShader(path, paths).Name))
-            .OfType<string>().ToHashSet(StringComparer.Ordinal);
-        ILookup<string, string>? packageIncludes = root == null ? null : packages
-            .Select(path => (Path: path, Parts: Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar)))
-            .Where(entry => entry.Parts is ["Library", "PackageCache", _, ..])
-            .ToLookup(entry => "Packages/" + entry.Parts[2].Split('@', 2)[0] + "/" + string.Join('/', entry.Parts.Skip(3)),
-                entry => entry.Path, StringComparer.Ordinal);
+        var installedShaders = packages.Where(path => Ends(path, ".shader")).Select(path => ReadShader(path, paths)).ToArray();
+        var shaderNames = shaders.Concat(installedShaders).Select(s => s.Name).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        var packageIncludes = folders.SelectMany(p => p.Files.Select(file =>
+            (Key: $"Packages/{p.Name}/{Path.GetRelativePath(p.Directory, file).Replace('\\', '/')}", Path: file)))
+            .ToLookup(entry => entry.Key, entry => entry.Path, StringComparer.Ordinal);
         string? Resolve(string source, string include)
         {
             if (Path.IsPathRooted(include)) return null;
@@ -137,10 +134,14 @@ public static class ShaderAudit
                     runtimeKeywords.Add(value);
             }
         }
+        var keywords = new Dictionary<string, Lazy<HashSet<string>?>>(StringComparer.Ordinal);
+        foreach (var shader in installedShaders)
+            keywords[shader.Path] = new(() => MaterialKeywords(shader, ShaderPrograms.Read(shader.Path, shader.Text, Resolve)));
         var rawUsages = new Dictionary<string, (Shader Shader, bool Complete, HashSet<string> Ids, (string ShaderName, string PassName)[] UsePasses, Dictionary<string, PassUsage> NamedPasses)>(StringComparer.Ordinal);
         foreach (var shader in shaders)
         {
             var programs = ShaderPrograms.Read(shader.Path, shader.Text, Resolve);
+            keywords[shader.Path] = new(() => MaterialKeywords(shader, programs));
             CheckSemantics(shader, programs, runtimeKeywords, bound.Contains(shader.Path), finding);
             var ids = new HashSet<string>(StringComparer.Ordinal);
             foreach (var program in programs)
@@ -186,6 +187,10 @@ public static class ShaderAudit
         }
         var assigned = shaders.Where(s => s.Guid.Length != 0).GroupBy(s => s.Guid, StringComparer.OrdinalIgnoreCase)
             .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => shaderUsages[g.Single().Path], StringComparer.OrdinalIgnoreCase);
+        var byGuid = shaders.Concat(installedShaders).Where(s => s.Guid.Length != 0)
+            .GroupBy(s => s.Guid, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() == 1)
+            .ToDictionary(g => g.Key, g => keywords[g.Single().Path], StringComparer.OrdinalIgnoreCase);
+        var materials = new ConcurrentDictionary<string, (string Path, string Body)>(StringComparer.Ordinal);
         var counts = new ConcurrentDictionary<string, int>();
         Parallel.ForEach(files, path =>
         {
@@ -205,9 +210,13 @@ public static class ShaderAudit
                     }
                     continue;
                 }
-                var reference = Regex.Match(doc, @"(?m)^[ \t]*m_Shader:[ \t]*\{([^}\r\n]*)\}");
-                var fields = reference.Groups[1].Value;
+                string fields = UnityAssetAudit.Mapping(doc, "m_Shader");
                 var guid = Regex.Match(fields, @"\bguid:\s*([\da-fA-F]{32})\b").Groups[1].Value;
+                if (Regex.IsMatch(fields, @"\bfileID:\s*4800000\b") && byGuid.TryGetValue(guid, out var declared) &&
+                    declared.Value is { } variants)
+                    UnityAssetAudit.CheckKeywords(path, doc, variants, finding);
+                if (audit?.RetailMaterialName(doc) is { } name && !materials.TryAdd(name, (path, doc)))
+                    materials[name] = ("", "");
                 var usage = Regex.IsMatch(fields, @"\bfileID:\s*-?[1-9]\d*\b") ? assigned.GetValueOrDefault(guid) : null;
                 var shader = usage?.Shader;
                 CheckCutoff(path, doc, shader, finding);
@@ -218,43 +227,20 @@ public static class ShaderAudit
             }
             foreach (var shader in referenced) counts.AddOrUpdate(shader, 1, (_, count) => count + 1);
         });
+        foreach (var (name, material) in materials)
+            if (material.Path.Length != 0) audit!.CheckTextureSlots(name, material.Path, material.Body, finding);
         foreach (var shader in shaders.Where(s => s.Dummy))
             finding(shader.Path, "DUMMY_SHADER_PRESENT", $"Dummy shader {shader.Name}. Referencing materials: {counts.GetValueOrDefault(shader.Path)}.");
     }
 
     static bool Ends(string path, string suffix) => path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
 
-    static IEnumerable<string> InstalledPackageFiles(string root)
+    static HashSet<string>? MaterialKeywords(Shader shader, ShaderPrograms.Program[] programs)
     {
-        string packages = Path.Combine(root, "Packages");
-        string cache = Path.Combine(root, "Library", "PackageCache");
-        var files = AssetPaths.PackageFiles(root).ToArray();
-        foreach (string path in files.Where(path => AssetPaths.Contains(packages, path))) yield return path;
-        string lockPath = Path.Combine(packages, "packages-lock.json");
-        string manifest = File.Exists(lockPath) ? lockPath : Path.Combine(packages, "manifest.json");
-        static JsonDocument? ReadManifest(string path)
-        {
-            try { return File.Exists(path) ? JsonDocument.Parse(File.ReadAllBytes(path)) : null; }
-            catch (JsonException) { return null; }
-        }
-        using var document = ReadManifest(manifest);
-        if (document == null || document.RootElement.ValueKind != JsonValueKind.Object ||
-            !document.RootElement.TryGetProperty("dependencies", out var dependencies) || dependencies.ValueKind != JsonValueKind.Object) yield break;
-        var cached = files.Where(path => AssetPaths.Contains(cache, path))
-            .GroupBy(path => Path.GetRelativePath(cache, path).Split(Path.DirectorySeparatorChar, 2)[0], StringComparer.Ordinal)
-            .ToLookup(folder => folder.Key.Split('@', 2)[0], StringComparer.Ordinal);
-        foreach (var entry in dependencies.EnumerateObject())
-        {
-            var value = entry.Value;
-            if (value.ValueKind == JsonValueKind.Object && value.TryGetProperty("version", out var version)) value = version;
-            if (value.ValueKind != JsonValueKind.String) continue;
-            string expected = entry.Name + "@" + value.GetString();
-            var folders = cached[entry.Name].ToArray();
-            var folder = folders.FirstOrDefault(candidate => candidate.Key == expected);
-            if (folder == null && folders is [var only] &&
-                !Regex.IsMatch(only.Key, @"@\d+\.\d+\.\d+(?:[-+].*)?$")) folder = only;
-            if (folder != null) foreach (string path in folder) yield return path;
-        }
+        if (shader.Dummy || programs.Length == 0 || programs.Any(p => !p.Complete) ||
+            UsePassDirective.IsMatch(shader.BodyText)) return null;
+        return programs.SelectMany(p => DirectiveTokens(p.Code,
+            @"pragma[ \t]+(?:multi_compile|shader_feature|dynamic_branch)\w*[ \t]+")).ToHashSet(StringComparer.Ordinal);
     }
 
     static bool UnityReceiver(SemanticModel model, ExpressionSyntax expression, string[] names, bool allowUnqualifiedShader = false)

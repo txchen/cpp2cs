@@ -129,9 +129,15 @@ Check these import and lighting findings before testing scenes:
 | `URP_LIGHT2D_FALLOFF_OFFSET_IGNORED` | HIGH: Restore the nonzero horizontal or vertical offset in the mesh or light shader. |
 | `URP_POINT_LIGHT_COOKIE_MIGRATION_LOSS` | HIGH: Preserve the Point light's sprite when the package upgrades legacy data. |
 | `URP_RENDERER_FEATURE_UNBOUND` | HIGH: Restore the renderer feature or its script. MEDIUM: Resolve shader or material GUIDs on active features. |
+| `MONOSCRIPT_EXECUTION_ORDER_DRIFT` | HIGH: Restore each changed script order. Check missing nonzero orders separately. |
+| `TMP_FONT_FACEINFO_DRIFT` | HIGH or MEDIUM: Compare the runtime face metrics, not the atlas dimensions. |
+| `QUALITY_PIPELINE_ASSET_DRIFT` | HIGH: Check the platform tier, HDR flag, default renderer and renderer slots. |
+| `MATERIAL_SHADER_KEYWORD_DRIFT` | MEDIUM: Restore missing shader variants or changed material texture bindings. |
 | `LUT_INVALID_IMPORT_SETTINGS` | HIGH: A URP ColorLookup texture needs `sRGBTexture`, `enableMipMap`, `textureCompression` and `textureType` set to zero. |
 | `TEXTURE_LINEAR_MARKED_SRGB` | MEDIUM: In a Linear project, disable sRGB for data textures bound to normal, mask, noise and other non-color slots. Check shared color uses first. |
 | `RENDERING_LAYER_MASK_ZERO` | MEDIUM: An active scene or prefab Light has an explicit zero mask. Restore the intended rendering layers. |
+
+Use `--original` with the matching player data for execution orders, TMP metrics, pipeline settings and material textures. Enabled material keywords are checked without player data. Review [migration evidence and limits](skills/cpp2cs/references/asset-repair.md#retail-migration) before changing the project.
 
 Run these [URP 2D migration checks](skills/cpp2cs/references/unity-6-gates.md#urp-2d-migration) before Unity resaves the project. Supply the matching package sources in `Packages`, `Library/PackageCache` or with `--package-cache DIR`. The audit cannot infer a custom upgrade path from a version number.
 

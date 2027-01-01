@@ -23,6 +23,22 @@ public class CatalogCoverage
     }
 
     [Fact]
+    public void RetailMigrationReportsEachAssetCodeOnceAtItsBinding()
+    {
+        using var project = new WaveTwoAssetTests();
+        var items = project.MigrationFindings();
+        Assert.Equal(new[]
+        {
+            "MATERIAL_SHADER_KEYWORD_DRIFT",
+            "MONOSCRIPT_EXECUTION_ORDER_DRIFT",
+            "QUALITY_PIPELINE_ASSET_DRIFT",
+            "TMP_FONT_FACEINFO_DRIFT"
+        }, items.Select(i => i.Code));
+        Assert.StartsWith("MEDIUM:", items[0].Detail);
+        Assert.All(items.Skip(1), item => Assert.StartsWith("HIGH:", item.Detail));
+    }
+
+    [Fact]
     public void EveryReportingCodeHasADiscriminator()
     {
         var methods = typeof(CatalogCoverage).Assembly.GetTypes().SelectMany(t => t.GetMethods()).Where(m => m.GetCustomAttribute<CatalogTheoryAttribute>() != null);

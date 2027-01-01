@@ -21,6 +21,8 @@ sealed partial class UnityAssetAudit
     };
     readonly bool addressables;
     readonly string qualityPath;
+    readonly PlayerData? original;
+    internal BuiltInPackageGuids.PackageFolder[] Packages { get; }
     readonly bool completeSources;
     readonly ILookup<string, IMethodSymbol> receivers;
     readonly ILookup<string, (INamedTypeSymbol Type, string Assembly)> namedTypes;
@@ -46,8 +48,9 @@ sealed partial class UnityAssetAudit
             .Where(entry => entry.Guid.Length != 0)
             .ToLookup(entry => entry.Guid, entry => entry.Path, StringComparer.OrdinalIgnoreCase);
 
-    public UnityAssetAudit(string root, string[] files, string? spec, Action<string, string, string> finding, string? packageCache)
+    public UnityAssetAudit(string root, string[] files, string? spec, Action<string, string, string> finding, string? packageCache, PlayerData? original = null)
     {
+        this.original = original;
         projectRoot = root;
         assets = AssetsByGuid(files);
         addressables = spec != null || files.Any(path =>
@@ -65,10 +68,10 @@ sealed partial class UnityAssetAudit
         var assemblies = files.Where(path => path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase))
             .Select(path => (Directory: Path.GetDirectoryName(path)!, Name: AssemblyName(path))).ToArray();
         eventAssemblies.UnionWith(assemblies.Select(entry => entry.Name));
-        var folders = BuiltInPackageGuids.SelectProjectPackages(root, packageCache);
-        var packages = folders.SelectMany(p => p.Files).ToArray();
+        Packages = BuiltInPackageGuids.SelectProjectPackages(root, packageCache);
+        var packages = Packages.SelectMany(p => p.Files).ToArray();
         packageScripts = IndexPackageScripts(packages);
-        urp = ReadUrpPackage(root, folders);
+        urp = ReadUrpPackage(root, Packages);
         foreach (string path in files.Where(path => Ends(path, ".dll")).Concat(packages))
         {
             if (Ends(path, ".asmdef")) eventAssemblies.Add(AssemblyName(path));
@@ -79,7 +82,7 @@ sealed partial class UnityAssetAudit
             }
             catch (BadImageFormatException) { }
         }
-        List<(INamedTypeSymbol Type, string Assembly)> types = [];
+        List<(INamedTypeSymbol Type, string Assembly, string Path)> types = [];
         List<IMethodSymbol> methods = [];
         foreach (var tree in trees)
         {
@@ -94,14 +97,17 @@ sealed partial class UnityAssetAudit
             if (candidates is [var type] && model.GetDeclaredSymbol(type) is INamedTypeSymbol symbol)
                 scriptTypes.Add(tree.FilePath, symbol);
             string assembly = assemblies.Where(entry => AssetPaths.Contains(entry.Directory, tree.FilePath))
-                .OrderByDescending(entry => entry.Directory.Length).Select(entry => entry.Name).FirstOrDefault() ?? "Assembly-CSharp";
+                .OrderByDescending(entry => entry.Directory.Length).Select(entry => entry.Name).FirstOrDefault()
+                ?? DefaultAssembly(root, tree.FilePath);
             foreach (var node in nodes.OfType<BaseTypeDeclarationSyntax>())
-                if (model.GetDeclaredSymbol(node) is INamedTypeSymbol declared) types.Add((declared, assembly));
+                if (model.GetDeclaredSymbol(node) is INamedTypeSymbol declared) types.Add((declared, assembly, tree.FilePath));
             foreach (var node in nodes.OfType<MethodDeclarationSyntax>())
                 if (model.GetDeclaredSymbol(node) is IMethodSymbol method) methods.Add(method);
         }
         receivers = methods.ToLookup(method => method.Name, StringComparer.Ordinal);
-        namedTypes = types.Distinct().ToLookup(entry => TypeName(entry.Type), StringComparer.Ordinal);
+        namedTypes = types.Select(entry => (entry.Type, entry.Assembly)).Distinct()
+            .ToLookup(entry => TypeName(entry.Type), StringComparer.Ordinal);
+        if (original?.Orders.Count > 0) CheckExecutionOrders(original, types, finding);
         var simpleTypes = types.Select(entry => entry.Type).Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default)
             .ToLookup(type => type.Name, StringComparer.Ordinal);
         CollectDynamicComponents(trees, simpleTypes);
@@ -218,6 +224,13 @@ sealed partial class UnityAssetAudit
         return null;
     }
 
+    static string DefaultAssembly(string root, string path)
+    {
+        bool Under(string folder) => AssetPaths.Contains(Path.Combine(root, "Assets", folder), path);
+        return Under("Plugins") || Under("Standard Assets") || Under("Pro Standard Assets")
+            ? "Assembly-CSharp-firstpass" : "Assembly-CSharp";
+    }
+
     internal static string AssemblyName(string path)
     {
         try
@@ -239,6 +252,11 @@ sealed partial class UnityAssetAudit
             return;
         }
         CheckCrossPlatformAssets(path, extension, text);
+        if (original != null && extension == ".asset")
+        {
+            if (path == qualityPath) CheckPipelines(text, original, Add);
+            if (text.Contains("m_FaceInfo:") || text.Contains("m_AtlasWidth:")) CheckFaces(text, original, Add);
+        }
         if (extension == ".asset" && urp != null && text.Contains("m_RendererFeatures:"))
             CheckRendererFeatures(text, Add);
         if (extension is ".unity" or ".prefab" && (packageScripts.Count > 0 || urp != null) && text.Contains("m_Script:"))

@@ -1,9 +1,9 @@
 ---
 name: cpp2cs
-description: Recover C# and DLLs from Unity IL2CPP, inspect native slices, lift offline or with model repair, preview method edits with check-method, verify CIL parity, compare returns and mutations with verify-dynamic and Unicorn, trace reachable stubs and audit provenance. Repair exported Unity assets, audit player data and portability, or inspect, lift and verify DXBC shaders for Mono, IL2CPP and standalone projects.
+description: Recover C# and DLLs from Unity IL2CPP, inspect native slices, lift offline or with model repair, preview method edits with check-method, verify CIL parity, review fingerprint ledgers, compare returns and mutations with verify-dynamic and Unicorn, trace reachable stubs and audit provenance. Repair exported Unity assets, audit player data, asset migration and portability, or inspect, lift and verify DXBC shaders for Mono, IL2CPP and standalone projects.
 ---
 
-Run `cpp2cs --version`. Expect `0.39.0`. Work outside the checkout. Keep original inputs and existing candidates unchanged.
+Run `cpp2cs --version`. Use the skill from the same build. Work outside the checkout. Keep original inputs and existing candidates unchanged.
 
 ## Choose a workflow
 
@@ -15,11 +15,13 @@ Run `cpp2cs --version`. Expect `0.39.0`. Work outside the checkout. Keep origina
 | Recovered MonoBehaviour, UI or gameplay edit | Inspect `cpp2cs slice` and serialized prefab and scene bindings before any edit or shim. | [IL2CPP recovery pitfalls](references/offline-lift.md#il2cpp-recovery-pitfalls-checklist) |
 | Repeated candidate checks | Use `check-method --stdio --in work/src`. Check `verified` separately from `parityClean`. | [Preview method edits](references/parity.md#preview-method-edits) |
 | Existing code or DLLs | Skip generation. Run `verify` on the full selection. | [Parity rules, reports and baselines](references/parity.md) |
+| Fingerprint reviews | Add `--ledger FILE` to `verify` or `check-method`. | [`cpp2cs ledger validate\|record\|prune`](references/parity.md#audit-fingerprints) |
 | Dynamic comparison | Confirm trust in sources, DLLs and dependencies before `verify-dynamic --classify-only`. It can load assemblies. | [Unicorn comparison and counterexamples](references/parity.md#compare-method-behavior) |
 | Compiled implementations | Run `check-reachability --project DIR` with all implementation DLLs. | [Stub paths and custom roots](references/reachability.md) |
 | Mixed or manual source | Run `provenance --fail-on-missing`. | [Annotations and method sidecars](references/provenance.md) |
 | Middleware or data | Test each observed decoder case before bulk recovery. | [Contracts, audio and silent degradation](references/middleware.md) |
 | Exported assets | Preview `repair-assets --dry-run`. Audit the staged copy. | [Original coverage, repair and portability](references/asset-repair.md) |
+| Static asset migration | Run `audit-assets --original PLAYER_DATA --project DIR --require-original-coverage`. | [Script orders, TMP metrics, quality tiers and materials](references/asset-repair.md#retail-migration), [metadata drift](references/asset-repair.md#metadata-drift) and [URP 2D](references/unity-6-gates.md#urp-2d-migration) |
 | Shaders | Run `inspect-shaders --disasm`, then `lift-shader` and `verify-shaders`. | [DXBC, variants and coverage](references/shaders.md) |
 | Unity 6 project | Check URP 2D migration, sprite IDs, materials, quit handlers and remaining stubs. | [Static gates](references/unity-6-gates.md) |
 | Recovery wave or first Player boot | Test logic first. Tour offline saves at first boot. | [Fast checks and live tour](references/runtime-qa.md#fast-verification-loop) |

@@ -15,7 +15,7 @@ sealed partial class UnityAssetAudit
             string script = TopField(renderer.Body, "m_Script");
             if (ReferenceId(script) != "11500000" || !IsRendererData(ReferenceGuid(script))) continue;
             int index = 0;
-            foreach (string entry in FeatureEntries(renderer.Body))
+            foreach (string entry in ReferenceEntries(renderer.Body, "m_RendererFeatures"))
             {
                 string site = $"Renderer &{id} m_RendererFeatures[{index++}]";
                 string guid = ReferenceGuid(entry), fileId = ReferenceId(entry);
@@ -93,16 +93,16 @@ sealed partial class UnityAssetAudit
 
     string? UrpAsset(string guid) => assets[guid].Concat(urp!.PackageAssets.Value[guid]).Take(2).ToArray() is [var path] ? path : null;
 
-    static IEnumerable<string> FeatureEntries(string body)
+    static IEnumerable<string> ReferenceEntries(string body, string key)
     {
-        string inline = TopField(body, "m_RendererFeatures");
+        string inline = TopField(body, key);
         if (inline.StartsWith('['))
         {
             foreach (Match match in Regex.Matches(inline, @"\{[^{}]*\}")) yield return match.Value;
             yield break;
         }
-        foreach (var section in Sections(body, "m_RendererFeatures"))
-            if (body.AsSpan(section.Start).StartsWith("  m_RendererFeatures:"))
+        foreach (var section in Sections(body, key))
+            if (body.AsSpan(section.Start).StartsWith($"  {key}:"))
                 foreach (string item in ListItems(section.Body)) yield return FoldFlow(item);
     }
 }

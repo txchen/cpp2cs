@@ -7,7 +7,7 @@ using Xunit;
 
 namespace Cpp2Cs.Tests;
 
-public sealed class WaveTwoAssetTests : IDisposable
+public sealed partial class WaveTwoAssetTests : IDisposable
 {
     readonly string root = Directory.CreateTempSubdirectory().FullName;
     string Project => Path.Combine(root, "project");
@@ -935,7 +935,8 @@ public sealed class WaveTwoAssetTests : IDisposable
         (long PathId, int ClassId, string Name, int W, int H, int Format, int Filter, int Images, byte[] Inline, string StreamPath, ulong StreamOff, uint StreamSize)[] textures,
         (string Path, int FileId, long PathId)[] resources,
         (string Asm, string Ns, string Cls, string Method, int LoadType)[] runtimeInits,
-        (long PathId, string ScriptClass, float Speed, string Label, bool Flag, sbyte SignedByte, int ExtFileId, long ExtPathId)? monoBehaviour, int behaviourCount = 1)
+        (long PathId, string ScriptClass, float Speed, string Label, bool Flag, sbyte SignedByte, int ExtFileId, long ExtPathId)? monoBehaviour, int behaviourCount = 1,
+        (long Id, int Class, byte[] Data, byte[]? Tree)[]? additional = null, string[]? externals = null)
     {
         static void Align(MemoryStream ms) { while (ms.Length % 4 != 0) ms.WriteByte(0); }
         static void WriteInt(MemoryStream ms, int v) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteInt32LittleEndian(b, v); ms.Write(b); }
@@ -1013,7 +1014,12 @@ public sealed class WaveTwoAssetTests : IDisposable
             objects.Add((300L, start, (int)(dataMs.Length - start), ti));
         }
 
-        bool hasTypeTree = monoBehaviour.HasValue;
+        foreach (var obj in additional ?? [])
+        {
+            objects.Add((obj.Id, dataMs.Length, obj.Data.Length, GetType(obj.Class, obj.Tree)));
+            dataMs.Write(obj.Data);
+        }
+        bool hasTypeTree = monoBehaviour.HasValue || types.Any(t => t.TypeTree != null);
         if (monoBehaviour is { } mb)
         {
             // MonoScript (class 115) at pathId = 1
@@ -1092,7 +1098,13 @@ public sealed class WaveTwoAssetTests : IDisposable
             WriteInt(metaMs, o.TypeIndex);
         }
         WriteInt(metaMs, 0);
-        WriteInt(metaMs, 0);
+        WriteInt(metaMs, externals?.Length ?? 0);
+        foreach (string path in externals ?? [])
+        {
+            metaMs.Write(new byte[21]);
+            metaMs.Write(Encoding.UTF8.GetBytes(path));
+            metaMs.WriteByte(0);
+        }
 
         byte[] metaBytes = metaMs.ToArray();
         byte[] dataBytes = dataMs.ToArray();
