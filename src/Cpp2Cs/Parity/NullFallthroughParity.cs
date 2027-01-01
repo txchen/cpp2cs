@@ -13,7 +13,7 @@ static class NullFallthroughParity
     {
         if (!original.CompleteExtent || original.OpaqueHandler || candidate.OpaqueHandler || original.NullTraps.Length == 0 || candidate.NullBranches.Length == 0 || candidate.Flow.Length == 0)
             return [];
-        var trapsByOrigin = original.NullTraps.ToDictionary(t => t.Origin, StringComparer.Ordinal);
+        var trapsByOrigin = original.NullTraps.ToLookup(t => t.Origin, StringComparer.Ordinal);
         var blocks = candidate.Flow.ToDictionary(b => b.Start);
         var blockOfSite = candidate.Flow.SelectMany(b => b.Sites.Select(s => (s, b.Start))).ToDictionary(p => p.s, p => p.Start);
         var fieldsBySite = candidate.Fields.ToDictionary(f => f.Site);
@@ -172,7 +172,7 @@ static class NullFallthroughParity
         HashSet<string> reported = new(StringComparer.Ordinal);
         foreach (var check in candidate.NullBranches)
         {
-            if (!trapsByOrigin.TryGetValue(check.Origin, out var trap) || reported.Contains(check.Origin)) continue;
+            if (reported.Contains(check.Origin) || trapsByOrigin[check.Origin].FirstOrDefault() is not { } trap) continue;
             if (!blocks.ContainsKey(check.NullTarget) || !blocks.ContainsKey(check.NonNullTarget)) continue;
             ulong checkBlock = blockOfSite.GetValueOrDefault(check.Site, ulong.MaxValue);
             if (blocks.ContainsKey(checkBlock) && DominatedByDereference(check.Origin, check.Site, checkBlock)) continue;
@@ -182,7 +182,7 @@ static class NullFallthroughParity
             if (!blocks.ContainsKey(elseTarget)) continue;
 
             var nonNullRegion = ReachableForward(check.NonNullTarget, elseTarget, checkBlock);
-            bool dereferenced = false;
+            int dereferences = 0;
             ulong? thenEntry = null;
             if (resolved is { ThenTarget: var debugThen, BranchSite: var debugBranch } &&
                 blockOfSite.TryGetValue(debugBranch, out ulong debugBranchBlock) &&
@@ -198,16 +198,16 @@ static class NullFallthroughParity
                 foreach (ulong site in block.Sites)
                 {
                     if (fieldsBySite.TryGetValue(site, out var f) && f.Receiver == check.Origin)
-                        dereferenced = true;
+                        dereferences++;
                     if (callsBySite.TryGetValue(site, out var c) && c.Arguments.Any(a => a.Role == "receiver" && a.Value?.Origin == check.Origin))
-                        dereferenced = true;
+                        dereferences++;
                 }
                 if (thenEntry != null || block.Sites.Length == 0 || !predicatesBySite.TryGetValue(block.Sites[^1], out var pred) || pred.Site == check.Site) continue;
                 ulong? otherArm = pred.Taken == elseTarget ? pred.Fallthrough : pred.Fallthrough == elseTarget ? pred.Taken : null;
                 if (otherArm is ulong arm && arm != elseTarget && !ReachableForward(arm, ulong.MaxValue, checkBlock).Contains(elseTarget))
                     thenEntry = arm;
             }
-            if (!dereferenced || thenEntry is not ulong thenStart) continue;
+            if (dereferences == 0 || thenEntry is not ulong thenStart) continue;
 
             var thenReachable = ReachableForward(thenStart, ulong.MaxValue, checkBlock);
             HashSet<ulong> visited = [];
@@ -251,6 +251,8 @@ static class NullFallthroughParity
                         work.Push(edge.Target);
             }
             if (!hasSideEffect) continue;
+            if (check.Unity ? MatchesGuard(original, candidate, decoded, check, dereferences) :
+                MatchesReload(original, candidate, check, nonNullRegion, thenStart)) continue;
 
             reported.Add(check.Origin);
             string expected = $"null-trap on {check.Origin}";
@@ -259,6 +261,200 @@ static class NullFallthroughParity
                 Reports.Fingerprint(new[] { original.Key, Code, check.Origin }), false));
         }
         return [.. findings];
+    }
+
+    static bool MatchesReload(MethodContract native, MethodContract cil, NullBranch check, HashSet<ulong> nonNullRegion, ulong thenStart)
+    {
+        if (native.Flow.Length == 0 || native.Signature.Contains("::MoveNext()", StringComparison.Ordinal) ||
+            !cil.CompleteExtent || check.Origin.Split('.') is not [var receiver, var field] ||
+            native.Fields.Concat(cil.Fields).Any(f => f.IsWrite && f.Field == field)) return false;
+        var source = native.Flow.ToDictionary(b => b.Start);
+        var target = cil.Flow.ToDictionary(b => b.Start);
+        if (cil.NullBranches.Any(other => other != check && other.Origin == check.Origin &&
+            Reachable(target, other.NonNullTarget, []).Contains(check.Site))) return false;
+        var traps = native.NullTraps.Where(t => t.Origin == check.Origin).ToArray();
+        if (traps.Length == 0 || traps.Any(t => t.Block == null || !source.ContainsKey(t.Block.Value))) return false;
+        var guards = native.NullBranches.Where(g => !g.Unity && g.Origin == check.Origin).Where(g =>
+        {
+            var branch = native.Flow.FirstOrDefault(b => b.Sites.Contains(g.Site));
+            return branch is { Edges.Length: 2 } && branch.Edges.Any(e => e.Target == g.NonNullTarget) &&
+                branch.Edges.Any(e => e.Target == g.NullTarget) && traps.All(t =>
+                    Reachable(source, g.NonNullTarget, []).Contains(t.Block!.Value) &&
+                    !Reachable(source, g.NullTarget, []).Contains(t.Block.Value) &&
+                    !Reachable(source, native.Flow[0].Start, [branch.Start]).Contains(t.Block.Value));
+        }).ToArray();
+        if (guards is not [var guard]) return false;
+
+        // The trap tests a reload after a shared call, not the value tested by the entry guard.
+        var guarded = Reachable(source, guard.NonNullTarget, []);
+        if (!Reachable(source, native.Flow[0].Start, []).Contains(guard.Site)) return false;
+        bool SameField(FieldAccess f, FieldAccess other) => f.Receiver == other.Receiver && f.DeclaringType != null &&
+            f.DeclaringType == other.DeclaringType && f.Field == other.Field && f.Type == other.Type;
+        var reloads = native.Fields.Where(f => !f.IsWrite && f.Receiver == receiver && f.Field == field && guarded.Contains(f.Site) &&
+            GuardReads(native, guard, f) && GuardReads(cil, check, f)).ToArray();
+        var calls = cil.Calls.Where(c => nonNullRegion.Any(b => target[b].Sites.Contains(c.Site))).ToArray();
+        if (traps.Length > 1 && !traps.Any(first => traps.All(t => t == first ||
+            !Reachable(source, guard.NonNullTarget, [first.Block!.Value]).Contains(t.Block!.Value)))) return false;
+        var afterTrap = new HashSet<ulong>();
+        foreach (var trap in traps)
+        {
+            ulong block = trap.Block!.Value;
+            if (!reloads.Any(r => Before(r.Site, block, trap.Site) &&
+                (traps.Length == 1 || source[block].Sites.Contains(r.Site)) &&
+                native.Calls.Any(c => guarded.Contains(c.Site) &&
+                    Before(c.Site, native.Flow.First(b => b.Sites.Contains(r.Site)).Start, r.Site) &&
+                    calls.Any(other => SameCall(c, other) && (traps.Length == 1 || ReloadAfter(other, r)))))) return false;
+            afterTrap.UnionWith(Reachable(source, block, []));
+        }
+
+        bool ReloadAfter(CallSite call, FieldAccess read)
+        {
+            var parent = cil.Flow.First(b => b.Sites.Contains(call.Site));
+            var later = Reachable(target, parent.Start, []);
+            return cil.Fields.Any(f => SameField(f, read) && !f.IsWrite && later.Contains(f.Site) &&
+                nonNullRegion.Any(b => target[b].Sites.Contains(f.Site) && (b == parent.Start ? call.Site < f.Site :
+                    !Reachable(target, check.NonNullTarget, [parent.Start]).Contains(b)) &&
+                    (cil.Fields.Any(d => d.Receiver == check.Origin && target[b].Sites.Contains(d.Site) && d.Site > f.Site) ||
+                     cil.Calls.Any(d => d.Callvirt && target[b].Sites.Contains(d.Site) && d.Site > f.Site &&
+                        d.Arguments.Any(a => a.Role == "receiver" && a.Value?.Origin == check.Origin)))));
+        }
+
+        var then = Reachable(target, thenStart, []);
+        return native.Fields.Any(f => !f.IsWrite && f.Field != field && f.Receiver == receiver && Fallback(f.Site) &&
+                cil.Fields.Any(other => !other.IsWrite && SameField(f, other) && ManagedFallback(other.Site))) ||
+            native.Calls.Any(c => c.Candidates is [var name] && !IsCallbackFreePureCall(name) && Fallback(c.Site) &&
+                cil.Calls.Any(other => SameCall(c, other) && ManagedFallback(other.Site)));
+
+        bool GuardReads(MethodContract body, NullBranch branch, FieldAccess read) =>
+            body.Flow.Any(b => b.Sites.Contains(branch.Site) && body.Fields.Any(f =>
+                f.Site < branch.Site && b.Sites.Contains(f.Site) && SameField(f, read)));
+
+        bool Before(ulong site, ulong destination, ulong end)
+        {
+            var parent = native.Flow.FirstOrDefault(b => b.Sites.Contains(site));
+            if (parent == null) return false;
+            if (parent.Start == destination) return site < end;
+            return !Reachable(source, guard.NonNullTarget, [parent.Start]).Contains(destination);
+        }
+
+        bool Fallback(ulong site) => !afterTrap.Contains(site) && Required(source, guard.NullTarget, site);
+        bool ManagedFallback(ulong site) => !then.Contains(site) && Required(target, check.NullTarget, site);
+
+        static bool SameCall(CallSite a, CallSite b)
+        {
+            if (a.Candidates is not [var left] || b.Candidates is not [var right] ||
+                CalleeEquivalence.NormalizeBcl(CallSite.Signature(left)) != CalleeEquivalence.NormalizeBcl(CallSite.Signature(right))) return false;
+            var first = a.Arguments.FirstOrDefault(x => x.Role == "receiver");
+            var second = b.Arguments.FirstOrDefault(x => x.Role == "receiver");
+            return first == null ? second == null :
+                first.Value?.Origin is { Length: > 0 } origin && origin != "?" && second?.Value?.Origin == origin;
+        }
+
+        static bool Required(Dictionary<ulong, ContractBlock> flow, ulong start, ulong site)
+        {
+            var required = flow.Values.Where(b => b.Sites.Contains(site)).Select(b => b.Start).ToHashSet();
+            int before;
+            do
+            {
+                before = required.Count;
+                foreach (var b in flow.Values)
+                    if (b.Edges.Length > 0 && b.Edges.All(e => required.Contains(e.Target))) required.Add(b.Start);
+            } while (before != required.Count);
+            return required.Contains(start);
+        }
+    }
+
+    static bool MatchesGuard(MethodContract native, MethodContract cil, CilBody decoded, NullBranch check, int dereferences)
+    {
+        var guards = native.GuardedTraps.Where(t => t.Guard.Origin == check.Origin).ToArray();
+        if (guards.Length == 0 || native.Flow.Length == 0) return false;
+        var blocks = native.Flow.ToDictionary(b => b.Start);
+        ulong entry = native.Flow[0].Start;
+        var checks = cil.NullBranches.Where(b => b.Origin == check.Origin);
+        if (native.Signature.Contains("::MoveNext()", StringComparison.Ordinal))
+        {
+            bool async = native.Signature.EndsWith("->System.Void", StringComparison.Ordinal);
+            if (StateDispatch.TryExtractNative(native, async) is not { } source ||
+                StateDispatch.TryExtractCil(cil, decoded, async) is not { } target ||
+                !source.OrderedStates.SequenceEqual(target.OrderedStates)) return false;
+            var managed = cil.Flow.ToDictionary(b => b.Start);
+            var phases = target.Entries.Select(p => (p.Key, Sites: Reachable(managed, p.Value, []))).ToArray();
+            if (phases.Where(p => p.Sites.Contains(check.Site)).ToArray() is not [var phase]) return false;
+            checks = checks.Where(b => phase.Sites.Contains(b.Site));
+            entry = source.Entries[phase.Key];
+        }
+        if (checks.Count() != 1) return MatchesSiblingGuards(native, cil, check, guards);
+        var sites = Reachable(blocks, entry, []);
+        var matched = guards.Where(t => sites.Contains(t.Guard.Site)).ToArray();
+        if (matched.Select(t => t.Guard).Distinct().Count() != 1) return false;
+        var fields = check.Origin.Split('.').Skip(1).ToHashSet(StringComparer.Ordinal);
+        if (native.Fields.Any(f => f.IsWrite && sites.Contains(f.Site) && fields.Contains(f.Field))) return false;
+
+        // A later reload can fault after a call. It cannot establish a missing entry guard.
+        var before = Reachable(blocks, entry, matched.Select(t => t.Block).ToHashSet());
+        return native.NullTraps.Where(t => t.Origin == check.Origin).All(t =>
+            t.Block is ulong block && !before.Contains(block) && (!sites.Contains(block) || dereferences > 1));
+    }
+
+    static bool MatchesSiblingGuards(MethodContract native, MethodContract cil, NullBranch check, GuardedTrap[] guards)
+    {
+        if (!cil.CompleteExtent || native.Signature.Contains("::MoveNext()", StringComparison.Ordinal)) return false;
+        var checks = cil.NullBranches.Where(c => c.Origin == check.Origin).ToArray();
+        if (checks.Length != 2 || guards.Length != 2 || checks.Any(c => !c.Unity) || guards[0].Guard == guards[1].Guard) return false;
+        var fields = check.Origin.Split('.').Skip(1).ToHashSet(StringComparer.Ordinal);
+        if (native.Fields.Concat(cil.Fields).Any(f => f.IsWrite && fields.Contains(f.Field))) return false;
+        var source = native.Flow.ToDictionary(b => b.Start);
+        var target = cil.Flow.ToDictionary(b => b.Start);
+        if (native.NullTraps.Where(t => t.Origin == check.Origin).ToArray() is not [{ Block: ulong block }]) return false;
+        // Pair disjoint siblings by the first typed field on each null arm, not by address order.
+        HashSet<ulong> paired = [];
+        int covered = 0;
+        foreach (var guarded in guards)
+        {
+            var guard = guarded.Guard;
+            var fallback = FirstField(native, source, guard.NullTarget);
+            if (fallback is not { Receiver: "this", IsWrite: false, DeclaringType: not null } ||
+                checks.Where(c => FirstField(cil, target, c.NullTarget) is { Receiver: "this", IsWrite: false } f &&
+                    f.Field == fallback.Field && f.Type == fallback.Type && f.DeclaringType == fallback.DeclaringType).ToArray() is not [var peer] ||
+                !paired.Add(peer.Site)) return false;
+            var after = Reachable(source, guarded.Block, [guard.NullTarget]);
+            var region = Reachable(target, peer.NonNullTarget, [peer.NullTarget]);
+            if (guards.Any(g => g != guarded && after.Contains(g.Guard.Site)) || checks.Any(c => c != peer && region.Contains(c.Site)) ||
+                Reachable(source, guard.NullTarget, []).Contains(block)) return false;
+            int count = 1;
+            if (after.Contains(block))
+            {
+                if (Reachable(source, native.Flow[0].Start, [guarded.Block]).Contains(block)) return false;
+                covered++;
+                count++;
+            }
+            if (count == 2 && (!source.TryGetValue(block, out var reload) ||
+                !native.Fields.Any(f => reload.Sites.Contains(f.Site) && !f.IsWrite && f.Receiver + "." + f.Field == check.Origin &&
+                    cil.Fields.Count(r => region.Contains(r.Site) && !r.IsWrite && r.Field == f.Field && r.Type == f.Type &&
+                        r.DeclaringType == f.DeclaringType && r.Receiver == f.Receiver) == 2))) return false;
+            var uses = native.Calls.Where(c => after.Contains(c.Site) && OnOrigin(c)).ToArray();
+            var peers = cil.Calls.Where(c => region.Contains(c.Site) && OnOrigin(c)).ToArray();
+            if (uses.Length != count || peers.Length != count || uses[0].Candidates is not [var name] ||
+                uses.Any(c => c.Candidates is not [var callee] || callee != name) ||
+                peers.Any(c => !c.Callvirt || c.Candidates is not [var callee] || CallSite.Signature(name) != callee)) return false;
+        }
+        return covered == 1;
+
+        bool OnOrigin(CallSite c) => c.Arguments.Any(a => a.Role == "receiver" && a.Value?.Origin == check.Origin);
+        static FieldAccess? FirstField(MethodContract body, Dictionary<ulong, ContractBlock> flow, ulong address) =>
+            flow.TryGetValue(address, out var b) ? body.Fields.Where(f => b.Sites.Contains(f.Site)).MinBy(f => f.Site) : null;
+    }
+
+    static HashSet<ulong> Reachable(Dictionary<ulong, ContractBlock> flow, ulong start, HashSet<ulong> stop)
+    {
+        HashSet<ulong> seen = [];
+        Stack<ulong> pending = new([start]);
+        while (pending.TryPop(out ulong address))
+        {
+            if (stop.Contains(address) || !flow.TryGetValue(address, out var block) || !seen.Add(address)) continue;
+            foreach (var edge in block.Edges) pending.Push(edge.Target);
+        }
+        return [.. seen, .. seen.SelectMany(b => flow[b].Sites)];
     }
 
     static bool IsNonOverridable(MetadataReader reader, MethodDefinitionHandle handle, bool callvirt)

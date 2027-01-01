@@ -8,7 +8,7 @@ namespace Cpp2Cs;
 
 static class FieldParity
 {
-    internal static Dictionary<string, string> BackingFields(PEReader pe, TypeDefinitionHandle owner)
+    internal static Dictionary<string, string> BackingFields(PEReader pe, TypeDefinitionHandle owner, bool includeInternal = false)
     {
         var reader = pe.GetMetadataReader();
         var type = reader.GetTypeDefinition(owner);
@@ -39,7 +39,8 @@ static class FieldParity
             }
             if (member.Kind != HandleKind.FieldDefinition) return default;
             var field = reader.GetFieldDefinition((FieldDefinitionHandle)member);
-            return field.GetDeclaringType() == owner && (field.Attributes & FieldAttributes.FieldAccessMask) == FieldAttributes.Private
+            var visibility = field.Attributes & FieldAttributes.FieldAccessMask;
+            return field.GetDeclaringType() == owner && (visibility == FieldAttributes.Private || includeInternal && visibility == FieldAttributes.Assembly)
                 ? (FieldDefinitionHandle)member : default;
         }
 
@@ -53,6 +54,8 @@ static class FieldParity
             var access = property.GetAccessors();
             var field = Accessor(access.Getter, false);
             if (field.IsNil || !access.Setter.IsNil && Accessor(access.Setter, true) != field) continue;
+            if (includeInternal && access.Setter.IsNil &&
+                (reader.GetFieldDefinition(field).Attributes & FieldAttributes.FieldAccessMask) == FieldAttributes.Assembly) continue;
             aliases[before] = reader.GetString(reader.GetFieldDefinition(field).Name);
         }
         var shared = aliases.Values.CountBy(name => name).Where(p => p.Value > 1).Select(p => p.Key).ToHashSet();
@@ -80,7 +83,7 @@ static class FieldParity
         return new("FIELD_MISSING", "HIGH", $"0x{rva:X8}", before, after, Reports.Fingerprint(new[] { key, "FIELD_MISSING", before, after }), false);
     }
 
-    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, IReadOnlyDictionary<(string Type, string Field), string>? captureTypes = null, Func<string, MethodContract?>? resolveOriginal = null)
+    public static Finding[] Compare(MethodContract contract, ulong imageBase, PEReader pe, int token, IReadOnlyDictionary<(string Type, string Field), string>? captureTypes = null, Func<string, MethodContract?>? resolveOriginal = null, IAbiLowering? abi = null)
     {
         if (!contract.CompleteExtent) return [];
         var handle = MetadataTokens.MethodDefinitionHandle(token & 0xffffff);
@@ -89,6 +92,7 @@ static class FieldParity
         var names = new CallNames(reader);
         string owner = names.Owner(method.GetDeclaringType());
         var backing = contract.Fields.Where(f => f.Field.EndsWith(">k__BackingField", StringComparison.Ordinal)).ToArray();
+        Dictionary<string, FieldAccess> parents = [];
         if (backing.Length != 0)
         {
             Dictionary<string, Dictionary<string, string>> aliases = [];
@@ -103,7 +107,31 @@ static class FieldParity
                 }
                 return fields.TryGetValue(field.Field, out var name) ? field with { Field = name } : field;
             }
+            foreach (var group in backing.Where(f => !f.IsWrite).GroupBy(f => f.Receiver + "." + f.Field))
+            {
+                var first = group.First();
+                var alias = Resolve(first);
+                if (alias.Field != first.Field && group.All(f => f.DeclaringType == first.DeclaringType && f.Type == first.Type))
+                    parents.Add(group.Key, alias);
+            }
             contract = contract with { Fields = [.. contract.Fields.Select(Resolve)] };
+        }
+        bool RootAccessor(FieldAccess access, ExpandedBody root)
+        {
+            if (access.Receiver != "this" || access.DeclaringType != owner ||
+                !access.Field.StartsWith('<') || !access.Field.EndsWith(">k__BackingField", StringComparison.Ordinal) ||
+                root.Contract.Fields is not [var actual] || actual.Type != access.Type || actual.Receiver != "this" ||
+                actual.DeclaringType != owner || actual.Access != access.Access) return false;
+            string name = access.Field[1..^16];
+            var type = method.GetDeclaringType();
+            return reader.GetTypeDefinition(type).GetProperties().Any(h =>
+            {
+                var property = reader.GetPropertyDefinition(h);
+                if (!reader.StringComparer.Equals(property.Name, name)) return false;
+                var pair = property.GetAccessors();
+                return (access.IsWrite ? pair.Setter : pair.Getter) == handle &&
+                    BackingFields(pe, type, includeInternal: true).GetValueOrDefault(access.Field) == actual.Field;
+            });
         }
         bool BackingWrite(FieldAccess field) => backing.Length != 0 && backing.Any(f => f.Site == field.Site && f.IsWrite);
         var sig = method.DecodeSignature(names, default);
@@ -193,8 +221,17 @@ static class FieldParity
             }
             if (complete)
             {
-                foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r) && !ExplainedByStringLengthCall(expanded, r) &&
-                    !ExplainedByConstant(expanded, r) && !ExplainedByEngineGetter(expanded, r, resolveOriginal) && !ExplainedByGetterChain(expanded, r)))
+                var forwarded = expanded is [var wrapper] ? CilClosure.FieldHelpers(pe, handle, wrapper, nativeCalls) : [];
+                bool Forwarded(FieldAccess field) => forwarded.Any(b => b.Contract.Fields.Any(f =>
+                    f.Receiver == field.Receiver && f.DeclaringType == field.DeclaringType &&
+                    f.Field == field.Field && f.Type == field.Type && f.Access == field.Access));
+                foreach (var read in reads.Where(r => !CilClosure.ExplainsRead(expanded, r) && !Forwarded(r) && !ExplainedByStringLengthCall(expanded, r) &&
+                    !ExplainedByConstant(expanded, r) && !ExplainedByEngineGetter(expanded, r, resolveOriginal) && !ExplainedByGetterChain(expanded, r, parents, reads, nativeCalls) &&
+                    !InternalPropertyRead(pe, expanded, r) && !RootAccessor(r, expanded[0]) &&
+                    (abi is not Win64 || !sig.Header.IsInstance || !StoredReceiver.Matches(contract, expanded[0], r, sig.ParameterTypes)) &&
+                    (abi is not Win64 || !RedundantGuard.Matches(contract, r)) &&
+                    !EncodedSingleton(expanded[0], r, reader, method.GetDeclaringType(), owner) &&
+                    !CapturedRead.Matches(expanded, r, reader, handle, nativeCalls)))
                 {
                     string expected = $"{read.Receiver}: {read.DeclaringType}::{read.Field}";
                     string? chain = MissingStringChain(contract, expanded[0].Contract, read);
@@ -210,9 +247,35 @@ static class FieldParity
                         !expanded.Any(child => child.Path.Length > 0 && child.Path[^1].Caller == b.Contract && child.Path[^1].Offset == (int)c.Site)))) continue;
                     findings.Add(MissingInitializer(contract, field, imageBase));
                 }
+                bool MatchesEnumFormatting(FieldAccess write)
+                {
+                    var stores = CandidateFields().Where(f => f.IsWrite && f.Field == write.Field && f.DeclaringType == write.DeclaringType).ToArray();
+                    if (stores.Any(f => !f.EnumStringCopyBack || f.Receiver != write.Receiver || f.Type != write.Type)) return false;
+                    var body = expanded[0];
+                    if (body.Decoded.Instructions is [{ Op.Name: "ldarg.0" }, { Op.Name: "ldarg.1" },
+                            { Op.Name: "call" } call, { Op.Name: "ret" }] &&
+                        sig.Header.IsInstance && sig.ParameterTypes.Length == 1 && write.Receiver == "this" &&
+                        expanded.FirstOrDefault(b => b.Path is [var edge] && edge.Offset == call.Offset &&
+                            !nativeCalls.Contains(ParentingCall.Normalize(edge.Target))) is { } helper &&
+                        reader.GetMethodDefinition(helper.Path[0].Callee).GetDeclaringType() == method.GetDeclaringType() &&
+                        names.Signature(call.Member) is { Header.IsInstance: true } forwardedSignature &&
+                        forwardedSignature.ParameterTypes.SequenceEqual(sig.ParameterTypes) && forwardedSignature.ReturnType == sig.ReturnType)
+                        body = helper;
+                    var ops = body.Decoded.Instructions;
+                    int count = 0;
+                    for (int i = 0; i + 2 < ops.Length; i++)
+                    {
+                        if (ops[i].Op.Name != "ldflda" || ops[i + 1].Op.Name != "constrained." || ops[i + 2].Op.Name != "callvirt" ||
+                            names.Owner(ops[i + 1].Member) != write.Type ||
+                            names.Method(ops[i + 2].Member)?.EndsWith("!System.Object::ToString()->System.String", StringComparison.Ordinal) != true) continue;
+                        if (body.Contract.Fields.Any(f => f.Site == (ulong)ops[i].Offset && f.Field == write.Field &&
+                            f.DeclaringType == write.DeclaringType && f.Receiver == write.Receiver && f.Type == write.Type)) count++;
+                    }
+                    return count == stores.Length;
+                }
                 if (writes.Length != 0)
                 {
-                    var expandedCalls = expanded.SelectMany(b => b.Path).Select(p => (p.Caller.Key, p.Offset)).ToHashSet();
+                    var expandedCalls = expanded.Concat(forwarded).SelectMany(b => b.Path).Select(p => (p.Caller.Key, p.Offset)).ToHashSet();
                     var unexpandedNonNative = expanded
                         .SelectMany(b => b.Contract.Calls
                             .Where(c => !expandedCalls.Contains((b.Contract.Key, (int)c.Site)))
@@ -223,9 +286,11 @@ static class FieldParity
                         .ToArray();
                     foreach (var write in writes)
                     {
+                        if (Forwarded(write) || RootAccessor(write, expanded[0]) || write.EnumStringCopyBack && MatchesEnumFormatting(write)) continue;
                         bool foreign = ForeignWrite(write);
                         if (!foreign && BackingWrite(write))
                         {
+                            if (abi is Win64 && CapturedRead.Matches(expanded, write, reader, handle, nativeCalls, contract)) continue;
                             if (expanded.Any(b => b.Contract.Fields.Any(f => f.IsWrite && f.Receiver == write.Receiver &&
                                 f.DeclaringType == write.DeclaringType && f.Field == write.Field && f.Type == write.Type))) continue;
                         }
@@ -269,21 +334,98 @@ static class FieldParity
         return [.. findings];
     }
 
-    static bool ExplainedByGetterChain(ExpandedBody[] bodies, FieldAccess read)
+    static bool EncodedSingleton(ExpandedBody root, FieldAccess read, MetadataReader reader, TypeDefinitionHandle enclosing, string owner)
+    {
+        if (read.Receiver != "static" || read.Field != "<>9" || read.DeclaringType != owner + "+<>c" ||
+            read.Type != read.DeclaringType) return false;
+        var nested = reader.GetTypeDefinition(enclosing).GetNestedTypes();
+        if (nested.Any(h => reader.StringComparer.Equals(reader.GetTypeDefinition(h).Name, "<>c"))) return false;
+        string type = owner + "+" + Declarations.Identifier("<>c");
+        string name = Declarations.Identifier(read.Field);
+        var ops = root.Decoded.Instructions;
+        for (int i = 0; i + 2 < ops.Length; i++)
+        {
+            if (ops[i] is not { Op.Name: "ldsfld", Member.Kind: HandleKind.FieldDefinition } load ||
+                ops[i + 1] is not { Op.Name: "ldftn", Member.Kind: HandleKind.MethodDefinition } target ||
+                ops[i + 2].Op.Name != "newobj") continue;
+            var field = reader.GetFieldDefinition((FieldDefinitionHandle)load.Member);
+            var method = reader.GetMethodDefinition((MethodDefinitionHandle)target.Member);
+            if (field.Attributes.HasFlag(FieldAttributes.Static | FieldAttributes.InitOnly) &&
+                !method.Attributes.HasFlag(MethodAttributes.Static) && field.GetDeclaringType() == method.GetDeclaringType() &&
+                root.Contract.Delegates.Any(d => d.Site == (ulong)ops[i + 2].Offset) &&
+                root.Contract.Fields.Any(f => f.Site == (ulong)load.Offset && f.Receiver == "static" &&
+                    f.DeclaringType == type && f.Field == name && f.Type == type)) return true;
+        }
+        return false;
+    }
+
+    static bool InternalPropertyRead(PEReader pe, ExpandedBody[] bodies, FieldAccess read)
+    {
+        if (!read.Field.StartsWith('<') || !read.Field.EndsWith(">k__BackingField", StringComparison.Ordinal)) return false;
+        foreach (var body in bodies)
+        {
+            if (body.Path is not [var site] || body.Contract.Fields is not [var load] || load.IsWrite ||
+                load.Receiver != read.Receiver || load.Type != read.Type || load.DeclaringType != read.DeclaringType ||
+                !site.Target.EndsWith($"!{read.DeclaringType}::get_{read.Field[1..^16]}()->{read.Type}", StringComparison.Ordinal)) continue;
+            var owner = pe.GetMetadataReader().GetMethodDefinition(site.Callee).GetDeclaringType();
+            if (BackingFields(pe, owner, includeInternal: true).GetValueOrDefault(read.Field) == load.Field) return true;
+        }
+        return false;
+    }
+
+    static bool ExplainedByGetterChain(ExpandedBody[] bodies, FieldAccess read, Dictionary<string, FieldAccess> parents, FieldAccess[] reads, IReadOnlySet<string> nativeCalls)
     {
         if (!read.Receiver.Contains('.')) return false;
+        var parent = parents.GetValueOrDefault(read.Receiver);
         static bool Getter(ExpandedBody body) =>
             body.Path.Length == 1 && body.Decoded.Regions.Length == 0 &&
             body.Decoded.Instructions is [{ Op.Name: "ldarg.0" }, { Op.Name: "ldfld" }, { Op.Name: "ret" }] or
                 [{ Op.Name: "ldsfld" }, { Op.Name: "ret" }];
         foreach (var first in bodies)
         {
-            if (first.Contract.Fields is not [var source] || source.Receiver + "." + source.Field != read.Receiver ||
-                source.Type != read.DeclaringType || !Getter(first)) continue;
+            if (first.Contract.Fields is not [var source] || source.Type != read.DeclaringType || !Getter(first)) continue;
+            if (source.Receiver + "." + source.Field != read.Receiver &&
+                (parent == null || source.Receiver != parent.Receiver || source.Field != parent.Field ||
+                 source.DeclaringType != parent.DeclaringType || source.Type != parent.Type)) continue;
             string result = $"call:{first.Path[0].Offset}";
             foreach (var next in bodies)
                 if (next.Contract.Fields.Any(f => !f.IsWrite && f.Receiver == result && f.Field == read.Field &&
                     f.DeclaringType == read.DeclaringType && f.Type == read.Type) && (next.Path.Length == 0 || Getter(next))) return true;
+        }
+        // A two-load getter and a getter on an explicit child load have the same typed path.
+        foreach (var last in bodies.Where(b => Getter(b) && !nativeCalls.Contains(ParentingCall.Normalize(b.Path[0].Target))))
+        {
+            if (last.Contract.Fields is not [var leaf] || leaf.Field != read.Field ||
+                leaf.DeclaringType != read.DeclaringType || leaf.Type != read.Type) continue;
+            foreach (var first in bodies.Where(b => b.Path.Length == 1 && b.Decoded.Regions.Length == 0 && !nativeCalls.Contains(ParentingCall.Normalize(b.Path[0].Target))))
+            {
+                string result = $"call:{first.Path[0].Offset}";
+                if (first.Decoded.Instructions is [{ Op.Name: "ldarg.0" }, { Op.Name: "ldfld" }, { Op.Name: "ldfld" }, { Op.Name: "ret" }] &&
+                    first.Contract.Fields is [var a, var b] && leaf.Receiver == result &&
+                    b.Receiver == a.Receiver + "." + a.Field && b.DeclaringType == a.Type && b.Type == read.DeclaringType &&
+                    b.Receiver + "." + b.Field == read.Receiver &&
+                    reads.Any(f => f.Receiver == a.Receiver && f.DeclaringType == a.DeclaringType && f.Field == a.Field && f.Type == a.Type) &&
+                    reads.Any(f => f.Receiver == b.Receiver && f.DeclaringType == b.DeclaringType && f.Field == b.Field && f.Type == b.Type)) return true;
+                if (Getter(first) && first.Contract.Fields is [var start] && bodies[0].Contract.Fields.Any(f =>
+                    !f.IsWrite && f.Receiver == result && f.DeclaringType == start.Type && f.Type == leaf.DeclaringType &&
+                    leaf.Receiver == result + "." + f.Field && read.Receiver == start.Receiver + "." + start.Field + "." + f.Field &&
+                    reads.Any(r => r.Receiver + "." + r.Field == read.Receiver && r.DeclaringType == f.DeclaringType && r.Type == f.Type))) return true;
+            }
+        }
+        // Bind both getter results at their call sites before accepting the final load.
+        foreach (var second in bodies.Where(Getter))
+        {
+            if (second.Contract.Fields is not [var child] || child.Type != read.DeclaringType ||
+                !bodies[0].Contract.Fields.Any(f => f.Receiver == $"call:{second.Path[0].Offset}" && f.Access == Iced.Intel.OpAccess.Read &&
+                    f.DeclaringType == read.DeclaringType && f.Field == read.Field && f.Type == read.Type)) continue;
+            foreach (var middle in reads.Where(f => f.Receiver + "." + f.Field == read.Receiver &&
+                f.Field == child.Field && f.DeclaringType == child.DeclaringType && f.Type == child.Type))
+            {
+                var root = parents.GetValueOrDefault(middle.Receiver);
+                if (root != null && bodies.Any(b => Getter(b) && child.Receiver == $"call:{b.Path[0].Offset}" &&
+                    b.Contract.Fields is [var start] && start.Receiver == root.Receiver && start.Field == root.Field &&
+                    start.DeclaringType == root.DeclaringType && start.Type == middle.DeclaringType)) return true;
+            }
         }
         return false;
     }
@@ -353,6 +495,7 @@ static class FieldParity
         HashSet<(string DeclaringType, string Field)> candidateReads = [];
         List<string> unexpandedNonNative = [];
         var directOpaque = CilContract.Read(pe, handle, decoded: decoded);
+        List<FieldAccess> helperLoads = [];
         List<ExpandedBody> opaqueBodies = [new([], directOpaque, [], decoded, [], [])];
         foreach (var ins in decoded.Instructions)
         {
@@ -380,6 +523,18 @@ static class FieldParity
                 {
                     var callSite = directOpaque.Calls.FirstOrDefault(c => c.Site == (ulong)ins.Offset);
                     var expanded = CilClosure.Read(pe, (MethodDefinitionHandle)ins.Member, nativeCalls, initialDepth: 1).ToArray();
+                    // An opaque sibling cannot supply evidence, but it does not erase a separate trivial getter.
+                    if (ins.Op.Name == "call" && callSite?.Arguments is [{ Role: "receiver", Value.Origin: "this" }] &&
+                        reader.GetMethodDefinition((MethodDefinitionHandle)ins.Member).GetDeclaringType() == method.GetDeclaringType() &&
+                        expanded is [{ Contract.CompleteExtent: true }, ..])
+                    {
+                        foreach (var part in expanded)
+                            if (part.Path is [var edge] && !nativeCalls.Contains(ParentingCall.Normalize(edge.Target)) &&
+                                part.Decoded.Instructions is [{ Op.Name: "ldarg.0" }, { Op.Name: "ldfld" }, { Op.Name: "ret" }] &&
+                                part.Contract is { CompleteExtent: true, Fields: [var load] } &&
+                                expanded[0].Contract.Fields.Any(f => !f.IsWrite && f.Receiver == "this" &&
+                                    f.Type == load.DeclaringType && load.Receiver == "this." + f.Field)) helperLoads.Add(load);
+                    }
                     if (expanded.Length != 0 && expanded.All(b => b.Contract.CompleteExtent))
                     {
                         foreach (var part in expanded)
@@ -400,12 +555,16 @@ static class FieldParity
             }
         }
 
+        var forwarded = CilClosure.FieldHelpers(pe, handle, opaqueBodies[0], nativeCalls);
         string[] nonNative = unexpandedNonNative.Distinct(StringComparer.Ordinal).ToArray();
         int ilLen = body.GetILReader().Length;
         List<Finding> findings = [];
         foreach (var read in reads)
         {
-            if (candidateReads.Contains((read.DeclaringType!, read.Field))) continue;
+            if (candidateReads.Contains((read.DeclaringType!, read.Field)) ||
+                read.Receiver == "static" && CilClosure.ExplainsRead(forwarded, read) ||
+                helperLoads.Any(f => f.Receiver == read.Receiver && f.DeclaringType == read.DeclaringType &&
+                    f.Field == read.Field && f.Type == read.Type)) continue;
             if (ExplainedByConstant(opaqueBodies, read) || ExplainedByStringLengthCall(opaqueBodies, read) || ExplainedByEngineGetter(opaqueBodies, read)) continue;
             if (ExplainedByInlinedReadHelper(read, nonNative, resolveOriginal)) continue;
             string? chain = MissingStringChain(contract, directOpaque, read);

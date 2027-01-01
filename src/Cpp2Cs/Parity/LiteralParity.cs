@@ -921,6 +921,8 @@ static class LiteralParity
         }
         Summary? OriginalUses(CallSite call) => OriginalCallee(call) is { Complete: true } child ? child : null;
         HashSet<Sink> sinks = [];
+        foreach (var (target, slot, text) in StringTable.Matches(original, expanded[0], metadataReader, root))
+            if (!Log(target, slot)) sinks.Add(new(NormalizeSinkTarget(target), slot, false, new("usage", text)));
         var consumed = ConsumedResults(expanded[0].Contract);
         bool RecordSink(Sink sink)
         {

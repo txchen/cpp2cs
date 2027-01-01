@@ -1619,7 +1619,7 @@ static class CilContract
             if (IsNullReferenceOrigin(origin))
             {
                 bool branchOnNull = isEq ? shortOp == "brtrue" : shortOp == "brfalse";
-                return branchOnNull ? new(site, origin!, target, next) : new(site, origin!, next, target);
+                return branchOnNull ? new(site, origin!, target, next, true) : new(site, origin!, next, target, true);
             }
         }
         return null;

@@ -32,7 +32,7 @@ static class MethodParity
         if (method.Parameters is [{ Type.SpecialType: SpecialType.System_Int32 }]) findings.AddRange(DispatchParity.Compare(original, decoded, !method.IsStatic));
         if (original.Calls.Length != 0 || candidate.Calls.Length != 0 || LiteralParity.NeedsStrings(original, false)) findings.AddRange(IlCalls.Compare(original, imageBase, pe, token, table, options, decoded, candidate, diagnosticSlot, compared, originalMethod, originalPe, sameVirtualSlot, resolveOriginal, staticRootedFields, isDevirtualized, method.ContainingAssembly));
         if (method.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>().Skip(1).Any()) findings.AddRange(OverloadCoverage.Compare(pe, token, original));
-        if (original.Fields.Length != 0) findings.AddRange(FieldParity.Compare(original, imageBase, pe, token, family?.CaptureTypes, resolveOriginal));
+        if (original.Fields.Length != 0) findings.AddRange(FieldParity.Compare(original, imageBase, pe, token, family?.CaptureTypes, resolveOriginal, abi));
         if (original.NumericCompares.Length != 0 && candidate.NumericCompares.Length != 0)
         {
             HashSet<ulong> suppressedCmpSites = [];
@@ -59,7 +59,7 @@ static class MethodParity
                         suppressedRmwFields.Add(f.Expected[(sep + 2)..paren]);
                 }
             }
-            findings.AddRange(ArithmeticOpParity.Compare(original, candidate, imageBase, suppressedArithSites, suppressedRmwFields));
+            findings.AddRange(ArithmeticOpParity.Compare(original, candidate, imageBase, suppressedArithSites, suppressedRmwFields, abi is Win64 ? decoded : null));
         }
         if (original.DelegateInvokes.Length != 0) findings.AddRange(DelegateInvokeParity.Compare(original, candidate, imageBase, pe, token, resolveOriginal));
         if (original.TryBlocks.Length != 0) findings.AddRange(CatchHandlerParity.Compare(original, imageBase, pe, handle, decoded, sameVirtualSlot));

@@ -37,6 +37,7 @@ record FieldAccess(ulong Site, string Receiver, string Field, string Type, OpAcc
     public string? DeclaringType { get; init; }
     public string? StorageType { get; init; }
     public bool Coalesced { get; init; }
+    public bool EnumStringCopyBack { get; init; }
     public string? RmwOp { get; init; }
     public bool IsWrite => Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite;
 }
@@ -76,8 +77,9 @@ record ArithmeticOp(
     long IntConstant,
     string ConstantText,
     string? RmwFieldKey = null);
-record NullTrapCheck(ulong Site, string Origin);
-record NullBranch(ulong Site, string Origin, ulong NullTarget, ulong NonNullTarget);
+record NullTrapCheck(ulong Site, string Origin, ulong? Block = null);
+record GuardedTrap(NullBranch Guard, ulong Block);
+record NullBranch(ulong Site, string Origin, ulong NullTarget, ulong NonNullTarget, bool Unity = false);
 record ElementWrite(ulong Site, string? Receiver);
 record ArrayIndexLoad(ulong Site, string Array, string Index, int Offset);
 record SwitchCaseFieldWrite(long CaseValue, string[] Fields, ulong Site, ulong[]? WriteSites = null);
@@ -144,6 +146,7 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public NumericCompare[] NumericCompares { get; init; } = [];
     public ArithmeticOp[] ArithmeticOps { get; init; } = [];
     public NullTrapCheck[] NullTraps { get; init; } = [];
+    public GuardedTrap[] GuardedTraps { get; init; } = [];
     public NullBranch[] NullBranches { get; init; } = [];
     public ElementWrite[] ElementWrites { get; init; } = [];
     public ArrayIndexLoad[] ArrayIndexLoads { get; init; } = [];

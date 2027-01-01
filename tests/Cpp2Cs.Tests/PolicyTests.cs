@@ -20,6 +20,14 @@ public class PolicyTests
     public void ParseExactSelector(string value, bool valid) => Assert.Equal(valid, ManagedSelector.Method(value));
 
     [Fact]
+    public void IncludeNormalizationRevisionInPolicyHash()
+    {
+        var policy = Reports.Policy(null);
+        var revised = policy with { NormalizationRevision = policy.NormalizationRevision + 1 };
+        Assert.NotEqual(policy.Hash, revised.Hash);
+    }
+
+    [Fact]
     public void HashResolvedPolicyAndStableFacts()
     {
         Assert.Equal("cpp2cs.m4.25", ParityOptions.PolicyVersion);

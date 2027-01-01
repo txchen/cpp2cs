@@ -7,7 +7,7 @@ static class Declarations
 {
     internal const string GeneratedCode = "System.CodeDom.Compiler.GeneratedCodeAttribute";
     const string Throw = " { throw new global::System.NotImplementedException(); }";
-    static string Identifier(string name) => SyntaxFacts.IsValidIdentifier(name) || SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None
+    internal static string Identifier(string name) => SyntaxFacts.IsValidIdentifier(name) || SyntaxFacts.GetKeywordKind(name) != SyntaxKind.None
         ? name : "__metadata_" + Convert.ToHexStringLower(System.Text.Encoding.UTF8.GetBytes(name));
 
     public static string Id(string name) => "@" + Identifier(name);

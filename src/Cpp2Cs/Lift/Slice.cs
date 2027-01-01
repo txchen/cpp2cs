@@ -2590,11 +2590,21 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                 if (branch.Mnemonic is not (Mnemonic.Je or Mnemonic.Jne)) continue;
                 bool onNull = (branch.Mnemonic == Mnemonic.Jne) == callee.Contains("::op_Equality(", StringComparison.Ordinal);
                 semanticGuards.Add(new(branch.IP, checkedOrigin, onNull ? branch.NearBranchTarget : branch.NextIP,
-                    onNull ? branch.NextIP : branch.NearBranchTarget));
+                    onNull ? branch.NextIP : branch.NearBranchTarget, Unity: true));
             }
+            // Projection drops the trap branch, not its block or its incoming edges.
+            var trapBlocks = new Dictionary<ulong, BasicBlock>();
+            if (nullTraps.Count != 0)
+            {
+                var byStart = projected.ToDictionary(b => b.Start);
+                foreach (var block in blocks)
+                    if (block.Instructions is [.., var last] && byStart.TryGetValue(block.Start, out var retained))
+                        trapBlocks[last.IP] = retained;
+            }
+            List<GuardedTrap> guardedTraps = [];
             bool ProtectedByNullCheck(NullTrapCheck trap)
             {
-                if (semanticGuards.Count == 0 || !blockBySite.TryGetValue(trap.Site, out var trapBlock)) return false;
+                if (semanticGuards.Count == 0 || !trapBlocks.TryGetValue(trap.Site, out var trapBlock)) return false;
                 var affectedFields = trap.Origin.Split('.').Skip(1).ToHashSet(StringComparer.Ordinal);
                 var resolvedFieldSites = fields.Select(f => f.Site).ToHashSet();
                 var writeSites = fields.Where(f => f.IsWrite && affectedFields.Contains(f.Field)).Select(f => f.Site).ToHashSet();
@@ -2620,11 +2630,15 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                 {
                     if (guard.Origin != trap.Origin || guard.Site >= trap.Site || guard.NullTarget == guard.NonNullTarget ||
                         !blockBySite.TryGetValue(guard.Site, out var guardBlock)) continue;
-                    if (GuardProtectsTrap(entry, (guardBlock.Start, guard.NonNullTarget), trapBlock, trap.Site, predecessors, MayMutate)) return true;
+                    if (!GuardProtectsTrap(entry, (guardBlock.Start, guard.NonNullTarget), trapBlock, trap.Site, predecessors, MayMutate)) continue;
+                    if (guard.Unity) guardedTraps.Add(new(guard, trapBlock.Start));
+                    return true;
                 }
                 return false;
             }
-            var unresolvedNullTraps = nullTraps.Where(t => !ProtectedByNullCheck(t)).GroupBy(t => t.Origin, StringComparer.Ordinal).Select(g => g.First()).ToArray();
+            var unresolvedNullTraps = nullTraps.Where(t => !ProtectedByNullCheck(t))
+                .Select(t => t with { Block = trapBlocks.GetValueOrDefault(t.Site)?.Start }).Distinct().ToArray();
+            if (abi is Win64) MarkEnumCopyBacks(blocks, fields, usages);
             var contractFlow = projected.Select(b => new ContractBlock(b.Start, [.. b.Instructions.Select(i => i.IP)], b.Edges)).ToArray();
             var contractFields = fields.ToArray();
             var contractReturns = returns.ToArray();
@@ -2777,6 +2791,7 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                 NumericCompares = numericCompares,
                 ArithmeticOps = arithmeticOps,
                 NullTraps = unresolvedNullTraps,
+                GuardedTraps = [.. guardedTraps],
                 NullBranches = liveNullBranches,
                 FieldTests = [.. tests.Where(t => live.Contains(t.Site) && live.Contains(t.Read))],
                 FloatThresholdCompares = [.. thresholdCompares.Where(c => live.Contains(c.Site) && live.Contains(c.Read))],

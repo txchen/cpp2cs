@@ -537,6 +537,10 @@ public partial class ParityTests
         var failure = Assert.Single(Check("Guard", "this.Config", withoutCheck));
         Assert.Equal(("NULL_ELSE_FALLTHROUGH", "HIGH"), (failure.Code, failure.Severity));
 
+        var projected = BuildNativeNullSample(Convert.FromHexString("4883791000740d488b41104885c07405488b4010c3e816000000cc"), 0x1030).Root();
+        Assert.Contains(projected.Guards, g => g.Reason == "cold null fault");
+        Assert.Empty(projected.NullTraps);
+
         var bypass = BuildNativeNullSample(Convert.FromHexString("85d27409488b41104885c07409488b41104885c07401c3e814000000cc"), 0x1030).Root();
         Assert.Equal("this.Config", Assert.Single(bypass.NullBranches).Origin);
         Assert.Equal("this.Config", Assert.Single(bypass.NullTraps).Origin);

@@ -77,7 +77,27 @@ static class CilClosure
             !isStatic && field.Receiver == "this" && bodies.Any(b => b.Contract.WritesReceiver && (field.DeclaringType == null || b.Contract.Identity.DeclaringType == field.DeclaringType));
     }
 
-    public static IEnumerable<ExpandedBody> Read(PEReader pe, MethodDefinitionHandle root, IReadOnlySet<string> nativeCalls, int initialDepth = 0, string[]? methodArguments = null, string[]? typeArguments = null)
+    public static ExpandedBody[] FieldHelpers(PEReader pe, MethodDefinitionHandle root, ExpandedBody wrapper, IReadOnlySet<string> nativeCalls)
+    {
+        if (wrapper.Decoded.Regions.Length != 0 ||
+            wrapper.Decoded.Instructions is not [.., { Op.Name: "call", Member.Kind: HandleKind.MethodDefinition } call, { Op.Name: "ret" }] args ||
+            !args.SkipLast(2).All(i => i.Op.Name is "ldarg.0" or "ldarg.1" or "ldarg.2" or "ldarg.3" or "ldarg.s" or "ldarg" or "ldc.i4.0" or "ldc.i4.1"))
+            return [];
+        var reader = pe.GetMetadataReader();
+        var helper = reader.GetMethodDefinition((MethodDefinitionHandle)call.Member);
+        if (helper.GetDeclaringType() != reader.GetMethodDefinition(root).GetDeclaringType() || helper.RelativeVirtualAddress == 0) return [];
+
+        var bodies = Expand(pe, root, nativeCalls, 0, null, null, 256).Skip(1).ToArray();
+        if (bodies.Any(b => !b.Contract.CompleteExtent || b.Contract.OpaqueHandler)) return [];
+        return [.. bodies.Where(b => b.Path.All(s => !nativeCalls.Contains(ParentingCall.Normalize(s.Target))))];
+    }
+
+    public static IEnumerable<ExpandedBody> Read(PEReader pe, MethodDefinitionHandle root, IReadOnlySet<string> nativeCalls,
+        int initialDepth = 0, string[]? methodArguments = null, string[]? typeArguments = null) =>
+        Expand(pe, root, nativeCalls, initialDepth, methodArguments, typeArguments, 160);
+
+    static IEnumerable<ExpandedBody> Expand(PEReader pe, MethodDefinitionHandle root, IReadOnlySet<string> nativeCalls,
+        int initialDepth, string[]? methodArguments, string[]? typeArguments, int sameTypeLimit)
     {
         var metadata = pe.GetMetadataReader();
         if (metadata.GetMethodDefinition(root).RelativeVirtualAddress == 0) return [];
@@ -91,7 +111,7 @@ static class CilClosure
         bool Fits(MethodDefinitionHandle target, int depth, bool absent, bool sameType)
         {
             string name = metadata.GetString(metadata.GetMethodDefinition(target).Name);
-            int limit = depth switch { 1 when absent && sameType => 160, 1 => absent ? 120 : 60, 2 => absent ? 90 : 45, _ => absent ? 75 : 35 };
+            int limit = depth switch { 1 when absent && sameType => sameTypeLimit, 1 => absent ? 120 : 60, 2 => absent ? 90 : 45, _ => absent ? 75 : 35 };
             return name.StartsWith("get_", StringComparison.Ordinal) || name.StartsWith("set_", StringComparison.Ordinal) || Decode(target).Instructions.Length <= limit;
         }
         if (initialDepth != 0 && !Fits(root, initialDepth, false, false)) return [];

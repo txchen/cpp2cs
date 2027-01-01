@@ -218,7 +218,8 @@ static class ArithmeticOpParity
         MethodContract candidate,
         ulong imageBase,
         HashSet<ulong>? suppressedSites = null,
-        HashSet<string>? suppressedRmwFields = null)
+        HashSet<string>? suppressedRmwFields = null,
+        CilBody? win64Body = null)
     {
         if (!original.CompleteExtent || original.OpaqueHandler || !candidate.CompleteExtent || candidate.OpaqueHandler)
             return [];
@@ -235,6 +236,7 @@ static class ArithmeticOpParity
         foreach (var (o, c) in pairs)
         {
             if (o.Operator == c.Operator) continue;
+            if (win64Body != null && IntegerRemainder.Matches(original, o, win64Body, c)) continue;
             if (suppressedSites != null && suppressedSites.Contains(o.Site)) continue;
             if (suppressedRmwFields != null &&
                 ((o.RmwFieldKey != null && suppressedRmwFields.Contains(o.RmwFieldKey)) ||

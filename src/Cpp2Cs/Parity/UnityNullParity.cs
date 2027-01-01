@@ -35,6 +35,7 @@ static class UnityNullParity
             string? type = body.LoadedType(ops[source], reader, names, handle);
             if (type == null || !UnityObject(type)) continue;
             bool unsafeKey = NullArgument(ops, n, names);
+            if (!unsafeKey && n == source + 2 && MatchesConditionalCall(original, candidate, ops, n)) continue;
             var branch = candidate.NullBranches.FirstOrDefault(b => b.Site == (ulong)ops[n].Offset);
             string? origin = comparison ? LoadedOrigin(ops[source]) : branch?.Origin;
             bool comparable = !unsafeKey && original.CompleteExtent && !original.OpaqueHandler &&
@@ -75,6 +76,44 @@ static class UnityNullParity
                 if (type.Name == "Object" && type.ContainingType == null && type.ContainingNamespace.ToDisplayString() == "UnityEngine") return true;
             return false;
         }
+    }
+
+    internal static bool MatchesConditionalCall(MethodContract native, MethodContract cil, CilInstruction[] ops, int branch)
+    {
+        if (!native.CompleteExtent || native.OpaqueHandler || !cil.CompleteExtent || branch < 2 || branch + 6 >= ops.Length ||
+            ops[branch - 2].Op.Name != "callvirt" || ops[branch - 1].Op.Name != "dup" ||
+            ops[branch] is not { Op.Name: "brtrue" or "brtrue.s", Targets: [var taken] } ||
+            ops[branch + 1].Op.Name != "pop" || ops[branch + 2] is not { Op.Name: "br" or "br.s", Targets: [var join] } ||
+            ops[branch + 3].Offset != taken || ops[branch + 3].Int32Constant is not (0 or 1) ||
+            ops[branch + 4].Op.Name is not ("call" or "callvirt") || ops[branch + 5].Op.Name != "pop" ||
+            ops[branch + 6].Offset != join ||
+            ops.Any(i => i != ops[branch] && i.Targets.Any(t => t > ops[branch - 2].Offset && t < join))) return false;
+
+        CallSite? Match(int index, string? receiver)
+        {
+            ulong site = (ulong)ops[index].Offset;
+            if (cil.Calls.FirstOrDefault(c => c.Site == site) is not { Candidates: [var name] } call ||
+                cil.Calls.Count(c => c.Candidates.Contains(name)) != 1 ||
+                native.Calls.Where(c => c.Candidates.Contains(name)).ToArray() is not [{ Candidates.Length: 1 } source] ||
+                source.Arguments.Length != call.Arguments.Length || call.Arguments.Length is < 1 or > 2 ||
+                call.Arguments[0] is not { Role: "receiver", Value.Origin: { } origin } ||
+                source.Arguments[0] is not { Role: "receiver", Value.Origin: { } original }) return null;
+            if (receiver == null ? !TrackedOrigin(origin) || original != origin :
+                original != receiver || origin != $"call:{ops[branch - 2].Offset}") return null;
+            if (receiver != null && call.Arguments.Length != 2 ||
+                call.Arguments.Length == 2 && (call.Arguments[1] is not { Type: "System.Boolean", Value: { Kind: "integer", Bits: 0 or 1 } flag } ||
+                source.Arguments[1].Value is not { Kind: "integer" } originalFlag || originalFlag.Bits != flag.Bits)) return null;
+            return source;
+        }
+
+        if (Match(branch - 2, null) is not { } producer || Match(branch + 4, $"result:{producer.Site:X}") is not { } consumer ||
+            native.Blocks.FirstOrDefault(b => b.Instructions.Any(i => i.IP == producer.Site)) is not
+                { Instructions: [.., var call, var test, var skip] } parent || call.IP != producer.Site ||
+            !RuntimeGuards.IsNullTest(test, out var reg) || reg != Iced.Intel.Register.RAX || skip.Mnemonic != Iced.Intel.Mnemonic.Je ||
+            native.Blocks.FirstOrDefault(b => b.Start == skip.NextIP) is not { Edges: [var edge], Instructions: [.., var last] } arm ||
+            edge.Target != skip.NearBranchTarget || last.IP != consumer.Site) return false;
+        return native.Calls.Count(c => arm.Instructions.Any(i => i.IP == c.Site)) == 1 &&
+            !native.Fields.Any(f => f.IsWrite && arm.Instructions.Any(i => i.IP == f.Site));
     }
 
     static bool TrackedOrigin(string origin) =>

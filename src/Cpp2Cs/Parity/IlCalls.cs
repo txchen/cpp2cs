@@ -177,7 +177,9 @@ static class IlCalls
         {
             if (!completeCoverage || Matches(group)) continue;
             string? transform = group.Count() == 1 ? MissingTransform(group.First(), group.Key, contract, direct, calls) : null;
-            Add("CALLEE_MISSING", stub || Critical(group.Key) || transform != null ? "HIGH" : "MEDIUM", group.First().Site, transform ?? group.Key, "absent");
+            bool high = stub || Critical(group.Key) || transform != null;
+            if (!high && (ScalarMath.Matches(group, contract, direct) || DictionaryLookup.Matches(group.Key, contract, direct, decoded, Expand))) continue;
+            Add("CALLEE_MISSING", high ? "HIGH" : "MEDIUM", group.First().Site, transform ?? group.Key, "absent");
         }
         if (contract.Calls.All(c => c.IsRuntimeHelper || c.Result != null && c.Candidates.Length == 1))
         {
