@@ -540,6 +540,34 @@ static class CallAnalysis
         }
         ulong? calibrated = bases.Count == 1 && (bases.Single() & 7) == 0 ? bases.Single() : bases.Count == 0 ? vtableBase : null;
         List<CallSite> calls = [];
+        NativeTarget? FoldedGetter(Instruction op, CallFrame frame, NativeTarget[] aliases, CallSite producer)
+        {
+            if (abi is not Win64 || op.FlowControl != FlowControl.Call || aliases.Length < 2 ||
+                frame.Value(Register.RCX) is not { Kind: "buffer" } receiver ||
+                frame.Value(Register.RDX) is not { Kind: "integer", Bits: 0 } ||
+                producer is not { Candidates.Length: 1, Result: { Indirect: true, Buffer.Kind: "buffer", Type: var type } } ||
+                !typeNames.TryGetValue(type, out int owner) || metadata.Types[owner].Container >= 0 ||
+                types.ValueSize(owner) is not int size) return null;
+
+            if (aliases.Where(t => metadata.Methods[t.Method].Owner == owner).ToArray() is not [{ Spec: < 0 } getter] ||
+                metadata.Methods[getter.Method] is not { Container: < 0, Parameters.Count: 0 } property ||
+                (property.Flags & 16) != 0 || !property.Name.StartsWith("get_", StringComparison.Ordinal) ||
+                Buffer(getter.Method, Signature(getter)) != false) return null;
+            if (aliases.Any(t => (metadata.Methods[t.Method].Flags & 16) != 0 &&
+                Signature(t).Parameters is [var first, ..] && (first == type || first == type + "&"))) return null;
+
+            foreach (var block in blocks)
+            {
+                int end = Array.FindIndex(block.Instructions, i => i.IP == op.IP);
+                if (end < 0) continue;
+                int start = Array.FindIndex(block.Instructions, i => i.IP == producer.Site);
+                if (start < 0 || start >= end) return null;
+                return StructReturn.ReachesReceiver(sites[producer.Site].Frame, block.Instructions.AsSpan(start, end - start), size, receiver)
+                    ? getter : null;
+            }
+            return null;
+        }
+
         foreach (var (op, frame) in sites.Values.OrderBy(s => s.Op.IP))
         {
             var directTargets = op.FlowControl == FlowControl.IndirectCall ? [] : targets[tails.GetValueOrDefault(op.IP, op.NearBranchTarget)].ToArray();
@@ -547,6 +575,7 @@ static class CallAnalysis
             var candidates = signatures.Select(s => s.Sig.ToString()).ToArray();
             int? slot = null;
             ResultBinding? result = null;
+            ulong? structProducer = null;
             DispatchWitness? witness = null;
             ResultBinding Result(string type, bool hidden) => new(type, type == "System.Void" ? Register.None : !hidden && Classify(type).Kind is ParamClass.Float or ParamClass.PackedVector3 ? Register.XMM0 : Register.RAX, hidden, hidden ? frame.Value(abi.HiddenBufferRegister) : null);
             List<BoundArgument> arguments = [];
@@ -559,6 +588,12 @@ static class CallAnalysis
                 {
                     candidates = signatures.Select(s => types.Method(s.Id)).Distinct().ToArray();
                     signatures = ResolveTargets(frame, directTargets);
+                    if (signatures.Length == 0 && calls.LastOrDefault() is { } producer &&
+                        FoldedGetter(op, frame, directTargets, producer) is { } getter)
+                    {
+                        signatures = [(getter.Method, Signature(getter), getter.Spec)];
+                        structProducer = producer.Site;
+                    }
                 }
                 if (signatures is [var selected])
                 {
@@ -665,7 +700,7 @@ static class CallAnalysis
                 : null;
             bool isRuntimeHelper = runtimeHelper != null || (candidates.Length == 0 && op.FlowControl != FlowControl.IndirectCall &&
                 isKnownRuntimeHelper?.Invoke(resolvedCallTarget) == true);
-            calls.Add(new(op.IP, candidates) { DirectTarget = signatures is [var direct] ? (direct.Id, direct.Spec) : null,
+            calls.Add(new(op.IP, candidates) { StructProducer = structProducer, DirectTarget = signatures is [var direct] ? (direct.Id, direct.Spec) : null,
                 Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments, GenericDefinition = genericDefinition, IsRuntimeHelper = isRuntimeHelper, RuntimeHelper = runtimeHelper });
         }
         // A spilled receiver can lose its type. Reuse only the target identity, not the argument bindings.

@@ -560,7 +560,13 @@ Parse the primary source file before its partial files. Sort paths by the stem w
 
 ### Comparison evidence in policy cpp2cs.m4.25
 
-The policy hash includes the normalization revision. Rebuild baselines for revision 5.
+The policy hash includes the normalization revision. Rebuild baselines for revision 6.
+
+For call presence, accept a foreach loop only when each finally disposes the same enumerator. Check the factory, local, current value, advance and cleanup. Keep the exception obligation open for other checks. Compare closed component types by owner, method and overload. Sort the bags. Do not infer site order from them.
+
+On Win64, a resolved hidden struct return can identify a folded instance getter. Require a unique declaring type and getter, a direct address or a complete copy in one block, and no intervening call or clobber. A matched helper cannot supply a separate getter on the caller's result.
+
+Compare swapped reference origins at one aligned call. Require a strict reversal of two distinct arguments, fields or unique component results. Exclude symmetric calls, operators and uncertain producers.
 
 The following two rules apply only to direct calls in complete bodies that would otherwise give `MEDIUM CALLEE_MISSING`. They do not change critical calls, call counts, truncated bodies or other checks.
 
@@ -631,7 +637,7 @@ Compare scalar `Single` loads with `ldc.r4` and direct loads of local `static re
 
 ### Parity catalog
 
-The catalog contains **81 distinct reporting codes**, including the separate completeness diagnostic `ISIL_TRUNCATED_SIZE_GAP`. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
+The catalog contains **82 distinct reporting codes**, including the separate completeness diagnostic `ISIL_TRUNCATED_SIZE_GAP`. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -681,7 +687,7 @@ The catalog contains **81 distinct reporting codes**, including the separate com
 | `DELEGATE_MISSING` | H | A bound MethodInfo target has no matching ldftn/ldvirtftn target or proved wrapper lambda. |
 | `DELEGATE_INVOKE_MISSING` | H | A bounded native body invokes a proven delegate/event field (`method_ptr`/`invoke_impl` indirect call or tail jump) and candidate CIL never invokes that delegate field directly or through a called helper. |
 | `DELEGATE_ORDER_MISMATCH` | H | Delegate registrations swap straight-line order or change the key-to-target binding. |
-| `GENERIC_COMP_MISMATCH` | H | A closed generic component call uses a different proven type argument. |
+| `GENERIC_COMP_MISMATCH` | H | Closed component calls use different type arguments for the same operation and overload. Compare repeated sites as a multiset. |
 | `UNITY_LIFECYCLE_OVERLOAD_MISMATCH` | H | A component lookup scope, parenting overload/default, or instantiate-with-parent overload changes. |
 | `BUTTON_LISTENER_MISSING` | H | Lifecycle/event hookup omits an add-accessor, listener target or associated UI field. Include an inlined Button.m_OnClick read. |
 | `BOOL_ARG_INVERSION` | H | A proven literal on a single-bool parameter call flips. |
@@ -691,6 +697,7 @@ The catalog contains **81 distinct reporting codes**, including the separate com
 | `CALL_SMALL_INT_ARG_MISMATCH` | H | A small integer, typed dictionary key or unit offset differs at its aligned call site. |
 | `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal differs at a matched call. This includes a zero Single stack argument replaced by a field read. |
+| `CALL_ORIGIN_SWAP` | H | A unique instance call or ordered binary call reverses two distinct, proven reference origins. |
 | `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |
 | `COLLECTION_ADD_LITERAL_MISMATCH` | H | Complete constant List<T>.Add or HashSet<T>.Add integer/enum literal sets differ between native (including tail-merged multi-predecessor immediates) and candidate CIL. |
 | `TAIL_MERGE_CALL_ARG_MISMATCH` | H | Native tail-merged call passes multiple distinct integer/enum immediates across incoming predecessors while candidate CIL passes a complete constant set missing one or more of them. |

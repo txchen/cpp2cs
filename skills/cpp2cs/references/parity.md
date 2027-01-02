@@ -2,7 +2,9 @@
 
 ## Evidence and coverage
 
-Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.25` checks caller stores, AL exits, scalar data flow and UI effects. It matches explicit property storage, inlined getters, numbered delegate caches, constant loads, lambda literals, single-character replacements and graduated URP types. It retains `META_SERIALIZED_FIELD_ORDER` (HIGH). Check the relative order of shared Unity-serializable instance fields on MonoBehaviour, ScriptableObject and `[Serializable]` types. Static, readonly and `[NonSerialized]` fields do not count. Rebuild older baselines. The policy hash includes normalization revision 5.
+Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.25` checks caller stores, AL exits, scalar data flow and UI effects. It matches explicit property storage, inlined getters, numbered delegate caches, constant loads, lambda literals, single-character replacements and graduated URP types. It retains `META_SERIALIZED_FIELD_ORDER` (HIGH). Check the relative order of shared Unity-serializable instance fields on MonoBehaviour, ScriptableObject and `[Serializable]` types. Static, readonly and `[NonSerialized]` fields do not count. Rebuild older baselines. The policy hash includes normalization revision 6.
+
+For `GENERIC_COMP_MISMATCH`, compare the sorted arguments for the same component operation and overload. A standard foreach Dispose handler permits call checks. It does not close exception evidence. For `CALLEE_MISSING` at a shared struct getter, check the Win64 return buffer and every byte of any copy. For `CALL_ORIGIN_SWAP`, check both origins in receiver-first order. A component result must have one producer.
 
 Use `verify --only-assemblies Sample,Tools` instead of repeated `--assembly` for a fixed workspace selection. Check `metadataImages` for the full input list. With [`--scope-trims FILE`](reachability.md#scope-trims), match original signatures or owners. Check `scopeTrimsSha256` and `coverage.scope_trimmed`. Review the rule and findings in each item's `scopeTrimmed`. Trims do not grant proof or clear open obligations. Write baselines without trims.
 
@@ -128,7 +130,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 81 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 82 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -178,7 +180,7 @@ The tables list 81 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `DELEGATE_MISSING` | H | A bound MethodInfo target has no matching ldftn/ldvirtftn target or proved wrapper lambda. |
 | `DELEGATE_INVOKE_MISSING` | H | A bounded native body invokes a proven delegate/event field (`method_ptr`/`invoke_impl` indirect call or tail jump) and candidate CIL never invokes that delegate field directly or through a called helper. |
 | `DELEGATE_ORDER_MISMATCH` | H | Delegate registrations swap straight-line order or change the key-to-target binding. |
-| `GENERIC_COMP_MISMATCH` | H | A closed generic component call uses a different proven type argument. |
+| `GENERIC_COMP_MISMATCH` | H | Closed component calls use different type arguments for the same operation and overload. Compare repeated sites as a multiset. |
 | `UNITY_LIFECYCLE_OVERLOAD_MISMATCH` | H | A component lookup scope, parenting overload/default, or instantiate-with-parent overload changes. |
 | `BUTTON_LISTENER_MISSING` | H | Lifecycle/event hookup omits an add-accessor, listener target or associated UI field. Include an inlined Button.m_OnClick read. |
 | `BOOL_ARG_INVERSION` | H | A proven literal on a register-passed bool parameter flips at an aligned call. |
@@ -188,6 +190,7 @@ The tables list 81 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `CALL_SMALL_INT_ARG_MISMATCH` | H | A small integer, typed dictionary key or unit offset differs at its aligned call site. |
 | `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal differs at a matched call. This includes a zero Single stack argument replaced by a field read. |
+| `CALL_ORIGIN_SWAP` | H | A unique instance call or ordered binary call reverses two distinct, proven reference origins. |
 | `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |
 | `COLLECTION_ADD_LITERAL_MISMATCH` | H | Complete constant List<T>.Add or HashSet<T>.Add integer/enum literal sets differ between native (including tail-merged multi-predecessor immediates) and candidate CIL. |
 | `TAIL_MERGE_CALL_ARG_MISMATCH` | H | Native tail-merged call passes multiple distinct integer/enum immediates across incoming predecessors while candidate CIL passes a complete constant set missing one or more of them. |

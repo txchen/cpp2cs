@@ -42,7 +42,7 @@ record ParityOptions(bool IncludeDebug, bool CheckFloatMultiplicity, string[] De
     };
 
     public const string PolicyVersion = "cpp2cs.m4.25";
-    internal int NormalizationRevision { get; init; } = 5;
+    internal int NormalizationRevision { get; init; } = 6;
     public string Hash => Reports.Digest(new { Version = PolicyVersion, NormalizationRevision, AssemblyAliases, Options = new object[] { IncludeDebug, CheckFloatMultiplicity, DebugMethods, CriticalCalls, LogCalls, StringCalls, ShimAssemblies, VectorConsumers, ExtraGameCalls } });
 
     public bool Downgrade(string signature, string name, bool callback) => !IncludeDebug && (DebugMethods.Contains(signature, StringComparer.Ordinal) || callback && name is ("OnDrawGizmos" or "OnDrawGizmosSelected" or "OnValidate"));

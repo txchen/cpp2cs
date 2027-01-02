@@ -24,6 +24,7 @@ record CallSite(ulong Site, string[] Candidates)
     public int? Slot { get; init; }
     public string? RepeatedInterfaceTarget { get; init; }
     public string? EquivalentGetter { get; init; }
+    internal ulong? StructProducer { get; init; }
     public bool Callvirt { get; init; }
     public DispatchWitness? Dispatch { get; init; }
     public ResultBinding? Result { get; init; }

@@ -2,18 +2,79 @@ namespace Cpp2Cs;
 
 static class ComponentParity
 {
-    static string? Lookup(string target)
+    internal static string? Operation(string target)
     {
-        int generic = target.IndexOf('<');
-        if (generic < 0 || !target.StartsWith("UnityEngine.CoreModule.dll!UnityEngine.", StringComparison.Ordinal)) return null;
-        string prefix = target[..generic];
-        string method = prefix[(prefix.LastIndexOf("::", StringComparison.Ordinal) + 2)..];
-        if (method is not ("GetComponent" or "GetComponentInChildren" or "GetComponentInParent")) return null;
-        int start = target.IndexOf('(', generic), end = target.IndexOf("->", generic, StringComparison.Ordinal);
-        return start > generic && end > start ? prefix + target[start..end] : null;
+        if (!target.StartsWith("UnityEngine.CoreModule.dll!UnityEngine.", StringComparison.Ordinal)) return null;
+        int sep = target.IndexOf("::", StringComparison.Ordinal);
+        if (sep < 0 || target[..sep] is not ("UnityEngine.CoreModule.dll!UnityEngine.Component" or
+            "UnityEngine.CoreModule.dll!UnityEngine.GameObject")) return null;
+        int end = target.IndexOfAny(['<', '('], sep);
+        return end > sep && target[(sep + 2)..end] is "GetComponent" or "GetComponentInChildren" or
+            "GetComponentInParent" or "GetComponents" or "GetComponentsInChildren" or "TryGetComponent" or "AddComponent"
+            ? target[..end] : null;
     }
 
-    static string? Family(string name) => Lookup(name) != null ? "component lookup" : name.StartsWith("UnityEngine.CoreModule.dll!UnityEngine.Object::Instantiate(", StringComparison.Ordinal) || name.StartsWith("UnityEngine.CoreModule.dll!UnityEngine.Object::Instantiate<", StringComparison.Ordinal) ? "instantiate" : null;
+    static string? Lookup(string target)
+    {
+        if (Operation(target) is not string operation || target[operation.Length] != '<') return null;
+        int start = target.IndexOf('('), end = target.IndexOf("->", StringComparison.Ordinal);
+        if (start <= operation.Length + 2 || end <= start || target[start - 1] != '>') return null;
+        string type = target[(operation.Length + 1)..(start - 1)];
+        return operation + target[start..end].Replace("<" + type + ">", "<T>", StringComparison.Ordinal)
+            .Replace("(" + type + "&)", "(T&)", StringComparison.Ordinal);
+    }
+
+    static string Normalize(string type) => type.StartsWith("UnityEngine.Experimental.Rendering.Universal.", StringComparison.Ordinal)
+        ? "UnityEngine.Rendering.Universal." + type["UnityEngine.Experimental.Rendering.Universal.".Length..] : type;
+
+    static IEnumerable<(CallSite Site, string Expected, string Actual)> Differences(MethodContract original, MethodContract candidate, IReadOnlySet<string> closure)
+    {
+        if (!original.Calls.Any(c => c.Candidates is [var name] && Operation(name) != null)) yield break;
+        var native = original.Calls.Where(c => !c.IsRuntimeHelper).ToArray();
+        if (native.Any(c => c.Candidates.Length == 0) || candidate.Calls.Any(c => c.Candidates.Length != 1)) yield break;
+        static string? Key(CallSite c) => c.Candidates is [var name] ? Lookup(CallSite.Signature(name)) : null;
+        static bool Closed(CallSite c) => c.Result != null && c.GenericArguments is [{ Length: > 0 } type] &&
+            type.IndexOfAny(['!', '?']) < 0 && c.Candidates[0].Contains("<" + type + ">(", StringComparison.Ordinal);
+        foreach (var group in native.GroupBy(Key))
+        {
+            if (group.Key == null) continue;
+            var left = group.ToArray();
+            var right = candidate.Calls.Where(c => Key(c) == group.Key).ToArray();
+            if (right.Length == 0 || !left.All(Closed) || !right.All(Closed)) continue;
+            string? operation = Operation(left[0].Candidates[0]);
+            if (native.Any(c => (c.Candidates.Length != 1 || c.Result == null || Key(c) == null) &&
+                c.Candidates.Any(n => Operation(n) == operation))) continue;
+            if (closure.Any(n => Lookup(n) == group.Key && !right.Any(c => c.Candidates[0] == n))) continue;
+            string Type(CallSite c) => Normalize(c.GenericArguments[0]);
+            var expected = left.Select(Type).Order(StringComparer.Ordinal).ToArray();
+            var actual = right.Select(Type).Order(StringComparer.Ordinal).ToArray();
+            if (expected.SequenceEqual(actual)) continue;
+            if (left.Length != right.Length && (!expected.Except(actual).Any() || !actual.Except(expected).Any())) continue;
+            var counts = actual.CountBy(t => t).ToDictionary();
+            var deficit = expected.CountBy(t => t).First(pair => pair.Value > counts.GetValueOrDefault(pair.Key));
+            var site = left.First(c => Type(c) == deficit.Key);
+            if (left.Length == 1 && right.Length == 1)
+                yield return (site, left[0].GenericArguments[0], right[0].GenericArguments[0]);
+            else
+                yield return (site, $"{group.Key}: [{string.Join(", ", expected)}]", $"[{string.Join(", ", actual)}]");
+        }
+    }
+
+    internal static bool Migrated(string target, IReadOnlySet<string> calls)
+    {
+        if (Lookup(target) == null) return false;
+        string updated = target.Replace("UnityEngine.Experimental.Rendering.Universal.", "UnityEngine.Rendering.Universal.", StringComparison.Ordinal);
+        return target != updated && calls.Contains(updated);
+    }
+
+    static string? Family(string name)
+    {
+        if (Lookup(name) != null && (name.Contains("::GetComponent<", StringComparison.Ordinal) ||
+            name.Contains("::GetComponentInChildren<", StringComparison.Ordinal) ||
+            name.Contains("::GetComponentInParent<", StringComparison.Ordinal))) return "component lookup";
+        return name.StartsWith("UnityEngine.CoreModule.dll!UnityEngine.Object::Instantiate(", StringComparison.Ordinal) ||
+            name.StartsWith("UnityEngine.CoreModule.dll!UnityEngine.Object::Instantiate<", StringComparison.Ordinal) ? "instantiate" : null;
+    }
 
     public static IEnumerable<Finding> Compare(MethodContract original, MethodContract candidate, IReadOnlySet<string> closure, ulong imageBase, bool complete = true, Func<ExpandedBody[]>? expand = null)
     {
@@ -33,6 +94,9 @@ static class ComponentParity
                 c => c.Candidates.Contains(listener));
         }
         Finding Difference(string code, CallSite call, string expected, string actual) => new(code, "HIGH", $"0x{call.Site - imageBase:X8}", expected, actual, Reports.Fingerprint(new[] { original.Key, code, expected, actual }), false);
+        if (complete)
+            foreach (var (site, expected, actual) in Differences(original, candidate, closure))
+                yield return Difference("GENERIC_COMP_MISMATCH", site, expected, actual);
         foreach (var call in original.Calls.Where(c => c.Candidates.Length == 1 && c.Result != null))
         {
             string target = CallSite.Signature(call.Candidates[0]);
@@ -51,8 +115,6 @@ static class ComponentParity
                 continue;
             }
             if (!complete || closure.Contains(target)) continue;
-            if (call.GenericArguments is [var type] && Lookup(target) is { } lookup && original.Calls.Count(c => c.Candidates is [var t] && Lookup(t) == lookup) == 1 && candidate.Calls.Where(c => c.Candidates is [var t] && Lookup(t) == lookup).ToArray() is [{ GenericArguments: [var other] }] && type != other)
-                yield return Difference("GENERIC_COMP_MISMATCH", call, type, other);
             if (Family(target) is { } family && original.Calls.Count(c => c.Candidates is [var n] && Family(n) == family) == 1 && candidate.Calls.Where(c => c.Candidates is [var n] && Family(n) == family).ToArray() is [var replacement] && call.GenericArguments.SequenceEqual(replacement.GenericArguments) && replacement.Candidates[0] != target && (family != "instantiate" || call.Arguments.Any(a => a.Type == "UnityEngine.Transform") != replacement.Arguments.Any(a => a.Type == "UnityEngine.Transform")))
                 yield return Difference("UNITY_LIFECYCLE_OVERLOAD_MISMATCH", call, target, replacement.Candidates[0]);
             if (target == listener && original.Calls.Any(c => c.Candidates is ["UnityEngine.UI.dll!UnityEngine.UI.Button::get_onClick()->UnityEngine.UI.Button+ButtonClickedEvent"]) &&

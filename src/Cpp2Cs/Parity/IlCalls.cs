@@ -80,7 +80,11 @@ static class IlCalls
         if (repeated.Length == 0 && CallMultiplicity.PositionReadback(contract, direct, imageBase, Expand) is { } position)
             repeated = [position];
         if (contract.OpaqueHandler || !direct.CompleteExtent || direct.Calls.Any(c => c.Candidates.Length != 1))
-            return [.. repeated, .. CompareOpaqueVirtualCalls(contract, imageBase, pe, handle, decoded, required, options, sameVirtualSlot, resolveOriginal, isDevirtualized, candidateAssembly)];
+        {
+            var loop = !contract.OpaqueHandler && contract.CompleteExtent && ForeachCleanup.Only(decoded, direct, new CallNames(reader))
+                ? direct with { CompleteExtent = true, OpaqueHandler = false } : null;
+            return [.. repeated, .. CompareOpaqueVirtualCalls(contract, imageBase, pe, handle, decoded, required, options, sameVirtualSlot, resolveOriginal, isDevirtualized, candidateAssembly, loop)];
+        }
         var calls = direct.Calls.SelectMany(c => c.Candidates).Select(ParentingCall.Normalize).ToHashSet();
         var virtualCalls = new HashSet<string>(StringComparer.Ordinal);
         var rootNames = new CallNames(reader);
@@ -137,7 +141,7 @@ static class IlCalls
             }
         }
         var il = StraightLine(decoded);
-        List<Finding> findings = [.. repeated, .. ComponentParity.Compare(contract, direct, calls, imageBase, completeCoverage, Expand), .. AlignedCallParity.Compare(contract, aligned, imageBase, options), .. stringFindings];
+        List<Finding> findings = [.. repeated, .. ComponentParity.Compare(contract, direct, calls, imageBase, completeCoverage, Expand), .. AlignedCallParity.Compare(contract, aligned, imageBase, options, direct), .. stringFindings];
         void Add(string code, string severity, ulong ip, string expected, string actual) => findings.Add(new(code, severity, $"0x{ip - imageBase:X8}", expected, actual, Reports.Fingerprint(new[] { contract.Key, code, expected, actual }), false));
         var names = rootNames;
         CalleeEquivalence.AddConstrainedCalls(decoded, reader, names, calls);
@@ -146,7 +150,7 @@ static class IlCalls
         bool Matches(IGrouping<string, CallSite> group)
         {
             string expectedBcl = NormalizeBcl(group.Key);
-            return calls.Contains(group.Key) || bclCalls.Contains(expectedBcl) || group.All(c => LiteralParity.MatchesReplace(c, direct.Calls)) ||
+            return calls.Contains(group.Key) || ComponentParity.Migrated(group.Key, calls) || bclCalls.Contains(expectedBcl) || group.All(c => LiteralParity.MatchesReplace(c, direct.Calls)) ||
                 CalleeEquivalence.Inherited(group.Key, calls, reader, names, candidateAssembly) ||
                 group.All(c => c.EquivalentGetter != null && calls.Contains(c.EquivalentGetter)) ||
                 CalleeEquivalence.Matches(group.Key, expectedBcl, calls, hasEmptyArrayAlloc) ||
@@ -173,9 +177,30 @@ static class IlCalls
         bool Critical(string name) => EngineEffects.Observable(name) || baseCalls.Contains(name) || options?.CriticalCalls.Contains(name) == true;
         bool stub = il is [{ Op: var ret }] && ret == OpCodes.Ret || il is [_, { Op: var throws }] && throws == OpCodes.Throw;
         if (completeCoverage && required.Length != 0 && contract.Calls.All(c => c.Result != null && c.Candidates.Length == 1)) compared?.Invoke("CALLEE_MISSING");
+        bool Covered(IGrouping<string, CallSite> group)
+        {
+            if (group.Any(c => c.StructProducer == null)) return completeCoverage;
+            string type = group.First().Arguments.Single().Type;
+            if (direct.Fields.Any(f => f.DeclaringType == type) ||
+                direct.Calls.Any(c => c.Arguments.Any(a => a.Role != "receiver" && (a.Type == type || a.Type == type + "&")))) return false;
+            if (type == "UnityEngine.Rect" && direct.Calls.Any(c => c.Candidates[0] is
+                "UnityEngine.CoreModule.dll!UnityEngine.Rect::get_size()->UnityEngine.Vector2" or
+                "UnityEngine.CoreModule.dll!UnityEngine.Rect::get_xMax()->System.Single" or
+                "UnityEngine.CoreModule.dll!UnityEngine.Rect::get_yMax()->System.Single")) return false;
+            var matched = CilClosure.MatchedSites(contract, direct, exactReceiver: false);
+            foreach (var getter in group)
+            {
+                var producer = contract.Calls.Single(c => c.Site == getter.StructProducer);
+                if (producer.Candidates is not [var signature] || direct.Calls.Where(c => c.Candidates[0] == signature).ToArray() is not [var peer] ||
+                    !matched.Contains(peer.Site)) return false;
+            }
+            return completeCoverage || CilClosure.CoversHelpers(contract, direct, expanded, (c, _) => Local(c.Candidates[0]) ||
+                c.Arguments.Any(a => a.Role != "receiver" && (a.Type == type || a.Type == type + "&")),
+                c => c.Candidates[0] == group.Key);
+        }
         foreach (var group in required)
         {
-            if (!completeCoverage || Matches(group)) continue;
+            if (!Covered(group) || Matches(group)) continue;
             string? transform = group.Count() == 1 ? MissingTransform(group.First(), group.Key, contract, direct, calls) : null;
             bool high = stub || Critical(group.Key) || transform != null;
             if (!high && (ScalarMath.Matches(group, contract, direct) || DictionaryLookup.Matches(group.Key, contract, direct, decoded, Expand))) continue;
@@ -467,10 +492,10 @@ static class IlCalls
 
     static string NormalizeBcl(string name) => CalleeEquivalence.NormalizeBcl(name);
 
-    static Finding[] CompareOpaqueVirtualCalls(MethodContract contract, ulong imageBase, PEReader pe, MethodDefinitionHandle root, CilBody decoded, IGrouping<string, CallSite>[] required, ParityOptions? options, Func<string, string, bool>? sameVirtualSlot, Func<string, MethodContract?>? resolveOriginal = null, Func<string, string, bool>? isDevirtualized = null, IAssemblySymbol? candidateAssembly = null)
+    static Finding[] CompareOpaqueVirtualCalls(MethodContract contract, ulong imageBase, PEReader pe, MethodDefinitionHandle root, CilBody decoded, IGrouping<string, CallSite>[] required, ParityOptions? options, Func<string, string, bool>? sameVirtualSlot, Func<string, MethodContract?>? resolveOriginal = null, Func<string, string, bool>? isDevirtualized = null, IAssemblySymbol? candidateAssembly = null, MethodContract? loop = null)
     {
         var checkedRequired = contract.CompleteExtent
-            ? required.Where(g => g.Any(c => c.Slot.HasValue && c.Dispatch != null) || !IsOpaquePlumbingCall(g.Key)).ToArray()
+            ? required.Where(g => g.Any(c => c.Slot.HasValue && c.Dispatch != null) || !IsOpaquePlumbingCall(g.Key) && g.Any(c => c.StructProducer == null)).ToArray()
             : required.Where(g => g.Any(c => c.Slot.HasValue && c.Dispatch != null)).ToArray();
         if (checkedRequired.Length == 0) return [];
         var reader = pe.GetMetadataReader();
@@ -483,12 +508,27 @@ static class IlCalls
         List<(MethodDefinitionHandle Target, string[] MethodArgs, string[] TypeArgs)> localHelpers = [];
         bool completeCoverage = true;
         bool directCoverage = true;
+        bool onlyLoopQueries = loop != null;
+        bool simpleLoop = loop != null && !loop.Calls.Any(c => c.Candidates[0].StartsWith(image + "!", StringComparison.Ordinal)) &&
+            !nativeTargets.Any(n => n.Contains("!System.Linq.Enumerable::", StringComparison.Ordinal));
         bool hasEmptyArrayAlloc = CalleeEquivalence.HasEmptyArrayAllocation(decoded);
 
         void AccountExternalCall(string normalized)
         {
             if (IsArrayIntrinsic(normalized) || nativeTargets.Contains(normalized) || nativeTargetsBcl.Contains(NormalizeBcl(normalized)) || IsKnownOpaqueFrameworkCall(normalized))
                 return;
+            if (loop != null)
+            {
+                string bcl = NormalizeBcl(normalized);
+                bool enumeration = bcl == "mscorlib.dll!System.IDisposable::Dispose()->System.Void" ||
+                    bcl.StartsWith("mscorlib.dll!System.Collections.", StringComparison.Ordinal) &&
+                    (IsOpaquePlumbingCall(bcl) || bcl.Contains("::MoveNext()", StringComparison.Ordinal) || bcl.Contains("::get_Current()", StringComparison.Ordinal));
+                if (enumeration && simpleLoop) return;
+                onlyLoopQueries &= enumeration || ComponentParity.Operation(normalized) != null ||
+                    normalized is "UnityEngine.CoreModule.dll!UnityEngine.Transform::GetEnumerator()->System.Collections.IEnumerator" or
+                        "UnityEngine.CoreModule.dll!UnityEngine.Object::op_Implicit(UnityEngine.Object)->System.Boolean" ||
+                    contract.Calls.Any(c => c.Candidates.Contains(normalized));
+            }
             if (resolveOriginal?.Invoke(normalized) is { } helper)
             {
                 if (!helper.CompleteExtent || helper.OpaqueHandler || helper.Calls.Any(c => !c.IsRuntimeHelper && (c.Candidates.Length != 1 || c.Result == null)))
@@ -566,6 +606,7 @@ static class IlCalls
                 !def.Attributes.HasFlag(System.Reflection.MethodAttributes.Final) &&
                 !declaring.Attributes.HasFlag(System.Reflection.TypeAttributes.Sealed))
             {
+                onlyLoopQueries = false;
                 continue;
             }
             localHelpers.Add((defHandle, methodArgs, typeArgs));
@@ -577,7 +618,7 @@ static class IlCalls
         bool OpaqueMatches(IGrouping<string, CallSite> group, HashSet<string> bclSet)
         {
             string expectedBcl = NormalizeBcl(group.Key);
-            return calls.Contains(group.Key) || bclSet.Contains(expectedBcl) ||
+            return calls.Contains(group.Key) || ComponentParity.Migrated(group.Key, calls) || bclSet.Contains(expectedBcl) ||
                 CalleeEquivalence.Inherited(group.Key, calls, reader, names, candidateAssembly) ||
                 group.All(c => c.EquivalentGetter != null && calls.Contains(c.EquivalentGetter)) ||
                 CalleeEquivalence.Matches(group.Key, expectedBcl, calls, hasEmptyArrayAlloc) ||
@@ -587,7 +628,7 @@ static class IlCalls
         }
 
         var initialBcl = calls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
-        if (checkedRequired.All(g => OpaqueMatches(g, initialBcl)))
+        if (loop == null && checkedRequired.All(g => OpaqueMatches(g, initialBcl)))
             return [];
 
         foreach (var (helper, methodArgs, typeArgs) in localHelpers)
@@ -622,11 +663,13 @@ static class IlCalls
         if (!completeCoverage) return [];
         var finalBcl = calls.Select(NormalizeBcl).ToHashSet(StringComparer.Ordinal);
         List<Finding> findings = [];
+        if (loop != null)
+            findings.AddRange(ComponentParity.Compare(contract, loop, calls, imageBase));
         string code = contract.CompleteExtent ? "CALLEE_MISSING" : "TRUNCATED_CALLEE_MISSING";
         foreach (var group in checkedRequired)
         {
             bool isVirtual = group.Any(c => c.Slot.HasValue && c.Dispatch != null);
-            if (!isVirtual && !directCoverage) continue;
+            if (!isVirtual && !directCoverage && !(onlyLoopQueries && EngineEffects.Observable(group.Key))) continue;
             if (OpaqueMatches(group, finalBcl)) continue;
             string severity = !contract.CompleteExtent || EngineEffects.Observable(group.Key) || options?.CriticalCalls.Contains(group.Key) == true ? "HIGH" : "MEDIUM";
             findings.Add(new(code, severity, $"0x{group.First().Site - imageBase:X8}", group.Key, "absent",

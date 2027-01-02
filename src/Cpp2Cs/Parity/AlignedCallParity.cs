@@ -105,6 +105,61 @@ static class AlignedCallParity
         return (Format(delta.Value), Format(actual));
     }
 
+    static (string Slot, string Expected, string Actual)? Swap(MethodContract native, CallSite call, MethodContract cil, CallSite peer)
+    {
+        if (call.Arguments.Length < 2 || peer.Arguments.Length != 2 ||
+            call.Candidates is not [var target] || peer.Candidates is not [var other] ||
+            CallSite.Signature(target) != other || peer.Result == null || call.GenericArguments.Length != 0) return null;
+        var left = call.Arguments.Where(a => a.Role != "result").ToArray();
+        var right = peer.Arguments;
+        if (left.Length != 2 || left[0].Type != left[1].Type ||
+            left[1].Type != right[1].Type || !IsEligibleRefArgType(left[1])) return null;
+        bool instance = left[0].Role == "receiver";
+        if (instance != (right[0].Role == "receiver") || !instance && left[0].Type != right[0].Type) return null;
+        int sep = other.IndexOf("::", StringComparison.Ordinal), end = other.IndexOf('(');
+        if (sep < 0 || end <= sep + 2) return null;
+        string method = other[(sep + 2)..end];
+        if (method.StartsWith("op_", StringComparison.Ordinal) || method is "Equals" or "ReferenceEquals" or
+            "Min" or "Max" or "Dot" or "Angle" or "Approximately" or "SetEquals" or "Overlaps" or "IsTouching" ||
+            !instance && method is not ("Compare" or "Subtract" or "Divide" or "Copy" or "Move" or "Transfer")) return null;
+
+        string? Origin(MethodContract body, FrameValue? value, bool managed)
+        {
+            if (value is not { Origin.Length: > 0, Kind: "receiver" or "result", Bits: 0 }) return null;
+            string source = value.Origin;
+            if (value.Kind == "receiver" && value.Text == left[0].Type)
+            {
+                if (source == "this" || source.StartsWith("arg", StringComparison.Ordinal) &&
+                    source.Length > 3 && source.AsSpan(3).IndexOfAnyExceptInRange('0', '9') < 0) return source;
+                if (source.StartsWith("this.", StringComparison.Ordinal))
+                {
+                    var fields = body.Fields.Where(f => f.Receiver == "this" && source == "this." + f.Field).ToArray();
+                    if (fields.Any(f => f.IsWrite || f.Type != value.Text) ||
+                        fields.Select(f => f.DeclaringType).Distinct().ToArray() is not [string owner]) return null;
+                    return owner + ":" + source;
+                }
+            }
+            var producer = body.Calls.FirstOrDefault(c => source == (managed ? $"call:{c.Site}" : $"result:{c.Site:X}"));
+            if (producer is not { Candidates: [var name], GenericArguments: [var type], Result: not null } ||
+                ComponentParity.Operation(name) == null || !name.Contains("->", StringComparison.Ordinal) || type != left[0].Type || producer.Result.Type != type ||
+                value.Text != (managed ? name : type) || body.Calls.Count(c => Name(c) == name) != 1 ||
+                body.Calls.Any(c => c.Candidates.Length > 1 && c.Candidates.Any(n => ComponentParity.Operation(n) == ComponentParity.Operation(name)))) return null;
+            return name;
+        }
+        if (Origin(native, left[0].Value, false) is not string a || Origin(native, left[1].Value, false) is not string b ||
+            a == b || Origin(cil, right[0].Value, true) != b || Origin(cil, right[1].Value, true) != a ||
+            ControlFlow.HasCycle(native.Flow) || ControlFlow.HasCycle(cil.Flow)) return null;
+        static string Label(string origin)
+        {
+            int field = origin.IndexOf(":this.", StringComparison.Ordinal);
+            if (field >= 0) return origin[(field + 1)..];
+            return ComponentParity.Operation(origin) == null ? origin : origin[(origin.IndexOf("::", StringComparison.Ordinal) + 2)..origin.IndexOf("->", StringComparison.Ordinal)];
+        }
+        string first = Label(a), second = Label(b);
+        if (first == second) return null;
+        return (instance ? "receiver, argument 0" : "arguments 0, 1", $"({first}, {second})", $"({second}, {first})");
+    }
+
     static bool AlignedStackCall(MethodContract native, CallSite call, MethodContract cil, CallSite peer)
     {
         var before = TruthArms.At(native, call.Site);
@@ -116,7 +171,7 @@ static class AlignedCallParity
                 peer.Arguments.Any(b => b.Position == a.Position && b.Type == a.Type && b.Value is { Kind: "integer" } v && v.Bits == a.Value.Bits)) >= 2;
     }
 
-    public static IEnumerable<Finding> Compare(MethodContract original, MethodContract candidate, ulong imageBase, ParityOptions? options = null)
+    public static IEnumerable<Finding> Compare(MethodContract original, MethodContract candidate, ulong imageBase, ParityOptions? options = null, MethodContract? root = null)
     {
         if (!original.CompleteExtent || !candidate.CompleteExtent || original.OpaqueHandler || candidate.OpaqueHandler) yield break;
         var left = original.Calls.Where(c => !c.IsRuntimeHelper).ToLookup(Name);
@@ -208,6 +263,9 @@ static class AlignedCallParity
                     if (!allowOnlyEnumCheck && arm != null && peerArm?.Predicate == arm.Predicate && before.Result.Type == "System.Void") yield return Difference("BRANCH_CALL_POLARITY_MISMATCH", arm.Predicate, arm.Value.ToString(), peerArm.Value.ToString());
                     continue;
                 }
+                if (!aliases && group.Count() == 1 && right[group.Key].Count() == 1 &&
+                    (root == null || root.Calls.Contains(after)) && Swap(original, before, root ?? candidate, after) is { } swap)
+                    yield return Difference("CALL_ORIGIN_SWAP", swap.Slot, swap.Expected, swap.Actual);
                 var receiver = before.Arguments.FirstOrDefault(a => a.Role == "receiver")?.Value;
                 var peer = after.Arguments.FirstOrDefault(a => a.Role == "receiver")?.Value;
                 bool KnownRoot(string origin) => origin is "this" or "static" || origin.StartsWith("arg", StringComparison.Ordinal) || original.Calls.Any(c => c.Result != null && c.Candidates is [var n] && n.Contains("::get_", StringComparison.Ordinal) && (origin == $"result:{c.Site:X}" || origin == $"call:{c.Site}"));
