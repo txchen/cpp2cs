@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.47.0
+
+- Check comparator signs, inclusive and exclusive numeric bounds and indexed equality on Win64.
+- Detect reordered calls and moved or missing field writes on straight-line and guarded paths (`EFFECT_ORDER_MISMATCH`).
+- Pair registered callbacks by parent or state machine, registration slot and delegate signature. Leave ambiguous matches open.
+- Review and rebuild parity baselines for policy `cpp2cs.m4.31` and normalization revision 11. The catalog now contains 89 reporting codes.
+
 ## 0.46.0
 
 - Compare nonzero thresholds and unary negation at matched effects on Win64. Detect missing or inverted call-result guards.
