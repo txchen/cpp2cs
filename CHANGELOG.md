@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.43.0
+
+- Report reads of the wrong field on the same receiver (`FIELD_IDENTITY_MISMATCH`) and changed field writes on guarded exits (`GUARDED_FIELD_WRITE_MISMATCH`).
+- Check comparator signs, integer boundaries and indexed equality. Detect missing factors and divisors in normalized arithmetic expressions.
+- Review and rebuild parity baselines for policy `cpp2cs.m4.27` and normalization revision 7. The catalog now contains 88 reporting codes.
+
 ## 0.42.0
 
 - Report changes to receiver and argument paths (`VALUE_ORIGIN_PATH_MISMATCH`) and guards on matched effects (`PREDICATE_EFFECT_MISMATCH`).
