@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.41.0
+
+- Check calls in standard `foreach` loops without closing exception checks. Compare repeated component type arguments by count, not call order.
+- Use the Win64 struct return type to distinguish getters that share native code.
+- Report `CALL_ORIGIN_SWAP` when an ordered call reverses two proven reference origins. Rebuild parity baselines for normalization revision 6.
+
 ## 0.40.0
 
 - Use `audit-assets --original` to compare script execution orders, TMP font metrics, quality tiers, URP renderer settings and material texture bindings with the original player data.
