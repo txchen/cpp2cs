@@ -31,12 +31,17 @@ static partial class ExpressionParity
             Mnemonic.Jns or Mnemonic.Setns when flags.Name == "test" => ">=",
             _ => ""
         };
-        return Test(op, a, b, unsigned);
+        if (a.Type is Float or Double || b.Type is Float or Double)
+        {
+            if (flags.Name != a.Type || a.Type != b.Type || !unsigned && op is not ("==" or "!=")) return null;
+            return Test(op, a, b, unordered: op is "<" or "<=" or "==");
+        }
+        return flags.Name is Float or Double ? null : Test(op, a, b, unsigned);
     }
 
-    static Flow? NativeFlow(MethodContract body, string resultType, bool instance, Slice? metadata)
+    static Flow? NativeFlow(MethodContract body, string resultType, bool instance, Slice? metadata, bool replay = false)
     {
-        if (body.Layout is not { } layout || body.Blocks.Length is 0 or > 400) return null;
+        if (body.Layout is not { } layout || body.Blocks.Length == 0 || !replay && body.Blocks.Length > 400) return null;
         var blocks = body.Blocks.ToDictionary(b => b.Start);
         var calls = body.Calls.ToLookup(c => c.Site);
         var fields = body.Fields.ToLookup(f => f.Site);
@@ -124,6 +129,8 @@ static partial class ExpressionParity
                             return Node("at", receiver.Type[..^2], receiver, index, site: site);
                         return null;
                     }
+                    if (replay && fields[site].ToArray() is [var read] && Width(read.Type) == width)
+                        return BoundRead(read, read.Receiver);
                     return Member(receiver, i.MemoryDisplacement64, width);
                 }
                 Value? Operand(int n) => i.GetOpKind(n) switch
@@ -209,7 +216,12 @@ static partial class ExpressionParity
                     next = new("number", Int, right.Name);
                 else if (move || m is Mnemonic.Movzx or Mnemonic.Movsxd) next = right;
                 else if (m is Mnemonic.Cmp or Mnemonic.Comiss or Mnemonic.Comisd or Mnemonic.Ucomiss or Mnemonic.Ucomisd)
-                    flags = right == null ? null : Node("flags", "", left, right);
+                    flags = right == null ? null : Node("flags", "", left, right, m switch
+                    {
+                        Mnemonic.Comiss or Mnemonic.Ucomiss => Float,
+                        Mnemonic.Comisd or Mnemonic.Ucomisd => Double,
+                        _ => ""
+                    });
                 else if (m == Mnemonic.Test && i.Op0Kind == OpKind.Register && dstReg == i.Op1Register)
                     flags = Node("flags", "", left, Number(0), "test");
                 else if (m == Mnemonic.Xor && dstReg != Register.None && dstReg == i.Op1Register)
@@ -306,6 +318,6 @@ static partial class ExpressionParity
             }
         }
         Flow flow = new(body.Flow, body.Entry, Step);
-        return flow.Solve(initial) ? flow : null;
+        return replay || flow.Solve(initial) ? flow : null;
     }
 }

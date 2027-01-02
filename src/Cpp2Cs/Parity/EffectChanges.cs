@@ -1,4 +1,5 @@
 using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using static Cpp2Cs.ValueOriginParity;
 
 namespace Cpp2Cs;
@@ -91,6 +92,41 @@ static partial class ExpressionParity
         NegatedOperand(x) is { } left && Variable(left, y, a, b) ||
         NegatedOperand(y) is { } right && Variable(x, right, a, b);
 
+    static bool BoundaryFlip(Value x, Value y, Flow a, Flow b, ulong? effect = null, ulong? peer = null)
+    {
+        if (x.Op is not ("<" or "<=" or ">" or ">=") || y.Op is not ("<" or "<=" or ">" or ">=") ||
+            x.Op.Length == y.Op.Length || x.Name != y.Name ||
+            x.A is not { } left || x.B is not { } right || y.A is not { } first || y.B is not { } second ||
+            left.Type is not (Int or UInt or Float or Double) || left.Type != right.Type ||
+            left.Text == right.Text || left.Op == "number" || !x.Pure || !y.Pure) return false;
+        if (x.Op[0] != y.Op[0]) (first, second) = (second, first);
+
+        static bool Stable(Flow flow, ulong? sink) => flow.Facts.Barriers.Count == 0 ||
+            sink is ulong block && flow.Facts.Barriers.All(flow.Blocks[block].Sites.Contains);
+        static IEnumerable<string> Inputs(Value v) => v.Op switch
+        {
+            "arg" or "field" => [v.Text],
+            "+" or "-" => Inputs(v.A!).Concat(Inputs(v.B!)),
+            _ => []
+        };
+        if (Inputs(left).Intersect(Inputs(right)).Any()) return false;
+        if (left.Op is not ("arg" or "field") && right.Op is not ("arg" or "field") &&
+            !(left.Type == Int && Inputs(left).Count() == 1 && right.Op == "number")) return false;
+
+        bool Same(Value p, Value q)
+        {
+            if (p.Type != q.Type || p.Op != q.Op || p.Name != q.Name) return false;
+            return p.Op switch
+            {
+                "arg" or "number" => true,
+                "field" => Variable(p, q, a, b) && Stable(a, effect) && Stable(b, peer),
+                "+" or "-" => Same(p.A!, q.A!) && Same(p.B!, q.B!),
+                _ => false
+            };
+        }
+        return Same(left, first) && Same(right, second);
+    }
+
     static bool ChangedGuard(Value x, Value y, Flow a, Flow b)
     {
         if (x.A == null || y.A == null || x.B is not { Op: "number" } m || y.B is not { Op: "number" } n ||
@@ -134,12 +170,13 @@ static partial class ExpressionParity
 
     static IEnumerable<Finding> EffectChanges(MethodContract native, MethodContract cil, Flow a, Flow b,
         Dictionary<string, ulong> effects, Dictionary<string, ulong> peers,
-        MetadataReader reader, CilBody il, ulong imageBase, Action<string>? compared)
+        PEReader pe, CilBody il, ulong imageBase, Action<string>? compared)
     {
         if (a.Facts.Stores.Count == 0 && a.Facts.Calls.Count == 0 || b.Facts.Stores.Count == 0 && b.Facts.Calls.Count == 0)
             yield break;
         bool cycle = ControlFlow.HasCycle(native.Flow);
         if (cycle != ControlFlow.HasCycle([.. b.Blocks.Values])) yield break;
+        var reader = pe.GetMetadataReader();
         var anchors = Anchors(native, cil, a, b, reader, il).ToArray();
         if (cycle)
         {
@@ -147,13 +184,22 @@ static partial class ExpressionParity
             yield break;
         }
         var aligned = anchors.Where(p => SameInputs(p)).ToArray();
+        if (EffectOrder(native, cil, a, b, aligned, pe, il, imageBase, compared) is { } order)
+            yield return order;
         foreach (var (name, block) in effects)
         {
             if (!peers.TryGetValue(name, out ulong peer) || !name.StartsWith("write ", StringComparison.Ordinal) &&
                 !aligned.Any(p => CalleeEquivalence.NormalizeBcl(p.Name) == name)) continue;
             if (Gate(a, block) is not { } x || Gate(b, peer) is not { } y) continue;
             compared?.Invoke(Predicate);
-            if (ChangedGuard(x.Test, y.Test, a, b))
+            if (Straight(a, native.Entry, a.Blocks.Values.First(p => p.Sites.Contains(x.Guard.Site)).Start) &&
+                Straight(b, cil.Entry, b.Blocks.Values.First(p => p.Sites.Contains(y.Guard.Site)).Start) &&
+                BoundaryFlip(x.Test, y.Test, a, b, block, peer))
+            {
+                compared?.Invoke(Direction);
+                yield return Difference(native, imageBase, x.Guard.Site, Direction, $"{x.Test.Text} enables {name}", $"{y.Test.Text} enables {name}");
+            }
+            else if (ChangedGuard(x.Test, y.Test, a, b))
                 yield return Difference(native, imageBase, x.Guard.Site, Predicate, $"{x.Test.Text} enables {name}", $"{y.Test.Text} enables {name}");
         }
         foreach (var effect in anchors)

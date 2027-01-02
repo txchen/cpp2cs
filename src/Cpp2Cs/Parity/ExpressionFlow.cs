@@ -78,9 +78,12 @@ static partial class ExpressionParity
         "<" => ">=", "<=" => ">", ">" => "<=", ">=" => "<", "==" => "!=", "!=" => "==", _ => ""
     };
     static Value? Not(Value? x) => x == null ? null : x.Op == "!" ? x.A :
-        Complement(x.Op) is { Length: > 0 } op ? new(op, x.Type, x.Name, x.A, x.B, x.Site) : Node("!", Bool, x);
+        Complement(x.Op) is { Length: > 0 } op ? new(op, x.Type, x.Name switch
+        {
+            "ordered" => "unordered", "unordered" => "ordered", _ => x.Name
+        }, x.A, x.B, x.Site) : Node("!", Bool, x);
 
-    static Value? Test(string op, Value? a, Value? b, bool unsigned = false)
+    static Value? Test(string op, Value? a, Value? b, bool unsigned = false, bool? unordered = null)
     {
         if (a == null || b == null || op == "") return null;
         if (a.Op == "number" && b.Op != "number") (a, b, op) = (b, a, Reverse(op));
@@ -88,7 +91,8 @@ static partial class ExpressionParity
             return op == "==" ? Not(a) : a;
         if (op is not ("==" or "!=") && a.Type is Int or UInt && unsigned != (a.Type == UInt)) return null;
         if (op is "==" or "!=" && b.Op != "number" && string.CompareOrdinal(a.Text, b.Text) > 0) (a, b) = (b, a);
-        return Node(op, Bool, a, b);
+        string order = a.Type is Float or Double ? ((unordered ?? unsigned) ? "unordered" : "ordered") : "";
+        return Node(op, Bool, a, b, order);
     }
 
     static Value? Call(string target, string type, Value?[] args, ulong site)
@@ -177,6 +181,14 @@ static partial class ExpressionParity
         public List<(Value Index, Value Start, ulong Back)> Inductions = [];
 
         readonly Dictionary<Guard, (HashSet<ulong> Yes, HashSet<ulong> No, Value? Inverse)> arms = [];
+
+        public Facts Replay(IEnumerable<ContractBlock> path)
+        {
+            State state = new();
+            Facts facts = new();
+            foreach (var block in path) step(block, state, facts);
+            return facts;
+        }
 
         public bool PriorStore(Guard guard, string field)
         {

@@ -85,7 +85,8 @@ record FamilyComparison(Dictionary<string, MethodContract> Pairs, ILookup<string
 
 static class FamilyParity
 {
-    public static FamilyComparison Compare(MethodContract owner, MethodContract[] original, GeneratedBody[] expected, CilFamily candidate)
+    public static FamilyComparison Compare(MethodContract owner, MethodContract[] original, GeneratedBody[] expected, CilFamily candidate,
+        Func<string, bool>? eligible = null, Func<string, MethodContract?>? helper = null)
     {
         Dictionary<string, MethodContract> matched = [];
         List<(string Key, Finding Finding)> findings = [];
@@ -101,15 +102,23 @@ static class FamilyParity
         }
         var captureTypes = GeneratedPairing.CaptureAliases(expected, candidate.Generated).ToDictionary(p => (p.Value.Original, p.Key.Field), p => p.Value.Candidate);
         var paired = GeneratedPairing.Match(expected, candidate.Generated);
-        var pairs = paired.Concat(GeneratedPairing.Creations(owner, original, expected, candidate, paired)).ToArray();
+        var registered = GeneratedPairing.Registrations(owner, original, expected, candidate, paired, eligible, helper);
+        void Accept(MethodContract before, MethodContract after)
+        {
+            matched.Add(before.Key, after);
+            if (GeneratedDispatch.Match(before, after).Length < before.Calls.Count(c => c.Dispatch != null))
+                open.Add((before.Key, "Match the virtual slot and receiver on each incoming path."));
+        }
+        foreach (var (source, target) in registered) Accept(source, target);
+        var pairs = paired.Concat(GeneratedPairing.Creations(owner, original, expected, candidate, paired))
+            .Where(p => !matched.ContainsKey(p.Original.Key) && !registered.Any(r => r.Target.Key == p.Candidate.Key)).ToArray();
         foreach (var pair in pairs)
         {
             var before = original.Single(b => b.Key == pair.Original.Key);
             var after = candidate.Bodies.Single(b => b.Key == pair.Candidate.Key);
-            matched.Add(before.Key, after);
-            if (GeneratedDispatch.Match(before, after).Length < before.Calls.Count(c => c.Dispatch != null)) open.Add((before.Key, "Match the virtual slot and receiver on each incoming path."));
+            Accept(before, after);
         }
-        CompareBags(owner.Key, original.Where(b => !matched.ContainsKey(b.Key)), candidate.Bodies.Where(b => b.Identity.OwnerKey != null && !pairs.Any(p => p.Candidate.Key == b.Key)));
+        CompareBags(owner.Key, original.Where(b => !matched.ContainsKey(b.Key)), candidate.Bodies.Where(b => b.Identity.OwnerKey != null && !matched.Values.Any(p => p.Key == b.Key)));
         var joined = original.Where(b => matched.ContainsKey(b.Key)).Select(b => (Before: b, After: matched[b.Key])).ToArray();
         var members = joined.Where(p => p.Before.Signature != p.After.Signature).GroupBy(p => p.Before.Signature).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().After.Signature);
         var types = joined.Select(p => (Before: p.Before.Identity.DeclaringType, After: p.After.Identity.DeclaringType)).Distinct().ToArray();

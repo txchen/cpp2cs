@@ -15,7 +15,7 @@ static partial class ExpressionParity
         return (uint)index < sig.ParameterTypes.Length ? new("arg", sig.ParameterTypes[index], $"arg{index}") : null;
     }
 
-    static Flow? ManagedFlow(PEReader pe, MethodDefinitionHandle method, CilBody il, MethodContract body)
+    static Flow? ManagedFlow(PEReader pe, MethodDefinitionHandle method, CilBody il, MethodContract body, bool replay = false)
     {
         var reader = pe.GetMetadataReader();
         var names = new CallNames(reader);
@@ -106,6 +106,14 @@ static partial class ExpressionParity
                         var f = fields.GetValueOrDefault(site);
                         Value? field = f?.DeclaringType is string decl ?
                             Field(r?.Op == "address" ? r.A : r, decl, f.Field, f.Type, site) : null;
+                        if (replay && op == "ldfld" && f != null)
+                        {
+                            string root = f.Receiver;
+                            if (ValueOriginParity.Producer(body, root) is { Arguments: [{ Role: "receiver", Value: { } receiver }] } getterCall &&
+                                code.TryGetValue(getterCall.Site, out var load) && Getter(load.Member) is { } member)
+                                root = receiver.Origin + "." + member.Field;
+                            field = BoundRead(f, root);
+                        }
                         if (write)
                         {
                             if (field != null) facts?.Stores.Add(new(site, field, data));
@@ -174,6 +182,6 @@ static partial class ExpressionParity
             }
         }
         Flow flow = new(blocks, 0, Step);
-        return flow.Solve(new()) ? flow : null;
+        return replay || flow.Solve(new()) ? flow : null;
     }
 }

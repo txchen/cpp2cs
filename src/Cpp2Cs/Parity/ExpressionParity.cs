@@ -134,7 +134,17 @@ static partial class ExpressionParity
         if (nativeInstance != null || !candidate.CompleteExtent || native.OpaqueHandler || candidate.OpaqueHandler ||
             il.Instructions.Any(i => i.Op.Name is "ldarga" or "ldarga.s" || i.AddressedLocal != null))
             return [.. findings.Values];
-        return [.. findings.Values, .. EffectChanges(native, candidate, a, b, effects, peers, reader, il, imageBase, compared)];
+        static bool SingleDecision(Flow flow, Use use) =>
+            flow.Blocks.Values.All(block => block.Edges.Length <= 1 ||
+                use.Sink == "choice:return" && block.Sites.Contains(use.Site));
+        if (!findings.ContainsKey(Direction) && sig.ReturnType == Bool &&
+            before.TryGetValue("return", out var result) && after.TryGetValue("return", out var peerResult) &&
+            result.Expression is { } left && peerResult.Expression is { } right &&
+            SingleDecision(a, result) && SingleDecision(b, peerResult) &&
+            !ControlFlow.HasCycle(native.Flow) && !ControlFlow.HasCycle([.. b.Blocks.Values]) &&
+            BoundaryFlip(left, right, a, b))
+            Report(Direction, result.Site, "return", left.Text, right.Text);
+        return [.. findings.Values, .. EffectChanges(native, candidate, a, b, effects, peers, pe, il, imageBase, compared)];
     }
 
     static Dictionary<string, Use> Uses(Facts facts)

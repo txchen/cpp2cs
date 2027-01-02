@@ -581,7 +581,11 @@ static class CilContract
                 args.Reverse();
                 int? virtualSlot = op == OpCodes.Callvirt ? slot?.Invoke(callee) : null;
                 calls[at] = new(site, [callee]) { Arguments = [.. args], Result = new(target.ReturnType, Iced.Intel.Register.None, false, null), Slot = virtualSlot, Callvirt = op == OpCodes.Callvirt, Dispatch = virtualSlot is int number && args.FirstOrDefault(a => a.Role == "receiver")?.Value is { } instance ? new(callee[(callee.IndexOf('!') + 1)..callee.IndexOf("::", StringComparison.Ordinal)], number, instance, null, null, null) : null, GenericArguments = i.Member.Kind == HandleKind.MethodSpecification ? [.. metadata.GetMethodSpecification((MethodSpecificationHandle)i.Member).DecodeSignature(names, default)] : [] };
-                if (op == OpCodes.Newobj && args is [var instanceArg, { Value.Kind: "method pointer" } pointer]) delegates[at] = new(site, callee, instanceArg.Value, pointer.Value!.Text);
+                if (op == OpCodes.Newobj && args is [var instanceArg, { Value.Kind: "method pointer" } pointer]) delegates[at] = new(site, callee, instanceArg.Value, pointer.Value!.Text)
+                {
+                    DirectPointer = n > 0 && body.Instructions[n - 1].Op == OpCodes.Ldftn &&
+                        body.Instructions[n - 1].Member.Kind == HandleKind.MethodDefinition
+                };
                 else delegates.Remove(at);
                 if (receiver && callee.Contains("::Invoke(", StringComparison.Ordinal) &&
                     args.FirstOrDefault(a => a.Role == "receiver")?.Value is { Origin.Length: > 0 } delRecv &&
@@ -625,7 +629,7 @@ static class CilContract
                     cilArithmeticOps.TryGetValue(rmwArith.At, out var existingArith))
                     cilArithmeticOps[rmwArith.At] = existingArith with { RmwFieldKey = declaringType + "::" + field };
                 numericCompares.Remove(at);
-                var fieldAccess = new FieldAccess(site, origin, field, fieldType, write ? OpAccess.Write : OpAccess.Read, stored) { DeclaringType = declaringType, RmwOp = rmwOp };
+                var fieldAccess = new FieldAccess(site, origin, field, fieldType, write ? OpAccess.Write : OpAccess.Read, stored) { DeclaringType = declaringType, RmwOp = rmwOp, StoredOrigin = value?.Origin };
                 fields[at] = fieldAccess;
                 if (write && BranchPolarityParity.BoolWriteKey(fieldAccess) is string boolWriteKey &&
                     ResolveNumCompare(value) is { } storeNumCmp)

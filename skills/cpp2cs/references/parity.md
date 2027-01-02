@@ -2,9 +2,9 @@
 
 ## Evidence and coverage
 
-Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.30` checks caller stores, AL exits, scalar data flow and UI effects. It matches explicit property storage, inlined getters, numbered delegate caches, constant loads, lambda literals, single-character replacements and graduated URP types. It retains `META_SERIALIZED_FIELD_ORDER` (HIGH). Check the relative order of shared Unity-serializable instance fields on MonoBehaviour, ScriptableObject and `[Serializable]` types. Static, readonly and `[NonSerialized]` fields do not count. Rebuild older baselines. The policy hash includes normalization revision 10.
+Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.31` checks caller stores, AL exits, scalar data flow and UI effects. It matches explicit property storage, inlined getters, numbered delegate caches, constant loads, lambda literals, single-character replacements and graduated URP types. It retains `META_SERIALIZED_FIELD_ORDER` (HIGH). Check the relative order of shared Unity-serializable instance fields on MonoBehaviour, ScriptableObject and `[Serializable]` types. Static, readonly and `[NonSerialized]` fields do not count. Rebuild older baselines. The policy hash includes normalization revision 11.
 
-Match sibling reads (`FIELD_IDENTITY_MISMATCH`) and stores on guarded exits (`GUARDED_FIELD_WRITE_MISMATCH`). Check comparator signs, integer boundaries and indexed equality (`COMPARE_DIRECTION_MISMATCH`). Compare normalized arithmetic at matched uses (`ARITHMETIC_OP_MISMATCH`). Check the receiver and the matched use. An unresolved join or call can prevent a comparison. Review the native path before changing a guard.
+Match sibling reads (`FIELD_IDENTITY_MISMATCH`) and stores on guarded exits (`GUARDED_FIELD_WRITE_MISMATCH`). Check comparator signs, inclusive and exclusive integer and floating-point bounds and indexed equality (`COMPARE_DIRECTION_MISMATCH`). Compare normalized arithmetic at matched uses (`ARITHMETIC_OP_MISMATCH`). Check the receiver and the matched use. For a selected bound, check the field, range and call inputs on the matched path. An unresolved join or call can prevent a comparison. Review the native path before changing a guard.
 
 On Win64, compare nonzero thresholds and unary negation at matched effects. Check lost or inverted call-result guards, opposite unit-step traversals and nonempty string literals in aligned argument slots. Orient comparisons toward the effect. Prove both successors and exclude bypasses. Check the step at the back-edge and the index at the call. A pure reduction does not prove order. A discarded return does not prove a missing guard. For string slots, trace the table load and `ldstr`, not a substring or a computed string. Count a code once per numeric RVA. See [fast parity triage](../SKILL.md#fast-parity-triage).
 
@@ -16,7 +16,7 @@ For `VALUE_ORIGIN_PATH_MISMATCH`, trace the receiver and argument back to their 
 
 For `GENERIC_COMP_MISMATCH`, compare the sorted arguments for the same component operation and overload. A standard foreach Dispose handler permits call checks. It does not close exception evidence. For `CALLEE_MISSING` at a shared struct getter, check the Win64 return buffer and every byte of any copy. For `CALL_ORIGIN_SWAP`, check both origins in receiver-first order. A component result must have one producer. For a same-type argument swap, check the callee's parameter roles. Check the reference slot before treating zero as null. For a dropped factor, compare the unchanged operands at the same use.
 
-Review encoded scaffold identifiers and explicit interface slots against their full signatures. Compare repeated callback creations only in unavoidable order. A paired body does not discharge declaration or layout obligations.
+Review encoded scaffold identifiers and explicit interface slots against their full signatures. For an unresolved callback, trace the delegate from construction to a call argument or a field on `this`. Check the paired parent or state machine, the closed delegate type and the callback signature. Require one match in each direction. Leave reused helpers and tied siblings open. Compare repeated callback creations only in unavoidable order. A paired body does not discharge declaration or layout obligations.
 
 Use `verify --only-assemblies Sample,Tools` instead of repeated `--assembly` for a fixed workspace selection. Check `metadataImages` for the full input list. With [`--scope-trims FILE`](reachability.md#scope-trims), match original signatures or owners. Check `scopeTrimsSha256` and `coverage.scope_trimmed`. Review the rule and findings in each item's `scopeTrimmed`. Trims do not grant proof or clear open obligations. Write baselines without trims.
 
@@ -107,7 +107,8 @@ For `CALL_SMALL_INT_ARG_MISMATCH`, compare the value that reaches the call, incl
 - For a lost scale, follow the Single return in XMM0 to the next call or return. Check the consumer, not the method-wide literal list. For stack zeroes, check the Win64 slot and the field that supplies the candidate argument.
 - For a lost enum guard, inspect both comparisons and the joined byte test. For a sprite swap, match the string argument, literal and both input fields at the setter.
 - `BRANCH_POLARITY_MISMATCH`: compare boolean getter and field guards (`!flag && cond` vs `flag || cond`, `if (flag)` vs `if (!flag)`) against their native short-circuit outcome and guarded landmark.
-- `COMPARE_DIRECTION_MISMATCH`: check relational (`<`/`<=` vs `>`/`>=`) and equality (`==` vs `!=`) numeric comparisons on matched constants or fields against their guarded landmark or boolean outcome.
+- `COMPARE_DIRECTION_MISMATCH`: align both operands and the effect or Boolean return. Test equality at the boundary. Reverse swapped operands. Check the unordered outcome separately. Keep integer `x < 5` and `x <= 4` equivalent.
+- `EFFECT_ORDER_MISMATCH`: check the straight-line path or the matched guard arm. Trace a captured delegate to its invocation and field clear. Trace a non-null result to its field write and consumer. Check whether a call moved before a guard and its mutation. Distinguish an omitted write from a moved write.
 - `ARITHMETIC_OP_MISMATCH`: check uniquely matched numeric expressions for flipped `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). For integer `imul`, check whether it scales a quotient for `x - (x / d) * d`. Compare the dividend, divisor, signed correction and CIL `rem`. Check that nothing else uses the product.
 - For `Cull Front`, compare triangle winding, axis signs and negative scales. Render both sides on the target GPU.
 
@@ -142,7 +143,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 88 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 89 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -206,6 +207,7 @@ The tables list 88 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal differs at a matched call. This includes a zero Single stack argument replaced by a field read. |
 | `VALUE_ORIGIN_PATH_MISMATCH` | H | An aligned receiver, argument or guard uses a different proven value path. This includes a null reference replaced by a definite object. |
 | `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, numeric threshold, sign or range. Check mask polarity, reversed receivers or literals and lost or inverted call-result guards. |
+| `EFFECT_ORDER_MISMATCH` | H | A path reverses calls, moves a field clear across a delegate invocation or moves or drops a field write before a call. |
 | `COLLECTION_ORDER_MISMATCH` | H | A collection loses an ordering call or reverses two insertions on the same arm. Check opposite unit-step traversals with the same bound and indexed effect. |
 | `CONTROL_EXIT_MISMATCH` | H | An active iterator branch stops instead of yielding, or an unconditional dereference replaces a null fallback. |
 | `CALL_ORIGIN_SWAP` | H | A unique call reverses two proven origins in the receiver and argument, in two same-type parameters with distinct roles or in a fresh object array. |
@@ -234,7 +236,7 @@ The tables list 88 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
 | `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
 | `BRANCH_POLARITY_MISMATCH` | H | A boolean guard reaches a matched effect on the opposite truth arm. Include reversed sprite fields at a shared setter under the same string test. |
-| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. Compare signed and unsigned integer cuts, indexed equality and comparator return signs. |
+| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. Check inclusive and exclusive integer and floating-point bounds, signed and unsigned integer cuts, indexed equality and comparator return signs. |
 | `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
 | `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands. |
 | `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive. |

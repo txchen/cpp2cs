@@ -29,7 +29,7 @@ Run `cpp2cs --version`. Expect `0.46.0`. Work outside the checkout. Keep origina
 
 ## Fast parity triage
 
-Check `verify --help` for policy `cpp2cs.m4.30`, normalization revision 10. On Win64, compare nonzero thresholds and unary negation at matched effects. Check lost or inverted call-result guards, opposite unit-step traversals and nonempty string literals in aligned argument slots.
+Check `verify --help` for policy `cpp2cs.m4.31`, normalization revision 11. Check equality at integer and floating-point bounds. Trace unique delegate registrations to their paired parent or state machine. Check call and field write order on straight-line and guarded paths (`EFFECT_ORDER_MISMATCH`). On Win64, compare nonzero thresholds and unary negation at matched effects. Check lost or inverted call-result guards, opposite unit-step traversals and nonempty string literals in aligned argument slots.
 
 1. Freeze the DLLs, policy and scope. Run one full comparison. Join findings, ledger status and coverage by method key. Exclude unchanged reviews. Rank unaudited bodies by branches, loops, calls and writes. Keep unpaired bodies separate.
 2. Batch the highest-risk keys with `slice --methods-file KEYS --out DIR`. Separate requested methods from generated children. Use pseudo-code for navigation. Inspect raw instructions only for the disputed path.

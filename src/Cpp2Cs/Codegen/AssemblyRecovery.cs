@@ -1176,6 +1176,9 @@ static class AssemblyRecovery
                     int? Slot(string member) => signatures.Value[member].ToArray() is [int id] && catalog.Methods[id].Slot != ushort.MaxValue ? catalog.Methods[id].Slot : null;
                     string OwnerKey(MethodContract c) => CilFamilies.OwnerKey(originalMetadata, System.Reflection.Metadata.Ecma335.MetadataTokens.MethodDefinitionHandle(declarationMethods[c.Identity.Token] & 0xffffff));
                     var managed = CilFamilies.Read(managedPe, families.Select(g => OwnerKey(g[0])).ToHashSet(), Slot).ToDictionary(f => f.Owner);
+                    var helpers = new Lazy<Dictionary<string, MethodContract>>(() =>
+                        GeneratedPairing.PrivateHelpers(managedPe, managed.Values, OriginalMethod));
+                    bool Eligible(string key) => Selected(key) && verifyScope?.Rules?.ContainsKey(key) != true;
                     foreach (var group in families)
                     {
                         var parent = group[0];
@@ -1188,7 +1191,8 @@ static class AssemblyRecovery
                             var handle = MetadataTokens.MethodDefinitionHandle(declarationMethods[body.Identity.Token] & 0xffffff);
                             return CilFamilies.Describe(body, family.Owner, kind, row.Name, row.Parameters.Count) with { Modes = CilFamilies.Modes(originalMetadata, handle) };
                         }).ToArray();
-                        var comparison = FamilyParity.Compare(parent, group[1..], expected, family);
+                        var comparison = FamilyParity.Compare(parent, group[1..], expected, family, Eligible,
+                            name => helpers.Value.GetValueOrDefault(name));
                         comparisons[parent.Key] = comparison;
                         foreach (var (key, body) in comparison.Pairs)
                         {

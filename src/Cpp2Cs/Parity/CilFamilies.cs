@@ -19,6 +19,8 @@ static class CilFamilies
         return $"{names.Method(handle)} {Modes(reader, handle)}";
     }
 
+    internal const string NoModes = "arity 0 modes ";
+
     internal static string Modes(MetadataReader reader, MethodDefinitionHandle handle)
     {
         var method = reader.GetMethodDefinition(handle);

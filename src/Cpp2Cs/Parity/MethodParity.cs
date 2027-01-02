@@ -32,6 +32,10 @@ static class MethodParity
         else if (abi is Win64 && VectorRangeParity.Compare(original, candidate, decoded, imageBase, compared) is { } range) findings.Add(range);
         if (abi is Win64)
         {
+            if (ExpressionParity.CallBoundary(original, candidate, decoded, pe, handle, imageBase, compared) is { } boundary)
+                findings.Add(boundary);
+            if (LocalEffectParity.Compare(original, candidate, decoded, pe, imageBase, slices, compared) is { } sequence)
+                findings.Add(sequence);
             if (PredicateEffectParity.Bitmask(original, candidate, decoded, imageBase, compared) is { } mask) findings.Add(mask);
             if (PredicateEffectParity.GuardedCall(original, candidate, decoded, imageBase, compared) is { } guarded &&
                 !findings.Any(f => f.Code == guarded.Code && f.Site == guarded.Site)) findings.Add(guarded);

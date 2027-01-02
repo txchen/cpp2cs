@@ -39,6 +39,7 @@ record FieldAccess(ulong Site, string Receiver, string Field, string Type, OpAcc
     public string? DeclaringType { get; init; }
     public string? StorageType { get; init; }
     public bool Coalesced { get; init; }
+    internal string? StoredOrigin { get; init; }
     public bool EnumStringCopyBack { get; init; }
     public string? RmwOp { get; init; }
     public bool IsWrite => Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite;
@@ -104,7 +105,10 @@ record FloatThresholdCompare(ulong Site, ulong Read, string Field, string Type, 
 record StringSink(ulong Store, ulong Call, string Target, int Parameter, FrameValue? Value = null);
 record SlotUse(ulong Site, Usage Usage);
 record Obligation(ulong Site, string Reason);
-record DelegateBinding(ulong Site, string Constructor, FrameValue? Target, string Method);
+record DelegateBinding(ulong Site, string Constructor, FrameValue? Target, string Method)
+{
+    internal bool DirectPointer { get; init; }
+}
 record DelegateInvokeSite(ulong Site, string DeclaringType, string Field, string DelegateType);
 record VectorUse(ulong Site, string Axis);
 record BodyIdentity(string Image, string DeclaringType, uint Token, int GenericArity, string? OwnerKey);
