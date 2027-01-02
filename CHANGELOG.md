@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.45.0
+
+- Detect inverted mask guards on effects and early returns. Report swapped receivers and literal arguments on opposite branches.
+- Check Boolean and integer literals at unique calls. Detect reversed elements in fresh object arrays (`CALL_ORIGIN_SWAP`).
+- Review and rebuild parity baselines for policy `cpp2cs.m4.29` and normalization revision 9. The catalog still contains 88 reporting codes.
+
 ## 0.44.0
 
 - Match encoded scaffold members, explicit interface slots and callbacks in creation order. Reject ambiguous matches.
