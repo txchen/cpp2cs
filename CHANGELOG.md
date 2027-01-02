@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.48.0
+
+- Detect changed Boolean and small integer constants at matched guarded exits on Win64 (`RETURN_CONST_MISMATCH`).
+- Compare list appends with fixed-position insertions. Check comparator operands, subtraction and dominant signs.
+- Trace call arguments through loops and branches to compare string keys, numeric literals, fields and getters.
+- Review and rebuild parity baselines for policy `cpp2cs.m4.32` and normalization revision 12. The catalog now contains 90 reporting codes.
+
 ## 0.47.0
 
 - Check comparator signs, inclusive and exclusive numeric bounds and indexed equality on Win64.
