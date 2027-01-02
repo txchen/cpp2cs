@@ -67,7 +67,7 @@ sealed record GeneratedAliases(
         return true;
     }
 
-    static bool TryParseStateMachineNestedName(string nestedMetadataName, out string prefix, out string aritySuffix)
+    internal static bool TryParseStateMachineNestedName(string nestedMetadataName, out string prefix, out string aritySuffix)
     {
         prefix = "";
         aritySuffix = "";
@@ -95,7 +95,7 @@ sealed record GeneratedAliases(
         type == null ? [] : [.. type.GetMembers().OfType<IMethodSymbol>().Where(m => m.MetadataName == method ||
             !m.ExplicitInterfaceImplementations.IsEmpty && Regex.Replace(m.MetadataName, @"\W", "-") == method).Take(2)];
 
-    static bool SameOwnerSignature(IMethodSymbol original, IMethodSymbol candidate) =>
+    internal static bool SameOwnerSignature(IMethodSymbol original, IMethodSymbol candidate) =>
         original.IsStatic == candidate.IsStatic && original.Arity == candidate.Arity && original.RefKind == candidate.RefKind &&
         OpenName(original.ReturnType) == OpenName(candidate.ReturnType) &&
         original.Parameters.Select(p => (p.RefKind, OpenName(p.Type))).SequenceEqual(candidate.Parameters.Select(p => (p.RefKind, OpenName(p.Type))));

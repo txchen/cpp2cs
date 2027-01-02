@@ -22,7 +22,7 @@ static class AlignedCallParity
         value.Kind is "receiver" or "delegate" or "result" or "parameter" or "new" or "field" or "this" &&
         !string.Equals(value.Text, "unknown", StringComparison.Ordinal) &&
         !string.Equals(value.Text, "null", StringComparison.Ordinal);
-    static bool IsSymmetricNullEquality(string callee, BoundArgument[] parameters)
+    internal static bool IsSymmetricNullEquality(string callee, BoundArgument[] parameters)
     {
         if (parameters.Length != 2 || parameters[0].Type != parameters[1].Type) return false;
         if (callee.Contains("::op_Equality(", StringComparison.Ordinal) ||

@@ -203,6 +203,7 @@ static partial class ExpressionParity
         static bool LostDivisor(Value quotient, Value other) =>
             quotient.Op == "/" && quotient.A?.Text == other.Text && quotient.B is not { Op: "number", Name: "1" };
         if (LostDivisor(a, b) || LostDivisor(b, a)) return true;
+        if (LostFactor(a, b)) return true;
         if (a.Op == "*" && (a.A?.Text == b.Text || a.B?.Text == b.Text) ||
             b.Op == "*" && (b.A?.Text == a.Text || b.B?.Text == a.Text)) return true;
         // A constant scale and its reciprocal division leave the variable degree unchanged at any depth.
@@ -216,6 +217,19 @@ static partial class ExpressionParity
         };
         return ops.Any(v => v.Op == "*") && ops.Any(v => v.Op is "+" or "-") &&
             Leaves(a).Order().SequenceEqual(Leaves(b).Order()) && Degree(a) != Degree(b);
+    }
+
+    static bool LostFactor(Value product, Value other)
+    {
+        if (product.Type != other.Type || product.A == null || product.B == null || !MathOp(product.Op)) return false;
+        static bool Factor(Value value) => value.Op is "arg" or "field" && Numeric(value.Type);
+        static bool Same(Value x, Value y) => x.Type == y.Type && x.Text == y.Text;
+        if (product.Op == "*" && (Same(product.A, other) && Factor(product.B) || Same(product.B, other) && Factor(product.A))) return true;
+        if (product.Op != other.Op || other.A == null || other.B == null) return false;
+        return Same(product.A, other.A) && LostFactor(product.B, other.B) ||
+            Same(product.B, other.B) && LostFactor(product.A, other.A) ||
+            product.Op is "+" or "*" && (Same(product.A, other.B) && LostFactor(product.B, other.A) ||
+                Same(product.B, other.A) && LostFactor(product.A, other.B));
     }
 
     static bool HasGuard(Flow flow, Value test) =>

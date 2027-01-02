@@ -1185,7 +1185,8 @@ static class AssemblyRecovery
                         {
                             var row = catalog.Methods[indices[body.Key]];
                             string kind = row.Name == "MoveNext" ? "state" : row.Name.Contains(">g__", StringComparison.Ordinal) ? "local" : "lambda";
-                            return CilFamilies.Describe(body, family.Owner, kind, row.Name, row.Parameters.Count);
+                            var handle = MetadataTokens.MethodDefinitionHandle(declarationMethods[body.Identity.Token] & 0xffffff);
+                            return CilFamilies.Describe(body, family.Owner, kind, row.Name, row.Parameters.Count) with { Modes = CilFamilies.Modes(originalMetadata, handle) };
                         }).ToArray();
                         var comparison = FamilyParity.Compare(parent, group[1..], expected, family);
                         comparisons[parent.Key] = comparison;
@@ -1212,6 +1213,10 @@ static class AssemblyRecovery
                 var unselectedLocals = !isScoped ? null : generatedMatches.Where(p => p.Value == null && !Selected(p.Key)).Select(p => catalog.Methods[indices[p.Key]].Token).ToHashSet();
                 bool simple = !omittedAttributes && globals && simpleOriginal.Value && SimpleScope.Matches(managedPe, catalog, image, runtime, localTokens, unselectedLocals);
                 var aliases = GeneratedAliases.Resolve(image, catalog, runtime, original, candidate, comparisons.Values, methods);
+                var claimed = generatedMatches.Values.OfType<MethodContract>().Select(m => (int)m.Identity.Token)
+                    .Concat(aliases.LambdaMethods.Values.Select(m => m.MetadataToken)).ToHashSet();
+                var rewritten = RewrittenMembers.Resolve(methods.Select(m => (m.Index, runtime.Name(catalog.Methods[m.Index].Owner),
+                    m.Method, runtime.OpenSignature(m.Index))), candidate, managedPe, aliases.Types, claimed);
                 for (int i = image.Types.Start; i < image.Types.Start + image.Types.Count; i++)
                 {
                     string typeName = runtime.Name(i), key = $"{image.Name}!0x{catalog.Types[i].Token:X8}";
@@ -1268,7 +1273,8 @@ static class AssemblyRecovery
                     }
                     string ownerName = runtime.Name(catalog.Methods[j].Owner);
                     var owner = candidate.GetTypeByMetadataName(aliases.Types.GetValueOrDefault(ownerName, ownerName));
-                    var actual = owner?.GetMembers(method.Name).OfType<IMethodSymbol>().SingleOrDefault(m => Matches(m, method, runtime.OpenSignature(j)));
+                    var exact = owner?.GetMembers(method.Name).OfType<IMethodSymbol>().Where(m => Matches(m, method, runtime.OpenSignature(j))).Take(2).ToArray();
+                    var actual = exact is [var member] ? member : null;
                     bool lambdaAliasMatched = false;
                     if (actual == null && aliases.LambdaMethods.TryGetValue(j, out var aliasedLambda))
                     {
@@ -1289,6 +1295,7 @@ static class AssemblyRecovery
                         else if (!preserveAliasMatch)
                             actual = null;
                     }
+                    actual ??= rewritten.GetValueOrDefault(j);
                     // Roslyn exposes a default struct constructor even when the DLL has no MethodDef for it.
                     string? pairingIssue = null;
                     if (actual is { MethodKind: MethodKind.Constructor, IsImplicitlyDeclared: true, MetadataToken: 0 })

@@ -556,11 +556,17 @@ For a nested `<Owner>d__N` type, ignore only the ordinal. Keep the declaring typ
 2. Repeatedly match remaining siblings on one-to-one distinguishing witnesses: callee, property (accessor and backing-field aliases), user field, functional string, non-trivial float rounded to four decimals for pairing only, local-function name or parameter count. Require compatible kind/signature and consistent witnesses. Ignore compiler ordinals. If candidates tie, abstain.
 3. For still-unpaired siblings, compare sorted argument-literal bags per callee and slot only with equal site counts and complete literal proof at every site. A bag mismatch can report a defect. Individual certification still requires body pairing. Alias captured fields across renamed display classes only when enclosing owner, scope and captured field identify a unique match.
 
+For unresolved members, check the scaffold identifier derived from the original UTF-8 bytes. Preserve nesting and arity. Match explicit implementations by interface and slot, including the type arguments. Keep the full signature and ref modes. Reject competing suffixes and claimed targets. A method pair does not prove that the declaring types agree.
+
+For an encoded closure or state machine, pair constructors and iterator scaffolding only with evidence of use. Require a confirmed callback or `MoveNext` creation, or a `newobj` or `ldsfld` reference from another type in the candidate. A singleton initializer cannot establish its own use.
+
+For unresolved callbacks, require a unique delegate construction or an unavoidable sequence of constructions with the same constructor on both sides. Check every target in the sequence. Reject repeated targets on either side across all constructors. Reject conflicts with existing pairs. Do not use physical instruction order or compiler ordinals.
+
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.27
+### Comparison evidence in policy cpp2cs.m4.28
 
-The policy hash includes the normalization revision. Rebuild baselines for revision 7.
+The policy hash includes the normalization revision. Rebuild baselines for revision 8.
 
 Match sibling reads (`FIELD_IDENTITY_MISMATCH`) and stores on guarded exits (`GUARDED_FIELD_WRITE_MISMATCH`). Check comparator signs, integer boundaries and indexed equality (`COMPARE_DIRECTION_MISMATCH`). Compare normalized arithmetic at matched uses (`ARITHMETIC_OP_MISMATCH`).
 
@@ -645,6 +651,8 @@ Compare scalar `Single` loads with `ldc.r4` and direct loads of local `static re
 
 Use exact signatures and typed origins. Do not compare local numbers, register names or stack offsets between bodies. Compare repeated calls only in unavoidable order. For shared Win64 calls, require the same target set, receiver and argument ABI. Follow each result to the next receiver. Match literal keys in order. Require the joined CIL receiver to stay fixed through the loop.
 
+At a unique call, check for two reversed origins of the same parameter type. Require a stable receiver and unchanged other arguments. For a new same-assembly match, inspect the direct callee for distinct parameter roles at a return or store. For a zero native argument, confirm a reference slot in the CIL signature. Require a definite object, not an unknown call result. In pure numeric trees, check for one dropped variable factor with the other operands unchanged. Match operands by expression text and type, not by native address or CIL offset.
+
 Use the metadata size for a struct copy. Check each part of the argument or return buffer. Reject cyclic predecessors and ambiguous joins. Discard spill evidence across calls and unknown memory writes.
 
 Compare effects by truth arm, not branch layout. Keep the receiver and literal arguments of a Boolean source. Match short-circuit tests through their shared successor. Compare signed integer cuts after normalization. For a floating-point range, bind the same parameter or typed field to both comparisons. Use field offsets to identify struct members. Require a finite endpoint in the source precision that passes only one range.
@@ -695,7 +703,7 @@ The catalog contains **88 distinct reporting codes**, including the separate com
 | `VECTOR_AXIS_COMPARE_MISMATCH` | H | Tracked Vector2/Vector3 axis comparisons swap components (.x/.y/.z) on the same source pair or strictly invert canonical comparison polarity on a single-comparison return or guard. |
 | `DIV_OP_MISSING` | H | Native scalar division lacks matching float division, operator division or equivalent reciprocal multiply. |
 | `ARITH_SIGN_MISMATCH` | H | Pure add becomes pure subtract or conversely in a compact method (up to 120 native operations and 80 IL instructions, no neg/rem). |
-| `ARITHMETIC_OP_MISMATCH` | H | A uniquely matched numeric expression flips `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). Also check for a lost scale between a matched Single call and its consumer. Compare normalized pure arithmetic trees at matched uses, including lost factors and divisors. |
+| `ARITHMETIC_OP_MISMATCH` | H | A uniquely matched numeric expression flips `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). Also check for a lost scale between a matched Single call and its consumer. Compare normalized pure arithmetic trees at matched uses, including a lost variable factor inside a sum and lost divisors. |
 | `ARRAY_INDEX_OFFSET_MISMATCH` | H | Recovered CIL applies a constant +/-1 offset to an argument or field before indexing an array while native indexes directly, or vice versa. |
 | `EDGE_GUARD_MISSING` | H | A pre-mutation snapshot guarding a transition/event is compared after mutation or the guard disappears. |
 
@@ -717,11 +725,11 @@ The catalog contains **88 distinct reporting codes**, including the separate com
 | `CALL_SMALL_INT_ARG_MISMATCH` | H | A small integer, typed dictionary key or unit offset differs at its aligned call site. |
 | `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal differs at a matched call. This includes a zero Single stack argument replaced by a field read. |
-| `VALUE_ORIGIN_PATH_MISMATCH` | H | An aligned receiver, argument or guard uses a different proven value path. |
+| `VALUE_ORIGIN_PATH_MISMATCH` | H | An aligned receiver, argument or guard uses a different proven value path. This includes a null reference replaced by a definite object. |
 | `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, signed integer boundary or floating-point range. |
 | `COLLECTION_ORDER_MISMATCH` | H | A collection loses an ordering call or reverses two insertions on the same arm. |
 | `CONTROL_EXIT_MISMATCH` | H | An active iterator branch stops instead of yielding, or an unconditional dereference replaces a null fallback. |
-| `CALL_ORIGIN_SWAP` | H | A unique instance call or ordered binary call reverses two distinct, proven reference origins. |
+| `CALL_ORIGIN_SWAP` | H | A unique call reverses two proven origins in the receiver and argument or in two same-type parameters with distinct roles. |
 | `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |
 | `COLLECTION_ADD_LITERAL_MISMATCH` | H | Complete constant List<T>.Add or HashSet<T>.Add integer/enum literal sets differ between native (including tail-merged multi-predecessor immediates) and candidate CIL. |
 | `TAIL_MERGE_CALL_ARG_MISMATCH` | H | Native tail-merged call passes multiple distinct integer/enum immediates across incoming predecessors while candidate CIL passes a complete constant set missing one or more of them. |

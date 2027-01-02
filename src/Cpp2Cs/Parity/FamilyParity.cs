@@ -100,7 +100,8 @@ static class FamilyParity
             }
         }
         var captureTypes = GeneratedPairing.CaptureAliases(expected, candidate.Generated).ToDictionary(p => (p.Value.Original, p.Key.Field), p => p.Value.Candidate);
-        var pairs = GeneratedPairing.Match(expected, candidate.Generated);
+        var paired = GeneratedPairing.Match(expected, candidate.Generated);
+        var pairs = paired.Concat(GeneratedPairing.Creations(owner, original, expected, candidate, paired)).ToArray();
         foreach (var pair in pairs)
         {
             var before = original.Single(b => b.Key == pair.Original.Key);
@@ -112,7 +113,8 @@ static class FamilyParity
         var joined = original.Where(b => matched.ContainsKey(b.Key)).Select(b => (Before: b, After: matched[b.Key])).ToArray();
         var members = joined.Where(p => p.Before.Signature != p.After.Signature).GroupBy(p => p.Before.Signature).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().After.Signature);
         var types = joined.Select(p => (Before: p.Before.Identity.DeclaringType, After: p.After.Identity.DeclaringType)).Distinct().ToArray();
-        var unique = types.Where(p => p.Before != p.After && types.Count(q => p.Before == q.Before || p.After == q.After) == 1).ToDictionary(p => p.Before, p => p.After);
+        var unique = types.Where(p => p.Before != p.After && p.Before != owner.Identity.DeclaringType &&
+            p.After != owner.Identity.DeclaringType && types.Count(q => p.Before == q.Before || p.After == q.After) == 1).ToDictionary(p => p.Before, p => p.After);
         return new(matched, findings.ToLookup(p => p.Key, p => p.Finding), open.ToLookup(p => p.Key, p => p.Reason), captureTypes, members, unique);
     }
 }

@@ -1547,7 +1547,7 @@ static class CilContract
             map[at] = new(site, field.Bits, field.Origin, field.Text, width, constant.Bits, constant.Text);
     }
 
-    sealed class ReferenceKind : ISignatureTypeProvider<bool, object?>
+    internal sealed class ReferenceKind : ISignatureTypeProvider<bool, object?>
     {
         public static readonly ReferenceKind Instance = new();
         public bool GetPrimitiveType(PrimitiveTypeCode typeCode) => typeCode is PrimitiveTypeCode.Object or PrimitiveTypeCode.String;

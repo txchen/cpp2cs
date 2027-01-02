@@ -16,9 +16,14 @@ static class CilFamilies
     public static string OwnerKey(MetadataReader reader, MethodDefinitionHandle handle)
     {
         var names = new CallNames(reader);
+        return $"{names.Method(handle)} {Modes(reader, handle)}";
+    }
+
+    internal static string Modes(MetadataReader reader, MethodDefinitionHandle handle)
+    {
         var method = reader.GetMethodDefinition(handle);
         var modes = method.GetParameters().Select(reader.GetParameter).Where(p => (p.Attributes & (System.Reflection.ParameterAttributes.In | System.Reflection.ParameterAttributes.Out)) != 0).Select(p => $"{p.SequenceNumber}:{(int)(p.Attributes & (System.Reflection.ParameterAttributes.In | System.Reflection.ParameterAttributes.Out))}");
-        return $"{names.Method(handle)} arity {method.GetGenericParameters().Count} modes {string.Join(',', modes)}";
+        return $"arity {method.GetGenericParameters().Count} modes {string.Join(',', modes)}";
     }
 
     public static CilFamily[] Read(PEReader pe, IReadOnlySet<string>? selected = null, Func<string, int?>? slot = null)
@@ -69,7 +74,7 @@ static class CilFamilies
             if (kind != null)
             {
                 var signature = method.DecodeSignature(names, default);
-                generated = Describe(contract, owner, kind, name, signature.ParameterTypes.Length);
+                generated = Describe(contract, owner, kind, name, signature.ParameterTypes.Length) with { Modes = Modes(metadata, handle) };
             }
             bodies.Add((owner, contract, generated));
         }

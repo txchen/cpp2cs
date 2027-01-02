@@ -91,6 +91,23 @@ static class FieldParity
         var method = reader.GetMethodDefinition(handle);
         var names = new CallNames(reader);
         string owner = names.Owner(method.GetDeclaringType());
+        if (owner != contract.Identity.DeclaringType && owner == RewrittenMembers.EncodedOwner(contract.Identity.DeclaringType))
+        {
+            var fields = reader.GetTypeDefinition(method.GetDeclaringType()).GetFields().Select(h => reader.GetString(reader.GetFieldDefinition(h).Name)).ToHashSet();
+            FieldAccess AlignCapture(FieldAccess field)
+            {
+                string name = Declarations.Identifier(field.Field);
+                if (field.DeclaringType == contract.Identity.DeclaringType && !fields.Contains(field.Field) && fields.Contains(name))
+                    field = field with { Field = name };
+                if (!field.Receiver.StartsWith("this.", StringComparison.Ordinal)) return field;
+                string[] path = field.Receiver.Split('.');
+                string encoded = Declarations.Identifier(path[1]);
+                if (fields.Contains(path[1]) || !fields.Contains(encoded)) return field;
+                path[1] = encoded;
+                return field with { Receiver = string.Join('.', path) };
+            }
+            contract = contract with { Fields = [.. contract.Fields.Select(AlignCapture)] };
+        }
         var backing = contract.Fields.Where(f => f.Field.EndsWith(">k__BackingField", StringComparison.Ordinal)).ToArray();
         Dictionary<string, FieldAccess> parents = [];
         if (backing.Length != 0)
