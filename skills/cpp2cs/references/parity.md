@@ -2,7 +2,9 @@
 
 ## Evidence and coverage
 
-Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.26` checks caller stores, AL exits, scalar data flow and UI effects. It matches explicit property storage, inlined getters, numbered delegate caches, constant loads, lambda literals, single-character replacements and graduated URP types. It retains `META_SERIALIZED_FIELD_ORDER` (HIGH). Check the relative order of shared Unity-serializable instance fields on MonoBehaviour, ScriptableObject and `[Serializable]` types. Static, readonly and `[NonSerialized]` fields do not count. Rebuild older baselines. The policy hash includes normalization revision 6.
+Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.27` checks caller stores, AL exits, scalar data flow and UI effects. It matches explicit property storage, inlined getters, numbered delegate caches, constant loads, lambda literals, single-character replacements and graduated URP types. It retains `META_SERIALIZED_FIELD_ORDER` (HIGH). Check the relative order of shared Unity-serializable instance fields on MonoBehaviour, ScriptableObject and `[Serializable]` types. Static, readonly and `[NonSerialized]` fields do not count. Rebuild older baselines. The policy hash includes normalization revision 7.
+
+Match sibling reads (`FIELD_IDENTITY_MISMATCH`) and stores on guarded exits (`GUARDED_FIELD_WRITE_MISMATCH`). Check comparator signs, integer boundaries and indexed equality (`COMPARE_DIRECTION_MISMATCH`). Compare normalized arithmetic at matched uses (`ARITHMETIC_OP_MISMATCH`). Check the receiver and the matched use. An unresolved join or call can prevent a comparison. Review the native path before changing a guard.
 
 For `VALUE_ORIGIN_PATH_MISMATCH`, trace the receiver and argument back to their producers. For `PREDICATE_EFFECT_MISMATCH`, compare the truth arm and boundary at the named effect. For `COLLECTION_ORDER_MISMATCH`, check the comparator and the first insertions on that arm. For `CONTROL_EXIT_MISMATCH`, check active resume states or the return on null. Do not count a dispatch default as a retry exit.
 
@@ -132,7 +134,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 86 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 88 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -148,6 +150,8 @@ The tables list 86 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | Fields and writes | Severity | Report when |
 |---|---|---|
 | `CTOR_MISSING_INIT` | H | A constructor omits a nonzero default or allocation on the entry receiver or its own static field. |
+| `FIELD_IDENTITY_MISMATCH` | H | A matched predicate, return or argument reads a different field of the same type on the same receiver. |
+| `GUARDED_FIELD_WRITE_MISMATCH` | H | An aligned guard changes a persistent field store on an exit path. |
 | `FIELD_MISSING` | H/M | A proven user field access vanishes. This includes a missing write through a resolved getter result or field load. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field. A lost field that feeds a missing chain of three string transforms also gives H. |
 | `FIELD_WRITE_MISSING` | H | A non-constructor bounded native method writes a user field (direct, RMW, coalesced or write-barrier store) and candidate CIL never writes it. |
 | `FIELD_RMW_SIGN_MISMATCH` | H | A bounded non-opaque method applies a unique numeric read-modify-write direction (+= vs -=) to a field on native and the strictly opposite unique direction in candidate CIL. |
@@ -170,7 +174,7 @@ The tables list 86 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `VECTOR_AXIS_COMPARE_MISMATCH` | H | Tracked Vector2/Vector3 axis comparisons swap components (.x/.y/.z) on the same source pair or strictly invert canonical comparison polarity on a single-comparison return or guard. |
 | `DIV_OP_MISSING` | H | Native scalar division lacks matching float division, operator division or equivalent reciprocal multiply. |
 | `ARITH_SIGN_MISMATCH` | H | Pure add becomes pure subtract or conversely in a compact method (up to 120 native operations and 80 IL instructions, no neg/rem). |
-| `ARITHMETIC_OP_MISMATCH` | H | A uniquely matched numeric expression flips `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). Also check for a lost scale between a matched Single call and its consumer. |
+| `ARITHMETIC_OP_MISMATCH` | H | A uniquely matched numeric expression flips `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). Also check for a lost scale between a matched Single call and its consumer. Compare normalized pure arithmetic trees at matched uses, including lost factors and divisors. |
 | `ARRAY_INDEX_OFFSET_MISMATCH` | H | Recovered CIL applies a constant +/-1 offset to an argument or field before indexing an array while native indexes directly, or vice versa. |
 | `EDGE_GUARD_MISSING` | H | A pre-mutation snapshot guarding a transition/event is compared after mutation or the guard disappears. |
 
@@ -222,7 +226,7 @@ The tables list 86 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
 | `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
 | `BRANCH_POLARITY_MISMATCH` | H | A boolean guard reaches a matched effect on the opposite truth arm. Include reversed sprite fields at a shared setter under the same string test. |
-| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. |
+| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. Compare signed and unsigned integer cuts, indexed equality and comparator return signs. |
 | `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
 | `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands. |
 | `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive. |

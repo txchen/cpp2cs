@@ -1004,7 +1004,7 @@ static class AssemblyRecovery
                     var locals = methods.Where(m => children.Contains(m.Index) && m.Method.Name.Contains(">g__", StringComparison.Ordinal)).Select(m => (m.Method, runtime.OpenSignature(m.Index))).ToArray();
                     (Review? Review, object? Sites) Check(string response)
                     {
-                        var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper, slices.StaticRootedFields, runtime.IsDevirtualizedCall, abi), CompareScope, family || submission != null, locals, timings);
+                        var proposed = ModelBody.Edit(response, edits, contract, owner, method, signature, proofs.GetValueOrDefault(method.MetadataToken), (candidate, member) => MethodParity.Compare(contract, pe.Base, candidate, member, null, parityOptions, null, DiagnosticSlot, null, OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper, slices.StaticRootedFields, runtime.IsDevirtualizedCall, abi, slices), CompareScope, family || submission != null, locals, timings);
                         edits = proposed.Result;
                         return (proposed.Review, proposed.Sites);
                     }
@@ -1196,6 +1196,13 @@ static class AssemblyRecovery
                             pairedEdges.Add((parent.Key, key));
                         }
                         foreach (var findings in comparison.Findings) familyFindings[findings.Key] = [.. findings];
+                        if (abi is Win64)
+                            foreach (var child in group.Skip(1).Where(c => !comparison.Pairs.ContainsKey(c.Key)))
+                                if (ExpressionParity.ComparisonHelper(parent, child, family, managedPe, pe.Base, slices) is { } reversed)
+                                {
+                                    familyFindings[child.Key] = [.. familyFindings.GetValueOrDefault(child.Key) ?? [], reversed];
+                                    completedChecks.Add((child.Key, reversed.Code));
+                                }
                         foreach (var obligations in comparison.Obligations) familyObligations[obligations.Key] = [.. obligations];
                     }
                 }
@@ -1354,7 +1361,7 @@ static class AssemblyRecovery
                         contract = aliases.Align(contract, comparison);
                         if (actual == null && owner != null && method.Name is ".ctor" or ".cctor")
                             findings = [.. findings, .. FieldParity.MissingConstructor(contract, pe.Base, method.IsStatic)];
-                        if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper, slices.StaticRootedFields, runtime.IsDevirtualizedCall, abi)];
+                        if (actual != null) findings = [.. findings, .. MethodParity.Compare(contract, pe.Base, managedPe, actual, tables.GetValueOrDefault(j), parityOptions, comparison, DiagnosticSlot, code => completedChecks.Add((key, code)), OriginalMethod, referencePe, runtime.SameVirtualSlot, OriginalHelper, slices.StaticRootedFields, runtime.IsDevirtualizedCall, abi, slices)];
                     }
                     if ((probe || !failures.ContainsKey(key)) && declarations && actual != null && findings.Length == 0 && (method.IsAbstract || method.IsExtern)) { passed.Add(key); continue; }
                     string? draft = null;

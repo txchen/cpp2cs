@@ -7,7 +7,7 @@ namespace Cpp2Cs;
 
 static class MethodParity
 {
-    public static Finding[] Compare(MethodContract original, ulong imageBase, PEReader pe, IMethodSymbol method, RegistrationTable? table, ParityOptions options, FamilyComparison? family, Func<string, int, bool> diagnosticSlot, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null, Func<MethodContract, FieldAccess[]>? staticRootedFields = null, Func<string, string, bool>? isDevirtualized = null, IAbiLowering? abi = null)
+    public static Finding[] Compare(MethodContract original, ulong imageBase, PEReader pe, IMethodSymbol method, RegistrationTable? table, ParityOptions options, FamilyComparison? family, Func<string, int, bool> diagnosticSlot, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null, Func<MethodContract, FieldAccess[]>? staticRootedFields = null, Func<string, string, bool>? isDevirtualized = null, IAbiLowering? abi = null, Slice? slices = null)
     {
         original = options.MapCalls(original);
         int token = method.MetadataToken;
@@ -80,6 +80,9 @@ static class MethodParity
             string code = method.ReturnType.SpecialType == SpecialType.System_Boolean ? "BOOL_RETURN_MISMATCH" : "CONST_INT_RETURN_MISMATCH";
             findings.Add(new(code, "HIGH", null, "computed return", Managed.Number(value), Reports.Fingerprint(new[] { original.Key, code, Managed.Number(value) }), false));
         }
+        if (abi is Win64)
+            foreach (var finding in ExpressionParity.Compare(original, candidate, decoded, pe, handle, imageBase, slices, compared))
+                if (!findings.Any(f => f.Code == finding.Code)) findings.Add(finding);
         return [.. findings];
     }
 }

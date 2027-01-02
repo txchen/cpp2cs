@@ -558,9 +558,15 @@ For a nested `<Owner>d__N` type, ignore only the ordinal. Keep the declaring typ
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.26
+### Comparison evidence in policy cpp2cs.m4.27
 
-The policy hash includes the normalization revision. Rebuild baselines for revision 6.
+The policy hash includes the normalization revision. Rebuild baselines for revision 7.
+
+Match sibling reads (`FIELD_IDENTITY_MISMATCH`) and stores on guarded exits (`GUARDED_FIELD_WRITE_MISMATCH`). Check comparator signs, integer boundaries and indexed equality (`COMPARE_DIRECTION_MISMATCH`). Compare normalized arithmetic at matched uses (`ARITHMETIC_OP_MISMATCH`).
+
+For Win64, propagate typed expressions over native blocks and the CIL evaluation stack and locals. Meet all reachable predecessors before recording uses. Verify the start and unit step of a loop index against the back-edge. Discard conflicting values. Keep a Decimal choice only for a bounded set of known inputs. Invalidate clobbered registers and overlapping stack slots. Require a unique metadata field at the offset or a typed field access. Compare the declaring type, field type and receiver. Do not infer a substitution from a missing name.
+
+Use the first integer outside a lower interval as its cut. Widen before adding one. Keep signed and unsigned comparisons separate. Normalize commutative inputs, power-of-two scales and proven high-product quotients. Compare return signs on the same ordered inputs. A unique comparison delegate can expose an inverted static helper without resolving the missing generated body. For guarded writes, follow both paths to a normal return. Stop at calls, ambiguous stores and further branches. Exclude prior writes and redundant Boolean assignments. These checks do not close handler or pairing obligations.
 
 For call presence, accept a foreach loop only when each finally disposes the same enumerator. Check the factory, local, current value, advance and cleanup. Keep the exception obligation open for other checks. Compare closed component types by owner, method and overload. Sort the bags. Do not infer site order from them.
 
@@ -649,7 +655,7 @@ Exclude the default iterator dispatch exit. Require a current value, a resume st
 
 ### Parity catalog
 
-The catalog contains **86 distinct reporting codes**, including the separate completeness diagnostic `ISIL_TRUNCATED_SIZE_GAP`. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
+The catalog contains **88 distinct reporting codes**, including the separate completeness diagnostic `ISIL_TRUNCATED_SIZE_GAP`. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -665,6 +671,8 @@ The catalog contains **86 distinct reporting codes**, including the separate com
 | Fields and writes | Severity | Report when |
 |---|---|---|
 | `CTOR_MISSING_INIT` | H | A constructor omits a nonzero default or allocation on the entry receiver or its own static field. |
+| `FIELD_IDENTITY_MISMATCH` | H | A matched predicate, return or argument reads a different field of the same type on the same receiver. |
+| `GUARDED_FIELD_WRITE_MISMATCH` | H | An aligned guard changes a persistent field store on an exit path. |
 | `FIELD_MISSING` | H/M | A proven user field access vanishes. This includes a missing write through a resolved getter result or field load. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field. A lost field that feeds a missing chain of three string transforms also gives H. |
 | `FIELD_WRITE_MISSING` | H | A non-constructor bounded native method writes a user field (direct, RMW, coalesced or write-barrier store) and candidate CIL never writes it. |
 | `FIELD_RMW_SIGN_MISMATCH` | H | A bounded non-opaque method applies a unique numeric read-modify-write direction (+= vs -=) to a field on native and the strictly opposite unique direction in candidate CIL. |
@@ -687,7 +695,7 @@ The catalog contains **86 distinct reporting codes**, including the separate com
 | `VECTOR_AXIS_COMPARE_MISMATCH` | H | Tracked Vector2/Vector3 axis comparisons swap components (.x/.y/.z) on the same source pair or strictly invert canonical comparison polarity on a single-comparison return or guard. |
 | `DIV_OP_MISSING` | H | Native scalar division lacks matching float division, operator division or equivalent reciprocal multiply. |
 | `ARITH_SIGN_MISMATCH` | H | Pure add becomes pure subtract or conversely in a compact method (up to 120 native operations and 80 IL instructions, no neg/rem). |
-| `ARITHMETIC_OP_MISMATCH` | H | A uniquely matched numeric expression flips `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). Also check for a lost scale between a matched Single call and its consumer. |
+| `ARITHMETIC_OP_MISMATCH` | H | A uniquely matched numeric expression flips `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). Also check for a lost scale between a matched Single call and its consumer. Compare normalized pure arithmetic trees at matched uses, including lost factors and divisors. |
 | `ARRAY_INDEX_OFFSET_MISMATCH` | H | Recovered CIL applies a constant +/-1 offset to an argument or field before indexing an array while native indexes directly, or vice versa. |
 | `EDGE_GUARD_MISSING` | H | A pre-mutation snapshot guarding a transition/event is compared after mutation or the guard disappears. |
 
@@ -739,7 +747,7 @@ The catalog contains **86 distinct reporting codes**, including the separate com
 | `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
 | `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
 | `BRANCH_POLARITY_MISMATCH` | H | A boolean guard reaches a matched effect on the opposite truth arm. Include reversed sprite fields at a shared setter under the same string test. |
-| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. |
+| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. Compare signed and unsigned integer cuts, indexed equality and comparator return signs. |
 | `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
 | `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands. |
 | `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive. |

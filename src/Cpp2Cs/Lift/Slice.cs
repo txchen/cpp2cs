@@ -57,6 +57,79 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
         return trace;
     }
 
+    internal (string Name, string Type, int Width)? ExpressionField(string type, ulong offset)
+    {
+        if (!owners.TryGetValue(type, out int owner) || metadata.Types[owner].Container >= 0 ||
+            (metadata.Types[owner].Flags & 0x18) == 0x10 || types.FieldAt(owner, offset, false) is not { } field) return null;
+        int width = types.IsReference(field.Type) ? 8 : types.StorageType(field.Type) switch
+        {
+            "System.Boolean" or "System.Byte" or "System.SByte" => 1,
+            "System.Int16" or "System.UInt16" or "System.Char" => 2,
+            "System.Int32" or "System.UInt32" or "System.Single" => 4,
+            "System.Int64" or "System.UInt64" or "System.Double" => 8,
+            "System.Decimal" => 16, _ => 0
+        };
+        return width == 0 ? null : (field.Name, types.Type(field.Type), width);
+    }
+
+    readonly Dictionary<string, (ulong Offset, string Signature)?> countGetters = [];
+
+    internal string? CountGetter(string type, ulong offset)
+    {
+        int bracket = type.IndexOf('<');
+        if (bracket <= 0 || !owners.TryGetValue(type[..bracket], out int owner)) return null;
+        if (!countGetters.TryGetValue(type, out var match))
+        {
+            countGetters[type] = null;
+            var methods = metadata.Types[owner].Methods;
+            foreach (int m in Enumerable.Range(Math.Max(0, methods.Start), methods.Count))
+            {
+                var method = metadata.Methods[m];
+                if (method.Name != "get_Count" || method.Parameters.Count != 0 || (method.Flags & 16) != 0) continue;
+                foreach (int n in specsByMethod.Value[m])
+                {
+                    var spec = reg.Specs[n];
+                    var sig = types.Signature(m, spec.ClassInst, spec.MethodInst);
+                    if (sig.Result != "System.Int32" || !sig.Name.EndsWith("!" + type + "::get_Count", StringComparison.Ordinal)) continue;
+                    var trace = TraceEntry(reg.SpecEntries[n]);
+                    if (trace is not { Complete: true, Handler: false }) return null;
+                    var code = trace.Instructions.Where(i => i.Mnemonic != Mnemonic.Nop).ToArray();
+                    if (code is not [{ Code: Code.Mov_r32_rm32, Op0Register: Register.EAX, Op1Kind: OpKind.Memory,
+                        MemoryBase: Register.RCX, MemoryIndex: Register.None } read, { Mnemonic: Mnemonic.Ret }]) return null;
+                    countGetters[type] = match = (read.MemoryDisplacement64, sig.ToString());
+                    break;
+                }
+            }
+        }
+        return match?.Offset == offset ? match.Value.Signature : null;
+    }
+
+    internal MethodSignature? InstanceTarget(int spec, ulong address)
+    {
+        if ((uint)spec >= reg.SpecEntries.Length || address == 0 || reg.SpecEntries[spec] == 0) return null;
+        var row = reg.Specs[spec];
+        if (reg.SpecEntries[spec] != address)
+        {
+            if (entries.Contains(address)) return null;
+            var canonical = TraceEntry(reg.SpecEntries[spec]);
+            if (!canonical.Complete || canonical.Handler || canonical.Instructions.Length is 0 or > 48) return null;
+            PhysicalMethod copy;
+            try { copy = PhysicalMethods.TraceFunclet(image, address, sorted); }
+            catch (InvalidDataException) { return null; }
+            if (!copy.Complete || copy.Handler || canonical.Instructions.Length != copy.Instructions.Length) return null;
+            foreach (var (original, other) in canonical.Instructions.Zip(copy.Instructions))
+            {
+                var op = other;
+                if (op.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch &&
+                    copy.Instructions.Any(i => i.IP == op.NearBranchTarget))
+                    op.NearBranch64 = op.NearBranchTarget - address + reg.SpecEntries[spec];
+                if (op != original) return null;
+            }
+        }
+        return (metadata.Methods[row.Method].Flags & 16) == 0
+            ? types.Signature(row.Method, row.ClassInst, row.MethodInst) : null;
+    }
+
     internal FieldAccess[] StaticRootedFields(MethodContract body)
     {
         if (staticFields.Value is not ulong offset || !indices.TryGetValue(body.Key, out int method)) return [];

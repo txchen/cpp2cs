@@ -91,6 +91,8 @@ static class CliHelp
         if (verb is "verify" or "check-method")
         {
             Console.WriteLine("Check value paths (VALUE_ORIGIN_PATH_MISMATCH) and guarded effects (PREDICATE_EFFECT_MISMATCH).");
+            Console.WriteLine("Match sibling reads (FIELD_IDENTITY_MISMATCH) and stores on guarded exits (GUARDED_FIELD_WRITE_MISMATCH).");
+            Console.WriteLine("Compare integer cuts, indexed equality and comparator signs (COMPARE_DIRECTION_MISMATCH). Check arithmetic expressions (ARITHMETIC_OP_MISMATCH).");
             Console.WriteLine("Check sorting and insertion order (COLLECTION_ORDER_MISMATCH), iterator exits and null fallbacks (CONTROL_EXIT_MISMATCH).");
             Console.WriteLine("Compare component type arguments across calls (GENERIC_COMP_MISMATCH). Check reversed reference origins (CALL_ORIGIN_SWAP).");
         }
