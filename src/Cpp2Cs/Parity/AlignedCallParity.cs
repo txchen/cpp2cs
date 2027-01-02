@@ -53,7 +53,7 @@ static class AlignedCallParity
         return head;
     }
 
-    static bool DistinctDirectTargets(MethodContract body, CallSite[] calls, IEnumerable<CallSite> unresolved)
+    internal static bool DistinctDirectTargets(MethodContract body, CallSite[] calls, IEnumerable<CallSite> unresolved)
     {
         var instructions = body.Blocks.SelectMany(b => b.Instructions).ToDictionary(i => i.IP);
         return instructions.TryGetValue(calls[0].Site, out var target) && target.FlowControl == Iced.Intel.FlowControl.Call &&

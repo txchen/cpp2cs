@@ -6,6 +6,8 @@ record FrameValue(string Kind, string Text, ulong Bits = 0, string Origin = "", 
 {
     public FrameValue? IntegerValue { get; init; }
     internal ulong? FieldRead { get; init; }
+    internal BitCondition? Condition { get; init; }
+    internal int? ArrayLength { get; init; }
 }
 record InterfaceBinding(int Method, int Slot, FrameValue Receiver, FrameValue? Buffer);
 

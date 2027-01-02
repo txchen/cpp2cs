@@ -126,6 +126,9 @@ static class CilContract
         (string Kind, string Key, bool Inverted)? ResolveBoolGuard(FrameValue? val)
         {
             if (val == null) return null;
+            if (arguments == null && val.Kind == "parameter" && val.Text.StartsWith("arg", StringComparison.Ordinal) &&
+                int.TryParse(val.Text.AsSpan(3), out int position) && (uint)position < signature.ParameterTypes.Length &&
+                signature.ParameterTypes[position] == "System.Boolean") return ("parameter", val.Text, false);
             if (val.Kind == "result" && BranchPolarityParity.IsGuardCall(val.Text))
                 return ("call", val.Text, false);
             if (val.Kind == "receiver" && val.Text == "System.Boolean" && val.FieldRead is ulong fr &&
@@ -360,10 +363,8 @@ static class CilContract
                         "bgt.un" => Iced.Intel.Mnemonic.Ja, "bge.un" => Iced.Intel.Mnemonic.Jae, "blt.un" => Iced.Intel.Mnemonic.Jb, "ble.un" => Iced.Intel.Mnemonic.Jbe, _ => Iced.Intel.Mnemonic.INVALID
                     };
                     predicates[at] = new(site, null, condition, (ulong)i.Targets[0], next, [new("taken", (ulong)i.Targets[0], []), new("otherwise", next, [])]) { BoolCall = (name is "brfalse" or "brfalse.s" or "brtrue" or "brtrue.s") && stack.LastOrDefault() is { Kind: "result" } source && source.Text.EndsWith("->System.Boolean", StringComparison.Ordinal) ? source.Text : null };
-                    if (arguments == null && shortOp is "brtrue" or "brfalse" && stack.LastOrDefault() is { Kind: "parameter" } flagArg &&
-                        flagArg.Text.StartsWith("arg", StringComparison.Ordinal) && int.TryParse(flagArg.Text.AsSpan(3), out int flagSlot) &&
-                        (uint)flagSlot < signature.ParameterTypes.Length && signature.ParameterTypes[flagSlot] == "System.Boolean")
-                        predicates[at] = predicates[at] with { BoolParameter = flagArg.Text };
+                    if (BitCondition.Branch(shortOp, stack) is { } bits)
+                        predicates[at] = predicates[at] with { Bits = bits };
                     boolGuardBranches.Remove(at);
                     numericCompares.Remove(at);
                     if (outcome != 0 && stack.Count >= 2)
@@ -454,6 +455,15 @@ static class CilContract
                             bool trueOnTaken = ((shortOp == "bne.un") ^ (lc.Bits == 1)) ^ rinv;
                             boolGuardBranches[at] = new(site, rk, rkey, trueOnTaken ? (ulong)i.Targets[0] : next, trueOnTaken ? next : (ulong)i.Targets[0]);
                         }
+                    }
+                    if (boolGuardBranches.TryGetValue(at, out var param) && param.Kind == "parameter")
+                    {
+                        boolGuardBranches.Remove(at);
+                        predicates[at] = predicates[at] with
+                        {
+                            BoolParameter = param.Key,
+                            InvertedParameter = (param.TrueTarget == (ulong)i.Targets[0]) != (condition == Iced.Intel.Mnemonic.Jne)
+                        };
                     }
                     nullBranches.Remove(at);
                     if (DetectNullBranch(shortOp, stack, calls, referenceOrigins, site, (ulong)i.Targets[0], next) is { } nb)
@@ -837,7 +847,10 @@ static class CilContract
                 string? left = unary ? "" : Text(lhs);
                 stack.Add(left == null || right == null || left.Length + right.Length > 256
                     ? (fallbackKind != null && exprBits > 0 ? new(fallbackKind, "", exprBits) : null)
-                    : new("expression", unary ? $"{name}({right})" : $"{name}({left},{right})", exprBits));
+                    : new("expression", unary ? $"{name}({right})" : $"{name}({left},{right})", exprBits)
+                    {
+                        Condition = BitCondition.Managed(name, lhs, rhs)
+                    });
             }
             else if (op == OpCodes.Ldftn || op == OpCodes.Ldvirtftn)
             {
@@ -968,11 +981,13 @@ static class CilContract
             foreach (int target in i.Targets) Merge(indices[target], output);
             if (op.FlowControl is not (FlowControl.Branch or FlowControl.Return or FlowControl.Throw) && n + 1 < body.Instructions.Length) Merge(n + 1, output);
         }
+        List<ArrayElement> initializers = [];
         var consumers = arrayUses.SelectMany(p => p.Value.Distinct().Select(array => (array, n: p.Key))).ToLookup(p => p.array, p => p.n);
         foreach (var call in calls.Values)
+        foreach (var argument in call.Arguments)
         {
-            if (call.Arguments.LastOrDefault() is not { Type: "System.Object[]", Value.Kind: "object array" } last || call.Candidates is not [var target]) continue;
-            var array = last.Value!;
+            if (argument is not { Type: "System.Object[]", Value: { Kind: "object array" } array } ||
+                call.Candidates is not [var target]) continue;
             if (ambiguousArrays.Contains(array)) continue;
             int end = indices[(int)call.Site];
             if (inputs[end].Stack.Count(v => v == array) != 1) continue;
@@ -983,9 +998,18 @@ static class CilContract
                 var stack = inputs[n].Stack;
                 var instruction = body.Instructions[n];
                 if (instruction.Op != OpCodes.Stelem_Ref || arrayUses[n].Count(v => v == array) != 1 || stack[^3] != array) { stores.Clear(); break; }
-                stores.Add(new((ulong)instruction.Offset, call.Site, target, last.Position - (call.Arguments[0].Role == "receiver" ? 1 : 0), stack[^1]));
+                stores.Add(new((ulong)instruction.Offset, call.Site, target, argument.Position - (call.Arguments[0].Role == "receiver" ? 1 : 0), stack[^1]));
             }
-            foreach (var store in stores) stringSinks[(int)store.Store] = store;
+            if (argument == call.Arguments[^1])
+                foreach (var store in stores) stringSinks[(int)store.Store] = store;
+            if (stores.Count < 2 || inputs[indices[(int)array.Bits]].Stack.LastOrDefault() is not { Kind: "integer" } length ||
+                length.Bits != (ulong)stores.Count) continue;
+            foreach (var store in stores)
+            {
+                var stack = inputs[indices[(int)store.Store]].Stack;
+                int elementIndex = stack[^2] is { Kind: "integer" } index && index.Bits < length.Bits ? (int)index.Bits : -1;
+                initializers.Add(new(store.Store, array.Bits, elementIndex, store.Value));
+            }
         }
         var arrayStores = stringSinks.Values.Select(s => s.Store).ToHashSet();
         HashSet<FrameValue> stringReads = [];
@@ -1059,7 +1083,7 @@ static class CilContract
             })
             .ToArray();
 
-        return contract with { Flow = contractFlow, FloatCuts = [.. floatCuts.Values], FloatBranches = [.. floatBranches.Values], MaskTests = [.. maskTests.Values], StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], BoolGuardBranches = [.. boolGuardBranches.OrderBy(p => p.Key).Select(p => p.Value)], NumericCompares = cilNumericCompares, ArithmeticOps = [.. cilArithmeticOps.Where(p => !invalidatedArithSites.Contains(p.Key)).OrderBy(p => p.Key).Select(p => p.Value)], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, HasDoubleToUInt64 = hasDoubleToUInt64, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = contractFlow, Initializers = [.. initializers], FloatCuts = [.. floatCuts.Values], FloatBranches = [.. floatBranches.Values], MaskTests = [.. maskTests.Values], StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], BoolGuardBranches = [.. boolGuardBranches.OrderBy(p => p.Key).Select(p => p.Value)], NumericCompares = cilNumericCompares, ArithmeticOps = [.. cilArithmeticOps.Where(p => !invalidatedArithSites.Contains(p.Key)).OrderBy(p => p.Key).Select(p => p.Value)], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, HasDoubleToUInt64 = hasDoubleToUInt64, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
     }
 
     static bool CouldBeDouble(FrameValue? val, MethodSignature<string> signature)
@@ -1241,51 +1265,6 @@ static class CilContract
         List<GuardReturnChoice> guardReturnChoices = [];
         if (completeNonOpaque && trackReturn && calls.Length != 0)
         {
-            bool TryAdvancePastNopAndBr(int startIdx, out int landedIdx)
-            {
-                landedIdx = startIdx;
-                HashSet<int> seen = [];
-                for (int step = 0; step < 16 && (uint)landedIdx < (uint)body.Instructions.Length; step++)
-                {
-                    if (!seen.Add(landedIdx)) return false;
-                    var op = body.Instructions[landedIdx].Op;
-                    if (op == OpCodes.Nop) { landedIdx++; continue; }
-                    if (op == OpCodes.Br || op == OpCodes.Br_S)
-                    {
-                        if (!indices.TryGetValue(body.Instructions[landedIdx].Targets[0], out landedIdx))
-                            return false;
-                        continue;
-                    }
-                    return true;
-                }
-                return false;
-            }
-
-            bool TryResolveCilConstReturnArm(int startIdx, out int value)
-            {
-                value = 0;
-                if (!TryAdvancePastNopAndBr(startIdx, out int idx)) return false;
-                if (body.Instructions[idx].Int32Constant is not int imm) return false;
-                if (!TryAdvancePastNopAndBr(idx + 1, out int afterConst)) return false;
-                if (body.Instructions[afterConst].Op == OpCodes.Ret)
-                {
-                    value = imm;
-                    return true;
-                }
-                if (body.Instructions[afterConst].StoredLocal is int storeLoc)
-                {
-                    if (!TryAdvancePastNopAndBr(afterConst + 1, out int loadIdx)) return false;
-                    if (body.Instructions[loadIdx].LoadedLocal != storeLoc) return false;
-                    if (!TryAdvancePastNopAndBr(loadIdx + 1, out int retIdx)) return false;
-                    if (body.Instructions[retIdx].Op == OpCodes.Ret)
-                    {
-                        value = imm;
-                        return true;
-                    }
-                }
-                return false;
-            }
-
             foreach (var (n, state) in inputs)
             {
                 var ins = body.Instructions[n];
@@ -1318,8 +1297,8 @@ static class CilContract
                 if (negated) isBrTrue = !isBrTrue;
                 int trueIdx = isBrTrue ? takenIdx : n + 1;
                 int falseIdx = isBrTrue ? n + 1 : takenIdx;
-                if (TryResolveCilConstReturnArm(trueIdx, out int trueVal) &&
-                    TryResolveCilConstReturnArm(falseIdx, out int falseVal) &&
+                if (TryResolveCilConstReturnArm(body, indices, trueIdx, out int trueVal) &&
+                    TryResolveCilConstReturnArm(body, indices, falseIdx, out int falseVal) &&
                     trueVal != falseVal)
                 {
                     guardReturnChoices.Add(new((ulong)callAt, CallSite.Signature(rawGuardCallee), trueVal, falseVal));
@@ -1483,6 +1462,51 @@ static class CilContract
         int comma = inner.LastIndexOf(',');
         if (comma <= 0 || !long.TryParse(inner.AsSpan(comma + 1), CultureInfo.InvariantCulture, out long k)) return 0;
         return isSub ? k : -k;
+    }
+
+    internal static bool TryResolveCilConstReturnArm(CilBody body, Dictionary<int, int> indices, int startIdx, out int value)
+    {
+        bool TryAdvancePastNopAndBr(int startIdx, out int landedIdx)
+        {
+            landedIdx = startIdx;
+            HashSet<int> seen = [];
+            for (int step = 0; step < 16 && (uint)landedIdx < (uint)body.Instructions.Length; step++)
+            {
+                if (!seen.Add(landedIdx)) return false;
+                var op = body.Instructions[landedIdx].Op;
+                if (op == OpCodes.Nop) { landedIdx++; continue; }
+                if (op == OpCodes.Br || op == OpCodes.Br_S)
+                {
+                    if (!indices.TryGetValue(body.Instructions[landedIdx].Targets[0], out landedIdx))
+                        return false;
+                    continue;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        value = 0;
+        if (!TryAdvancePastNopAndBr(startIdx, out int idx)) return false;
+        if (body.Instructions[idx].Int32Constant is not int imm) return false;
+        if (!TryAdvancePastNopAndBr(idx + 1, out int afterConst)) return false;
+        if (body.Instructions[afterConst].Op == OpCodes.Ret)
+        {
+            value = imm;
+            return true;
+        }
+        if (body.Instructions[afterConst].StoredLocal is int storeLoc)
+        {
+            if (!TryAdvancePastNopAndBr(afterConst + 1, out int loadIdx)) return false;
+            if (body.Instructions[loadIdx].LoadedLocal != storeLoc) return false;
+            if (!TryAdvancePastNopAndBr(loadIdx + 1, out int retIdx)) return false;
+            if (body.Instructions[retIdx].Op == OpCodes.Ret)
+            {
+                value = imm;
+                return true;
+            }
+        }
+        return false;
     }
 
     static bool TryParseCeqConst(string expr, out string key, out long value)

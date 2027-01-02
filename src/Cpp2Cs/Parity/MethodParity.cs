@@ -7,6 +7,10 @@ namespace Cpp2Cs;
 
 static class MethodParity
 {
+    static bool SameSite(string? left, string? right) => left == right ||
+        left is ['0', 'x', ..] && right is ['0', 'x', ..] &&
+        left.AsSpan(2).TrimStart('0').Equals(right.AsSpan(2).TrimStart('0'), StringComparison.OrdinalIgnoreCase);
+
     public static Finding[] Compare(MethodContract original, ulong imageBase, PEReader pe, IMethodSymbol method, RegistrationTable? table, ParityOptions options, FamilyComparison? family, Func<string, int, bool> diagnosticSlot, Action<string>? compared = null, Func<string, bool>? originalMethod = null, PEReader? originalPe = null, Func<string, string, bool>? sameVirtualSlot = null, Func<string, MethodContract?>? resolveOriginal = null, Func<MethodContract, FieldAccess[]>? staticRootedFields = null, Func<string, string, bool>? isDevirtualized = null, IAbiLowering? abi = null, Slice? slices = null)
     {
         original = options.MapCalls(original);
@@ -26,6 +30,12 @@ static class MethodParity
         else if (abi is Win64 && Win64OriginParity.Compare(original, candidate, decoded, imageBase, compared) is { } copy) findings.Add(copy);
         if (PredicateEffectParity.Compare(original, candidate, decoded, imageBase, compared) is { } predicate) findings.Add(predicate);
         else if (abi is Win64 && VectorRangeParity.Compare(original, candidate, decoded, imageBase, compared) is { } range) findings.Add(range);
+        if (abi is Win64)
+        {
+            if (PredicateEffectParity.Bitmask(original, candidate, decoded, imageBase, compared) is { } mask) findings.Add(mask);
+            if (PredicateEffectParity.GuardedCall(original, candidate, decoded, imageBase, compared) is { } guarded &&
+                !findings.Any(f => f.Code == guarded.Code && f.Site == guarded.Site)) findings.Add(guarded);
+        }
         if (CollectionOrderParity.Compare(original, candidate, imageBase, pe, handle, abi is Win64, compared) is { } order) findings.Add(order);
         if (ControlExitParity.Compare(original, candidate, decoded, imageBase, pe, handle, compared) is { } exit) findings.Add(exit);
         if (BranchPolarityParity.SpriteChoice(original, candidate, decoded, imageBase, abi) is { } sprite) findings.Add(sprite);
@@ -39,8 +49,11 @@ static class MethodParity
         if (original.Calls.Length != 0 || candidate.Calls.Length != 0 || LiteralParity.NeedsStrings(original, false)) findings.AddRange(IlCalls.Compare(original, imageBase, pe, token, table, options, decoded, candidate, diagnosticSlot, compared, originalMethod, originalPe, sameVirtualSlot, resolveOriginal, staticRootedFields, isDevirtualized, method.ContainingAssembly));
         if (method.ContainingType.GetMembers(method.Name).OfType<IMethodSymbol>().Skip(1).Any()) findings.AddRange(OverloadCoverage.Compare(pe, token, original));
         if (original.Fields.Length != 0) findings.AddRange(FieldParity.Compare(original, imageBase, pe, token, family?.CaptureTypes, resolveOriginal, abi));
+        if (abi is Win64)
+            foreach (var payload in ExpressionParity.OrderedPayloads(original, candidate, decoded, imageBase, compared))
+                if (!findings.Any(f => f.Code == payload.Code && SameSite(f.Site, payload.Site))) findings.Add(payload);
         foreach (var argument in ExpressionParity.OrderedArguments(original, candidate, decoded, pe, imageBase, compared))
-            if (!findings.Any(f => f.Code == argument.Code && f.Site == argument.Site)) findings.Add(argument);
+            if (!findings.Any(f => f.Code == argument.Code && SameSite(f.Site, argument.Site))) findings.Add(argument);
         if (original.NumericCompares.Length != 0 && candidate.NumericCompares.Length != 0)
         {
             HashSet<ulong> suppressedCmpSites = [];

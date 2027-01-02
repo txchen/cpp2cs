@@ -3,7 +3,7 @@ using static Cpp2Cs.ValueOriginParity;
 
 namespace Cpp2Cs;
 
-static class PredicateEffectParity
+static partial class PredicateEffectParity
 {
     const string Code = "PREDICATE_EFFECT_MISMATCH";
     record Test(ulong Site, ulong Block, string Source, string Relation, ulong Yes, ulong No);
@@ -32,8 +32,10 @@ static class PredicateEffectParity
         foreach (var p in body.Predicates)
             if (p.BoolParameter is string arg && p.Condition is Mnemonic.Je or Mnemonic.Jne &&
                 body.Flow.FirstOrDefault(b => b.Sites.Contains(p.Site)) is { } block)
-                yield return new(p.Site, block.Start, arg, "true", p.Condition == Mnemonic.Jne ? p.Taken : p.Fallthrough,
-                    p.Condition == Mnemonic.Jne ? p.Fallthrough : p.Taken);
+            {
+                bool taken = (p.Condition == Mnemonic.Jne) != p.InvertedParameter;
+                yield return new(p.Site, block.Start, arg, "true", taken ? p.Taken : p.Fallthrough, taken ? p.Fallthrough : p.Taken);
+            }
 
         foreach (var n in body.NumericCompares)
         {

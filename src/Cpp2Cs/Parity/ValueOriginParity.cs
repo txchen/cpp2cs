@@ -22,7 +22,7 @@ static class ValueOriginParity
         return $"{origin} ({fields[0].DeclaringType}:{fields[0].Type})";
     }
 
-    internal static string? Path(MethodContract body, FrameValue? value, int depth = 0)
+    internal static string? Path(MethodContract body, FrameValue? value, int depth = 0, bool ordered = false)
     {
         if (value == null || depth > 4) return null;
         if (value.Kind == "parameter") return Root(body, value.Text);
@@ -30,12 +30,16 @@ static class ValueOriginParity
         if (Root(body, value.Origin) is string root) return root;
         var producer = Producer(body, value.Origin);
         if (producer == null || Target(producer) is not string name || name.Contains("::.ctor(", StringComparison.Ordinal) ||
-            producer.GenericArguments.Length != 0 || body.Calls.Any(c => c.Candidates.Length > 1 && c.Candidates.Any(n => CallSite.Signature(n) == name))) return null;
+            producer.GenericArguments.Length != 0 && !(ordered && producer.GenericDefinition != null &&
+                name.Contains($"<{string.Join(',', producer.GenericArguments)}>::", StringComparison.Ordinal)) ||
+            ordered && (producer.Dispatch != null || producer.Result == null) || body.Calls.Any(c => c.Candidates.Length > 1 && c.Candidates.Any(n => CallSite.Signature(n) == name))) return null;
         List<string> inputs = [];
         foreach (var arg in producer.Arguments.Where(a => a.Role != "result"))
         {
             string? input = arg.Value is { Kind: "usage", Text: var text } && arg.Type == "System.String"
-                ? System.Text.Json.JsonSerializer.Serialize(text) : Path(body, arg.Value, depth + 1);
+                ? System.Text.Json.JsonSerializer.Serialize(text)
+                : ordered && arg.Value is { Kind: "integer" } literal && IntegralValue.Read(arg.Type, literal.Text) is decimal number
+                    ? number.ToString(System.Globalization.CultureInfo.InvariantCulture) : Path(body, arg.Value, depth + 1, ordered);
             if (input == null) return null;
             inputs.Add(input);
         }

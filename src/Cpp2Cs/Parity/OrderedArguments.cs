@@ -68,6 +68,66 @@ static partial class ExpressionParity
         }
     }
 
+    internal static IEnumerable<Finding> OrderedPayloads(MethodContract native, MethodContract cil, CilBody il,
+        ulong imageBase, Action<string>? compared = null)
+    {
+        if (!native.CompleteExtent || native.Calls.Length == 0 || cil.Calls.Length == 0) yield break;
+        var left = native.Calls.ToLookup(Target);
+        var right = cil.Calls.ToLookup(Target);
+        if (right.Contains(null)) yield break;
+        foreach (var call in native.Calls)
+        {
+            if (!CallEvidence.Direct(call) || Target(call) is not string target || left[target].Count() != 1 ||
+                right[target].ToArray() is not [var peer] || !CallEvidence.Direct(peer) ||
+                !CallEvidence.BeforeHandlers(cil, il, peer.Site)) continue;
+            var args = call.Arguments.Where(a => a.Role != "result").ToArray();
+            if (args.Length == 0 || args.Length != peer.Arguments.Length || !args.Zip(peer.Arguments).Any(pair =>
+                pair.First.Type == "System.Object[]" && pair.Second.Value?.Kind == "object array" ||
+                pair.First.Value is { Kind: "integer" } x && pair.Second.Value is { Kind: "integer" } y && x.Bits != y.Bits)) continue;
+            int changed = -1;
+            for (int i = 0; i < args.Length; i++)
+            {
+                var a = args[i];
+                var b = peer.Arguments[i];
+                if (!CallEvidence.SameSlot(a, b)) { changed = -1; break; }
+                if (CallEvidence.Input(native, a, a.IsEnum) is string input &&
+                    CallEvidence.Input(cil, b, a.IsEnum) == input) continue;
+                if (changed >= 0 || a.IsImplicit || b.IsImplicit ||
+                    !(a.Type == "System.Object[]" && b.Value?.Kind == "object array" ||
+                      a.Value?.Kind == "integer" && b.Value?.Kind == "integer"))
+                {
+                    changed = -1;
+                    break;
+                }
+                changed = i;
+            }
+            if (changed < 0 || !CallEvidence.OutsideHandlers(native, call.Site) || !CallEvidence.Unambiguous(native, [call], target) ||
+                !CallEvidence.SameArm(native, call, cil, peer)) continue;
+            var original = args[changed];
+            var candidate = peer.Arguments[changed];
+            string label = $"{target} argument {changed - (args[0].Role == "receiver" ? 1 : 0)}";
+            if (original.Type == "System.Object[]")
+            {
+                if (ArrayInitializerParity.Compare(native, call, original, cil, peer, candidate, label, imageBase, compared) is { } swap)
+                    yield return swap;
+                continue;
+            }
+            if (CallEvidence.Literal(original, original.IsEnum) is not string before ||
+                CallEvidence.Literal(candidate, original.IsEnum) is not string after || before == after ||
+                !CallEvidence.Immediate(native, call, original) || CallEvidence.Prefix(native, call.Site) == null ||
+                CallEvidence.Prefix(cil, peer.Site) == null) continue;
+            string code = original.Type switch
+            {
+                "System.Boolean" => "BOOL_ARG_INVERSION",
+                _ when original.Value!.Bits is >= 100 and <= 0x0FFFFFFF => "CALL_INT_ID_MISSING",
+                _ when original.IsEnum => "ENUM_ARG_MISMATCH",
+                _ => "CALL_SMALL_INT_ARG_MISMATCH"
+            };
+            compared?.Invoke(code);
+            yield return Difference(native, imageBase, call.Site, code, $"{label}: {before}", $"{label}: {after}");
+        }
+    }
+
     static bool ReferenceParameter(MetadataReader reader, EntityHandle member, int slot)
     {
         var provider = CilContract.ReferenceKind.Instance;

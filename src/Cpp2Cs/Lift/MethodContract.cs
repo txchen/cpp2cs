@@ -53,6 +53,8 @@ record Predicate(ulong Site, Instruction? Flags, Mnemonic Condition, ulong Taken
 {
     public string? BoolCall { get; init; }
     internal string? BoolParameter { get; init; }
+    internal bool InvertedParameter { get; init; }
+    internal BitCondition? Bits { get; init; }
     public bool IsNullTrap { get; init; }
 }
 record BoolGuardBranch(ulong Site, string Kind, string Key, ulong TrueTarget, ulong FalseTarget);
@@ -83,6 +85,7 @@ record ArithmeticOp(
 record NullTrapCheck(ulong Site, string Origin, ulong? Block = null);
 record GuardedTrap(NullBranch Guard, ulong Block);
 record NullBranch(ulong Site, string Origin, ulong NullTarget, ulong NonNullTarget, bool Unity = false);
+record ArrayElement(ulong Site, ulong Allocation, int Index, FrameValue? Value);
 record ElementWrite(ulong Site, string? Receiver);
 record ArrayIndexLoad(ulong Site, string Array, string Index, int Offset);
 record SwitchCaseFieldWrite(long CaseValue, string[] Fields, ulong Site, ulong[]? WriteSites = null);
@@ -158,6 +161,7 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     public NullTrapCheck[] NullTraps { get; init; } = [];
     public GuardedTrap[] GuardedTraps { get; init; } = [];
     public NullBranch[] NullBranches { get; init; } = [];
+    internal ArrayElement[] Initializers { get; init; } = [];
     public ElementWrite[] ElementWrites { get; init; } = [];
     public ArrayIndexLoad[] ArrayIndexLoads { get; init; } = [];
     public SwitchCaseFieldWrite[] SwitchCaseWrites { get; init; } = [];

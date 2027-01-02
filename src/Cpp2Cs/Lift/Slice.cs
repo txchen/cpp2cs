@@ -1255,8 +1255,12 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
             if (frame.Argument(abi, 0, false) is { Kind: "type", Text.Length: > 0 } typeArg)
             {
                 string arrayType = specific || typeArg.Text.EndsWith("[]", StringComparison.Ordinal) ? typeArg.Text : typeArg.Text + "[]";
-                string len = frame.Argument(abi, 1, false) is { Kind: "integer" } lenVal ? $", {lenVal.Text}" : "";
-                return ($"helper {helperName}({typeArg.Text}{len})", new FrameValue("receiver", arrayType, Origin: $"new:{site:X}"));
+                var length = frame.Argument(abi, 1, false);
+                string len = length is { Kind: "integer" } ? $", {length.Text}" : "";
+                return ($"helper {helperName}({typeArg.Text}{len})", new FrameValue("receiver", arrayType, Origin: $"new:{site:X}")
+                {
+                    ArrayLength = length is { Kind: "integer", Bits: <= int.MaxValue } ? (int)length.Bits : null
+                });
             }
             return ($"helper {helperName}", null);
         }
@@ -1635,6 +1639,8 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
             }
 
             Dictionary<ulong, (FrameValue?, FrameValue?)>? comparisons = null;
+            Dictionary<ulong, BitCondition> bitConditions = [];
+            List<ArrayElement> initializers = [];
             var calls = CallAnalysis.Analyze(metadata, types, reg, m, initProjected, literalBySite, targets, owners, InterfaceMethods, (i, frame) =>
             {
                 if (i.Code == Code.Mov_r64_rm64 && i.Op1Kind == OpKind.Memory && i.MemoryIndex == Register.None &&
@@ -1775,6 +1781,22 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                         rawNumericCompares[i.IP] = new(i.IP, lhsOp, rhsOp, IsFloat: true);
                     }
                 }
+                if (abi is Win64 && i.Mnemonic is Mnemonic.Test or Mnemonic.And &&
+                    BitCondition.Native(i, frame.Value(i.Op0Register)) is { } condition)
+                {
+                    if (condition.Parameter is not string arg ||
+                        int.TryParse(arg.AsSpan(3), out int slot) && (uint)slot < method.Parameters.Count &&
+                        Storage(closedSig?.Parameters[slot] ?? types.Type(metadata.Parameters[method.Parameters.Start + slot].Type))
+                            is "System.Int32" or "System.UInt32")
+                        bitConditions[i.IP] = condition;
+                }
+                if (abi is Win64 && i.Code == Code.Mov_rm64_r64 && i.Op0Kind == OpKind.Memory &&
+                    i.MemoryIndex == Register.None && i.SegmentPrefix == Register.None &&
+                    i.MemoryDisplacement64 is >= 32 and <= int.MaxValue && i.MemoryDisplacement64 % 8 == 0 &&
+                    frame.Value(i.MemoryBase) is { Kind: "receiver", Text: "System.Object[]", Origin: var array } &&
+                    array.StartsWith("new:", StringComparison.Ordinal) &&
+                    ulong.TryParse(array.AsSpan(4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong arraySite))
+                    initializers.Add(new(i.IP, arraySite, ((int)i.MemoryDisplacement64 - 32) / 8, frame.Value(i.Op1Register)));
                 if (evidence && i.Mnemonic is Mnemonic.Cmp or Mnemonic.Test)
                     (comparisons ??= [])[i.IP] = (ComparisonValue(frame, i.Op0Register), ComparisonValue(frame, i.Op1Register));
                 if (i.Mnemonic == Mnemonic.Cmp && i.OpCount == 2)
@@ -1844,6 +1866,7 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                     predicates.Add(new(i.IP, flags, i.Mnemonic, i.NearBranchTarget, i.NextIP, edges)
                     {
                         IsNullTrap = isNullTrap,
+                        Bits = flags is { } sourceFlags ? bitConditions.GetValueOrDefault(sourceFlags.IP) : null,
                         BoolParameter = flagParameter
                     });
                     if (flags is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory } idTest && i.Mnemonic is Mnemonic.Je or Mnemonic.Jne && idTest.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 && fields.FirstOrDefault(f => f.Site == idTest.IP && f.Access == OpAccess.Read) is { } idField && owners.TryGetValue(idField.Type, out int enumType) && (metadata.Types[enumType].Bits & 2) != 0 && idTest.GetImmediate(1) is >= 2 and <= 0x0fffffff)
@@ -2884,6 +2907,7 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
             {
                 Layout = Layout(),
                 Comparisons = comparisons,
+                Initializers = [.. initializers.Where(e => live.Contains(e.Site))],
                 Specialization = specialization,
                 Flow = contractFlow,
                 Operations = [.. projected.SelectMany(b => b.Instructions).Where(i => i.Mnemonic is Mnemonic.Add or Mnemonic.Sub or Mnemonic.Mul or Mnemonic.Imul or Mnemonic.Div or Mnemonic.Idiv or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor or Mnemonic.Shl or Mnemonic.Shr or Mnemonic.Sar).Select(i => new NumericOperation(i.IP, i.Mnemonic switch { Mnemonic.Imul => "mul", Mnemonic.Idiv => "div", Mnemonic.Div => "div.un", Mnemonic.Shr => "shr.un", Mnemonic.Sar => "shr", _ => i.Mnemonic.ToString().ToLowerInvariant() }))],

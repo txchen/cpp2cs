@@ -90,11 +90,13 @@ static class CliHelp
             Console.WriteLine("Use only trusted sources, assemblies and dependencies, even with --classify-only. Classification can compile and load assemblies. It does not invoke candidates or load Unicorn.\nCompare returns and mutations on Win64 PE, AArch64 ELF and arm64 Mach-O (thin or universal). Support read-only constants, bounded direct and concrete virtual calls, named scalar math, structs, plain objects, strings and arrays of rank 1 to 3. Execution requires Unicorn 2 and runs managed code in-process without a timeout. --require-coverage rejects skips and empty scopes.");
         if (verb is "verify" or "check-method")
         {
-            Console.WriteLine("Check null replacements and value paths (VALUE_ORIGIN_PATH_MISMATCH) and guarded effects (PREDICATE_EFFECT_MISMATCH).");
+            Console.WriteLine($"Parity policy {ParityOptions.PolicyVersion}, normalization revision {ParityOptions.CurrentNormalization}.");
+            Console.WriteLine("Check null replacements and value paths (VALUE_ORIGIN_PATH_MISMATCH) and guarded effects (PREDICATE_EFFECT_MISMATCH). Compare mask polarity and reversed receivers or literals by truth arm.");
             Console.WriteLine("Match sibling reads (FIELD_IDENTITY_MISMATCH) and stores on guarded exits (GUARDED_FIELD_WRITE_MISMATCH).");
             Console.WriteLine("Compare integer cuts, indexed equality and comparator signs (COMPARE_DIRECTION_MISMATCH). Check arithmetic expressions and dropped factors (ARITHMETIC_OP_MISMATCH).");
             Console.WriteLine("Check sorting and insertion order (COLLECTION_ORDER_MISMATCH), iterator exits and null fallbacks (CONTROL_EXIT_MISMATCH).");
-            Console.WriteLine("Compare component type arguments across calls (GENERIC_COMP_MISMATCH). Check reversed receiver and ordered argument origins (CALL_ORIGIN_SWAP).");
+            Console.WriteLine("Compare component type arguments across calls (GENERIC_COMP_MISMATCH). Check reversed receiver, argument and array element origins (CALL_ORIGIN_SWAP).");
+            Console.WriteLine("Check Boolean and integer literals at aligned calls (BOOL_ARG_INVERSION, CALL_SMALL_INT_ARG_MISMATCH).");
         }
         if (verb == "check-method")
             Console.WriteLine("Preview only. --references is an alias for --reference. Use one JSON object per line: check (method or methods, optional files or paths), reload (optional paths), slice (method) or quit. Paths start at SRC. --timings writes session totals to stderr.");

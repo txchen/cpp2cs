@@ -564,9 +564,9 @@ For unresolved callbacks, require a unique delegate construction or an unavoidab
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.28
+### Comparison evidence in policy cpp2cs.m4.29
 
-The policy hash includes the normalization revision. Rebuild baselines for revision 8.
+The policy hash includes the normalization revision. Rebuild baselines for revision 9.
 
 Match sibling reads (`FIELD_IDENTITY_MISMATCH`) and stores on guarded exits (`GUARDED_FIELD_WRITE_MISMATCH`). Check comparator signs, integer boundaries and indexed equality (`COMPARE_DIRECTION_MISMATCH`). Compare normalized arithmetic at matched uses (`ARITHMETIC_OP_MISMATCH`).
 
@@ -655,6 +655,10 @@ At a unique call, check for two reversed origins of the same parameter type. Req
 
 Use the metadata size for a struct copy. Check each part of the argument or return buffer. Reject cyclic predecessors and ambiguous joins. Discard spill evidence across calls and unknown memory writes.
 
+Match a mask to the same input and nonzero bits. Compare the effect or early return on the set and clear arms, not the jump direction. For two calls under one test, require a strict reversal of the receiver or one string, enum or integer argument. Keep all other inputs aligned.
+
+At a unique call, check the bound Boolean and integer literals. Check a fresh object array by index. Require every element, two distinct reversed origins and no escape before the call. Reject cycles on the evidence path. A local comparison before a cleanup region does not close the handler obligation.
+
 Compare effects by truth arm, not branch layout. Keep the receiver and literal arguments of a Boolean source. Match short-circuit tests through their shared successor. Compare signed integer cuts after normalization. For a floating-point range, bind the same parameter or typed field to both comparisons. Use field offsets to identify struct members. Require a finite endpoint in the source precision that passes only one range.
 
 Check ordering calls outside matched helpers. Inspect unmatched candidate helpers and local delegate targets for alternative sorts. Stop if a helper cannot be resolved. Compare insertions into the same list on the same selector arm. At a Win64 join, use the incoming field only if the argument register survives to the insertion. A local witness in a method with cleanup does not discharge the handler obligation.
@@ -718,18 +722,18 @@ The catalog contains **88 distinct reporting codes**, including the separate com
 | `GENERIC_COMP_MISMATCH` | H | Closed component calls use different type arguments for the same operation and overload. Compare repeated sites as a multiset. |
 | `UNITY_LIFECYCLE_OVERLOAD_MISMATCH` | H | A component lookup scope, parenting overload/default, or instantiate-with-parent overload changes. |
 | `BUTTON_LISTENER_MISSING` | H | Lifecycle/event hookup omits an add-accessor, listener target or associated UI field. Include an inlined Button.m_OnClick read. |
-| `BOOL_ARG_INVERSION` | H | A proven literal on a single-bool parameter call flips. |
+| `BOOL_ARG_INVERSION` | H | A register-passed Boolean literal flips at an aligned call. Compare explicit and default values after argument binding. |
 | `STACK_BOOL_ARG_MISMATCH` | H | A bool in Win64 physical position 4 or later differs, including omitted optional arguments, or candidate passes `UnityEngine.Object::op_Implicit` where native passes a literal bool constant. |
 | `CALL_INT_ID_MISSING` | H | A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot. |
-| `ENUM_ARG_MISMATCH` | H | A small enum (0–99) differs at a typed, aligned call site. |
-| `CALL_SMALL_INT_ARG_MISMATCH` | H | A small integer, typed dictionary key or unit offset differs at its aligned call site. |
+| `ENUM_ARG_MISMATCH` | H | An enum literal differs at a typed, aligned call site outside the integer ID range. |
+| `CALL_SMALL_INT_ARG_MISMATCH` | H | An integer literal, typed dictionary key or unit offset differs at its aligned call site. Include signed literals at a unique call. |
 | `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal differs at a matched call. This includes a zero Single stack argument replaced by a field read. |
 | `VALUE_ORIGIN_PATH_MISMATCH` | H | An aligned receiver, argument or guard uses a different proven value path. This includes a null reference replaced by a definite object. |
-| `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, signed integer boundary or floating-point range. |
+| `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, signed integer boundary or floating-point range. Include inverted mask guards and reversed receivers or literal payloads on opposite arms. |
 | `COLLECTION_ORDER_MISMATCH` | H | A collection loses an ordering call or reverses two insertions on the same arm. |
 | `CONTROL_EXIT_MISMATCH` | H | An active iterator branch stops instead of yielding, or an unconditional dereference replaces a null fallback. |
-| `CALL_ORIGIN_SWAP` | H | A unique call reverses two proven origins in the receiver and argument or in two same-type parameters with distinct roles. |
+| `CALL_ORIGIN_SWAP` | H | A unique call reverses two proven origins in the receiver and argument, in two same-type parameters with distinct roles or in a fresh object array. |
 | `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |
 | `COLLECTION_ADD_LITERAL_MISMATCH` | H | Complete constant List<T>.Add or HashSet<T>.Add integer/enum literal sets differ between native (including tail-merged multi-predecessor immediates) and candidate CIL. |
 | `TAIL_MERGE_CALL_ARG_MISMATCH` | H | Native tail-merged call passes multiple distinct integer/enum immediates across incoming predecessors while candidate CIL passes a complete constant set missing one or more of them. |
