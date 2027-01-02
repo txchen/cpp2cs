@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.44.0
+
+- Match encoded scaffold members, explicit interface slots and callbacks in creation order. Reject ambiguous matches.
+- Detect reversed call arguments (`CALL_ORIGIN_SWAP`), objects that replace null and missing variable factors inside expressions.
+- Review and rebuild parity baselines for policy `cpp2cs.m4.28` and normalization revision 8. The catalog still contains 88 reporting codes.
+
 ## 0.43.0
 
 - Report reads of the wrong field on the same receiver (`FIELD_IDENTITY_MISMATCH`) and changed field writes on guarded exits (`GUARDED_FIELD_WRITE_MISMATCH`).
