@@ -58,7 +58,7 @@ static partial class ExpressionParity
             foreach (var (i, block) in path[..^1].Index())
             {
                 if (block.Edges.Length == 1) continue;
-                if (facts.Guards.FirstOrDefault(g => g.Site == block.Sites[^1]) is not { } branch ||
+                if (facts.Guards.FirstOrDefault(g => g.Site == block.Sites[^1]) is not { } branch || branch.Yes == branch.No ||
                     (branch.Yes == path[i + 1].Start ? branch.Test : Not(branch.Test)) is not
                         { A: { } input, B: { Op: "number" } constant } condition || input != y || constant.Type != y.Type ||
                     !double.TryParse(constant.Name, System.Globalization.CultureInfo.InvariantCulture, out double limit) || !double.IsFinite(limit)) return null;

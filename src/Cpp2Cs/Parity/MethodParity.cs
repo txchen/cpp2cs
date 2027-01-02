@@ -32,6 +32,8 @@ static class MethodParity
         else if (abi is Win64 && VectorRangeParity.Compare(original, candidate, decoded, imageBase, compared) is { } range) findings.Add(range);
         if (abi is Win64)
         {
+            if (resolveOriginal != null && ExpressionParity.RegisteredOrder(original, candidate, decoded, pe, imageBase, slices, resolveOriginal, compared) is { } comparator)
+                findings.Add(comparator);
             if (ExpressionParity.CallBoundary(original, candidate, decoded, pe, handle, imageBase, compared) is { } boundary)
                 findings.Add(boundary);
             if (LocalEffectParity.Compare(original, candidate, decoded, pe, imageBase, slices, compared) is { } sequence)
@@ -101,8 +103,8 @@ static class MethodParity
         }
         if (abi is Win64)
             foreach (var finding in ExpressionParity.Compare(original, candidate, decoded, pe, handle, imageBase, slices, compared))
-                if (!findings.Any(f => f.Code == finding.Code &&
-                    (finding.Code is not ("PREDICATE_EFFECT_MISMATCH" or "COLLECTION_ORDER_MISMATCH" or "ARITHMETIC_OP_MISMATCH") || SameSite(f.Site, finding.Site))))
+                if (!findings.Any(f => SameSite(f.Site, finding.Site) && (f.Code == finding.Code ||
+                    finding.Code == "COMPARE_DIRECTION_MISMATCH" && f.Code is "NUMERIC_CMP_OP_MISMATCH" or "VECTOR_AXIS_COMPARE_MISMATCH")))
                     findings.Add(finding);
         return [.. findings];
     }

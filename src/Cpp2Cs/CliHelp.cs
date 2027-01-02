@@ -95,6 +95,9 @@ static class CliHelp
             Console.WriteLine("Match sibling reads (FIELD_IDENTITY_MISMATCH) and stores on guarded exits (GUARDED_FIELD_WRITE_MISMATCH).");
             Console.WriteLine("Compare inclusive and exclusive integer and floating-point bounds, indexed equality and comparator signs (COMPARE_DIRECTION_MISMATCH). Check arithmetic expressions, unary negation at calls and dropped factors (ARITHMETIC_OP_MISMATCH).");
             Console.WriteLine("Check call and field write order on straight-line and guarded paths (EFFECT_ORDER_MISMATCH). Pair unique callbacks by parent or paired state machine, registration slot and delegate signature.");
+            Console.WriteLine("Compare guarded Boolean and small integer exits (RETURN_CONST_MISMATCH) and continuations to matched calls (PREDICATE_EFFECT_MISMATCH).");
+            Console.WriteLine("Check comparator operands and dominant signs (COMPARE_DIRECTION_MISMATCH). Compare append with constant insertion positions (COLLECTION_ORDER_MISMATCH).");
+            Console.WriteLine("Replay local argument paths through loops and branches. Check string keys, numeric literals and field or getter identity (FIELD_IDENTITY_MISMATCH).");
             Console.WriteLine("Check sorting, insertion order and indexed loop direction (COLLECTION_ORDER_MISMATCH), iterator exits and null fallbacks (CONTROL_EXIT_MISMATCH).");
             Console.WriteLine("Compare component type arguments across calls (GENERIC_COMP_MISMATCH). Check reversed receiver, argument and array element origins (CALL_ORIGIN_SWAP).");
             Console.WriteLine("Check Boolean, integer and nonempty string literals at aligned calls (BOOL_ARG_INVERSION, CALL_SMALL_INT_ARG_MISMATCH, CALL_STRING_ARG_MISMATCH).");

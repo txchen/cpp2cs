@@ -47,6 +47,9 @@ static partial class ExpressionParity
         var fields = body.Fields.ToLookup(f => f.Site);
         var literals = body.Literals.ToLookup(l => l.Site);
         var usages = body.Usages.ToLookup(u => u.Site);
+        var allocations = body.Calls.Where(c => c.Arguments is [{ Role: "receiver", Value: { } v }] &&
+            v.Origin.StartsWith("new:", StringComparison.Ordinal) && ValueOriginParity.Target(c)?.EndsWith("::.ctor()->System.Void", StringComparison.Ordinal) == true)
+            .ToLookup(c => c.Arguments[0].Value!.Origin);
         var abi = new Win64();
         var info = new InstructionInfoFactory();
         State initial = new();
@@ -95,7 +98,7 @@ static partial class ExpressionParity
                 {
                     if (root == null || root.Op is "stack" or "address" or "number") return null;
                     if (metadata?.ExpressionField(root.Type, displacement) is { } member && (bytes == 0 || member.Width == bytes))
-                        return Field(root, root.Type, member.Name, member.Type, site);
+                        return Field(root, root.Type, member.Name, member.Type, bytes == 0 && root.Op == "allocation" ? 0 : site);
                     if (fields[site].ToArray() is [{ DeclaringType: string owner, Coalesced: false } f] &&
                         Width(f.StorageType ?? f.Type) == bytes) return Field(root, owner, f.Field, f.Type, site);
                     return null;
@@ -116,6 +119,9 @@ static partial class ExpressionParity
                     }
                     if (fields[site].ToArray() is [{ Receiver: "static", DeclaringType: Decimal, Field: "One" or "Zero" } constant] && width == 16)
                         return Number(constant.Field == "One" ? 1 : 0, Decimal);
+                    if (offset == 0 && i.MemoryIndex == Register.None &&
+                        receiver is { Op: "address", A: { Op: "field", A.Op: "allocation" } member } && Width(member.Type) == width)
+                        return member;
                     if (receiver?.Type.EndsWith("[]", StringComparison.Ordinal) == true && offset == 24 &&
                         i.MemoryIndex == Register.None && width is 4 or 8) return Node("length", Int, receiver);
                     if (receiver != null && width == 4 && i.MemoryIndex == Register.None && i.Op0Kind == OpKind.Register &&
@@ -145,7 +151,7 @@ static partial class ExpressionParity
                     string? target = call == null ? null : ValueOriginParity.Target(call);
                     string? type = call?.Result?.Type;
                     var slots = call?.Arguments ?? [];
-                    if (target == null && i.Code == Code.Call_rel32_64 && s[Reg(Register.R8)] is { Op: "slot" } slot &&
+                    if (type == null && i.Code == Code.Call_rel32_64 && s[Reg(Register.R8)] is { Op: "slot" } slot &&
                         metadata?.InstanceTarget(int.Parse(slot.Name), i.NearBranchTarget) is { Parameters: [Int] } spec)
                     {
                         target = spec.ToString();
@@ -190,6 +196,8 @@ static partial class ExpressionParity
                     }
                     else if (call?.Result?.Indirect != true && type != "System.Void")
                         s[Reg(type is Float or Double ? Register.XMM0 : Register.RAX)] = value;
+                    if (call?.IsRuntimeHelper == true && allocations[$"new:{site:X}"].ToArray() is [var ctor])
+                        s[Reg(Register.RAX)] = new("allocation", ctor.Arguments[0].Value!.Text, ValueOriginParity.Target(ctor)!, Site: site);
                     if (m == Mnemonic.Jmp) facts?.Uses.Add(new(site, "return", value));
                     continue;
                 }

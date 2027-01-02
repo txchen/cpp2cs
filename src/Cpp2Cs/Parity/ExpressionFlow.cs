@@ -8,7 +8,7 @@ static partial class ExpressionParity
     sealed record Value(string Op, string Type, string Name, Value? A = null, Value? B = null, ulong Site = 0)
     {
         public int Size { get; } = 1 + (A?.Size ?? 0) + (B?.Size ?? 0);
-        public bool Pure { get; } = Op is not ("opaque" or "address" or "stack" or "flags" or "high" or "shift" or "sign" or "slot")
+        public bool Pure { get; } = Op is not ("opaque" or "allocation" or "address" or "stack" or "flags" or "high" or "shift" or "sign" or "slot")
             && A?.Pure != false && B?.Pure != false;
         public string Text { get; } = Op switch
         {
@@ -188,6 +188,39 @@ static partial class ExpressionParity
             Facts facts = new();
             foreach (var block in path) step(block, state, facts);
             return facts;
+        }
+
+        public Facts? Trace(ulong start, ulong? end = null, bool fresh = false)
+        {
+            if (!inputs.TryGetValue(start, out var input)) return null;
+            State state = fresh ? new() : input.Copy();
+            Facts trace = new();
+            HashSet<ulong> seen = [];
+            while (seen.Count < 6 && seen.Add(start) && Blocks.TryGetValue(start, out var block))
+            {
+                step(block, state, trace);
+                if (end == start || block.Edges is not [{ Kind: not "tail call" } edge]) return trace;
+                start = edge.Target;
+            }
+            return null;
+        }
+
+        public bool Replayed(ulong site, int slot, Value value)
+        {
+            var sink = blocks.First(b => b.Sites.Contains(site));
+            bool Matches(Facts? trace) => trace != null && trace.Inputs.TryGetValue(site, out var args) && args[slot] == value;
+            if (Matches(Trace(sink.Start, sink.Start, fresh: true))) return true;
+            var parents = blocks.Where(b => b.Edges.Any(e => e.Kind != "tail call" && e.Target == sink.Start)).ToArray();
+            if (parents.Length > 6 || !inputs.ContainsKey(sink.Start)) return false;
+            if (sink.Start == entry && !Matches(Trace(entry, entry))) return false;
+            foreach (var parent in parents)
+            {
+                if (!outputs.TryGetValue(parent.Start, out var output)) return false;
+                Facts path = new();
+                step(sink, output.Copy(), path);
+                if (!Matches(path)) return false;
+            }
+            return true;
         }
 
         public bool PriorStore(Guard guard, string field)

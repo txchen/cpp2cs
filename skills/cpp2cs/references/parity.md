@@ -2,7 +2,7 @@
 
 ## Evidence and coverage
 
-Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.31` checks caller stores, AL exits, scalar data flow and UI effects. It matches explicit property storage, inlined getters, numbered delegate caches, constant loads, lambda literals, single-character replacements and graduated URP types. It retains `META_SERIALIZED_FIELD_ORDER` (HIGH). Check the relative order of shared Unity-serializable instance fields on MonoBehaviour, ScriptableObject and `[Serializable]` types. Static, readonly and `[NonSerialized]` fields do not count. Rebuild older baselines. The policy hash includes normalization revision 11.
+Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.32` checks caller stores, AL exits, scalar data flow and UI effects. It matches explicit property storage, inlined getters, numbered delegate caches, constant loads, lambda literals, single-character replacements and graduated URP types. It retains `META_SERIALIZED_FIELD_ORDER` (HIGH). Check the relative order of shared Unity-serializable instance fields on MonoBehaviour, ScriptableObject and `[Serializable]` types. Static, readonly and `[NonSerialized]` fields do not count. Rebuild older baselines. The policy hash includes normalization revision 12.
 
 Match sibling reads (`FIELD_IDENTITY_MISMATCH`) and stores on guarded exits (`GUARDED_FIELD_WRITE_MISMATCH`). Check comparator signs, inclusive and exclusive integer and floating-point bounds and indexed equality (`COMPARE_DIRECTION_MISMATCH`). Compare normalized arithmetic at matched uses (`ARITHMETIC_OP_MISMATCH`). Check the receiver and the matched use. For a selected bound, check the field, range and call inputs on the matched path. An unresolved join or call can prevent a comparison. Review the native path before changing a guard.
 
@@ -11,6 +11,13 @@ On Win64, compare nonzero thresholds and unary negation at matched effects. Chec
 Match a mask to the same input and nonzero bits. Compare the effect or early return on the set and clear arms, not the jump direction. For two calls under one test, require a strict reversal of the receiver or one string, enum or integer argument. Keep all other inputs aligned.
 
 At a unique call, check the bound Boolean and integer literals. Check a fresh object array by index. Require every element, two distinct reversed origins and no escape before the call. Reject cycles on the evidence path. A local comparison before a cleanup region does not close the handler obligation.
+
+### Local path checks
+
+- For `RETURN_CONST_MISMATCH`, align the predicate inputs. Follow the same truth arm through the return local or common epilogue. Check Boolean values and integers from −128 to 127. For `PREDICATE_EFFECT_MISMATCH`, identify the matched call reached instead of returning.
+- For `COLLECTION_ORDER_MISMATCH`, match the list producer and item. For an indexer, trace the key through the membership test, addition and lookup. Use a nonempty example to distinguish append from insertion. A position difference alone does not establish the list length.
+- For `COMPARE_DIRECTION_MISMATCH`, trace both inputs through subtraction or `CompareTo`. Check the dominant sign and test ties separately. A group finding applies to registrations with a common native entry. It does not pair generated methods.
+- For `CALL_STRING_ARG_MISMATCH`, `CALL_SMALL_INT_ARG_MISMATCH`, `BOOL_ARG_INVERSION` or `FIELD_IDENTITY_MISMATCH`, trace the formal slot through each incoming edge. Check getter and field receivers. Keep conflicting joins open. Count each code once per numeric site in a method.
 
 For `VALUE_ORIGIN_PATH_MISMATCH`, trace the receiver and argument back to their producers. For `PREDICATE_EFFECT_MISMATCH`, compare the truth arm and boundary at the named effect. For `COLLECTION_ORDER_MISMATCH`, check the comparator and the first insertions on that arm. For `CONTROL_EXIT_MISMATCH`, check active resume states or the return on null. Do not count a dispatch default as a retry exit.
 
@@ -143,7 +150,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 89 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 90 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -159,7 +166,7 @@ The tables list 89 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | Fields and writes | Severity | Report when |
 |---|---|---|
 | `CTOR_MISSING_INIT` | H | A constructor omits a nonzero default or allocation on the entry receiver or its own static field. |
-| `FIELD_IDENTITY_MISMATCH` | H | A matched predicate, return or argument reads a different field of the same type on the same receiver. |
+| `FIELD_IDENTITY_MISMATCH` | H | A matched predicate, return or argument reads a different field of the same type on the same receiver. At a unique call, check getter identity too. |
 | `GUARDED_FIELD_WRITE_MISMATCH` | H | An aligned guard changes a persistent field store on an exit path. |
 | `FIELD_MISSING` | H/M | A proven user field access vanishes. This includes a missing write through a resolved getter result or field load. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field. A lost field that feeds a missing chain of three string transforms also gives H. |
 | `FIELD_WRITE_MISSING` | H | A non-constructor bounded native method writes a user field (direct, RMW, coalesced or write-barrier store) and candidate CIL never writes it. |
@@ -203,12 +210,12 @@ The tables list 89 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `CALL_INT_ID_MISSING` | H | A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot. |
 | `ENUM_ARG_MISMATCH` | H | An enum literal differs at a typed, aligned call site outside the integer ID range. |
 | `CALL_SMALL_INT_ARG_MISMATCH` | H | An integer literal, typed dictionary key or unit offset differs at its aligned call site. Include signed literals at a unique call. |
-| `CALL_STRING_ARG_MISMATCH` | H | An aligned call receives different nonempty string literals in the same formal slot. |
+| `CALL_STRING_ARG_MISMATCH` | H | An aligned call receives different nonempty string literals in the same formal slot. Include local paths inside loops. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal differs at a matched call. This includes a zero Single stack argument replaced by a field read. |
 | `VALUE_ORIGIN_PATH_MISMATCH` | H | An aligned receiver, argument or guard uses a different proven value path. This includes a null reference replaced by a definite object. |
-| `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, numeric threshold, sign or range. Check mask polarity, reversed receivers or literals and lost or inverted call-result guards. |
+| `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, numeric threshold, sign or range. Check mask polarity, reversed receivers or literals and lost or inverted call-result guards. Check an early return against a continuation to a matched call. |
 | `EFFECT_ORDER_MISMATCH` | H | A path reverses calls, moves a field clear across a delegate invocation or moves or drops a field write before a call. |
-| `COLLECTION_ORDER_MISMATCH` | H | A collection loses an ordering call or reverses two insertions on the same arm. Check opposite unit-step traversals with the same bound and indexed effect. |
+| `COLLECTION_ORDER_MISMATCH` | H | A collection loses an ordering call or reverses two insertions on the same arm. Check opposite unit-step traversals with the same bound and indexed effect. Compare append and constant insertion positions for the same list and item. |
 | `CONTROL_EXIT_MISMATCH` | H | An active iterator branch stops instead of yielding, or an unconditional dereference replaces a null fallback. |
 | `CALL_ORIGIN_SWAP` | H | A unique call reverses two proven origins in the receiver and argument, in two same-type parameters with distinct roles or in a fresh object array. |
 | `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |
@@ -220,6 +227,7 @@ The tables list 89 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `ORDER_MISMATCH` | H | A state write moves across a clear/reset effect. |
 | `AWAIT_PHASE_ORDER_MISMATCH` | H | A unique non-infrastructure call or hoisted `<>4__this` user field write moves across an async `await` or iterator `yield` phase boundary in `MoveNext()`. |
 | `BOOL_RETURN_MISMATCH` | H | A normal boolean return set changes, an activation/enabled value flips, or a constant bool stub replaces substantial branching/calls (at least 20 native operations). |
+| `RETURN_CONST_MISMATCH` | H | The same predicate arm returns different Boolean or small integer constants. |
 | `CONST_INT_RETURN_MISMATCH` | H | A normalized integer/enum return differs, or a constant stub replaces substantial logic at the same threshold. |
 | `CONST_FLOAT_RETURN_MISMATCH` | H | A load-and-return constant float/double getter emits a different typed value. |
 | `BRANCH_INT_RETURN_MISMATCH` | H | Reachable integer/enum literal returns differ in an acyclic multi-exit method. |
@@ -236,7 +244,7 @@ The tables list 89 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
 | `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
 | `BRANCH_POLARITY_MISMATCH` | H | A boolean guard reaches a matched effect on the opposite truth arm. Include reversed sprite fields at a shared setter under the same string test. |
-| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. Check inclusive and exclusive integer and floating-point bounds, signed and unsigned integer cuts, indexed equality and comparator return signs. |
+| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. Check inclusive and exclusive integer and floating-point bounds, signed and unsigned integer cuts, indexed equality and comparator return signs. Check reversed operands, subtraction and dominant comparison terms. |
 | `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
 | `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands. |
 | `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive. |

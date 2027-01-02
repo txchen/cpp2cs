@@ -566,9 +566,9 @@ For other unresolved callbacks, require a unique delegate construction or an una
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.31
+### Comparison evidence in policy cpp2cs.m4.32
 
-The policy hash includes the normalization revision. Rebuild baselines for revision 11.
+The policy hash includes the normalization revision. Rebuild baselines for revision 12.
 
 Match sibling reads (`FIELD_IDENTITY_MISMATCH`) and stores on guarded exits (`GUARDED_FIELD_WRITE_MISMATCH`). Check comparator signs, inclusive and exclusive integer and floating-point bounds and indexed equality (`COMPARE_DIRECTION_MISMATCH`). Compare normalized arithmetic at matched uses (`ARITHMETIC_OP_MISMATCH`).
 
@@ -585,6 +585,14 @@ For straight-line `EFFECT_ORDER_MISMATCH` checks, follow the single successor fr
 For local order checks, follow normal edges only. A loop elsewhere does not invalidate a local proof. Match an invocation and a clear of the same delegate field. Prove the native zero on every incoming path. Require CIL to invoke the captured value after the clear. For a missing write on a call result, trace the non-null result through a preserved register to a resolved field store and a unique consumer. Require the CIL consumer to take that result without an intervening write or helper. For a call moved before a Boolean guard, match the guard and the mutation on its true arm. Exclude any native path from the moved call back to the mutation.
 
 For two unique direct calls, track the first result through locals. Require the second call on one truth arm only. Compare that arm with the opposite arm or an unconditional path from the first call. A discarded result alone proves nothing. For aligned string arguments, match the native literal table entry and CIL `ldstr` to the formal slot. Exclude empty strings and computed values. Keep one finding per code and numeric RVA.
+
+For local exits, align a unique typed test with the same test or its complement. Exclude coincident successors. Replay at most six blocks along one normal path. A Boolean call can reach a shared test through an incoming edge. Keep that result on its own edge. Start the exit replay without prior register or local values. Require a constant at a normal return without a call or store. Compare Boolean values or signed integers from −128 to 127. A continuation needs a unique matched void call on the opposite arm of the returning side.
+
+For a list write, require one write of the closed type on each side. Match the receiver and item. Compare append with a constant index or two different nonnegative indices. For an indexed list, match the unique closed indexer result and the key field of the same fresh item. Require a membership test and an addition on the miss arm with that key. Both arms must reach the lookup. This compares positions at the matched operation. It does not prove that the list is nonempty or that the enclosing containers are equal.
+
+For a two-input integer comparator, compare the order of the parameters at subtraction, `CompareTo` or a signed exit. For a weighted pair of Boolean or Int32 comparisons, require an absolute weight greater than one. Leave room for the unit secondary result without overflow. When several comparison delegates have the same closed signature, compare the group only if all native targets resolve to one entry with the same input layout. Require equal registration counts and a direct CIL method pointer. Report the group on the parent. Do not pair ambiguous siblings.
+
+For local call arguments, require a unique direct target and matching other inputs. Replay the sink block from the common input or from each predecessor output. Reject conflicting producers, unsupported slots and ambiguous joins. Track reassigned arguments separately from locals. Follow a normal leave past a verified enumerator cleanup only if the handler does not assign a local. Keep exception obligations open. An unrelated loop does not invalidate a local witness.
 
 For traversal order, prove a zero start, unit increment and exclusive upper bound against a start at that bound minus one, unit decrement and inclusive zero limit. Check the entry test of a rotated loop. Require the same unique indexed effect. Skip pure reductions, changed bounds and ambiguous back-edges.
 
@@ -683,7 +691,7 @@ Exclude the default iterator dispatch exit. Require a current value, a resume st
 
 ### Parity catalog
 
-The catalog contains **89 distinct reporting codes**, including the separate completeness diagnostic `ISIL_TRUNCATED_SIZE_GAP`. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
+The catalog contains **90 distinct reporting codes**, including the separate completeness diagnostic `ISIL_TRUNCATED_SIZE_GAP`. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -699,7 +707,7 @@ The catalog contains **89 distinct reporting codes**, including the separate com
 | Fields and writes | Severity | Report when |
 |---|---|---|
 | `CTOR_MISSING_INIT` | H | A constructor omits a nonzero default or allocation on the entry receiver or its own static field. |
-| `FIELD_IDENTITY_MISMATCH` | H | A matched predicate, return or argument reads a different field of the same type on the same receiver. |
+| `FIELD_IDENTITY_MISMATCH` | H | A matched predicate, return or argument reads a different field of the same type on the same receiver. At a unique call, check getter identity too. |
 | `GUARDED_FIELD_WRITE_MISMATCH` | H | An aligned guard changes a persistent field store on an exit path. |
 | `FIELD_MISSING` | H/M | A proven user field access vanishes. This includes a missing write through a resolved getter result or field load. H for multiple fields, a stub of at most 20 IL bytes, or a lifecycle/guard field. A lost field that feeds a missing chain of three string transforms also gives H. |
 | `FIELD_WRITE_MISSING` | H | A non-constructor bounded native method writes a user field (direct, RMW, coalesced or write-barrier store) and candidate CIL never writes it. |
@@ -743,12 +751,12 @@ The catalog contains **89 distinct reporting codes**, including the separate com
 | `CALL_INT_ID_MISSING` | H | A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot. |
 | `ENUM_ARG_MISMATCH` | H | An enum literal differs at a typed, aligned call site outside the integer ID range. |
 | `CALL_SMALL_INT_ARG_MISMATCH` | H | An integer literal, typed dictionary key or unit offset differs at its aligned call site. Include signed literals at a unique call. |
-| `CALL_STRING_ARG_MISMATCH` | H | An aligned call receives different nonempty string literals in the same formal slot. |
+| `CALL_STRING_ARG_MISMATCH` | H | An aligned call receives different nonempty string literals in the same formal slot. Include local paths inside loops. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal differs at a matched call. This includes a zero Single stack argument replaced by a field read. |
 | `VALUE_ORIGIN_PATH_MISMATCH` | H | An aligned receiver, argument or guard uses a different proven value path. This includes a null reference replaced by a definite object. |
-| `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, numeric threshold, sign or range. Check mask polarity, reversed receivers or literals and lost or inverted call-result guards. |
+| `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, numeric threshold, sign or range. Check mask polarity, reversed receivers or literals and lost or inverted call-result guards. Check an early return against a continuation to a matched call. |
 | `EFFECT_ORDER_MISMATCH` | H | A path reverses calls, moves a field clear across a delegate invocation or moves or drops a field write before a call. |
-| `COLLECTION_ORDER_MISMATCH` | H | A collection loses an ordering call or reverses two insertions on the same arm. Check opposite unit-step traversals with the same bound and indexed effect. |
+| `COLLECTION_ORDER_MISMATCH` | H | A collection loses an ordering call or reverses two insertions on the same arm. Check opposite unit-step traversals with the same bound and indexed effect. Compare append and constant insertion positions for the same list and item. |
 | `CONTROL_EXIT_MISMATCH` | H | An active iterator branch stops instead of yielding, or an unconditional dereference replaces a null fallback. |
 | `CALL_ORIGIN_SWAP` | H | A unique call reverses two proven origins in the receiver and argument, in two same-type parameters with distinct roles or in a fresh object array. |
 | `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |
@@ -760,6 +768,7 @@ The catalog contains **89 distinct reporting codes**, including the separate com
 | `ORDER_MISMATCH` | H | A state write moves across a clear/reset effect. |
 | `AWAIT_PHASE_ORDER_MISMATCH` | H | A unique non-infrastructure call or hoisted `<>4__this` user field write moves across an async `await` or iterator `yield` phase boundary in `MoveNext()`. |
 | `BOOL_RETURN_MISMATCH` | H | A normal boolean return set changes, an activation/enabled value flips, or a constant bool stub replaces substantial branching/calls (at least 20 native operations). |
+| `RETURN_CONST_MISMATCH` | H | The same predicate arm returns different Boolean or small integer constants. |
 | `CONST_INT_RETURN_MISMATCH` | H | A normalized integer/enum return differs, or a constant stub replaces substantial logic at the same threshold. |
 | `CONST_FLOAT_RETURN_MISMATCH` | H | A load-and-return constant float/double getter emits a different typed value. |
 | `BRANCH_INT_RETURN_MISMATCH` | H | Reachable integer/enum literal returns differ in an acyclic multi-exit method. |
@@ -776,7 +785,7 @@ The catalog contains **89 distinct reporting codes**, including the separate com
 | `BOOL_GUARD_POLARITY_MISMATCH` | H | A proved constant early exit flips ahead of a computed bool tail. |
 | `BRANCH_CALL_POLARITY_MISMATCH` | H | A unique predicate controls a unique observable call on the opposite truth arm. |
 | `BRANCH_POLARITY_MISMATCH` | H | A boolean guard reaches a matched effect on the opposite truth arm. Include reversed sprite fields at a shared setter under the same string test. |
-| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. Check inclusive and exclusive integer and floating-point bounds, signed and unsigned integer cuts, indexed equality and comparator return signs. |
+| `COMPARE_DIRECTION_MISMATCH` | H | A uniquely matched numeric comparison flips relational direction (`<` / `<=` vs `>` / `>=`) or equality polarity (`==` vs `!=`) reaching a uniquely matched downstream landmark or boolean outcome. Check inclusive and exclusive integer and floating-point bounds, signed and unsigned integer cuts, indexed equality and comparator return signs. Check reversed operands, subtraction and dominant comparison terms. |
 | `NULL_ELSE_FALLTHROUGH` | H | Native traps on a null dereference while candidate CIL guards with `!= null &&` and falls through into a side-effecting else arm. |
 | `NUMERIC_CMP_OP_MISMATCH` | H | Relational strictness, signedness or the NaN outcome changes. A scalar minimum or maximum reverses its operands. |
 | `TEST_BITAND_VS_CMP_MISMATCH` | H | A boolean bit test becomes an equality comparison. A signed mask test changes from nonzero to positive. |

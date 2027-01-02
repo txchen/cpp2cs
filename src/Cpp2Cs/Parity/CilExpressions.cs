@@ -25,7 +25,18 @@ static partial class ExpressionParity
         var code = il.Instructions.ToDictionary(i => (ulong)i.Offset);
         var fields = body.Fields.ToDictionary(f => f.Site);
         var blocks = il.Blocks();
-        if (blocks.Length > 400 || code.Count == 0 || il.Instructions.Any(i => i.Op.Name is "calli" or "jmp" or "starg" or "starg.s")) return null;
+        if (blocks.Length > 400 || code.Count == 0 || il.Instructions.Any(i => i.Op.Name is "calli" or "jmp")) return null;
+        if (!replay && ForeachCleanup.Only(il, body, names) && il.Regions.All(r =>
+            !il.Instructions.Any(i => i.Offset >= r.HandlerOffset && i.Offset < r.HandlerOffset + r.HandlerLength && i.StoredLocal != null)))
+        {
+            // A verified enumerator cleanup cannot assign a different local on normal exit.
+            foreach (var (index, block) in blocks.Index())
+                if (code[block.Sites[^1]] is { Op.Name: "leave" or "leave.s", Targets: [var target] })
+                    blocks[index] = block with { Edges = [new("goto", (ulong)target, [])] };
+        }
+        State initial = new();
+        var assigned = il.Instructions.Where(i => i.Op.Name is "starg" or "starg.s").Select(i => (int)i.Bits).ToHashSet();
+        foreach (int i in assigned) initial[~i] = Argument(i, owner, sig);
         Dictionary<EntityHandle, FieldAccess?> getters = [];
         FieldAccess? Getter(EntityHandle token)
         {
@@ -65,10 +76,13 @@ static partial class ExpressionParity
                     case "leave": case "leave.s": s.Stack.Clear(); break;
                     case "dup": Push(s.Stack.LastOrDefault()); break;
                     case "pop": s.Pop(); break;
+                    case "starg": case "starg.s":
+                        s[~(int)i.Bits] = s.Pop();
+                        break;
                     case "ldarg": case "ldarg.s": case "ldarg.0": case "ldarg.1": case "ldarg.2": case "ldarg.3":
                     case "ldarga": case "ldarga.s":
                         int arg = char.IsDigit(op[^1]) ? op[^1] - '0' : (int)i.Bits;
-                        var input = Argument(arg, owner, sig);
+                        var input = assigned.Contains(arg) ? s[~arg] : Argument(arg, owner, sig);
                         Push(op.StartsWith("ldarga", StringComparison.Ordinal) ? new("address", "", "", input) : input);
                         break;
                     case "ldnull": Push(Number(0)); break;
@@ -139,7 +153,11 @@ static partial class ExpressionParity
                         }
                         if (facts != null) facts.Inputs[site] = args;
                         facts?.Barriers.Add(site);
-                        if (op == "newobj") Push(null);
+                        if (op == "newobj")
+                        {
+                            int start = target.IndexOf('!') + 1, end = target.IndexOf("::", StringComparison.Ordinal);
+                            Push(args.Length == 0 && end > start ? new("allocation", target[start..end], target, Site: site) : null);
+                        }
                         else if (shape.ReturnType != "System.Void")
                         {
                             if (first == 1 && args.Length == 1 && target.Contains("::get_", StringComparison.Ordinal) &&
@@ -166,7 +184,7 @@ static partial class ExpressionParity
                         {
                             var right = s.Pop();
                             var left = s.Pop();
-                            if (op == "cgt.un" && right is { Op: "number", Name: "0" } && left is { Op: "call", Type: not (Float or Double) })
+                            if (op == "cgt.un" && right is { Op: "number", Name: "0" } && left is { Type: not (Float or Double) } && (left.Op == "call" || left.Type is "System.Object" or "System.String"))
                                 relation = "!=";
                             var condition = Test(relation, left, right, op.Contains(".un", StringComparison.Ordinal));
                             if (op[0] == 'c') Push(condition); else facts?.Branch(block, condition);
@@ -182,6 +200,6 @@ static partial class ExpressionParity
             }
         }
         Flow flow = new(blocks, 0, Step);
-        return replay || flow.Solve(new()) ? flow : null;
+        return replay || flow.Solve(initial) ? flow : null;
     }
 }

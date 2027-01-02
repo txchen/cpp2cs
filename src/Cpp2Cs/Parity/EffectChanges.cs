@@ -170,14 +170,13 @@ static partial class ExpressionParity
 
     static IEnumerable<Finding> EffectChanges(MethodContract native, MethodContract cil, Flow a, Flow b,
         Dictionary<string, ulong> effects, Dictionary<string, ulong> peers,
-        PEReader pe, CilBody il, ulong imageBase, Action<string>? compared)
+        PEReader pe, CilBody il, Anchor[] anchors, ulong imageBase, Action<string>? compared)
     {
         if (a.Facts.Stores.Count == 0 && a.Facts.Calls.Count == 0 || b.Facts.Stores.Count == 0 && b.Facts.Calls.Count == 0)
             yield break;
         bool cycle = ControlFlow.HasCycle(native.Flow);
         if (cycle != ControlFlow.HasCycle([.. b.Blocks.Values])) yield break;
         var reader = pe.GetMetadataReader();
-        var anchors = Anchors(native, cil, a, b, reader, il).ToArray();
         if (cycle)
         {
             if (LoopDirection(native, a, b, anchors, imageBase, compared) is { } change) yield return change;

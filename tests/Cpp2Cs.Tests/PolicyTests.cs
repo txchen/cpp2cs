@@ -23,7 +23,7 @@ public class PolicyTests
     public void IncludeNormalizationRevisionInPolicyHash()
     {
         var policy = Reports.Policy(null);
-        Assert.Equal(11, policy.NormalizationRevision);
+        Assert.Equal(12, policy.NormalizationRevision);
         var revised = policy with { NormalizationRevision = policy.NormalizationRevision + 1 };
         Assert.NotEqual(policy.Hash, revised.Hash);
     }
@@ -31,7 +31,7 @@ public class PolicyTests
     [Fact]
     public void HashResolvedPolicyAndStableFacts()
     {
-        Assert.Equal("cpp2cs.m4.31", ParityOptions.PolicyVersion);
+        Assert.Equal("cpp2cs.m4.32", ParityOptions.PolicyVersion);
         string config = Path.GetTempFileName();
         try
         {

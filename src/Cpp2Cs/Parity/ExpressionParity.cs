@@ -88,6 +88,9 @@ static partial class ExpressionParity
             if (!after.TryGetValue(sink, out var peer) || use.Expression is not { } x || peer.Expression is not { } y) continue;
             Check(use.Site, sink, x, y);
         }
+        var anchors = Anchors(native, candidate, a, b, reader, il).ToArray();
+        var local = LocalChanges(native, candidate, il, anchors, sig, a, b, imageBase, compared)
+            .Where(f => !findings.TryGetValue(f.Code, out var previous) || previous.Site != f.Site);
         var effects = Effects(a);
         var peers = Effects(b);
         foreach (var guard in a.Facts.Guards)
@@ -133,7 +136,7 @@ static partial class ExpressionParity
         }
         if (nativeInstance != null || !candidate.CompleteExtent || native.OpaqueHandler || candidate.OpaqueHandler ||
             il.Instructions.Any(i => i.Op.Name is "ldarga" or "ldarga.s" || i.AddressedLocal != null))
-            return [.. findings.Values];
+            return [.. findings.Values, .. local];
         static bool SingleDecision(Flow flow, Use use) =>
             flow.Blocks.Values.All(block => block.Edges.Length <= 1 ||
                 use.Sink == "choice:return" && block.Sites.Contains(use.Site));
@@ -144,7 +147,7 @@ static partial class ExpressionParity
             !ControlFlow.HasCycle(native.Flow) && !ControlFlow.HasCycle([.. b.Blocks.Values]) &&
             BoundaryFlip(left, right, a, b))
             Report(Direction, result.Site, "return", left.Text, right.Text);
-        return [.. findings.Values, .. EffectChanges(native, candidate, a, b, effects, peers, pe, il, imageBase, compared)];
+        return [.. findings.Values, .. local, .. EffectChanges(native, candidate, a, b, effects, peers, pe, il, anchors, imageBase, compared)];
     }
 
     static Dictionary<string, Use> Uses(Facts facts)
