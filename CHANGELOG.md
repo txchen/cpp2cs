@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.42.0
+
+- Report changes to receiver and argument paths (`VALUE_ORIGIN_PATH_MISMATCH`) and guards on matched effects (`PREDICATE_EFFECT_MISMATCH`).
+- Report missing sorts and reversed insertions (`COLLECTION_ORDER_MISMATCH`). Detect early iterator exits and missing null fallbacks (`CONTROL_EXIT_MISMATCH`).
+- Review and rebuild parity baselines for policy `cpp2cs.m4.26`. The catalog now contains 86 reporting codes.
+
 ## 0.41.0
 
 - Check calls in standard `foreach` loops without closing exception checks. Compare repeated component type arguments by count, not call order.
