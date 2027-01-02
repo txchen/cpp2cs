@@ -76,7 +76,14 @@ static partial class ExpressionParity
                     case "ldc.r4": Push(Real(BitConverter.Int32BitsToSingle((int)i.Bits), Float)); break;
                     case "ldc.r8": Push(Real(BitConverter.Int64BitsToDouble(i.Bits), Double)); break;
                     case "ldstr": Push(new("literal", "System.String", System.Text.Json.JsonSerializer.Serialize(i.Text))); break;
-                    case "neg": Push(Node("neg", Int, s.Pop())); break;
+                    case "neg":
+                        var operand = s.Pop();
+                        Push(operand == null ? null : Node("neg", operand.Type, operand));
+                        break;
+                    case "ldlen":
+                        var items = s.Pop();
+                        Push(items?.Type.EndsWith("[]", StringComparison.Ordinal) == true ? Node("length", Int, items) : null);
+                        break;
                     case "add": case "mul": case "sub": case "div": case "div.un": case "shl":
                         var b = s.Pop();
                         Push(Binary(op switch { "add" => "+", "mul" => "*", "sub" => "-", "shl" => "<<", _ => "/" }, s.Pop(), b));
@@ -122,6 +129,7 @@ static partial class ExpressionParity
                             args[k] = v?.Op == "address" ? v.A : v;
                             if (k >= first) facts?.Uses.Add(new(site, target + " #" + (k - first), args[k]));
                         }
+                        if (facts != null) facts.Inputs[site] = args;
                         facts?.Barriers.Add(site);
                         if (op == "newobj") Push(null);
                         else if (shape.ReturnType != "System.Void")
@@ -149,7 +157,10 @@ static partial class ExpressionParity
                         if (relation != "")
                         {
                             var right = s.Pop();
-                            var condition = Test(relation, s.Pop(), right, op.Contains(".un", StringComparison.Ordinal));
+                            var left = s.Pop();
+                            if (op == "cgt.un" && right is { Op: "number", Name: "0" } && left is { Op: "call", Type: not (Float or Double) })
+                                relation = "!=";
+                            var condition = Test(relation, left, right, op.Contains(".un", StringComparison.Ordinal));
                             if (op[0] == 'c') Push(condition); else facts?.Branch(block, condition);
                             break;
                         }

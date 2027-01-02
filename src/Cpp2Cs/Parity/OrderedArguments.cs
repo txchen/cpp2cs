@@ -68,6 +68,42 @@ static partial class ExpressionParity
         }
     }
 
+    static Finding? StringPayload(MethodContract native, CallSite call, MethodContract cil, CallSite peer,
+        BoundArgument[] args, string target, ulong imageBase, Action<string>? compared)
+    {
+        const string code = "CALL_STRING_ARG_MISMATCH";
+        static bool Proven(MethodContract body, FrameValue value) => body.Usages.Any(u =>
+            u.Usage.Kind == 5 && (uint)u.Usage.Index == value.Bits && u.Usage.Value == value.Text);
+
+        if (call.Slot != null || peer.Callvirt || !native.Blocks.Any(block => block.Instructions.Any(i =>
+            i.IP == call.Site && i.Code is Iced.Intel.Code.Call_rel32_64 or Iced.Intel.Code.Jmp_rel32_64))) return null;
+        bool matched = false;
+        int slot = -1;
+        for (int i = 0; i < args.Length; i++)
+        {
+            var a = args[i];
+            var b = peer.Arguments[i];
+            if (!CallEvidence.SameSlot(a, b)) return null;
+            if (a.Type == "System.String" && !a.IsImplicit && !b.IsImplicit &&
+                a.Value is { Kind: "usage", Text.Length: > 0 } x && b.Value is { Kind: "usage", Text.Length: > 0 } y &&
+                Proven(native, x) && Proven(cil, y))
+            {
+                matched = true;
+                if (x.Text != y.Text && slot < 0) slot = i;
+            }
+            else if (CallEvidence.Input(native, a, a.IsEnum) is not string input ||
+                CallEvidence.Input(cil, b, a.IsEnum) != input) return null;
+        }
+        if (!matched || !CallEvidence.Unambiguous(native, [call], target) ||
+            !CallEvidence.OutsideHandlers(native, call.Site) || !CallEvidence.SameArm(native, call, cil, peer) ||
+            CallEvidence.Prefix(native, call.Site) == null || CallEvidence.Prefix(cil, peer.Site) == null) return null;
+        compared?.Invoke(code);
+        if (slot < 0) return null;
+        string label = $"{target} argument {slot - (args[0].Role == "receiver" ? 1 : 0)}";
+        return Difference(native, imageBase, call.Site, code,
+            $"{label}: {CallEvidence.Literal(args[slot], false)}", $"{label}: {CallEvidence.Literal(peer.Arguments[slot], false)}");
+    }
+
     internal static IEnumerable<Finding> OrderedPayloads(MethodContract native, MethodContract cil, CilBody il,
         ulong imageBase, Action<string>? compared = null)
     {
@@ -81,7 +117,10 @@ static partial class ExpressionParity
                 right[target].ToArray() is not [var peer] || !CallEvidence.Direct(peer) ||
                 !CallEvidence.BeforeHandlers(cil, il, peer.Site)) continue;
             var args = call.Arguments.Where(a => a.Role != "result").ToArray();
-            if (args.Length == 0 || args.Length != peer.Arguments.Length || !args.Zip(peer.Arguments).Any(pair =>
+            if (args.Length == 0 || args.Length != peer.Arguments.Length) continue;
+            if (args.Any(a => a.Type == "System.String" && a.Value?.Kind == "usage") &&
+                StringPayload(native, call, cil, peer, args, target, imageBase, compared) is { } text) yield return text;
+            if (!args.Zip(peer.Arguments).Any(pair =>
                 pair.First.Type == "System.Object[]" && pair.Second.Value?.Kind == "object array" ||
                 pair.First.Value is { Kind: "integer" } x && pair.Second.Value is { Kind: "integer" } y && x.Bits != y.Bits)) continue;
             int changed = -1;

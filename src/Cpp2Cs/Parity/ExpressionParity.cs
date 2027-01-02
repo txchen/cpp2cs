@@ -126,11 +126,15 @@ static partial class ExpressionParity
                 if (matches is not [var candidateTest] || a.Facts.Guards.Count(g =>
                     OnArm(a, g, block) is { } v && SameShape(v, candidateTest)) != 1) continue;
                 if (Siblings(test, candidateTest) &&
-                    (HasGuard(a, candidateTest) || HasGuard(b, test))) continue;
+                    (HasGuard(a, candidateTest) || HasGuard(b, test) ||
+                        OtherFieldGuard(a, block, candidateTest) || OtherFieldGuard(b, other, test))) continue;
                 Check(guard.Site, label, test, candidateTest);
             }
         }
-        return [.. findings.Values];
+        if (nativeInstance != null || !candidate.CompleteExtent || native.OpaqueHandler || candidate.OpaqueHandler ||
+            il.Instructions.Any(i => i.Op.Name is "ldarga" or "ldarga.s" || i.AddressedLocal != null))
+            return [.. findings.Values];
+        return [.. findings.Values, .. EffectChanges(native, candidate, a, b, effects, peers, reader, il, imageBase, compared)];
     }
 
     static Dictionary<string, Use> Uses(Facts facts)
@@ -231,6 +235,10 @@ static partial class ExpressionParity
             product.Op is "+" or "*" && (Same(product.A, other.B) && LostFactor(product.B, other.A) ||
                 Same(product.B, other.A) && LostFactor(product.A, other.B));
     }
+
+    static bool OtherFieldGuard(Flow flow, ulong block, Value test) =>
+        test.A is { Op: "field", Type: Float or Double } field && test.B is { Op: "number", Name: "0" } &&
+        flow.Facts.Guards.Any(g => flow.AtEffect(g, block) is { } other && other.Nodes().Any(n => n.Text == field.Text));
 
     static bool HasGuard(Flow flow, Value test) =>
         flow.Facts.Guards.Any(g => g.Test.Text == test.Text || Not(g.Test)?.Text == test.Text);

@@ -2901,7 +2901,11 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                         owners.TryGetValue(type, out int id) && metadata.Types[id].Container < 0 &&
                         (metadata.Types[id].Bits & 3) == 1 && types.ValueSize(id) is int size && size is > 0 and <= 256)
                         sizes[type] = size;
-                return new([.. inputs], sizes, [.. members]);
+                return new([.. inputs], sizes, [.. members])
+                {
+                    SingleSignMasks = signNegationSites32,
+                    DoubleSignMasks = signNegationSites64
+                };
             }
             contracts.Add(new(Key(metadata, m), types.Method(m), entry, identity)
             {

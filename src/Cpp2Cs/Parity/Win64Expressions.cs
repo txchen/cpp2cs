@@ -16,6 +16,8 @@ static partial class ExpressionParity
     static Value? Condition(Mnemonic m, Value? flags)
     {
         if (flags is not { Op: "flags", A: { } a, B: { } b }) return null;
+        if (flags.Name == "sign")
+            return m is Mnemonic.Js or Mnemonic.Jns ? Test(m == Mnemonic.Js ? "<" : ">=", a, b) : null;
         bool unsigned = m is Mnemonic.Ja or Mnemonic.Jae or Mnemonic.Jb or Mnemonic.Jbe or
             Mnemonic.Seta or Mnemonic.Setae or Mnemonic.Setb or Mnemonic.Setbe;
         string op = m switch
@@ -109,6 +111,8 @@ static partial class ExpressionParity
                     }
                     if (fields[site].ToArray() is [{ Receiver: "static", DeclaringType: Decimal, Field: "One" or "Zero" } constant] && width == 16)
                         return Number(constant.Field == "One" ? 1 : 0, Decimal);
+                    if (receiver?.Type.EndsWith("[]", StringComparison.Ordinal) == true && offset == 24 &&
+                        i.MemoryIndex == Register.None && width is 4 or 8) return Node("length", Int, receiver);
                     if (receiver != null && width == 4 && i.MemoryIndex == Register.None && i.Op0Kind == OpKind.Register &&
                         metadata?.CountGetter(receiver.Type, i.MemoryDisplacement64) is string getter)
                         return Call(CalleeEquivalence.NormalizeBcl(getter), Int, [receiver], site);
@@ -159,6 +163,7 @@ static partial class ExpressionParity
                             args.Add(v);
                             if (a.Role != "receiver") facts?.Uses.Add(new(site, target + " #" + parameter++, v));
                         }
+                        if (facts != null) facts.Inputs[site] = [.. args];
                         if (type != null) value = Call(target, type, [.. args], site);
                     }
                     facts?.Barriers.Add(site);
@@ -257,7 +262,13 @@ static partial class ExpressionParity
                     if (m == Mnemonic.Shr && right.Name == "31") next = Node("sign", Int, left);
                 }
                 else if (m is Mnemonic.Cvttss2si or Mnemonic.Cvttsd2si && dstReg.IsGPR32()) next = Node(Int, Int, right);
-                else if (m == Mnemonic.Neg) next = Node("neg", Int, left);
+                else if (m == Mnemonic.Neg && dstReg.IsGPR32() && left?.Type == Int) next = Node("neg", Int, left);
+                else if (m is Mnemonic.Xorps or Mnemonic.Xorpd)
+                {
+                    if (dstReg == i.Op1Register) next = Real(0, m == Mnemonic.Xorps ? Float : Double);
+                    else if (left?.Type == Float && layout.SingleSignMasks.Contains(site) ||
+                        left?.Type == Double && layout.DoubleSignMasks.Contains(site)) next = Node("neg", left.Type, left);
+                }
                 else if (m is Mnemonic.Cvtsi2ss or Mnemonic.Cvtdq2ps or Mnemonic.Cvtsi2sd)
                 {
                     string type = m == Mnemonic.Cvtsi2sd ? Double : Float;
@@ -265,6 +276,8 @@ static partial class ExpressionParity
                 }
                 else if (dstReg.IsGPR8()) next = Condition(m, s[Flags]);
 
+                if (m is Mnemonic.Neg or Mnemonic.Dec && dstReg.IsGPR32() && next?.Type == Int)
+                    flags = Node("flags", "", next, Number(0), "sign");
                 var uses = info.GetInfo(i);
                 foreach (var memory in uses.GetUsedMemory())
                     if (memory.Access is not (OpAccess.Read or OpAccess.CondRead or OpAccess.NoMemAccess))

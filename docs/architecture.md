@@ -564,13 +564,19 @@ For unresolved callbacks, require a unique delegate construction or an unavoidab
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.29
+### Comparison evidence in policy cpp2cs.m4.30
 
-The policy hash includes the normalization revision. Rebuild baselines for revision 9.
+The policy hash includes the normalization revision. Rebuild baselines for revision 10.
 
 Match sibling reads (`FIELD_IDENTITY_MISMATCH`) and stores on guarded exits (`GUARDED_FIELD_WRITE_MISMATCH`). Check comparator signs, integer boundaries and indexed equality (`COMPARE_DIRECTION_MISMATCH`). Compare normalized arithmetic at matched uses (`ARITHMETIC_OP_MISMATCH`).
 
 For Win64, propagate typed expressions over native blocks and the CIL evaluation stack and locals. Meet all reachable predecessors before recording uses. Verify the start and unit step of a loop index against the back-edge. Discard conflicting values. Keep a Decimal choice only for a bounded set of known inputs. Invalidate clobbered registers and overlapping stack slots. Require a unique metadata field at the offset or a typed field access. Compare the declaring type, field type and receiver. Do not infer a substitution from a missing name.
+
+For a unique effect, orient each guard toward the edge that reaches it. Reject a bypass or a competing arm. Compare nonzero cuts on the same typed input. For floating-point cuts, use the next representable value at the operand width. Do not infer a sign change from a reversed comparison. Check unary negation and subtraction from zero against the same input at the same threshold or a direct call argument. Skip cycles and conflicting joins.
+
+For two unique direct calls, track the first result through locals. Require the second call on one truth arm only. Compare that arm with the opposite arm or an unconditional path from the first call. A discarded result alone proves nothing. For aligned string arguments, match the native literal table entry and CIL `ldstr` to the formal slot. Exclude empty strings and computed values. Keep one finding per code and numeric RVA.
+
+For traversal order, prove a zero start, unit increment and exclusive upper bound against a start at that bound minus one, unit decrement and inclusive zero limit. Check the entry test of a rotated loop. Require the same unique indexed effect. Skip pure reductions, changed bounds and ambiguous back-edges.
 
 Use the first integer outside a lower interval as its cut. Widen before adding one. Keep signed and unsigned comparisons separate. Normalize commutative inputs, power-of-two scales and proven high-product quotients. Compare return signs on the same ordered inputs. A unique comparison delegate can expose an inverted static helper without resolving the missing generated body. For guarded writes, follow both paths to a normal return. Stop at calls, ambiguous stores and further branches. Exclude prior writes and redundant Boolean assignments. These checks do not close handler or pairing obligations.
 
@@ -707,7 +713,7 @@ The catalog contains **88 distinct reporting codes**, including the separate com
 | `VECTOR_AXIS_COMPARE_MISMATCH` | H | Tracked Vector2/Vector3 axis comparisons swap components (.x/.y/.z) on the same source pair or strictly invert canonical comparison polarity on a single-comparison return or guard. |
 | `DIV_OP_MISSING` | H | Native scalar division lacks matching float division, operator division or equivalent reciprocal multiply. |
 | `ARITH_SIGN_MISMATCH` | H | Pure add becomes pure subtract or conversely in a compact method (up to 120 native operations and 80 IL instructions, no neg/rem). |
-| `ARITHMETIC_OP_MISMATCH` | H | A uniquely matched numeric expression flips `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). Also check for a lost scale between a matched Single call and its consumer. Compare normalized pure arithmetic trees at matched uses, including a lost variable factor inside a sum and lost divisors. |
+| `ARITHMETIC_OP_MISMATCH` | H | A uniquely matched numeric expression flips `+` vs `-` (after signed-constant normalization) or `*` vs `/` (after reciprocal normalization). Also check for a lost scale between a matched Single call and its consumer. Compare normalized pure arithmetic trees at matched uses, including a lost variable factor inside a sum and lost divisors. Check unary negation at aligned call arguments. |
 | `ARRAY_INDEX_OFFSET_MISMATCH` | H | Recovered CIL applies a constant +/-1 offset to an argument or field before indexing an array while native indexes directly, or vice versa. |
 | `EDGE_GUARD_MISSING` | H | A pre-mutation snapshot guarding a transition/event is compared after mutation or the guard disappears. |
 
@@ -727,11 +733,11 @@ The catalog contains **88 distinct reporting codes**, including the separate com
 | `CALL_INT_ID_MISSING` | H | A proven integer/enum ID from 100 through 0x0FFFFFFF disappears from its call slot. |
 | `ENUM_ARG_MISMATCH` | H | An enum literal differs at a typed, aligned call site outside the integer ID range. |
 | `CALL_SMALL_INT_ARG_MISMATCH` | H | An integer literal, typed dictionary key or unit offset differs at its aligned call site. Include signed literals at a unique call. |
-| `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
+| `CALL_STRING_ARG_MISMATCH` | H | An aligned call receives different nonempty string literals in the same formal slot. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal differs at a matched call. This includes a zero Single stack argument replaced by a field read. |
 | `VALUE_ORIGIN_PATH_MISMATCH` | H | An aligned receiver, argument or guard uses a different proven value path. This includes a null reference replaced by a definite object. |
-| `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, signed integer boundary or floating-point range. Include inverted mask guards and reversed receivers or literal payloads on opposite arms. |
-| `COLLECTION_ORDER_MISMATCH` | H | A collection loses an ordering call or reverses two insertions on the same arm. |
+| `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, numeric threshold, sign or range. Check mask polarity, reversed receivers or literals and lost or inverted call-result guards. |
+| `COLLECTION_ORDER_MISMATCH` | H | A collection loses an ordering call or reverses two insertions on the same arm. Check opposite unit-step traversals with the same bound and indexed effect. |
 | `CONTROL_EXIT_MISMATCH` | H | An active iterator branch stops instead of yielding, or an unconditional dereference replaces a null fallback. |
 | `CALL_ORIGIN_SWAP` | H | A unique call reverses two proven origins in the receiver and argument, in two same-type parameters with distinct roles or in a fresh object array. |
 | `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |

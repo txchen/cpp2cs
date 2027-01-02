@@ -120,7 +120,11 @@ record GenericSpecialization(string Signature, ulong Entry, int SpecIndex);
 record StateTransition(ulong Site, string State);
 record Win64Input(Register Register, string Type, string Origin);
 record ScalarMember(FieldAccess Field, string Name, string Type);
-record Win64Layout(Win64Input[] Inputs, Dictionary<string, int> Sizes, ScalarMember[] Members);
+record Win64Layout(Win64Input[] Inputs, Dictionary<string, int> Sizes, ScalarMember[] Members)
+{
+    public HashSet<ulong> SingleSignMasks { get; init; } = [];
+    public HashSet<ulong> DoubleSignMasks { get; init; } = [];
+}
 
 record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Identity)
 {

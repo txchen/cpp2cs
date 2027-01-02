@@ -156,6 +156,7 @@ static partial class ExpressionParity
         public List<Guard> Guards = [];
         public List<Store> Stores = [];
         public Dictionary<ulong, string> Calls = [];
+        public Dictionary<ulong, Value?[]> Inputs = [];
         public HashSet<ulong> Barriers = [];
         public HashSet<ulong> Returns = [];
         public void Branch(ContractBlock block, Value? condition)
@@ -173,6 +174,7 @@ static partial class ExpressionParity
         readonly Dictionary<ulong, State> outputs = [];
 
         readonly Dictionary<ulong, (int Slot, Value Symbol)> bindings = [];
+        public List<(Value Index, Value Start, ulong Back)> Inductions = [];
 
         readonly Dictionary<Guard, (HashSet<ulong> Yes, HashSet<ulong> No, Value? Inverse)> arms = [];
 
@@ -203,7 +205,7 @@ static partial class ExpressionParity
             return taken == pair.No.Contains(end) ? null : taken ? guard.Test : pair.Inverse;
         }
 
-        bool Reaches(ulong start, ulong end, ulong? stop = null) => Reachable(start, stop).Contains(end);
+        public bool Reaches(ulong start, ulong end, ulong? stop = null) => Reachable(start, stop).Contains(end);
 
         HashSet<ulong> Reachable(ulong start, ulong? stop)
         {
@@ -250,7 +252,7 @@ static partial class ExpressionParity
                     int edge = Array.FindIndex(parents, p => Reaches(at, p));
                     if (edge < 0 || Reaches(at, parents[1 - edge]) || Reaches(entry, parents[edge], at) ||
                         states[1 - edge][k] is not { Type: Int, Pure: true } start ||
-                        start is not ({ Op: "number", Name: "0" } or { Op: "-", A.Op: "call", B.Name: "1" })) continue;
+                        start is not ({ Op: "number", Name: "0" } or { Op: "-", A: { Op: "arg" or "field" or "length" or "call", Type: Int }, B: { Op: "number", Name: "1" } })) continue;
                     int stride = start.Op == "number" ? 1 : -1;
                     var index = new Value("index", Int, $"index({start.Text},{stride})", Site: at);
                     var next = Binary(stride == 1 ? "+" : "-", index, Number(1));
@@ -259,7 +261,12 @@ static partial class ExpressionParity
                     trials++;
                     if (!Propagate(initial)) return false;
                     bool Valid() => outputs[parents[edge]][k] == next && outputs[parents[1 - edge]][k] == start;
-                    if (Valid()) { checks.Add(Valid); break; }
+                    if (Valid())
+                    {
+                        checks.Add(Valid);
+                        Inductions.Add((index, start, parents[edge]));
+                        break;
+                    }
                     bindings.Remove(at);
                 }
             }

@@ -27,6 +27,15 @@ Run `cpp2cs --version`. Expect `0.45.0`. Work outside the checkout. Keep origina
 | Recovery wave or first Player boot | Test logic first. Tour offline saves at first boot. | [Fast checks and live tour](references/runtime-qa.md#fast-verification-loop) |
 | Release candidate | Exercise real inputs and scene transitions. | [Runtime QA and release checks](references/runtime-qa.md) |
 
+## Fast parity triage
+
+Check `verify --help` for policy `cpp2cs.m4.30`, normalization revision 10. On Win64, compare nonzero thresholds and unary negation at matched effects. Check lost or inverted call-result guards, opposite unit-step traversals and nonempty string literals in aligned argument slots.
+
+1. Freeze the DLLs, policy and scope. Run one full comparison. Join findings, ledger status and coverage by method key. Exclude unchanged reviews. Rank unaudited bodies by branches, loops, calls and writes. Keep unpaired bodies separate.
+2. Batch the highest-risk keys with `slice --methods-file KEYS --out DIR`. Separate requested methods from generated children. Use pseudo-code for navigation. Inspect raw instructions only for the disputed path.
+3. Record the input, branch RVA, both successors and the unique effect. Trace receiver, argument slot or index through CIL. Check for bypasses, joins and equivalent reversed tests. Give one distinguishing input. Mark unresolved paths unknown.
+4. Recheck the focused set, then repeat the full comparison. [Audit fingerprints](references/parity.md#audit-fingerprints) before accepting a change.
+
 ## Evidence boundaries
 
 - Use the same build, references and assembly selection throughout a workspace. A declaration DLL is not an implementation. Use a model only with authorization.

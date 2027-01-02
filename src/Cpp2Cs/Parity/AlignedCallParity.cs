@@ -278,6 +278,7 @@ static class AlignedCallParity
                 var a = Parameters(before);
                 var b = Parameters(after);
                 if (!a.Select(p => p.Type).SequenceEqual(b.Select(p => p.Type))) continue;
+                bool reportedString = false;
                 for (int i = 0; i < a.Length; i++)
                 {
                     if (a[i].Value is not { } x || b[i].Value is not { } y) continue;
@@ -309,12 +310,13 @@ static class AlignedCallParity
                         _ when a[i].IsEnum && x.Kind == "integer" && y.Kind == "integer" && x.Bits != y.Bits && x.Bits <= 0x0fffffff => x.Bits >= 100 ? "CALL_INT_ID_MISSING" : "ENUM_ARG_MISMATCH",
                         "System.Int32" when x.Kind == "integer" && y.Kind == "integer" && (int)x.Bits != (int)y.Bits && x.Bits <= 0x0fffffff => x.Bits >= 100 ? "CALL_INT_ID_MISSING" : "CALL_SMALL_INT_ARG_MISMATCH",
                         "System.Boolean" when x.Kind == "integer" && y.Kind == "integer" && x.Bits <= 1 && y.Bits <= 1 && x.Bits != y.Bits => a[i].Position >= 4 ? "STACK_BOOL_ARG_MISMATCH" : "BOOL_ARG_INVERSION",
-                        "System.String" when x.Kind is "usage" or "string" && y.Kind is "usage" or "string" && x.Text != y.Text && (a.Count(p => p.Type == "System.String") == 1 || options?.StringCalls.Contains(group.Key) == true) => "CALL_STRING_ARG_MISMATCH",
+                        "System.String" when !reportedString && x.Kind is "usage" or "string" && y.Kind is "usage" or "string" && x.Text.Length != 0 && y.Text.Length != 0 && x.Text != y.Text && (a.Count(p => p.Type == "System.String") == 1 || options?.StringCalls.Contains(group.Key) == true) => "CALL_STRING_ARG_MISMATCH",
                         "System.Single" when x.Kind == "scalar" && y.Kind == "scalar" && x.Bits != y.Bits &&
                             !NearSingle(x.Bits, y.Bits) => "CALL_FLOAT_ARG_MISMATCH",
                         "System.Double" when x.Kind == "scalar" && y.Kind == "scalar" && x.Bits != y.Bits => "CALL_FLOAT_ARG_MISMATCH",
                         _ => null
                     };
+                    if (code == "CALL_STRING_ARG_MISMATCH") reportedString = true;
                     if (code != null) yield return Difference(code, $"argument {i}", x.Text, y.Text);
                 }
             }

@@ -97,7 +97,9 @@ static class MethodParity
         }
         if (abi is Win64)
             foreach (var finding in ExpressionParity.Compare(original, candidate, decoded, pe, handle, imageBase, slices, compared))
-                if (!findings.Any(f => f.Code == finding.Code)) findings.Add(finding);
+                if (!findings.Any(f => f.Code == finding.Code &&
+                    (finding.Code is not ("PREDICATE_EFFECT_MISMATCH" or "COLLECTION_ORDER_MISMATCH" or "ARITHMETIC_OP_MISMATCH") || SameSite(f.Site, finding.Site))))
+                    findings.Add(finding);
         return [.. findings];
     }
 }
