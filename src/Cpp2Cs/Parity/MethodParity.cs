@@ -22,6 +22,12 @@ static class MethodParity
         abi ??= new Win64();
         var returnFindings = ReturnParity.Compare(original, candidate);
         List<Finding> findings = [.. ExtentParity.Compare(original, body.GetILReader().Length), .. EffectParity.Compare(original, candidate, imageBase, reuse), .. AwaitPhaseOrderParity.Compare(original, candidate, decoded, imageBase, sameVirtualSlot), .. FieldGuardParity.Compare(original, candidate, imageBase), .. NullFallthroughParity.Compare(original, candidate, decoded, imageBase, pe), .. ScalarMathParity.Compare(original, candidate, imageBase), .. ArrayIndexParity.Compare(original, candidate, imageBase), .. SwitchFieldWriteParity.Compare(original, candidate, imageBase), .. VectorAxisCompareParity.Compare(original, candidate, imageBase), .. CollectionAddParity.Compare(original, candidate, imageBase), .. TailMergeCallArgParity.Compare(original, candidate, imageBase, sameVirtualSlot), .. returnFindings, .. (returnFindings.Length == 0 ? TailMergeReturnParity.Compare(original, candidate, imageBase, sameVirtualSlot) : []), .. GuardReturnParity.Compare(original, candidate, imageBase, sameVirtualSlot), .. DiscardedQueryParity.Compare(original, candidate, imageBase, sameVirtualSlot, decoded), .. BoolTailParity.Compare(original, candidate), .. BranchPolarityParity.Compare(original, candidate, decoded, imageBase, sameVirtualSlot), .. LiteralParity.Floats(original, candidate, imageBase, options.CheckFloatMultiplicity, pe, decoded)];
+        if (ValueOriginParity.Compare(original, candidate, imageBase, compared) is { } origin) findings.Add(origin);
+        else if (abi is Win64 && Win64OriginParity.Compare(original, candidate, decoded, imageBase, compared) is { } copy) findings.Add(copy);
+        if (PredicateEffectParity.Compare(original, candidate, decoded, imageBase, compared) is { } predicate) findings.Add(predicate);
+        else if (abi is Win64 && VectorRangeParity.Compare(original, candidate, decoded, imageBase, compared) is { } range) findings.Add(range);
+        if (CollectionOrderParity.Compare(original, candidate, imageBase, pe, handle, abi is Win64, compared) is { } order) findings.Add(order);
+        if (ControlExitParity.Compare(original, candidate, decoded, imageBase, pe, handle, compared) is { } exit) findings.Add(exit);
         if (BranchPolarityParity.SpriteChoice(original, candidate, decoded, imageBase, abi) is { } sprite) findings.Add(sprite);
         findings.AddRange(candidate.OpaqueHandler
             ? FieldGuardParity.EarlyEqualityExit(original, candidate, decoded, imageBase)

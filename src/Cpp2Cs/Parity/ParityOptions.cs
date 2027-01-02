@@ -41,7 +41,7 @@ record ParityOptions(bool IncludeDebug, bool CheckFloatMultiplicity, string[] De
         BoolGuardBranches = [.. body.BoolGuardBranches.Select(g => g.Kind == "call" ? g with { Key = CandidateCall(g.Key) } : g)]
     };
 
-    public const string PolicyVersion = "cpp2cs.m4.25";
+    public const string PolicyVersion = "cpp2cs.m4.26";
     internal int NormalizationRevision { get; init; } = 6;
     public string Hash => Reports.Digest(new { Version = PolicyVersion, NormalizationRevision, AssemblyAliases, Options = new object[] { IncludeDebug, CheckFloatMultiplicity, DebugMethods, CriticalCalls, LogCalls, StringCalls, ShimAssemblies, VectorConsumers, ExtraGameCalls } });
 

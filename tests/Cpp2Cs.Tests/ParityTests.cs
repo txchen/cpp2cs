@@ -12,9 +12,9 @@ public partial class ParityTests
 {
     static readonly MetadataReference Core = MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
     static readonly CSharpCompilationOptions Options = new(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release);
-    static PEReader Compile(string source, string image = "Example")
+    static PEReader Compile(string source, string image = "Example", OptimizationLevel optimization = OptimizationLevel.Release)
     {
-        var compilation = CSharpCompilation.Create(image, [CSharpSyntaxTree.ParseText(source)], [Core], Options);
+        var compilation = CSharpCompilation.Create(image, [CSharpSyntaxTree.ParseText(source)], [Core], Options.WithOptimizationLevel(optimization));
         using var buffer = new MemoryStream();
         var emit = compilation.Emit(buffer);
         Assert.True(emit.Success, string.Join('\n', emit.Diagnostics));

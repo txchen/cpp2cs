@@ -1396,6 +1396,10 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
             SparseSwitch.Annotate(blocks);
             List<LiteralUse> literals = [];
             List<FieldAccess> fields = [];
+            List<ScalarMember> members = [];
+            var abi = Abi.For(image.Format);
+            bool range = abi is Win64 && physical.Instructions.Count(i =>
+                i.Mnemonic is Mnemonic.Comiss or Mnemonic.Comisd or Mnemonic.Ucomiss or Mnemonic.Ucomisd) >= 2;
             List<ReturnSite> returns = [];
             List<SlotUse> usages = [];
             List<SlotUse> slotAddresses = [];
@@ -1466,7 +1470,6 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
 
                 }
             }
-            var abi = Abi.For(image.Format);
             var firstArgReg = abi.Argument(0, false).Register;
             (Register, int)[] CallInputs(Instruction op)
             {
@@ -1761,7 +1764,15 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                             else nullBranches.Add(new(i.IP, memOrigin, nullTarget, nonNullTarget));
                         }
                     }
-                    predicates.Add(new(i.IP, flags, i.Mnemonic, i.NearBranchTarget, i.NextIP, edges) { IsNullTrap = isNullTrap });
+                    string? flagParameter = flags is { Code: Code.Test_rm8_r8, Op0Kind: OpKind.Register } testArg &&
+                        testArg.NextIP == i.IP && testArg.Op0Register == testArg.Op1Register &&
+                        testArg.Op0Register is not (Register.AH or Register.BH or Register.CH or Register.DH) &&
+                        frame.Value(testArg.Op0Register) is { } flagArg && BoolParameter(flagArg) ? flagArg.Text : null;
+                    predicates.Add(new(i.IP, flags, i.Mnemonic, i.NearBranchTarget, i.NextIP, edges)
+                    {
+                        IsNullTrap = isNullTrap,
+                        BoolParameter = flagParameter
+                    });
                     if (flags is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory } idTest && i.Mnemonic is Mnemonic.Je or Mnemonic.Jne && idTest.Op1Kind is OpKind.Immediate8 or OpKind.Immediate8to32 or OpKind.Immediate32 && fields.FirstOrDefault(f => f.Site == idTest.IP && f.Access == OpAccess.Read) is { } idField && owners.TryGetValue(idField.Type, out int enumType) && (metadata.Types[enumType].Bits & 2) != 0 && idTest.GetImmediate(1) is >= 2 and <= 0x0fffffff)
                         tests.Add(new(i.IP, idTest.IP, idField.Receiver + "." + idField.Field, idField.Type, idTest.GetImmediate(1).ToString(System.Globalization.CultureInfo.InvariantCulture), i.Mnemonic == Mnemonic.Je ? 2 : 5));
                     if (flags is { } producer && signedMasks.TryGetValue(producer.IP, out var bits) && i.Mnemonic is Mnemonic.Jne or Mnemonic.Je)
@@ -1975,6 +1986,26 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
                 var memory = info.GetInfo(i).GetUsedMemory().ToArray();
                 if (memory.Length != 1) return;
                 bool isStaticField = receiver.Kind == "static fields";
+                if (range && receiver.Origin == "this" && !isStaticField && owner.Container < 0 &&
+                    (owner.Flags & 0x18) != 0x10 && i.MemoryDisplacement64 <= int.MaxValue &&
+                    i.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Comiss or Mnemonic.Comisd or Mnemonic.Ucomiss or Mnemonic.Ucomisd)
+                {
+                    for (int n = 0; n < owner.Fields.Count; n++)
+                    {
+                        var outer = metadata.Fields[owner.Fields.Start + n];
+                        if (types.IsStaticField(outer.Type)) continue;
+                        int delta = (int)i.MemoryDisplacement64 - types.FieldOffset(t, n);
+                        if (delta < 0 || types.Type(outer.Type) is "System.Single" or "System.Double" ||
+                            !owners.TryGetValue(types.Type(outer.Type), out int inner) ||
+                            metadata.Types[inner].Container >= 0 || (metadata.Types[inner].Bits & 3) != 1 ||
+                            (metadata.Types[inner].Flags & 0x18) == 0x10 || types.ValueSize(inner) is not int bytes ||
+                            delta > bytes - memWidth || types.FieldAt(inner, (ulong)delta, false) is not { } member ||
+                            types.Type(member.Type) is not ("System.Single" or "System.Double")) continue;
+                        var access = new FieldAccess(i.IP, receiver.Origin, outer.Name, types.Name(inner), memory[0].Access, null)
+                            { DeclaringType = types.Name(t) };
+                        members.Add(new(access, member.Name, types.Type(member.Type)));
+                    }
+                }
                 if (i.Op0Kind == OpKind.Memory && memory[0].Access == OpAccess.Write && memWidth >= 2)
                 {
                     var ranged = types.FieldsInRange(t, i.MemoryDisplacement64, memWidth, isStaticField);
@@ -2755,8 +2786,30 @@ sealed partial class Slice(IBinaryImage image, Metadata metadata, Registration r
             var arithmeticOps = ArithmeticOpParity.FilterNative(projected, rawArithmeticOps, fields, info);
             var tryBlocks = image.TryBlocks(entry);
             Dictionary<ulong, PhysicalMethod>? handlerTraces = evidence && tryBlocks.Length != 0 ? [] : null;
+            Win64Layout? Layout()
+            {
+                if (abi is not Win64 || closedSig != null || types.NeedsBuffer(method.Result) is not bool hidden) return null;
+                List<Win64Input> inputs = [];
+                Dictionary<string, int> sizes = [];
+                int position = 0;
+                if (hidden) inputs.Add(new(abi.Argument(position++, false).Register, methodReturnType, "result"));
+                if ((method.Flags & 16) == 0) position++;
+                for (int n = 0; n < method.Parameters.Count && position < 4; n++)
+                {
+                    string type = types.Type(metadata.Parameters[method.Parameters.Start + n].Type);
+                    inputs.Add(new(abi.Argument(position++, type is "System.Single" or "System.Double").Register, type, $"arg{n}"));
+                }
+                foreach (string type in calls.SelectMany(c => c.Arguments).Where(a => a.Role != "receiver")
+                    .Select(a => a.Type).Append(methodReturnType).Distinct())
+                    if (!CallAnalysis.IsPrimitiveScalar(type) && type is not ("System.Single" or "System.Double") &&
+                        owners.TryGetValue(type, out int id) && metadata.Types[id].Container < 0 &&
+                        (metadata.Types[id].Bits & 3) == 1 && types.ValueSize(id) is int size && size is > 0 and <= 256)
+                        sizes[type] = size;
+                return new([.. inputs], sizes, [.. members]);
+            }
             contracts.Add(new(Key(metadata, m), types.Method(m), entry, identity)
             {
+                Layout = Layout(),
                 Comparisons = comparisons,
                 Specialization = specialization,
                 Flow = contractFlow,

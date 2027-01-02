@@ -2,7 +2,9 @@
 
 ## Evidence and coverage
 
-Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.25` checks caller stores, AL exits, scalar data flow and UI effects. It matches explicit property storage, inlined getters, numbered delegate caches, constant loads, lambda literals, single-character replacements and graduated URP types. It retains `META_SERIALIZED_FIELD_ORDER` (HIGH). Check the relative order of shared Unity-serializable instance fields on MonoBehaviour, ScriptableObject and `[Serializable]` types. Static, readonly and `[NonSerialized]` fields do not count. Rebuild older baselines. The policy hash includes normalization revision 6.
+Run `verify --out work` with the original pair on existing source. Use `--assemblies DIR` for prebuilt candidates. Only a clean whole-selection source check can publish `work/verified`. Match `candidateAssemblies` to the checked DLLs by SHA-256. Record the scope and the `coverage` object. Count declaration-only methods separately. A partial comparison is not proof. A zero in `ruleComparisons` means no recorded comparison, not a pass. Policy `cpp2cs.m4.26` checks caller stores, AL exits, scalar data flow and UI effects. It matches explicit property storage, inlined getters, numbered delegate caches, constant loads, lambda literals, single-character replacements and graduated URP types. It retains `META_SERIALIZED_FIELD_ORDER` (HIGH). Check the relative order of shared Unity-serializable instance fields on MonoBehaviour, ScriptableObject and `[Serializable]` types. Static, readonly and `[NonSerialized]` fields do not count. Rebuild older baselines. The policy hash includes normalization revision 6.
+
+For `VALUE_ORIGIN_PATH_MISMATCH`, trace the receiver and argument back to their producers. For `PREDICATE_EFFECT_MISMATCH`, compare the truth arm and boundary at the named effect. For `COLLECTION_ORDER_MISMATCH`, check the comparator and the first insertions on that arm. For `CONTROL_EXIT_MISMATCH`, check active resume states or the return on null. Do not count a dispatch default as a retry exit.
 
 For `GENERIC_COMP_MISMATCH`, compare the sorted arguments for the same component operation and overload. A standard foreach Dispose handler permits call checks. It does not close exception evidence. For `CALLEE_MISSING` at a shared struct getter, check the Win64 return buffer and every byte of any copy. For `CALL_ORIGIN_SWAP`, check both origins in receiver-first order. A component result must have one producer.
 
@@ -130,7 +132,7 @@ Use `verify --write-baseline FILE` with a fresh destination outside the workspac
 
 ## Parity catalog
 
-The tables list 82 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
+The tables list 86 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods normally report LOW severity. Set `includeDebug` to keep ordinary severity. A low severity does not close a finding.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -190,6 +192,10 @@ The tables list 82 codes. H, M and L mean HIGH, MEDIUM and LOW. Debug methods no
 | `CALL_SMALL_INT_ARG_MISMATCH` | H | A small integer, typed dictionary key or unit offset differs at its aligned call site. |
 | `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal differs at a matched call. This includes a zero Single stack argument replaced by a field read. |
+| `VALUE_ORIGIN_PATH_MISMATCH` | H | An aligned receiver, argument or guard uses a different proven value path. |
+| `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, signed integer boundary or floating-point range. |
+| `COLLECTION_ORDER_MISMATCH` | H | A collection loses an ordering call or reverses two insertions on the same arm. |
+| `CONTROL_EXIT_MISMATCH` | H | An active iterator branch stops instead of yielding, or an unconditional dereference replaces a null fallback. |
 | `CALL_ORIGIN_SWAP` | H | A unique instance call or ordered binary call reverses two distinct, proven reference origins. |
 | `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |
 | `COLLECTION_ADD_LITERAL_MISMATCH` | H | Complete constant List<T>.Add or HashSet<T>.Add integer/enum literal sets differ between native (including tail-merged multi-predecessor immediates) and candidate CIL. |

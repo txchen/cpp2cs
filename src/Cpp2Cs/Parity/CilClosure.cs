@@ -93,11 +93,11 @@ static class CilClosure
     }
 
     public static IEnumerable<ExpandedBody> Read(PEReader pe, MethodDefinitionHandle root, IReadOnlySet<string> nativeCalls,
-        int initialDepth = 0, string[]? methodArguments = null, string[]? typeArguments = null) =>
-        Expand(pe, root, nativeCalls, initialDepth, methodArguments, typeArguments, 160);
+        int initialDepth = 0, string[]? methodArguments = null, string[]? typeArguments = null, bool inspectFinallyCalls = false, bool inspectDelegates = false) =>
+        Expand(pe, root, nativeCalls, initialDepth, methodArguments, typeArguments, 160, inspectFinallyCalls, inspectDelegates);
 
     static IEnumerable<ExpandedBody> Expand(PEReader pe, MethodDefinitionHandle root, IReadOnlySet<string> nativeCalls,
-        int initialDepth, string[]? methodArguments, string[]? typeArguments, int sameTypeLimit)
+        int initialDepth, string[]? methodArguments, string[]? typeArguments, int sameTypeLimit, bool inspectFinallyCalls = false, bool inspectDelegates = false)
     {
         var metadata = pe.GetMetadataReader();
         if (metadata.GetMethodDefinition(root).RelativeVirtualAddress == 0) return [];
@@ -146,10 +146,12 @@ static class CilClosure
                 return arguments != null || contract.Returns.Any(r => r.Type == p && r.Value == source) ? Copies(p, source) : [];
             });
             yield return new(path, contract, [.. copied], body, genericArguments, classArguments);
-            if (initialDepth + path.Length >= 3 || body.Regions.Length != 0) yield break;
+            if (initialDepth + path.Length >= 3 || body.Regions.Length != 0 &&
+                (!inspectFinallyCalls || path.Length != 0 || body.Regions.Any(r => r.Kind != ExceptionRegionKind.Finally))) yield break;
             foreach (var instruction in body.Instructions)
             {
-                if (instruction.Op != OpCodes.Call && instruction.Op != OpCodes.Newobj && instruction.Op != OpCodes.Callvirt) continue;
+                bool function = inspectDelegates && instruction.Op == OpCodes.Ldftn;
+                if (!function && instruction.Op != OpCodes.Call && instruction.Op != OpCodes.Newobj && instruction.Op != OpCodes.Callvirt) continue;
                 var handle = instruction.Member;
                 if (handle.Kind == HandleKind.MethodSpecification) handle = metadata.GetMethodSpecification((MethodSpecificationHandle)handle).Method;
                 string[] ownerArguments = [];
@@ -178,6 +180,14 @@ static class CilClosure
                 bool absent = !nativeCalls.Contains(ParentingCall.Normalize(boundNames.Method(instruction.Member)!));
                 if (!Fits(target, initialDepth + path.Length + 1, absent, definition.GetDeclaringType() == metadata.GetMethodDefinition(method).GetDeclaringType())) continue;
                 var call = contract.Calls.FirstOrDefault(c => c.Site == (ulong)instruction.Offset);
+                if (function)
+                {
+                    var args = instruction.Member.Kind == HandleKind.MethodSpecification
+                        ? metadata.GetMethodSpecification((MethodSpecificationHandle)instruction.Member).DecodeSignature(boundNames, default) : [];
+                    var site = new ExpansionSite(contract, instruction.Offset, target, boundNames.Method(instruction.Member)!);
+                    foreach (var child in Visit(target, [.. path, site], [], [.. args], ownerArguments, null)) yield return child;
+                    continue;
+                }
                 if (call == null) continue;
                 Dictionary<string, (string DeclaringType, string Field, string FieldType)>? childFieldReads = inheritedFieldReads == null ? null : new(inheritedFieldReads, StringComparer.Ordinal);
                 foreach (var f in contract.Fields)

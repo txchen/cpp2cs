@@ -558,7 +558,7 @@ For a nested `<Owner>d__N` type, ignore only the ordinal. Keep the declaring typ
 
 Parse the primary source file before its partial files. Sort paths by the stem without the final `.cs` extension. Use a one-to-one lambda pairing within `<>c` to map the ordinals in static `<>9__*` delegate fields. Keep the field signature check. Do not infer a mapping from field order.
 
-### Comparison evidence in policy cpp2cs.m4.25
+### Comparison evidence in policy cpp2cs.m4.26
 
 The policy hash includes the normalization revision. Rebuild baselines for revision 6.
 
@@ -635,9 +635,21 @@ Compare scalar `Single` loads with `ldc.r4` and direct loads of local `static re
 - For the optional extra call check, follow direct same-assembly helpers through two levels. Stop at cycles. For missing calls, also accept up to two same-assembly tail forwarders. Require one direct jump per body and identical argument types and return type. Match a nonvirtual or sealed field helper to the receiver, field type and access direction. Use the exported static field offset for chains that start at a static field. Match an external engine getter to its backing read on the same receiver.
 - For a constant vector or quaternion getter, compare bounded native instructions. Allow a different local initialization flag and a relocated guard branch. Require the same data and helper targets. A return type alone does not establish an alias.
 
+### Aligned value paths and effects
+
+Use exact signatures and typed origins. Do not compare local numbers, register names or stack offsets between bodies. Compare repeated calls only in unavoidable order. For shared Win64 calls, require the same target set, receiver and argument ABI. Follow each result to the next receiver. Match literal keys in order. Require the joined CIL receiver to stay fixed through the loop.
+
+Use the metadata size for a struct copy. Check each part of the argument or return buffer. Reject cyclic predecessors and ambiguous joins. Discard spill evidence across calls and unknown memory writes.
+
+Compare effects by truth arm, not branch layout. Keep the receiver and literal arguments of a Boolean source. Match short-circuit tests through their shared successor. Compare signed integer cuts after normalization. For a floating-point range, bind the same parameter or typed field to both comparisons. Use field offsets to identify struct members. Require a finite endpoint in the source precision that passes only one range.
+
+Check ordering calls outside matched helpers. Inspect unmatched candidate helpers and local delegate targets for alternative sorts. Stop if a helper cannot be resolved. Compare insertions into the same list on the same selector arm. At a Win64 join, use the incoming field only if the argument register survives to the insertion. A local witness in a method with cleanup does not discharge the handler obligation.
+
+Exclude the default iterator dispatch exit. Require a current value, a resume state and a true return on the native retry path. For a missing null fallback, require the matching receiver at an unconditional CIL dereference. A straight-line forwarder can supply the receiver. For a struct result, follow the static zero or default getter to the return, or prove that each returned byte is zero.
+
 ### Parity catalog
 
-The catalog contains **82 distinct reporting codes**, including the separate completeness diagnostic `ISIL_TRUNCATED_SIZE_GAP`. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
+The catalog contains **86 distinct reporting codes**, including the separate completeness diagnostic `ISIL_TRUNCATED_SIZE_GAP`. Preserve its identifier in baseline files. H, M and L below mean HIGH, MEDIUM and LOW. Debug/Gizmo/validation callbacks downgrade to L unless `includeDebug` is enabled. Severity sets triage priority. Every unresolved finding remains visible.
 
 | Metadata | Severity | Report when |
 |---|---|---|
@@ -697,6 +709,10 @@ The catalog contains **82 distinct reporting codes**, including the separate com
 | `CALL_SMALL_INT_ARG_MISMATCH` | H | A small integer, typed dictionary key or unit offset differs at its aligned call site. |
 | `CALL_STRING_ARG_MISMATCH` | H | A selected string-taking API receives a different literal in the same formal slot. |
 | `CALL_FLOAT_ARG_MISMATCH` | H | A proven scalar literal differs at a matched call. This includes a zero Single stack argument replaced by a field read. |
+| `VALUE_ORIGIN_PATH_MISMATCH` | H | An aligned receiver, argument or guard uses a different proven value path. |
+| `PREDICATE_EFFECT_MISMATCH` | H | A matched effect changes truth arm, short-circuit condition, signed integer boundary or floating-point range. |
+| `COLLECTION_ORDER_MISMATCH` | H | A collection loses an ordering call or reverses two insertions on the same arm. |
+| `CONTROL_EXIT_MISMATCH` | H | An active iterator branch stops instead of yielding, or an unconditional dereference replaces a null fallback. |
 | `CALL_ORIGIN_SWAP` | H | A unique instance call or ordered binary call reverses two distinct, proven reference origins. |
 | `DROPPED_NULL_REF_ARG` | H | Candidate CIL passes ldnull for a non-string, non-array reference parameter at an aligned call where native passes a proven non-null reference or delegate. |
 | `COLLECTION_ADD_LITERAL_MISMATCH` | H | Complete constant List<T>.Add or HashSet<T>.Add integer/enum literal sets differ between native (including tail-merged multi-predecessor immediates) and candidate CIL. |

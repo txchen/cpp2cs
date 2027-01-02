@@ -6,6 +6,11 @@ record NativeTarget(int Method, int ClassInstance = -1, int MethodInstance = -1,
 
 static class CallAnalysis
 {
+    internal static bool IsPrimitiveScalar(string typeName) => typeName is
+        "System.Boolean" or "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16" or
+        "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.Char" or
+        "System.IntPtr" or "System.UIntPtr" or "System.String" or "System.Object";
+
     internal static bool? NeedsBuffer(Metadata metadata, RuntimeTypes types, IReadOnlyDictionary<string, int> typeNames, int id, MethodSignature sig)
     {
         bool? normal = types.NeedsBuffer(metadata.Methods[id].Result);
@@ -82,11 +87,6 @@ static class CallAnalysis
         }
         string? MethodAt(ulong ip) => targets[ip].ToArray() is [var target] ? types.Method(target.Method) : null;
         bool? Buffer(int id, MethodSignature sig) => NeedsBuffer(metadata, types, typeNames, id, sig);
-        static bool IsPrimitiveScalar(string typeName) => typeName is
-            "System.Boolean" or "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16" or
-            "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.Char" or
-            "System.IntPtr" or "System.UIntPtr" or "System.String" or "System.Object";
-
         void ClassifyStructEightbytes(int structType, int baseOffset, int depth, ref bool lowInt, ref bool lowSse, ref bool highInt, ref bool highSse)
         {
             if (depth > 8) { lowInt = highInt = true; return; }
@@ -573,6 +573,14 @@ static class CallAnalysis
             var directTargets = op.FlowControl == FlowControl.IndirectCall ? [] : targets[tails.GetValueOrDefault(op.IP, op.NearBranchTarget)].ToArray();
             var signatures = directTargets.Select(t => (Id: t.Method, Sig: Signature(t), t.Spec)).ToArray();
             var candidates = signatures.Select(s => s.Sig.ToString()).ToArray();
+            BoundArgument[]? shared = null;
+            if (abi is Win64 && signatures is [var first, _, ..] && first.Sig.Parameters is [var key] &&
+                signatures.All(s => (metadata.Methods[s.Id].Flags & 16) == 0 &&
+                    metadata.Methods[s.Id].Owner == metadata.Methods[first.Id].Owner &&
+                    s.Sig.Parameters is [var arg] && arg == key && s.Sig.Result == first.Sig.Result &&
+                    types.Name(metadata.Methods[s.Id].Owner) == s.Sig.Result && (metadata.Types[metadata.Methods[s.Id].Owner].Bits & 1) == 0))
+                shared = [new(0, "receiver", first.Sig.Result, frame.Value(Register.RCX)),
+                    new(1, "arg0", key, frame.Value(Register.RDX))];
             int? slot = null;
             ResultBinding? result = null;
             ulong? structProducer = null;
@@ -700,7 +708,7 @@ static class CallAnalysis
                 : null;
             bool isRuntimeHelper = runtimeHelper != null || (candidates.Length == 0 && op.FlowControl != FlowControl.IndirectCall &&
                 isKnownRuntimeHelper?.Invoke(resolvedCallTarget) == true);
-            calls.Add(new(op.IP, candidates) { StructProducer = structProducer, DirectTarget = signatures is [var direct] ? (direct.Id, direct.Spec) : null,
+            calls.Add(new(op.IP, candidates) { SharedArguments = shared, StructProducer = structProducer, DirectTarget = signatures is [var direct] ? (direct.Id, direct.Spec) : null,
                 Arguments = [.. arguments.Select(a => typeNames.TryGetValue(a.Type, out int t) && (metadata.Types[t].Bits & 2) != 0 ? a with { IsEnum = true } : a)], Slot = slot, Dispatch = witness, Result = result, GenericArguments = genericArguments, GenericDefinition = genericDefinition, IsRuntimeHelper = isRuntimeHelper, RuntimeHelper = runtimeHelper });
         }
         // A spilled receiver can lose its type. Reuse only the target identity, not the argument bindings.

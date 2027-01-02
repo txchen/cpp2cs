@@ -24,6 +24,7 @@ record CallSite(ulong Site, string[] Candidates)
     public int? Slot { get; init; }
     public string? RepeatedInterfaceTarget { get; init; }
     public string? EquivalentGetter { get; init; }
+    internal BoundArgument[]? SharedArguments { get; init; }
     internal ulong? StructProducer { get; init; }
     public bool Callvirt { get; init; }
     public DispatchWitness? Dispatch { get; init; }
@@ -51,6 +52,7 @@ record ReturnSite(ulong Site, string Type, string? Value)
 record Predicate(ulong Site, Instruction? Flags, Mnemonic Condition, ulong Taken, ulong Fallthrough, FlowEdge[] Arms)
 {
     public string? BoolCall { get; init; }
+    internal string? BoolParameter { get; init; }
     public bool IsNullTrap { get; init; }
 }
 record BoolGuardBranch(ulong Site, string Kind, string Key, ulong TrueTarget, ulong FalseTarget);
@@ -91,6 +93,7 @@ record CallArgLiteral(ulong Site, string Callee, int ArgSlot, int Value);
 record CallArgSlot(string Callee, int ArgSlot);
 record GuardReturnChoice(ulong Site, string Callee, int TrueValue, int FalseValue);
 record QueryCallSite(ulong Site, string Callee);
+record FloatCut(ulong Site, string Key, string Type, int Outcomes, double Limit, int Width);
 record NumericTest(ulong Site, string Left, string Right, int Outcomes);
 record BoolOperands(string Left, string Right);
 record FieldTest(ulong Site, ulong Read, string Field, string Type, string? Constant, int Outcomes);
@@ -112,8 +115,13 @@ record ScalarOperation(ulong Site, string Operator, string Operand, int Width, u
 record NumericOperation(ulong Site, string Operator);
 record GenericSpecialization(string Signature, ulong Entry, int SpecIndex);
 record StateTransition(ulong Site, string State);
+record Win64Input(Register Register, string Type, string Origin);
+record ScalarMember(FieldAccess Field, string Name, string Type);
+record Win64Layout(Win64Input[] Inputs, Dictionary<string, int> Sizes, ScalarMember[] Members);
+
 record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Identity)
 {
+    internal Win64Layout? Layout { get; init; }
     internal Dictionary<ulong, (FrameValue? Left, FrameValue? Right)>? Comparisons { get; init; }
     public GenericSpecialization? Specialization { get; init; }
     public PInvokeInfo? PInvoke { get; init; }
@@ -123,6 +131,7 @@ record MethodContract(string Key, string Signature, ulong Entry, BodyIdentity Id
     internal Dictionary<ulong, PhysicalMethod>? HandlerTraces { get; init; }
     public BasicBlock[] RawBlocks { get; init; } = [];
     public BasicBlock[] Blocks { get; init; } = [];
+    internal FloatCut[] FloatCuts { get; init; } = [];
     public NumericTest[] FloatBranches { get; init; } = [];
     public NumericTest[] MaskTests { get; init; } = [];
     public ulong[] AbsoluteValues { get; init; } = [];

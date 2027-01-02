@@ -89,7 +89,11 @@ static class CliHelp
         if (verb == "verify-dynamic")
             Console.WriteLine("Use only trusted sources, assemblies and dependencies, even with --classify-only. Classification can compile and load assemblies. It does not invoke candidates or load Unicorn.\nCompare returns and mutations on Win64 PE, AArch64 ELF and arm64 Mach-O (thin or universal). Support read-only constants, bounded direct and concrete virtual calls, named scalar math, structs, plain objects, strings and arrays of rank 1 to 3. Execution requires Unicorn 2 and runs managed code in-process without a timeout. --require-coverage rejects skips and empty scopes.");
         if (verb is "verify" or "check-method")
+        {
+            Console.WriteLine("Check value paths (VALUE_ORIGIN_PATH_MISMATCH) and guarded effects (PREDICATE_EFFECT_MISMATCH).");
+            Console.WriteLine("Check sorting and insertion order (COLLECTION_ORDER_MISMATCH), iterator exits and null fallbacks (CONTROL_EXIT_MISMATCH).");
             Console.WriteLine("Compare component type arguments across calls (GENERIC_COMP_MISMATCH). Check reversed reference origins (CALL_ORIGIN_SWAP).");
+        }
         if (verb == "check-method")
             Console.WriteLine("Preview only. --references is an alias for --reference. Use one JSON object per line: check (method or methods, optional files or paths), reload (optional paths), slice (method) or quit. Paths start at SRC. --timings writes session totals to stderr.");
         if (verb == "verify")

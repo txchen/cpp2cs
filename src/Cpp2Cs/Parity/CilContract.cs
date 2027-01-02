@@ -44,6 +44,7 @@ static class CilContract
         Dictionary<int, Predicate> predicates = [];
         Dictionary<int, BoolGuardBranch> boolGuardBranches = [];
         Dictionary<int, NumericCompare> numericCompares = [];
+        Dictionary<int, FloatCut> floatCuts = [];
         Dictionary<ulong, (CompareDirectionParity.RawOperand Left, CompareDirectionParity.RawOperand Right, bool IsFloat, string Rel, bool Inverted)> numCompareExprs = [];
         Dictionary<ulong, (string Key, string FieldType, bool IsFloat, bool IsUnsigned)> numericFieldReads = [];
         Dictionary<ulong, CompareDirectionParity.RawOperand> negatedExprs = [];
@@ -227,6 +228,22 @@ static class CilContract
                 }
                 return value;
             }
+            void RecordCut(FrameValue? lhs, FrameValue? rhs, int mask)
+            {
+                floatCuts.Remove(at);
+                if (lhs is { Kind: "scalar" }) (lhs, rhs, mask) = (rhs, lhs, FieldGuardParity.Reverse(mask));
+                if (rhs is not { Kind: "scalar" } || lhs == null) return;
+                string? storage = lhs.Kind switch
+                {
+                    "parameter" => CilParamNumericType(lhs.Text),
+                    "scalar field" => lhs.Text,
+                    _ => null
+                };
+                if (storage is not ("System.Single" or "System.Double")) return;
+                bool single = rhs.Text.EndsWith('f');
+                double limit = single ? BitConverter.UInt32BitsToSingle((uint)rhs.Bits) : BitConverter.UInt64BitsToDouble(rhs.Bits);
+                floatCuts[at] = new(site, lhs.Kind == "parameter" ? lhs.Text : lhs.Origin, storage, mask, limit, single ? 4 : 8);
+            }
             void RecordFieldTest(FrameValue? lhs, FrameValue? rhs, int outcome)
             {
                 fieldTests.Remove(at);
@@ -274,6 +291,7 @@ static class CilContract
                             floatBranches[at] = new(site, x, y, outcome);
                         if (shortOp is "bgt" or "ble" && lhs is { Kind: "expression" } && rhs is { Kind: "integer", Bits: 0 })
                             maskTests[at] = new(site, lhs.Text, "0", shortOp == "bgt" ? 2 : 5);
+                        RecordCut(lhs, rhs, outcome);
                         RecordFieldTest(lhs, rhs, outcome);
                         if (shortOp is "beq" or "bne.un")
                         {
@@ -342,6 +360,10 @@ static class CilContract
                         "bgt.un" => Iced.Intel.Mnemonic.Ja, "bge.un" => Iced.Intel.Mnemonic.Jae, "blt.un" => Iced.Intel.Mnemonic.Jb, "ble.un" => Iced.Intel.Mnemonic.Jbe, _ => Iced.Intel.Mnemonic.INVALID
                     };
                     predicates[at] = new(site, null, condition, (ulong)i.Targets[0], next, [new("taken", (ulong)i.Targets[0], []), new("otherwise", next, [])]) { BoolCall = (name is "brfalse" or "brfalse.s" or "brtrue" or "brtrue.s") && stack.LastOrDefault() is { Kind: "result" } source && source.Text.EndsWith("->System.Boolean", StringComparison.Ordinal) ? source.Text : null };
+                    if (arguments == null && shortOp is "brtrue" or "brfalse" && stack.LastOrDefault() is { Kind: "parameter" } flagArg &&
+                        flagArg.Text.StartsWith("arg", StringComparison.Ordinal) && int.TryParse(flagArg.Text.AsSpan(3), out int flagSlot) &&
+                        (uint)flagSlot < signature.ParameterTypes.Length && signature.ParameterTypes[flagSlot] == "System.Boolean")
+                        predicates[at] = predicates[at] with { BoolParameter = flagArg.Text };
                     boolGuardBranches.Remove(at);
                     numericCompares.Remove(at);
                     if (outcome != 0 && stack.Count >= 2)
@@ -702,6 +724,7 @@ static class CilContract
                             fallbackKind = "numcmp";
                         }
                     }
+                    RecordCut(lhs, rhs, name switch { "ceq" => 2, "clt" => 1, "clt.un" => 9, "cgt" => 4, _ => 12 });
                     RecordFieldTest(lhs, rhs, name switch { "ceq" => 2, "clt" => 1, "clt.un" => 9, "cgt" => 4, _ => 12 });
                     if (name is "clt" or "clt.un" or "cgt" or "cgt.un" &&
                         TryReadVectorOperand(lhs, vectorReads, out var vl) && TryReadVectorOperand(rhs, vectorReads, out var vr) &&
@@ -1036,7 +1059,7 @@ static class CilContract
             })
             .ToArray();
 
-        return contract with { Flow = contractFlow, FloatBranches = [.. floatBranches.Values], MaskTests = [.. maskTests.Values], StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], BoolGuardBranches = [.. boolGuardBranches.OrderBy(p => p.Key).Select(p => p.Value)], NumericCompares = cilNumericCompares, ArithmeticOps = [.. cilArithmeticOps.Where(p => !invalidatedArithSites.Contains(p.Key)).OrderBy(p => p.Key).Select(p => p.Value)], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, HasDoubleToUInt64 = hasDoubleToUInt64, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
+        return contract with { Flow = contractFlow, FloatCuts = [.. floatCuts.Values], FloatBranches = [.. floatBranches.Values], MaskTests = [.. maskTests.Values], StringSinks = [.. stringSinks.Values], StringReads = [.. stringReads], ScalarOperations = [.. scalarOperations.Values], Usages = [.. usages.Values], Operations = [.. operations.Values], Predicates = [.. predicates.Values], BoolGuardBranches = [.. boolGuardBranches.OrderBy(p => p.Key).Select(p => p.Value)], NumericCompares = cilNumericCompares, ArithmeticOps = [.. cilArithmeticOps.Where(p => !invalidatedArithSites.Contains(p.Key)).OrderBy(p => p.Key).Select(p => p.Value)], NullBranches = [.. nullBranches.Values], ElementWrites = [.. elementWrites.OrderBy(p => p.Key).Select(p => p.Value)], ArrayIndexLoads = [.. arrayIndexLoads.OrderBy(p => p.Key).Select(p => p.Value)], SwitchCaseWrites = switchCaseWrites, VectorAxisCompares = [.. vectorAxisCompares], CollectionAddLiterals = collectionAddLiterals, UnresolvedCollectionAddTypes = unresolvedCollectionAddTypes, CollectionAddPartial = collectionAddPartial, CallArgLiterals = callArgLiterals, UnresolvedCallArgSlots = unresolvedCallArgSlots, ReturnConstants = returnConstants, ReturnConstantsPartial = returnConstantsPartial, GuardReturnChoices = guardReturnChoices, DiscardedQueryCalls = discardedQueryCalls, FieldTests = [.. fieldTests.Values], FloatThresholdCompares = [.. floatThresholdCompares.Values], Switches = [.. switches.Values], Delegates = [.. delegates.Values], DelegateInvokes = [.. delegateInvokes.Values], CompleteExtent = body.Regions.Length == 0 && unknowns.Count == 0, OpaqueHandler = body.Regions.Length != 0, WritesReceiver = writesReceiver, HasDoubleToUInt64 = hasDoubleToUInt64, Calls = contractCalls, Fields = contractFields, Returns = contractReturns, Literals = [.. literals.Values], Unknowns = [.. unknowns.Values] };
     }
 
     static bool CouldBeDouble(FrameValue? val, MethodSignature<string> signature)
