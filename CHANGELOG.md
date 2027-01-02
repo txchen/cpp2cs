@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.46.0
+
+- Compare nonzero thresholds and unary negation at matched effects on Win64. Detect missing or inverted call-result guards.
+- Detect reversed unit-step loops and changed nonempty string literals in aligned call arguments (`CALL_STRING_ARG_MISMATCH`).
+- Review and rebuild parity baselines for policy `cpp2cs.m4.30` and normalization revision 10. The catalog still contains 88 reporting codes.
+
 ## 0.45.0
 
 - Detect inverted mask guards on effects and early returns. Report swapped receivers and literal arguments on opposite branches.
